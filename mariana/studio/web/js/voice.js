@@ -180,12 +180,19 @@
     return window.btoa(binary);
   }
 
-  async function waitForJob(jobId, state) {
+  async function waitForJob(jobId, state, onProgress) {
     const deadline = Date.now() + 240_000;
+    let seen = "";
     while (Date.now() < deadline) {
       if (state && state.cancelled) throw fail("Voice transcription was cancelled.");
       const data = await Studio.api(`/api/jobs/${encodeURIComponent(jobId)}?since=1000000000`);
       const job = data.job || {};
+      const progress = job.progress || {};
+      const marker = `${job.stage || ""}:${Math.round(Number(progress.percent) || 0)}`;
+      if (marker !== seen) {
+        seen = marker;
+        if (onProgress) onProgress(job);
+      }
       if (job.status === "completed") return job.result || { text: "" };
       if (job.status === "failed") throw fail(job.error || "The transcriber failed. Read the job log for details.");
       if (job.status === "cancelled") throw fail("Voice transcription was cancelled.");
@@ -214,7 +221,7 @@
       setState(options, "idle");
       return null;
     }
-    const result = await waitForJob(state.jobId, state);
+    const result = await waitForJob(state.jobId, state, options.onProgress);
     if (state.cancelled) return null;
     if (!result.text) throw fail("No speech was recognised. Move closer to the microphone and try again.");
     if (options.onText) options.onText(String(result.text).slice(0, MAX_TEXT_CHARS), true);
@@ -294,6 +301,13 @@
   }
 
   /* -- narration ---------------------------------------------------------- */
+  function wakeCommand(text) {
+    const normalized = String(text || "").toLowerCase()
+      .replace(/[.,!?;:]+/g, " ").replace(/\s+/g, " ").trim();
+    const match = /^(?:hey |ok |okay )?mariana[ ,]+(.+)$/.exec(normalized);
+    return match ? match[1].trim() : "";
+  }
+
   function plain(text) {
     return String(text || "")
       .replace(/```[\s\S]*?```/g, " Code block. ")
@@ -382,6 +396,6 @@
 
   Studio.voice = {
     browserSupported, synthesisSupported, status, dictate, speak, stopSpeaking, speaking,
-    plain,
+    plain, wakeCommand,
   };
 })();

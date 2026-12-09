@@ -29,17 +29,50 @@ def read_state(app, request):
     }
 
 
+@router.get("/api/health")
+def read_health(app, request):
+    """A cheap liveness/readiness probe for a monitor or reverse proxy."""
+    stats = app.telemetry.snapshot()
+    return {
+        "status": "ok",
+        "name": NAME,
+        "version": __version__,
+        "uptime": stats["uptime_seconds"],
+        "requests": stats["requests"],
+        "active_requests": stats["active_requests"],
+        "active_streams": stats["streams"]["active"],
+        "active_jobs": len(app.jobs.active()),
+    }
+
+
+@router.get("/api/metrics")
+def read_metrics(app, request):
+    """Bounded in-process request, latency, error and stream counters."""
+    return app.telemetry.snapshot()
+
+
 @router.get("/api/system")
 def read_system(app, request):
     """Hardware, runtime and workspace overview for the dashboard."""
-    device = pick_device("auto")
-    stats = app.monitor.snapshot()
+    refresh = request.flag("refresh")
+    stats = app.monitor.snapshot(max_age=0 if refresh else None,
+                                 refresh_device=refresh)
+    hardware = stats.get("device") or {}
+    # Use the monitor's resolved device so the badge and the meter cannot
+    # disagree if CUDA was lost or regained between two probes.
+    device = (torch.device(str(hardware["type"])) if hardware.get("type")
+              else pick_device("auto"))
     models = app.gateway.catalog()
     return {
         "name": NAME, "version": __version__, "root": str(app.root),
         "uptime": stats["uptime"],
         "device": {"type": device.type, "label": describe(device), "gpu": stats["gpu"],
-                   "threads": torch.get_num_threads()},
+                   "threads": torch.get_num_threads(),
+                   "lane": hardware.get("lane", ""),
+                   "free_threaded": bool(hardware.get("free_threaded", False)),
+                   "gpu_available": bool(hardware.get("gpu_available",
+                                                      device.type != "cpu")),
+                   "gpu_reason": hardware.get("gpu_reason", "")},
         "memory": stats["memory"],
         "disk": stats["disk"],
         "software": {"python": platform.python_version(), "torch": torch.__version__,

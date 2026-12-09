@@ -226,7 +226,8 @@ class JobRegistry:
         job.check_cancelled()
         process = subprocess.Popen(
             command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, bufsize=1, env={**os.environ, "PYTHONUNBUFFERED": "1", **(env or {})},
+            text=True, encoding="utf-8", errors="replace", bufsize=1,
+            env={**os.environ, "PYTHONUNBUFFERED": "1", **(env or {})},
         )
         with self.condition:
             job.process = process
@@ -239,6 +240,23 @@ class JobRegistry:
                     on_line(line)
             return process.wait()
         finally:
+            if process.poll() is None:
+                # A reader failure (or a callback exception) must not leave the
+                # child running after the job has stopped observing it.
+                try:
+                    process.terminate()
+                except OSError:
+                    pass
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    try:
+                        process.kill()
+                    except OSError:
+                        pass
+                    process.wait()
+            if process.stdout is not None:
+                process.stdout.close()
             with self.condition:
                 job.process = None
 
@@ -299,7 +317,11 @@ class JobRegistry:
                 pass
         if process is not None and process.poll() is None:
             process.terminate()
-            threading.Timer(5.0, lambda: process.poll() is None and process.kill()).start()
+            timer = threading.Timer(
+                5.0, lambda: process.poll() is None and process.kill(),
+            )
+            timer.daemon = True
+            timer.start()
         return job.snapshot(logs=True)
 
     def pause(self, job_id: str) -> dict:

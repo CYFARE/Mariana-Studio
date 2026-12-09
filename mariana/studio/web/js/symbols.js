@@ -78,9 +78,13 @@
   }
 
   function indentWidth(text) {
-    const leading = /^[ \t]*/.exec(text)[0];
     let width = 0;
-    for (const character of leading) width += character === "\t" ? 4 : 1;
+    for (let index = 0; index < text.length; index += 1) {
+      const code = text.charCodeAt(index);
+      if (code === 9) width += 4;
+      else if (code === 32) width += 1;
+      else break;
+    }
     return width;
   }
 
@@ -90,6 +94,10 @@
     const lines = String(text === null || text === undefined ? "" : text)
       .replace(/\r\n?/g, "\n").split("\n");
     const symbols = [];
+    const patterns = PATTERNS[family] || [];
+    const comments = COMMENT_STARTS[family] || [];
+    const flatFamily = family === "python" || family === "ruby";
+    const braceFamily = BRACE_FAMILIES.has(family);
     let braceDepth = 0;
     let fenced = false;
     for (let index = 0; index < lines.length && symbols.length < MAX_SYMBOLS; index += 1) {
@@ -130,13 +138,21 @@
       }
       const trimmed = line.trim();
       if (!trimmed) continue;
-      const comments = COMMENT_STARTS[family] || [];
-      if (comments.some(prefix => trimmed.startsWith(prefix))) continue;
+      let commented = false;
+      for (const prefix of comments) {
+        if (trimmed.startsWith(prefix)) {
+          commented = true;
+          break;
+        }
+      }
+      if (commented) continue;
+      // Python and Ruby have no brace depth, so most body lines can be skipped
+      // before paying for indentation and four declaration regexes.
+      if (family === "python" && !/^(?:async\s+)?def\s|^class\s/.test(trimmed)) continue;
+      if (family === "ruby" && !/^(?:def|class|module)\s/.test(trimmed)) continue;
       const indent = indentWidth(line);
-      const depth = family === "python" || family === "ruby"
-        ? Math.max(0, Math.round(indent / 4))
-        : Math.max(0, braceDepth);
-      for (const [pattern, kind] of PATTERNS[family]) {
+      const depth = flatFamily ? Math.max(0, Math.round(indent / 4)) : Math.max(0, braceDepth);
+      for (const [pattern, kind] of patterns) {
         const match = pattern.exec(line);
         if (!match) continue;
         const name = match[2];
@@ -144,10 +160,11 @@
         symbols.push({ name, kind, line: index + 1, column: indent + 1, depth });
         break;
       }
-      if (BRACE_FAMILIES.has(family)) {
-        for (const character of line) {
-          if (character === "{") braceDepth += 1;
-          else if (character === "}") braceDepth = Math.max(0, braceDepth - 1);
+      if (braceFamily) {
+        for (let offset = 0; offset < line.length; offset += 1) {
+          const code = line.charCodeAt(offset);
+          if (code === 123) braceDepth += 1;
+          else if (code === 125) braceDepth = Math.max(0, braceDepth - 1);
         }
       }
     }

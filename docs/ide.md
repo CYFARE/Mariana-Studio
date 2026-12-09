@@ -16,12 +16,14 @@ its own tabs, conversations and live agent run.
 
 The toolbar offers three ways to start:
 
-- **New** creates an empty project folder (`agent-workspace/ide/workspaces/<id>/`).
-  New workspaces include a tiny Python sample with a passing test.
-- **Open folder** opens an existing project **where it lives**. The agent reads
-  and edits the original files; nothing is copied into `agent-workspace`. The
-  folder is registered in `agent-workspace/ide/workspaces.json`, along with its
-  IDE context rules, so no `.mariana-ide.json` is written into your project.
+- **New project** (the plus button beside the project picker) creates an empty
+  project folder (`agent-workspace/ide/workspaces/<id>/`). New workspaces
+  include a tiny Python sample with a passing test.
+- **Open folder** (the folder button) opens an existing project **where it
+  lives**. The agent reads and edits the original files; nothing is copied into
+  `agent-workspace`. The folder is registered in
+  `agent-workspace/ide/workspaces.json`, along with its IDE context rules, so no
+  `.mariana-ide.json` is written into your project.
 - **Open project → Manage recent projects… → Import a copy…** copies a folder
   into a managed workspace. The original folder is never modified. Dependency
   and runtime folders are skipped (`.git`, `node_modules`, virtualenvs,
@@ -37,9 +39,19 @@ the copy inside `agent-workspace` is removed, never the project it came from.
 If Studio's own `agent-workspace` is nested inside an opened project, the IDE
 hides it and the agent cannot read or write it.
 
+The toolbar keeps only the everyday project and editor controls: the project
+picker, **New project**, **Open folder**, quick open, the two panel toggles,
+**Save** and **More**. The coding model and the **Ask/Edit/Auto** mode live in
+the agent panel header, next to the conversation they configure. Refresh,
+layout, providers, **Check project**, **Revert session edits**, **Close
+project**, focus mode and the shortcut reference live under the **More** menu;
+every one of them is also in the command palette.
+
 Workspace paths are always resolved and checked against the workspace root.
 Absolute paths are accepted only when they resolve inside it; symlinks and
-`..` escapes are rejected, as is the workspace manifest.
+`..` escapes are rejected, as is the workspace manifest. The live watcher reads
+only file metadata (mtime, size and ctime); it never opens file contents and
+skips ignored folders and Studio's private `agent-workspace`.
 
 The editor opens UTF-8 files up to 2 MB and keeps the file's line endings when
 saving. Saves send the SHA-256 version that was read with the file; if the file
@@ -54,11 +66,34 @@ and numbered.
 
 ### Several projects at once
 
-The toolbar opens projects; each becomes a project tab. Every project keeps its
-own open files, active file, expanded folders, editor scroll positions,
-conversations and live run. Switching projects never stops a run: the agent
-panel, project tab and session list show which project is still working, and a
-finished background run reports its result.
+The toolbar opens projects; each becomes a project tab. The project tab row
+appears once a second project is open, so a single project does not spend a row
+repeating the picker. Every project keeps its own open files, active file,
+expanded folders, editor scroll positions, conversations and live run. Switching
+projects never stops a run: the agent panel, project tab and session list show
+which project is still working, and a finished background run reports its result.
+
+### Live updates and following the agent
+
+While the IDE view is open and the browser tab is visible, Studio polls the
+active project every two seconds through
+`GET /api/ide/workspaces/{id}/changes?since=<revision>`. The server keeps
+a bounded mtime snapshot (20,000 paths, ignored and private folders skipped) and
+returns `created`, `changed` and `deleted` paths, including empty folders. A
+clean open tab reloads; a dirty tab is marked stale and keeps your buffer; a
+deleted file or folder closes its clean tabs and keeps a dirty buffer with a
+stale notice. A reset — the first poll, a page reload, or a cursor that fell
+behind — re-reads the tree and every clean open tab.
+
+When another editor, `git` or a build tool changes a file, only the tree and
+the affected open tabs update. The editor does not move on its own.
+
+The eye button in the agent panel enables **Follow agent edits**. While it is
+on, every agent `file_changed` event opens that file at the first changed line
+and scrolls to it. Following does not steal focus from the task box, does not
+follow a dirty buffer (your unsaved text wins) and does not open a deleted file.
+The preference is remembered per browser. The same command is in the palette as
+**Toggle follow agent edits**.
 
 The **Open project** menu lists the workspaces on disk. **Manage recent
 projects…** opens a manager that shows the projects open in this session and any
@@ -71,19 +106,49 @@ and per-project preferences; files, conversations and run history stay on disk.
 The explorer is lazy. Opening a project lists one level, and expanding a folder
 requests one level for that folder. Rows are virtualised, so a folder with
 thousands of entries costs the same as a small one. **Unload folder** discards a
-folder's cached children without hiding it from the agent.
+folder's cached children without hiding it from the agent. Files touched by the
+open conversation are tinted like an editor's source-control view: green for
+created files, accent for modified files, red for deleted files, and changed
+folders share the accent until the change is reverted. The colours come from
+the conversation's change record, so they stay correct even when the workspace
+watcher suppresses the agent's own writes; the active row keeps its selection
+colour.
+
+Drag a file or folder onto a folder to move it (with the same move API as
+**Rename**), and click the refresh button or press **F5** to reload the tree
+without leaving the view. Dropping a folder into itself or one of its children is
+refused.
+
+Files and folders support multi-selection. **Ctrl/Cmd+click** toggles one row,
+**Shift+click** selects a range, **Ctrl/Cmd+A** selects every visible row,
+**Space** toggles the focused row and **Escape** clears the selection. Selecting
+more than one row opens a compact selection bar with **Open**, **Copy**, **Pin**
+and **Delete**; the right-click menu adds **Hide/Show** and applies the same
+actions to the whole selection, and folders cover their contents so a folder
+plus one of its children is handled once. The project context menu can select every changed file, expand the folders
+that contain changes, or collapse every folder. Bulk deletes ask once, close
+affected tabs, and leave failed paths selected with the error.
 
 ### Files without the mouse
 
 Right-click a file or folder for open, new file/folder, rename, delete, copy
 path, download, pin to context, hide from the agent and close-tab actions.
+**Enter** opens the focused file or toggles the focused folder, **F2** renames
+it and **Delete**/**Backspace** deletes it after confirmation. **F5** refreshes
+the explorer.
 `Ctrl+P` opens a file picker that starts with recent files, follows the arrow
 keys and marks files that are already open or edited. `Ctrl+S` saves; `Ctrl+W`
 closes a tab; `Ctrl+Shift+T` reopens the last closed tab; `Ctrl+PageUp` and
 `Ctrl+PageDown` cycle tabs; `Ctrl+Shift+F` jumps to project search; and
 `Ctrl+Shift+P` (or `Ctrl+K`) opens the command palette with every IDE action.
-`Ctrl+Enter` sends a task. Typing `@` in the task box searches files and inserts
-the chosen path as pinned context. The explorer is keyboard-navigable:
+`Ctrl+Alt+Z` toggles focus mode: both side panes hide without collapsing, the
+global sidebar and top bar hide, and the editor owns the viewport. The toolbar
+focus button, **More → View**, the layout menu and the command palette show the
+same On/Off state, and the preference is remembered across reloads. The pane
+buttons still work in focus mode: `Ctrl+B` or `Ctrl+Shift+B` exits focus mode and
+reveals that pane. `Ctrl+Enter` sends a task. Typing `@` in the task
+box searches files and inserts the chosen path as pinned context. The explorer is
+keyboard-navigable:
 Up/Down moves between rows, Right expands or enters a folder, Left collapses or
 moves to the parent, and Home/End jump to the ends. `Ctrl+Shift+E` focuses the
 file filter.
@@ -110,20 +175,24 @@ Only the visible lines are highlighted. Lexer state is checkpointed every 64
 lines, so scrolling a large file does not re-scan it from the top and editing a
 line only invalidates the state below that line. Multiline comments, template
 literals, triple-quoted strings, Markdown fences and `<script>`/`<style>` blocks
-keep their state across lines.
+keep their state across lines. Markdown highlighting covers fences opened with
+backticks or tildes (including longer closers), setext and ATX headings,
+blockquotes, task-list checkboxes, table alignment rows, reference links,
+images, bare URLs and multi-line HTML comments.
 
-A bar above the editor switches between **Code**, **Rendered** and **Hex** when
-the file supports more than one view. Markdown renders in place (Mermaid fences
-become flowcharts, sequence diagrams or pie charts), `.mmd`/`.mermaid` files
-render directly, images and SVG show their pixels, and CSV/TSV files become a
-table. Binary files stay read-only and open in Hex by default: offsets, bytes and
-ASCII, plus the file's MIME type, size, modified time and image dimensions. The
-metadata button on the same bar lists the complete details; code edits remain a
-click away on the Code tab.
+The file bar above the editor switches between **Code**, **Rendered** and
+**Hex** when the file supports more than one view. Markdown renders in place
+(Mermaid fences become flowcharts, sequence diagrams or pie charts),
+`.mmd`/`.mermaid` files render directly, images and SVG show their pixels, and
+CSV/TSV files become a table. Binary files stay read-only and open in Hex by
+default: offsets, bytes and ASCII, plus the file's MIME type, size, modified
+time and image dimensions. The metadata button on the same bar lists the
+complete details; code edits remain a click away on the Code tab.
 
-Breadcrumbs above the view bar show the workspace, folders and file. Click a
-folder to reveal and expand it in the explorer, or use the actions at the end
-of the row to copy the path or open the tab menu. `Ctrl+=`, `Ctrl+-` and
+Breadcrumbs share that row: the workspace, folders and file sit on the left and
+the view switcher and metadata on the right. Click a folder to reveal and
+expand it in the explorer, or use the actions at the end of the row to copy the
+path or open the tab menu. `Ctrl+=`, `Ctrl+-` and
 `Ctrl+0` scale the editor font between 12 and 22 pixels; the size is remembered
 for every project. The selection button in the agent composer inserts the
 current editor selection as a path-labelled, language-tagged fenced block, so
@@ -132,10 +201,17 @@ status bar keeps the file path and the cursor position in separate fields.
 `Ctrl+Shift+?` opens the shortcut reference; every command is also searchable in
 the palette.
 
-Click a line number to select that line. The status bar reports the cursor,
-the selected character and line count, the indentation and the file's line
-endings. Matching brackets are marked, unmatched ones are flagged, and the
-current line is tinted.
+Click a line number to select that line. The IDE status bar shows the cursor
+beside the file path, while the editor strip reports the selected character
+count, the indentation and the file's line endings. Matching brackets are
+marked, unmatched ones are flagged, and the current line is tinted.
+
+Python and JSON files are checked automatically when opened, after a save and
+after an agent or external reload. When there are issues, a problems button
+appears in the status bar with error and warning counts; click it (or press
+`Ctrl+Shift+M`) to see the list and jump to a line. Editing a file marks the
+last result stale until it is saved again. Use **Check project** in the **More**
+menu for a whole-project pass.
 
 | Shortcut | Action |
 |---|---|
@@ -143,6 +219,9 @@ current line is tinted.
 | `Enter` / `Shift+Enter` | Next / previous match while the find bar is open |
 | `Escape` | Close the find bar |
 | `Ctrl+G` | Go to line |
+| `Ctrl+T` | Go to a symbol in the project |
+| `F12` / `Shift+F12` | Go to definition / find references |
+| `Ctrl+Shift+M` | Problems in the active file |
 | `Ctrl+L` | Select the current line |
 | `Ctrl+/` | Toggle a line or block comment |
 | `Ctrl+[` / `Ctrl+]` | Outdent / indent the selection |
@@ -174,6 +253,14 @@ Arrow keys, `Home`/`End` and `Enter` work as in quick open, and the picker
 jumps straight to the chosen line. The filter box above the outline narrows the
 list without touching the file. The palette also offers both actions.
 
+`Ctrl+T` searches declarations across the project's saved files. `F12` goes to
+the definition of the symbol under the caret: it checks the active file's
+outline first, then searches project declarations. `Shift+F12` lists every
+word-boundary reference to that symbol. Symbol search and definition use the
+same fast declaration heuristic as the outline, while references use the
+bounded project search; neither requires a language server. Unsaved edits are
+not searched until the file is saved.
+
 Extraction is a fast, language-aware heuristic rather than a syntax tree: it
 recognises declarations at the start of a line and deliberately skips comments,
 Markdown fences and unknown languages. It is capped at 400 symbols and cached
@@ -181,15 +268,30 @@ per tab until the text or language changes, so typing with the panel open costs
 at most one rescan per 250 ms and the outline is never scanned while the panel
 is hidden.
 
+On the server, outline/definition results, quick-fix lists and per-file
+diagnostics are also cached by a bounded content digest. Reopening an unchanged
+file, applying an offered fix or rechecking a project therefore reuses the
+previous parse, compile and pyflakes result instead of repeating it; editing the
+file changes the digest. IDE reads share the agent hot cache, and every atomic
+write invalidates the entry.
+
 ### Window layout
 
 The explorer, editor and agent are three resizable panes. Drag a divider to set
 a width, double-click it (or press `Enter` on it) to fold the pane, and use the
 arrow keys for 8-pixel steps. `Home` folds and `End` maximises; `Shift` makes the
-arrow steps larger. The layout menu pins the panes side by side, stacks the
-agent below the editor, returns to automatic stacking, hides either pane, or
-toggles focus mode, which folds both side panes and restores them in one step.
-`Ctrl+B` toggles the explorer and `Ctrl+Shift+B` the agent panel.
+arrow steps larger. In a narrow agent pane the model selector takes its own row
+and the mode/3D controls wrap beneath it, so the header does not squeeze the
+conversation title or overflow. The layout menu pins the panes side by side,
+stacks the agent below the editor, returns to automatic stacking, hides either
+pane, or toggles focus mode. Focus mode hides both side panes without collapsing
+them, so their widths and scroll positions return exactly as they were. While the
+panes are hidden, the explorer, transcript, plan, composer, change card and
+outline stop rebuilding their DOM; the editor keeps diagnostics and review
+decorations live, and the hidden panes repaint once when focus mode ends.
+`Ctrl+B` toggles the explorer, `Ctrl+Shift+B` the agent panel and ``Ctrl+` `` the
+terminal panel; in focus mode the pane shortcuts leave focus mode and reveal
+that pane.
 
 Sizes stick: a preferred width is remembered across reloads and restored when
 space returns. There is no fixed maximum — a pane can be grown until another one
@@ -223,6 +325,14 @@ Assistant replies have a **read aloud** button. The speaker toggle in the agent
 header reads each completed reply automatically; both use the browser's local
 speech synthesis and the preference is remembered.
 
+Dictation also accepts short wake commands: **“Mariana send”**, **“Mariana
+stop”**, **“Mariana new conversation”**, **“Mariana save”**, **“Mariana check
+project”**, **“Mariana read that”**, **“Mariana stop reading”** and **“Mariana
+refresh files”**. A recognised command runs the matching IDE action instead of
+inserting the words; anything else is inserted at the cursor as usual. The same
+actions are in the command palette (**Dictate a task**, **Read the last reply
+aloud**, **Stop reading aloud**).
+
 ### Context meter and token analysis
 
 The meter in the composer footer is a compact ring, like an editor's context
@@ -232,7 +342,9 @@ Hover it for the exact window and source, or click it for a section-by-section
 breakdown: agent instructions, project instructions, project map, pinned context,
 active file, open files, saved history and the current draft. The dialog reports
 the model window, truncation, pinned-file caps, any over-budget warning and
-whether history has been consolidated, and offers a refresh.
+whether history has been consolidated, and offers a refresh. The ring is exposed
+as a button named for the token dialog, with the current usage as its accessible
+description.
 
 The ring also tracks a live run: the server publishes a `budget` event after
 each tool round with the tokens actually used and the remaining context, so the
@@ -252,14 +364,14 @@ The mode is enforced on the server, not only in the prompt.
 
 | Mode | Tools | Use for |
 |---|---|---|
-| **Ask** | `file.read`, `file.inspect`, `file.list`, `file.tree`, `file.search`, `skill.read`, `code.diagnostics`, `csv.read`, `sqlite.query`, `git.inspect`, `http.fetch`, `news.headlines`, `browser.fetch`, `agent.swarm` | Reviews, explanations, current news and data inspection. Nothing is written; SQLite is read-only and a swarm is read-only. |
-| **Edit** | Ask + `file.write`, `file.edit` | Normal implementation work. Every file-tool write is snapshotted, including swarm member writes. Shell changes are not snapshotted. |
-| **Auto** | Edit + `file.delete`, `shell.exec` | Larger tasks and test runs. Shell still needs the server opt-in; SQLite remains read-only. |
+| **Ask** | `file.read`, `file.inspect`, `file.list`, `file.tree`, `file.search`, `skill.read`, `code.outline`, `code.diagnostics`, `csv.read`, `sqlite.query`, `git.inspect`, `image.inspect`, `env.inspect`, `http.fetch`, `news.headlines`, `browser.fetch`, `agent.swarm`, `agent.delegate`, `ask_user`, `go_to_definition`, `find_references`, `get_code_actions` | Reviews, explanations, current news and data inspection. Nothing is written; SQLite is read-only and delegated work is read-only. |
+| **Edit** | Ask + `apply_code_action`, `file.write`, `file.edit` | Normal implementation work. Every file-tool write is snapshotted, including swarm member and subagent writes. Shell changes are not snapshotted. |
+| **Auto** | Edit + `file.delete`, `shell.exec`, `code.verify`, `env.create`, `env.run`, `browser.act`, `browser.screenshot`, `vision.analyze` | Larger tasks, test runs, verification, environment setup and browser inspection. Shell, verification and the browser/environment tools still need the server opt-in; SQLite remains read-only. |
 
 `shell.exec` is removed from Auto's tool list until the server owner enables OS
 access in **Models → Runtimes** (`allow_os_access`), or starts Studio with
-`MARIANA_AGENT_ALLOW_OS=1` or `MARIANA_AGENT_ALLOW_SHELL=1`. The toolbar shows
-**Shell off** in that case. OS access also lets `http.fetch` and
+`MARIANA_AGENT_ALLOW_OS=1` or `MARIANA_AGENT_ALLOW_SHELL=1`. The status bar
+shows **Shell off** in that case. OS access also lets `http.fetch` and
 `news.headlines` reach private addresses; file writes still follow the workspace
 sandbox and swarm write scopes.
 
@@ -268,7 +380,44 @@ Bing News as the automatic alternate) and returns dated headlines with sources
 and links. Use `region: "IN"` and `language: "en"` for India, and `query` for a
 topic. `http.fetch` with `extract: "text"` reads one specific page.
 `browser.fetch` renders a JavaScript page with Playwright or a Chromium binary;
-it appears only when OS access is enabled.
+it appears only when OS access is enabled. `browser.act` performs bounded page
+interactions and returns links/forms; `browser.screenshot` saves an image in the
+workspace and returns its local analysis. `vision.analyze` asks a configured
+multimodal endpoint about an image. `env.inspect` surveys the project without
+OS access; `env.create` and `env.run` create and use a project virtual
+environment when OS access is enabled.
+
+### Tool permissions
+
+Every call passes through `mariana/agents/permissions.py` before the ability
+runs. The hardcoded safety rule is first: a recursive `rm` of `/`, `~`, `$HOME`,
+`.`, `..` or a chain that reaches one of them is always denied, including when it
+is wrapped in `sh -c`, `sudo`, `env`, `eval`, a `$(...)` substitution or
+backticks. A recursive `rm` whose target is an unresolved variable or
+substitution is denied too, because it could expand to `/`. A configured
+`shell.exec` policy that is not `allow` also rejects shell substitutions
+(`$(...)`, backticks, `${...}`), because those values cannot be checked against
+the rules.
+
+Server settings hold the rest of the policy. `tool_permissions` has a global
+`default` (`allow`, `confirm` or `deny`) and per-tool rules with `always_allow`,
+`always_confirm` and `always_deny` regular expressions. Rules are validated when
+settings are saved, so an invalid pattern is rejected instead of disabling a
+check silently. Precedence is hardcoded safety, deny, confirm, allow, tool
+default, global default. A `confirm` decision opens the IDE permission modal and
+waits for the user; a client with no way to answer denies the call. **Allow for
+this thread** remembers that tool for the rest of the conversation, while
+**Allow once** covers only the current call. The same policy applies to the IDE,
+Solo chat, AML flows and swarm members.
+
+### Asking the user
+
+`ask_user` stops a run when a decision is genuinely ambiguous. It takes a short
+question, two or more option labels, an optional free-text answer and a timeout.
+The IDE shows the question in a modal and returns the chosen label or text to the
+model; an answer outside the offered options is rejected unless free text is
+allowed. A non-interactive client returns a clear error instead of inventing an
+answer, so a flow or a scripted run cannot silently guess.
 
 ---
 
@@ -313,19 +462,43 @@ trip instead of a failed tool.
 | Tool | What it does |
 |---|---|
 | `file.tree` | Project listing with sizes; dependency folders are skipped. |
-| `file.read` | UTF-8 file contents in line ranges (200 lines or about 3,600 characters by default); the result reports `next_start_line` when more remain. |
-| `file.inspect` | Metadata, MIME type, dimensions, hex dump and a short preview for any file, including images. |
-| `file.write` | Atomic full write. |
-| `file.edit` | Exact, unique block replacement. Ambiguous matches are refused with the occurrence count. |
+| `file.read` | Text file contents (UTF-8, or UTF-16 with a BOM) in line ranges (200 lines or about 3,600 characters by default); the result reports `next_start_line` when more remain and a whole-file `sha256` for a complete read. |
+| `file.inspect` | Type-aware metadata and a short preview for any file: MIME, kind, language, encoding, line count, structured JSON/CSV/TOML, image dimensions/EXIF, archive entries, SQLite tables, PDF pages and a hex head. |
+| `image.inspect` | Offline image analysis: format, dimensions, EXIF, brightness, contrast, dominant colours and optional OCR. |
+| `env.inspect` | Project survey: languages, manifests, dependencies, test/lint/build/run commands, tests, entry points, packages, venvs and toolchains. |
+| `file.write` | Atomic full write; missing parent folders are created. The workspace manifest is refused. `expected_sha256` refuses a write over a concurrent change. |
+| `file.edit` | Exact, unique block replacement. Ambiguous matches are refused with occurrence lines; a miss returns the closest block with line numbers and a similarity score. `expected_sha256` refuses a stale edit. |
+| `code.outline` | Classes, functions, methods, types and imports with line numbers. Python uses the AST; other languages use bounded patterns. |
+| `code.verify` | Run up to five test/lint/build checks without a shell, using the project venv (including lane-named folders such as `.venv-gil`); returns each status, the resolved python path, output tail and parsed failure lines. A missing linter or module is marked `unavailable` with an install hint instead of being counted as a code failure. Empty commands auto-detect project checks. Requires OS access. |
 | `file.search` | Literal or regular-expression search with file/line matches. |
-| `skill.read` | Load one relevant `SKILL.md` automatically when its description matches the task; the agent follows the loaded instructions. |
+| `skill.read` | Load one relevant `SKILL.md` automatically when its description matches the task; the agent follows the loaded instructions. A long skill returns a page with `next_start`; pass `start` to read the rest. |
 | `file.delete` | Delete a file (snapshotted before the call). |
-| `code.diagnostics` | Python syntax, JSON validity and optional `pyflakes` rules. Edits also run diagnostics automatically and return the issues with the tool result. |
+| `code.diagnostics` | Python syntax (`.py`, `.pyw`), JSON validity and optional `pyflakes` rules. Unsupported files are counted in `files_skipped` and a result with `files_checked: 0` is not a pass. Edits to supported files also run diagnostics automatically and return the issues with the tool result. |
 | `csv.read` | Read CSV/TSV records with column names, delimiters and a row cap. |
 | `sqlite.query` | One parameterized SQL statement against a workspace database; read-only in every IDE mode. |
-| `git.inspect` | Read-only status, diff and recent log for a repository in the workspace (when git is installed). |
-| `agent.swarm` | Run a leader-planned team of up to six agents. Members research or edit in parallel, message each other, share a run-scoped blackboard, review and revise each other, and return one synthesised answer. Ask mode is read-only. |
-| `shell.exec` | Run a command in the workspace, up to 120 s, when enabled. |
+| `git.inspect` | Read-only status, diff and recent log for a repository in the workspace (when git is installed). Results carry `repository: true`; a repository without commits returns an empty log with a hint. |
+| `go_to_definition` | Find a declaration by symbol name in one file or across the project; returns the path, line range and a numbered excerpt. Python uses the AST, other languages use the same declaration patterns as the outline. |
+| `find_references` | Word-boundary references in one file or across the project. |
+| `get_code_actions` | Safe quick fixes for one file, such as removing an unused Python import, each with an id, line and preview. |
+| `apply_code_action` | Apply one offered quick fix. The target line is re-checked first, and the edit uses the normal snapshot/review/revert path. |
+| `ask_user` | Ask one decision question with options or free text and return the answer. |
+| `agent.delegate` | Run one lightweight subagent with its own conversation and tools, optionally in a Git worktree, and return its answer, changed files and session id. |
+| `agent.swarm` | Run a leader-planned team of up to 64 agents (32 by default in the IDE). The leader may appoint team leads with subagents under them. Members research or edit in parallel, message each other, share a run-scoped blackboard, review and revise each other, and return one synthesised answer. Ask mode is read-only. |
+| `shell.exec` | Run a command in the workspace, up to 600 s, when enabled. The project venv (including lane-named folders) is put on PATH; set `cwd` instead of prefixing an absolute `cd`, and a failed `cd` is reported as a failed result even when a later shell command exits 0. Output is streamed into the pending tool card as `tool_output` events, with the bounded complete output on `tool_result`. Python children run with `PYTHONUNBUFFERED=1`, so progress lines appear as they are printed instead of waiting for the process to exit. A command that hits the limit is stopped with its process tree and returns the output it produced so far with `timed_out: true` and a hint to narrow the search. |
+| `env.create` | Create a `.venv` with `python -m venv`, optionally install `requirements.txt` or the project in editable mode, or install Node dependencies from the lockfile. Fixed argument lists; OS access required. |
+| `env.run` | Run one command with `VIRTUAL_ENV` and the venv scripts folder on PATH. A string is split with `shlex` unless `shell` is true. OS access required. |
+| `browser.act` | Click, fill, press, select, hover, wait, scroll, go to a URL or upload a file on a Playwright page; returns text, links, forms and an optional ARIA snapshot. OS access required. |
+| `browser.screenshot` | Save a page image (optionally after actions) in the workspace and return its path, dimensions and local analysis. OS access required. |
+| `vision.analyze` | Ask an author-configured OpenAI-compatible multimodal endpoint about an image; the key stays in the environment. OS access required. |
+
+Shell commands run in the project root with Studio's environment, except
+`PYTHON_GIL`: that flag describes the interpreter Studio itself runs on, and
+forwarding `0` makes an ordinary Python build abort during pre-initialisation
+(`config_read_gil: Disabling the GIL is not supported by this build`). Only an
+explicit `1` (a deliberate GIL opt-in) is forwarded; a free-threaded interpreter
+already defaults to its supported mode. When a project has its own virtual
+environment, prefer its interpreter over bare `python3`, which may not see the
+project's packages.
 
 The agent sees the tool schemas in its system prompt and replies with one JSON
 object per turn:
@@ -337,25 +510,53 @@ object per turn:
 {"final": "Changed the parser and diagnostics pass."}
 ```
 
+`plan`, `calls` and `final` are action envelopes, never tool ids. A model that
+emits `plan` as a tool call is normalized into this update in Ask, Edit and Auto;
+there is no separate Plan mode to enable.
+
 Several calls run in order for writes, deletes, shell commands and swarms.
 Independent read-only calls in one round (`file.read`, `file.search`, `file.tree`,
 `file.inspect`, diagnostics, data and web reads) run in parallel, up to four at a
 time, and their results are returned in the order the model asked for them. A
 plan updates the sticky checklist and emits a `plan` run event; it does not end
-the loop. Repeated identical calls produce a hint in the observation so the model
+the loop. The checklist starts collapsed so it costs one header row, and a
+manual expand or collapse is preserved across plan updates. Repeated identical
+calls produce a hint in the observation so the model
 changes approach. After a Python or JSON edit the service runs diagnostics on
 that file and appends an `ok`/`issues` block to the observation, so a broken
-change is visible without spending another tool round. The transcript renders
+change is visible without spending another tool round. A zero-file result is
+never reported as a pass: for another language the agent must run the project's
+own checker (for example `php -l` or `node --check`) through `shell.exec` when
+it is enabled, and say so when no checker is available. The transcript renders
 tool results as summaries, clickable paths, issues and syntax-coloured content
 instead of one large JSON blob. A completed
-tool or swarm card collapses to its header; expanding it shows the input,
-result, diff and file action. Reasoning tokens stream into a collapsed
-`Thought` row that keeps its newest four lines visible while the model thinks
-and expands on demand. The transcript follows new output while the reader is at
-the bottom; scrolling up pauses that and shows a **Jump to latest** button. A
-swarm call renders as a live card: the leader's plan, one row per agent with its role,
-score, version and streamed work, the review loop, the messages agents sent each
-other, shared-memory keys and every file the swarm changed.
+tool or swarm card collapses to its header, except a file-changing call with a
+diff, which stays expanded so its additions, removals and adjacent context stay
+inline; expanding any card shows the input,
+result, a colour-coded diff and file actions. Tool output is classified before
+rendering: source and logs get syntax colour (an unlabelled code fence and raw
+JSON are detected too), unified diffs keep distinct added/removed colours and
+`+`/`−` totals, and offscreen history defers highlighting to idle time so a
+long transcript still paints immediately. The mounted transcript is bounded to
+the newest 160 entries with a **Show older** control; offscreen entries use
+`content-visibility`, and a completed run appends or refreshes only the entries
+that changed instead of rebuilding the whole log. Reasoning tokens stream into a
+`Thinking` row that fills the available agent-panel width and height and shows
+the full thought transcript while the model is thinking, then collapses to a
+single summary row once the answer starts; **Show more** reopens the full
+reasoning. A manual expand or
+collapse is preserved. When several swarm members think at once, the running
+swarm card takes over the panel: a sticky status row, one full-width row per
+member, and a team-lead heading for each group. Members still working show their
+reasoning streamed in place; completed members collapse to one line with a
+check, and older entries scroll above the live board out of view. Native
+tool-call markup is stripped from the reasoning even inside backticks or fences,
+and the thought is rendered as Markdown incrementally while it streams and once
+more when it ends. The transcript follows new output while the reader is at the
+bottom; scrolling up pauses that and shows **Jump to latest**. The finished
+card keeps the leader's plan, one row per agent with its role, score, version and
+work, the review loop, the messages agents sent each other, shared-memory keys
+and every file the swarm changed.
 
 ### Swarm coding
 
@@ -364,11 +565,12 @@ agent supplies tasks (or lets the leader choose them), a strategy
 (`auto`, `map_reduce`, `peer_review`, `debate`, `pipeline`), a feedback round
 count and a time budget. The leader then:
 
-1. plans roles, tools, testable success criteria, a short plan per member and
-   — when writing is enabled — disjoint `writes` scopes;
+1. plans roles, tools, testable success criteria, a short plan per member, a
+   parallel `reads` file survey and — when writing is enabled — disjoint
+   `writes` scopes plus one `edits` entry per file;
 2. runs independent members in parallel, waits for `depends_on` waves, and
-   otherwise keeps the pipeline sequential, with progress events for every model
-   round, tool call, plan update and message;
+   otherwise keeps the pipeline sequential in dependency order, with progress
+   events for every model round, tool call, plan update and message;
 3. assigns peer reviews against the success criteria, collects scores and
    concrete issues, and has each reviewed member revise its work;
 4. synthesises one answer, reports the changed files and lists any criterion it
@@ -376,14 +578,67 @@ count and a time budget. The leader then:
 
 In Edit and Auto the members use the same sandbox, snapshots, diagnostics and
 shell opt-in as the parent, so every swarm file edit is visible in the session and
-removed by **Revert edits**. In Ask the tool list contains no write tools and
+removed by **More → Revert session edits…**. In Ask the tool list contains no write tools and
 the runtime also refuses writes, even if the model asks for them. Writes from
 different members are serialized; a member with `writes` prefixes can only
 touch those paths, a member with no scope is read-only, and `writes: ["*"]`
 means unrestricted sandbox writes. Shell edits remain outside the snapshot
 history, and a scoped member cannot use `shell.exec`.
 
-The swarm has its own IPC and memory:
+A swarm started from the IDE receives a bounded repository survey, likely test
+files for its edit plan and a verification pass after writes. When `code.verify`
+is available, use it for a real project check instead of guessing a shell
+command; it reports an empty run as unverified. The coordinator
+runs up to three checks passed as `checks` on the `agent.swarm` call, or detected
+from the project when `shell.exec` is available; each result appears as a
+`swarm_verify` event and a failed check becomes a mission gap and an unmet
+criterion. Two members writing one file are reported as `swarm_conflict`. The
+swarm observation includes `verification`, `verified`, `conflicts`, `file_owners`
+and a bounded `coding` survey.
+
+The swarm also keeps a mission ledger for the whole run. It is
+in-memory, bounded and never written to disk:
+
+- **Exploration graph.** Each member task becomes an `intent`; a completed
+  result becomes a `fact`; a peer review issue or a leader gap becomes an open
+  `hint`; a verified conclusion can be recorded as a `finding`; each leader
+  success criterion is a `criterion` seeded under the goal. `spawns`, `yields`,
+  `derived_from` and `proves` edges preserve lineage, and `file:`, `path:`,
+  `tool:`, `member:` and `evidence:` anchors connect a node to what it touched.
+  A member's result is one `fact` updated in place after a revision, and a
+  repeated identical claim only adds any new anchors or lineage.
+  The snapshot and card expose node/edge counts, the open frontier, anchor
+  coverage, per-author contributions and met/open criteria; the planner and
+  synthesis prompts receive a bounded digest. Members can search the graph by
+  term and attach evidence, but the goal and criteria are leader-owned.
+- **Worker trace exchange.** Every tool step is stored with its member, phase,
+  round, tool, input and a bounded result. A member can call
+  `{"trace": {"action": "search", "query": "..."}}` to find a useful
+  observation in a teammate's process (its own steps are excluded), then
+  `trace get` by id. Search also filters by member, tool, phase, round and
+  success. Traces are raw process, not verified facts, and the prompt says so.
+  The index is term-based, capped, and search never scans the whole log.
+- **Mission todolist.** The leader writes a 3-10 item dependency-aware list at
+  plan time. It survives review rounds, the review decision may advance it, and
+  a member finishing marks its owned steps done or blocked. Steps carry a
+  priority, evidence and a blocker reason; an explicit block survives the
+  member's later successful phase and only its `done` action or a planner update
+  clears it. `frontier()` orders the ready work by
+  priority, and `progress()` reports the percentage, next step and per-owner
+  counts. Cycle-breaking drops the edge that closes a model-authored loop.
+- **Mission activity.** A bounded timeline records plans, claims, completions,
+  blockers, findings, reviews and criterion verdicts with their actor. The card
+  shows the newest entries, and the result includes a Markdown mission report.
+- **Member mission control.** Besides traces, a member can call `status`,
+  `report`, `frontier`, `search`, `add`, `update`, `anchor`, `link`, `todo_add`,
+  `claim`, `done`, `block` and `reopen`. A finding can name a `criterion` and is
+  linked with a `proves` edge. `todo_add` only proposes text, prerequisites and
+  priority; a step cannot arrive pre-completed or owned by someone else, and
+  `done`/`block` requires the caller's claim. Review turns accept the same
+  mission and trace actions before recording a verdict. The action mutates
+  bounded mission data only; it never widens a tool grant or a write scope.
+
+IPC and shared memory remain the live exchange path:
 
 - Messages are addressed to `leader`, `all` or a known member, limited in size
   and count, stripped of control characters, and delivered only inside this
@@ -413,10 +668,14 @@ The swarm has its own IPC and memory:
   tool id suggests the closest granted id, and a third identical call is called
   out explicitly.
 - The parent sees a compact result: the synthesis, each member's status and
-  output, review scores, message and blackboard counts, and changed files.
-  Full live state is in the run snapshot and the swarm progress events. The
-  snapshot refreshes immediately on state changes and at most four times a
-  second for high-frequency progress; the event stream is never throttled.
+  output, review scores, message and blackboard counts, changed files, the
+  mission todolist, criteria coverage, the timeline, the bounded graph and trace
+  statistics, and a Markdown mission report. Full live state is in the run
+  snapshot and the swarm progress events; `swarm_mission` carries a fresh
+  todolist, progress, criteria, timeline and graph snapshot whenever the ledger
+  changes. The snapshot refreshes immediately on state changes and at most four
+  times a second for high-frequency progress; the event stream is never
+  throttled.
 - The run is bounded even when a backend stops responding: the time budget is
   enforced on the coordinator side, unfinished members are finalised in the
   result, and late events from abandoned workers are dropped. An empty model
@@ -455,43 +714,236 @@ The swarm has its own IPC and memory:
   a date with no items returns the newest items and a `date_matched: false`
   note, so the agent can state the mismatch instead of retrying forever.
 
+**Leader edit plan.** When the goal changes several files, the leader can return
+an `edits` array with one entry per file (`path`, `change`, optional exact
+`old`/`new` or full `content`, and `verify`). The runtime creates one editor per
+file in the first wave, gives each editor only that file's write scope, and
+runs them in parallel. Writes to different files use separate locks; the same
+file, and any shell command, stays serialized. Duplicate writers for a planned
+file are removed, so two agents cannot interleave edits on one path. With the
+default feedback round the peers then review the edits and the leader receives
+the changed file contents and review findings before synthesising the answer.
+For multi-file work, prefer `agent.swarm` over a chain of single-file edits.
+For repository-wide work, pass `max_agents` up to 64 and let the leader appoint
+team leads with subagents under them; leads review their own team in the
+feedback round. The live board groups each team under its lead.
+
+**Parallel read survey.** The leader may also return `reads`, a list of files
+(optionally with `start_line`/`end_line`) that the whole team needs to inspect.
+The runtime reads that list once, concurrently, before any member starts and
+adds the text to every member prompt that has a read tool, so independent
+agents do not spend their first round repeating the same file reads. The survey is bounded and also
+seeded on the shared blackboard for later recall; a failed read is a warning,
+not a failed swarm.
+
+### 3D Agents graph
+
+**3D Agents** is a per-project mode that replaces the transcript with a live,
+interactive graph of the run. Turn it on with the **3D** button beside the agent
+mode selector, from **More actions → Project → 3D Agents graph**, or from a
+project tab's context menu. The choice is remembered per project. The composer
+and Stop button stay in place, so typing a new task starts a fresh graph.
+
+The graph is built entirely from the existing run event stream; it adds no
+endpoint and makes no network request. The task, plan, tool calls, files and
+responses form the central constellation. A swarm adds its leader, one node per
+member, each member's live thoughts, tool calls, peer reviews, messages, shared
+memory, verification checks, conflicts and the final synthesis. Files touched by
+two members gain a **synergy** link, so parallel work and cross-member
+collaboration are visible while they happen. Switching the mode on mid-run
+replays the current conversation from the saved transcript and then continues
+live.
+
+- **Drag** orbits the 3D scene, **scroll** or a two-finger pinch zooms, and the
+  arrow keys rotate it when the canvas has focus. `+`/`-` zoom, `0` or `Home`
+  resets and refits the camera, `P` pauses, `[` and `]` cycle nodes, `A` selects
+  the most recently active node, and `Escape` clears the selection.
+- **Click a node** for its detail card, or **click a link** for its kind,
+  endpoints and recorded detail: a peer-review score, a message or handoff, a
+  dependency, a verification check or a conflict. **Enter** or the card's
+  **Open file** button opens a node's path in the editor at its recorded line.
+- The phase badge follows planning, work, review, verification and synthesis,
+  and reports **Failed** or **Cancelled** when a run ends abnormally. **Pause**
+  freezes the simulation and the pipeline animation; **Reset** restores and
+  refits the camera.
+- **Live pipelines.** Connectors are true 3D quadratic arcs: their control
+  point lifts and shifts laterally in world space, so a link curves and changes
+  silhouette as the camera orbits. Active pipes carry glowing packets with a
+  tapered comet trail and a direction chevron; messages and synergy links get a
+  second, dimmer packet. Directed links carry an arrowhead at the target, while
+  synergy links stay undirected. Agent handoffs and dependency edges animate
+  their dashes, so a message, review, write or verification reads as flowing
+  data rather than a static line. Pausing or `prefers-reduced-motion` freezes
+  them.
+- **Continuous motion.** Releasing a drag keeps a short orbit inertia, wheel
+  zoom eases toward its target, and **Reset**, `0` or `Home` tweens the camera
+  home instead of snapping. New nodes scale and fade in, new links draw
+  themselves along their arc, and each update emits expanding ripples from the
+  node that changed. A selected link keeps its packet animating even after the
+  run finishes (unless paused or reduced motion), and a deterministic field of
+  parallax dust and slowly twinkling depth motes sits behind the constellation.
+  The panel and detail card fade in with the phase badge, while
+  `prefers-reduced-motion` makes all of these instant or static.
+- **Responsive layout.** Node radius, label size, spring distance and the world
+  bounds are derived from the pane's width and height and from the node count; a
+  narrow agent pane gets smaller nodes and tighter spacing, a wide pane spreads
+  the constellation further. The animated-pipe budget follows the pane area, so
+  a narrow column keeps its frame time for text and layout. The camera refits on
+  resize until the reader zooms manually.
+- **Bounds and anti-collision.** Nodes are steered back inside a padded viewport
+  that leaves the HUD and legend clear, and overlapping nodes are separated in
+  screen space at any orbit angle. Labels avoid each other, clamp to the canvas
+  and flip below a node near the top edge.
+- **Bounded work.** Nodes and edges are capped (180 nodes, 520 links). Spatial
+  hashing limits force and collision checks to nearby nodes, the camera basis and
+  projections are reused per frame, node glows are drawn from cached sprites,
+  and a settled layout stops running the force simulation until the next event.
+  Each link's projected 3D arc is cached once per frame and reused for drawing,
+  hit testing and packets; dense graphs drop the arc resolution from 14 to 10 or
+  8 samples. Links are depth-sorted far to near, only the area-scaled budget of
+  newest active pipes animates (at most 28), and packets use the cached glow
+  sprites instead of per-frame shadow blur. When the node cap is reached, an
+  older completed swarm group is dropped as a unit before the live swarm, so
+  the cap holds without removing the current run. Streaming token deltas are
+  batched a few times per second instead of restarting the layout per token.
+  The oldest thoughts, tools and file satellites are dropped first, while the
+  task, leader, members and result remain.
+- The canvas is keyboard focusable; nodes can be selected and announced
+  without a pointer, links can be inspected by clicking or tapping, the
+  accessible name carries the node/link count and phase, and the invisible
+  status line announces the selected node or link.
+
+### Terminal
+
+The editor column has a terminal panel, collapsed by default. Open it with
+the small terminal icon in the IDE toolbar, **More → View → Terminal**, or
+``Ctrl+` `` and close it with the icon again, the panel's × button or the same
+shortcut. The panel keeps its output per project while you switch tabs, and a
+command keeps running if you switch projects. Closing the project stops it.
+
+The terminal runs in the workspace with the same server-wide shell opt-in as
+`shell.exec`; it is user-initiated and does not use the agent's tool loop.
+A bare `cd <folder>` changes the directory for the next command without
+spawning a process, and the header shows the current path. `clear` (or `cls`)
+clears the output. `Up`/`Down` recall command history, Enter runs the command,
+and **Stop** cancels the running process and its children. When shell access is
+disabled the panel explains how to enable it instead of silently doing nothing.
+The panel is a command runner, not an interactive PTY: pipes and redirection work,
+but programs that require a terminal or stdin (a REPL, `vim`, `less`) need their
+non-interactive flag or should be run from a real terminal outside Studio.
+
+`POST /api/ide/workspaces/{id}/terminal` takes `{command, cwd?, timeout?}` and
+returns server-sent events: `start` with the resolved `cwd`, `output` with
+`stream` (`stdout`/`stderr`) and `text`, and `done` with `returncode`, `ok`,
+`timed_out`, `elapsed` and `truncated`. Commands are capped at 4,000 characters,
+the default timeout is 300 seconds (600 maximum) and streamed output is capped at
+1,000,000 characters. ANSI styling is removed before output reaches the browser,
+and the panel stores only the newest 200,000 characters for a project.
+
+### Lightweight subagents and worktrees
+
+`agent.delegate` is the focused alternative to a swarm. It runs one child agent
+with its own conversation, plan, history and tool loop, and returns only its
+final answer, usage, changed files and session id. The child is a leaf worker:
+`agent.delegate` and `agent.swarm` are removed from its tool set, so a small task
+cannot recursively fan out. Pass the returned session id back to continue the
+same child with its earlier context. A child's file edits are adopted into the
+parent session's snapshot history, so they appear in the conversation's change
+card and are reverted with the parent.
+
+Set `isolate: true` to run the child inside a detached Git worktree of the
+project. The parent workspace is untouched, the child can edit and test freely,
+and the result lists the worktree workspace and its changed files. Worktrees are
+listed at `GET /api/ide/worktrees`, created with
+`POST /api/ide/workspaces/{id}/worktrees` and removed with
+`DELETE /api/ide/worktrees/{id}` (`?force=1` discards uncommitted work). The
+workspace must be the root of a repository with at least one commit.
+
+### Profiles, compaction and instruction files
+
+Agent profiles are named presets in settings (`agent_profiles`). A profile can
+set a tool allow-list, a model, an effort level, fast mode, a description and a
+`permission_default`; a run selects one with `profile`. An empty `tools` list
+means the profile allows no tools, and an omitted list keeps the mode's tools.
+The IDE exposes the profiles in **More → Agent → Profile**.
+
+Automatic consolidation starts at `compaction_percent` (50–95, default 80) of
+the model window, or when more than 32 messages would be sent. The manual
+consolidate route and the token dialog use the same threshold.
+
+Project instructions use the first existing file in this order:
+`.mariana-ide.md`, `.rules`, `.cursorrules`, `.windsurfrules`, `.clinerules`,
+`.github/copilot-instructions.md`, `AGENT.md`, `AGENTS.md`, `CLAUDE.md`,
+`GEMINI.md` (first 4,000 characters). A user-global file at
+`$XDG_CONFIG_HOME/mariana/AGENTS.md` (or `~/.config/mariana/AGENTS.md`) is read
+before it and can be disabled with `use_global_instructions: false`. Both are
+read-only and never executed.
+
 ### Context engineering
 
 The system prompt contains the operating rules, the enabled tools, the current
-task, project instructions from `AGENTS.md` or `.mariana-ide.md` (first 4,000
-characters), a compact project map (file paths and sizes, about 6,000
-characters), every available skill (ids, names and descriptions) with an
-instruction to load the relevant ones automatically, the current plan
-from earlier turns and every file this conversation already changed, and, when
-one is open in the editor, the first 6,000 characters of that file. Up to four
-other open files contribute 1,500 characters each. Pinned context adds up to 24
-files with 4,000 characters each, capped at 12,000 characters total. The whole
-prompt is capped at 23,000 characters so it survives the chat gateway's message
-limit. The selected model's output budget is reserved as well: a request that
-would leave no room for the reply is flagged in the token dialog and consolidated
-before sending when possible. Tool observations are capped at 6,000 characters
-per call and 20,000 characters per round; long fields are shortened in place so
-the path, line range and truncation flags survive. A shortened `file.read`
-reports the real `end_line`, adds `next_start_line`, and flags
-`content_cut_midline` instead of silently skipping the rest of a very long line.
-Stored conversation history is trimmed to the last 40 messages of 8,000
-characters each.
+task, user-global instructions, project instructions (the first matching file
+from `.mariana-ide.md`, `.rules`, `.cursorrules`, `.windsurfrules`,
+`.clinerules`, `.github/copilot-instructions.md`, `AGENT.md`, `AGENTS.md`,
+`CLAUDE.md` or `GEMINI.md`, first 4,000 characters), a compact project map (file
+paths and sizes, about 6,000 characters), every available skill (ids, names and
+descriptions) with an instruction to load the relevant ones automatically, the
+current plan from earlier turns and every file this conversation already
+changed, and, when one is open in the editor, the first 6,000 characters of that
+file. Up to four other open files contribute 1,500 characters each. Pinned
+context adds up to 24 files with 4,000 characters each, capped at 12,000
+characters total. Typed context items add up to 20,000 characters total; each
+item is read from its authoritative source at request time. The whole prompt is
+capped at 23,000 characters so it survives the chat gateway's message limit. The
+selected model's output budget is reserved as well: a request that would leave
+no room for the reply is flagged in the token dialog and consolidated before
+sending when possible. Tool observations are capped at 6,000 characters per call
+and 20,000 characters per round; long fields are shortened in place so the path,
+line range and truncation flags survive. A shortened `file.read` reports the
+real `end_line`, adds `next_start_line`, and flags `content_cut_midline` instead
+of silently skipping the rest of a very long line. Stored conversation history
+is trimmed to the last 40 messages of 8,000 characters each.
 
 Context is explicit:
 
 - **Pin context** (`Pin context`, right-click, or `@path`) adds files and folders
 to the next prompt. A folder expands to the first 24 files inside it.
+- **Typed context** attaches an exact source instead of a path: a symbol
+definition, a line selection, the diagnostics for a file or the project, the
+working-tree or staged diff, another conversation, or a URL. A tab and explorer
+menu adds symbols, selections, problems and file diffs; the context dialog adds
+a branch diff, a URL and a saved conversation. Symbols and selections are
+rendered with line numbers and marked **do not re-read**. A URL is not fetched
+while the token estimate is being computed; the run fetches it once. Items are
+stored with the conversation and capped at 24 items and 20,000 characters.
 - **Hidden from agent** (right-click, or the context dialog) removes a path from
 the project map, `file.tree`, `file.list` and `file.search` results. Hidden
 paths are saved in the workspace manifest, so they apply to every conversation.
-- **Automatic consolidation** starts when the next request reaches 80% of the
-model window **or when more than 32 messages would be sent**. The service
-replaces older turns with a compact recap (user tasks, plans, tool calls and
-final answers), keeps the newest eight messages verbatim, records how much it
-freed and emits a `context_consolidated` event. The system prompt also carries
+- **Automatic consolidation** starts when the next request reaches
+`compaction_percent` of the model window (default 80%) **or when more than 32
+messages would be sent**. The service
+replaces older turns with a compact recap that keeps the original task at the
+top, then records plans, tool calls and final answers; it keeps the newest eight
+messages verbatim, records how much it freed and emits a
+`context_consolidated` event. A later consolidation reuses that task line instead
+of nesting the previous recap inside the new one. The system prompt also carries
 the current plan and this conversation's changed files, so paths and next steps
-survive consolidation. The run continues without a separate summarisation round,
-and the token dialog can consolidate a saved conversation on demand.
+survive consolidation. The newest user turn (usually the tool observation) gets
+a short resume note telling the model to continue the same task from the recap
+and the newest results without restarting, and the service republishes the live
+`budget` event so the meter reflects the smaller request. The run continues
+without a separate summarisation round, and the token dialog can consolidate a
+saved conversation on demand.
+- **Workspace memory** keeps a bounded three-tier store (`working`, `episodic`,
+  `semantic`) under `agent-workspace/ide/memory/<workspace>.json`. Finished
+  runs add their task, final answer, errors and changed-file summaries; an
+  `ask_user` answer becomes a durable semantic preference. Before each prompt the
+  service recalls the most relevant items with a hybrid score (term overlap,
+  anchor matches, importance, recency and access count) and adds a **Relevant
+  memory** section marked as background, not a new instruction. Consolidation
+  merges repeated episodes, promotes durable facts and keeps the store bounded.
+  `GET /api/ide/workspaces/{id}/memory` lists it; one item or the whole store can
+  be forgotten.
 - The task is sent once as the user message; the system prompt carries only a
   short anchor, so a long request is not duplicated on every turn. A truncated
   active-file or pinned-file preview is labelled and points to `file.read`, so
@@ -505,18 +957,38 @@ and the token dialog can consolidate a saved conversation on demand.
   source reports a window, 8,192 is assumed and the dialog says so.
 - Session-level pins are stored with the conversation; clearing them explicitly
   also clears a workspace default for that conversation.
+- **Context picker.** The context dialog filters the project as you type and
+  lists folders before files. **Enter** pins the first unpinned match, or the
+  exact typed path when nothing matches, and every result row carries **Pin**
+  and **Hide**. The active file sits directly under the filter with a single
+  **Pin** action. Attached typed items, pinned paths and hidden paths are
+  collapsed groups that open automatically when they contain something, and the
+  footer summarises the next request. The results container only reports list
+  semantics while it holds rows, and its counts are announced through a polite
+  status line.
 
 A run has a step budget (the IDE sends 40 by default, the request default is 24
-and the ceiling is 128) and a time budget (the IDE requests 3,600 s; the request
-default is 900 s, up to 3,600 s). When a run reaches its step budget and the last
-few rounds produced distinct successful work, the service extends it by 24 steps,
-up to three times. A stalled loop (the same call over and over) is not extended.
-When either budget really runs out the run stops cleanly, keeps its transcript,
-and tells the user to ask for the next step. A reasoning model that spends its
+and the ceiling is 4,096) and a time budget (the IDE requests 3,600 s; the
+request default is 900 s, up to 3,600 s). When a run reaches its step budget and
+a file write or a plan update that advances an existing step happened in the
+recent rounds, the service extends it by 24 steps, up to three times. Read-only
+exploration alone does not take that extension, and a stalled loop (the same
+call over and over) is not extended. If `auto_continue` is enabled (the IDE sets
+it), the run continues in 40-step segments up to the 4,096-step ceiling while it
+is making distinct progress: a completed plan step qualifies, an active plan
+after a successful tool round qualifies, and so does a sequence of different
+successful read-only calls. A single replayed call does not qualify, so a stalled
+loop still stops. The time budget remains the hard stop, so a long coding sweep
+can run through its plan without a manual "continue" while a plan that was only
+written down, with no tool result behind it, still stops at the budget. When
+either budget really runs out the run stops cleanly, keeps its transcript, and
+tells the user to ask for the next step. A reasoning model that spends its
 whole output budget on hidden thinking returns no visible text; the service
-retries that turn once with double the output tokens and a lower reasoning
-effort, and if it still has nothing to show it fails with an actionable error
-instead of recording an empty answer. Malformed JSON actions and empty final
+retries that turn once with a lower reasoning effort and the saved endpoint's
+declared `max_output_tokens` when that is above the normal per-step cap
+(otherwise double the failed budget, up to 131,072). If it still has nothing to
+show it fails with an actionable error instead of recording an empty answer.
+Both `length` and `max_tokens` count as the token limit. Malformed JSON actions and empty final
 summaries are sent back to the model for correction instead of silently ending
 the run. A successful run marks every remaining plan step done and publishes the
 updated plan; an exhausted, timed-out or failed run leaves the remaining steps
@@ -531,11 +1003,44 @@ in `agent-workspace/ide/snapshots/<session-id>/`. A unified diff is computed
 after each tool call and attached to the tool result, so the UI can show
 `+added / −removed` without another request.
 
-**Revert edits** restores every file the session changed to its pre-session
+**More → Revert session edits…** restores every file the session changed to its pre-session
 content and deletes files the session created. Reverting is idempotent; a later
 edit after a revert starts a new snapshot baseline. If a file was edited after
 the agent's last write (by you, or by another session), the revert skips that
 file and reports it, so newer work is never silently discarded.
+
+### Reviewing changes
+
+Changed files live in the agent panel itself, as in an editor's agent sidebar.
+As soon as the agent writes anything, a compact card appears above the
+transcript with the file count and total `+added / −removed` lines. Each row is
+marked **Added**, **Modified** or **Deleted**, opens the file when clicked, and
+carries **Keep** and **Revert** actions. The chevron expands the file in place
+and fetches its hunks: every hunk header is a button that jumps to that line,
+and each hunk has its own **Keep** and **Revert** action. **Revert all** and the
+collapse control sit in the card header; actions are disabled while a run is
+active because the backend refuses to review a moving snapshot. The command
+palette's **Show this conversation's changes** focuses the card.
+
+Keeping a file or hunk marks it reviewed and leaves the bytes alone, so it
+drops out of the card while the explorer keeps its changed colour. Reverting
+restores that part from the pre-session snapshot. A file changed after the
+agent is refused with `409` rather than overwritten, and reverting a hunk
+matches its current side exactly, so a manual edit is never discarded.
+
+Open a changed file to review it inline: added lines are decorated and removed
+text is anchored at the line that followed it. Reverting the last hunk clears
+the change from the pending list; keeping every hunk marks the file accepted. A
+diff larger than the review limit is marked **truncated**; keep or revert the
+whole file then, because the stored hunk indices cannot cover the omitted tail.
+
+Agent-panel diffs use an editor-style change view: a hunk header, old and new
+line-number gutters, numbered context rows adjacent to every addition and
+deletion, full-row green backgrounds for additions and full-row red backgrounds
+for deletions. A completed file-changing call stays expanded so its diff remains
+visible inline in the transcript; the surrounding context rows are kept so a
+reader can see where the edit landed without opening the file. The same diff
+view is used when a review row or hunk is expanded.
 
 ---
 
@@ -555,6 +1060,70 @@ Only one run per workspace is active at a time; different projects run
 independently. Rename and pin use `PATCH /api/ide/sessions/{id}`; duplicate uses
 `POST /api/ide/sessions/{id}/duplicate`.
 
+### Queue, steer and edit a turn
+
+While a run is active the **Send** button becomes **Queue**. Queued messages and
+their images wait above the composer; each row can be edited or removed. **Steer**
+sends a queued message to the live run, which appends it as a user turn at the top
+of the next model iteration (not mid-stream). The transcript marks that turn as
+`steering`, and the queue row disappears when the `user_message` event arrives.
+Anything still queued when the run ends is sent as the next turn.
+
+The composer keeps **Send** disabled until there is text and while a request is
+starting, so a double click cannot open two runs. With no project open the task
+box, model, mode, context and **Send** controls are disabled and the panel shows
+an empty state; closing the last project also clears its queued messages,
+attachments and plan from the panel.
+
+Every user message has **Edit and resend**: a dialog asks for the replacement,
+the turn and everything after it are dropped, and a new run starts with
+`rewind_to`. Assistant and tool messages from the dropped turns are not sent to
+the model again.
+
+### Threads, titles and history
+
+**Threads** (`Ctrl+Alt+J`) is the global switcher: it groups conversations by
+project, searches titles and previews, and can show archived threads. The
+conversation menu can rename, pin, duplicate, archive or restore a thread. The
+first completed turn asks the selected model for a short title; **Regenerate
+title** runs that request again, and **New from summary** starts a new thread seeded
+with a deterministic recap of the current one. The recap is injected into the
+first task only and then cleared.
+
+### Notifications and wake lock
+
+**More → Notifications and focus** controls desktop notifications, the optional
+done sound and the screen wake lock. Notifications are shown when the tab is in
+the background or the window is unfocused, and require browser permission; the
+sound also plays when the tab is visible. The wake lock is requested while a run
+is active and released when it finishes; a browser that forbids either falls
+back silently.
+
+### Images, effort and delegated work
+
+**Attach images** accepts up to four PNG, JPEG, WebP or GIF files (4 MB each,
+8 MB total) by picker, paste or drag-and-drop. They travel as OpenAI-style
+`image_url` content parts: OpenAI-compatible, Anthropic and Ollama backends
+convert them to their native image blocks. Local Mariana and Transformers
+runtimes receive the text plus an `[N attached image]` note, because their chat
+templates take text only. The newest image message stays native in the model
+history; earlier image turns are sent as a short `[N earlier attached image]`
+note, so a long conversation does not upload every screenshot on every turn.
+
+The composer's **effort** select and **fast** toggle send `reasoning_effort`
+(plus `effort`) and `speed` (plus `fast`) when the provider supports those
+controls; an unsupported value is dropped by the provider adapter.
+
+Agent teams use one tool, `agent.swarm`. Passing one task (or a one-item
+`tasks` list) delegates that focused subtask to a single worker and returns its
+answer and changed files to the parent, without leader planning or synthesis.
+Passing several tasks starts a leader-planned team that works in parallel,
+exchanges messages, shares a blackboard, reviews and revises the work, and
+returns one synthesised answer. Member objects can set `description`, `model`,
+`effort`, `fast` and `deny_tools` per worker; the call-level `model`, `effort`
+and `fast` are the defaults. Swarm members cannot call `agent.swarm`, so
+recursion is bounded. There is no separate subagent tool or setting.
+
 The model picker lists every catalog chat model, including saved endpoints. The
 **providers** button beside it opens the shared provider flow: add an
 OpenAI-compatible, Ollama or Anthropic endpoint, manage saved endpoints, or
@@ -565,14 +1134,15 @@ A run streams server-sent events:
 
 | Event | Meaning |
 |---|---|
-| `run_started` | Model, mode and the granted tools. |
+| `run_started` | Model, mode and the granted tools; also `effort`, `fast`, `auto_continue` and the attachment count. |
 | `assistant_start`, `assistant_delta`, `reasoning_delta`, `assistant_end` | Model output as it arrives. |
-| `tool_call`, `tool_result` | One tool, including `change` for writes. |
+| `user_message` | A steering message was appended to the conversation; `steering` is true. |
+| `tool_call`, `tool_result` | One tool, including `change` for writes. `tool_result` also carries `elapsed` (seconds) and the IDE shows a live mm:ss timer while the call is running. |
 | `plan` | The normalized plan list. |
-| `file_changed` | A file was written; payload has the diff and counts. |
+| `file_changed` | A file was written; payload has `path`, `existed` (false for a file the conversation created), `added`, `removed`, `diff`, `line` (first changed new-file line), `deleted` and `tracked`. |
 | `context_consolidated` | Older turns became a recap; payload has before/after token counts, percent and cause. |
 | `budget` | Live context usage after a tool round: `used_tokens`, `context_window`, `percent` and `remaining_tokens`, reported in the run's token `unit`. |
-| `swarm_start`, `swarm_plan`, `swarm_leader`, `swarm_round`, `swarm_agent_start`, `swarm_agent_step`, `swarm_agent_delta`, `swarm_agent_status`, `swarm_agent_tool`, `swarm_agent_end`, `swarm_message`, `swarm_memory`, `swarm_review`, `swarm_context`, `swarm_end` | Swarm progress; every event carries `swarm`, `round`, `phase` and, when it concerns one member, `agent`. `swarm_context` carries the grant or denial and the current pool snapshot. |
+| `swarm_start`, `swarm_plan`, `swarm_leader`, `swarm_round`, `swarm_agent_start`, `swarm_agent_step`, `swarm_agent_delta`, `swarm_agent_status`, `swarm_agent_tool`, `swarm_agent_end`, `swarm_message`, `swarm_memory`, `swarm_review`, `swarm_context`, `swarm_mission`, `swarm_end` | Swarm progress; every event carries `swarm`, `round`, `phase` and, when it concerns one member, `agent`. `swarm_context` carries the grant or denial and the current pool snapshot. `swarm_mission` carries the bounded graph, todolist, progress, criteria, activity timeline and trace statistics. |
 | `log` | Status or a recoverable warning. |
 | `run_completed`, `run_failed`, `run_cancelled` | Terminal state; `output` is the final answer. |
 
@@ -607,6 +1177,7 @@ All routes are loopback-only and follow Studio's error contract
 | `GET` | `/api/ide/workspaces/{id}` | One workspace with file, byte and language counts. |
 | `DELETE` | `/api/ide/workspaces/{id}` | Delete a workspace, its sessions, runs and snapshots. |
 | `GET` | `/api/ide/workspaces/{id}/tree` | Project tree; `path` and `depth=1` list one folder lazily. |
+| `GET` | `/api/ide/workspaces/{id}/changes?since=` | Paths changed on disk after `since`; `reset` asks for a tree and clean-tab reload, `ready` is false during the first scan. |
 | `GET` | `/api/ide/workspaces/{id}/files?query=&limit=` | File and folder name lookup for filters and @-mentions. |
 | `GET` | `/api/ide/workspaces/{id}/file?path=` | Read a file and its version; `start` and `limit` read a line range. |
 | `GET` | `/api/ide/workspaces/{id}/preview?path=` | Metadata plus a source, image or hex preview for any file, including binary; `start`/`limit` apply to text. |
@@ -622,19 +1193,36 @@ All routes are loopback-only and follow Studio's error contract
 | `POST` | `/api/ide/workspaces/{id}/move` | Rename or move `{from, to}`. |
 | `GET` | `/api/ide/workspaces/{id}/settings` | Hidden paths and default pinned context. |
 | `PUT` | `/api/ide/workspaces/{id}/settings` | Replace `{excluded, context}` rules. |
-| `POST` | `/api/ide/workspaces/{id}/context` | Preview pinned files and the full next-request budget; accepts `context`, `active_file`, `context_files`, `model`, `mode`, `session_id`, `message` and `refresh` (force a fresh model-window lookup). |
+| `POST` | `/api/ide/workspaces/{id}/context` | Preview pinned files and the full next-request budget; accepts `context`, `active_file`, `context_files`, `model`, `mode`, `session_id`, `profile`, `message` and `refresh` (force a fresh model-window lookup). |
+| `GET` | `/api/ide/workspaces/{id}/memory` | Hierarchical workspace memory with source, layer, importance and anchors. |
+| `DELETE` | `/api/ide/workspaces/{id}/memory/{item_id}` | Forget one memory item. |
+| `DELETE` | `/api/ide/workspaces/{id}/memory` | Forget every item for this workspace. |
+| `GET` | `/api/ide/worktrees?workspace=` | Delegation worktrees, newest first. |
+| `POST` | `/api/ide/workspaces/{id}/worktrees` | Create `{label?}` detached Git worktree and return `{worktree, workspace}`. |
+| `DELETE` | `/api/ide/worktrees/{id}?force=` | Remove a worktree; `force=1` discards uncommitted work. |
 | `GET` | `/api/ide/voice` | Local speech backend, install hint, recording limits and privacy note. |
 | `POST` | `/api/ide/voice/transcribe` | Start a transcription job for `{audio, format, language?, model?}`; follow `GET /api/jobs/{id}`. |
 | `POST` | `/api/ide/workspaces/{id}/search` | `{query, regex?, case_sensitive?, include?, max_results?}`. |
 | `POST` | `/api/ide/workspaces/{id}/diagnostics` | `{path?}` project checks. |
-| `GET` | `/api/ide/workspaces/{id}/sessions` | Conversation summaries, pinned first. |
-| `POST` | `/api/ide/workspaces/{id}/runs` | Start a turn: `{message, session_id?, mode?, model?, active_file?, context?, max_steps?}`. |
+| `POST` | `/api/ide/workspaces/{id}/terminal` | Server-sent `start`/`output`/`done` events for `{command, cwd?, timeout?}`; same shell opt-in as the panel. |
+| `GET` | `/api/ide/workspaces/{id}/sessions` | Conversation summaries, pinned first; `?archived=1` includes history. |
+| `GET` | `/api/ide/threads?query=&archived=&limit=` | Threads across every project, with `workspace_name`; omit `archived` for both. |
+| `POST` | `/api/ide/workspaces/{id}/runs` | Start a turn: `{message, session_id?, mode?, model?, profile?, active_file?, context?, max_steps?, auto_continue?, effort?, fast?, attachments?, rewind_to?}`. |
 | `GET` | `/api/ide/runs/{run_id}` | Run snapshot and events after `since`. |
 | `GET` | `/api/ide/runs/{run_id}/events` | Server-sent events. |
+| `POST` | `/api/ide/runs/{run_id}/steer` | Queue `{message}` for the next model iteration of a live run. |
+| `POST` | `/api/ide/runs/{run_id}/permission` | Answer `{request_id, decision}` (`allow`, `deny` or `allow_thread`) for a tool awaiting approval. |
+| `POST` | `/api/ide/runs/{run_id}/elicitation` | Answer `{request_id, answer}` for an `ask_user` question. |
 | `POST` | `/api/ide/runs/{run_id}/cancel` | Stop after the current tool. |
-| `GET` | `/api/ide/sessions/{session_id}` | Transcript, plan, context and changes. |
-| `PATCH` | `/api/ide/sessions/{session_id}` | Rename `{title}`, pin `{pinned}` or update `{context}`. |
+| `GET` | `/api/ide/sessions/{session_id}` | Transcript, plan, context, settings, summary and changes. |
+| `PATCH` | `/api/ide/sessions/{session_id}` | Rename `{title}`, pin `{pinned}`, archive `{archived}` or update `{context}`. |
+| `POST` | `/api/ide/sessions/{session_id}/title` | Regenerate the title with `{model?}`; falls back to the current title on failure or an empty reply. |
+| `POST` | `/api/ide/sessions/{session_id}/continue` | Create a new thread seeded with a recap of this conversation. |
 | `POST` | `/api/ide/sessions/{session_id}/duplicate` | Fork a conversation. |
+| `GET` | `/api/ide/sessions/{session_id}/review` | Pending changes with `existed`, hunks, added lines and removed-line anchors. |
+| `POST` | `/api/ide/sessions/{session_id}/changes/keep` | Mark `{path}` reviewed without changing the file. |
+| `POST` | `/api/ide/sessions/{session_id}/changes/revert` | Restore `{path}` from its pre-session snapshot. |
+| `POST` | `/api/ide/sessions/{session_id}/changes/hunks` | `{path, action: keep|revert, hunks: [index, …]}` for one hunk at a time. |
 | `POST` | `/api/ide/sessions/{session_id}/consolidate` | Replace older turns with a recap; accepts optional `{model}`. |
 | `DELETE` | `/api/ide/sessions/{session_id}` | Delete a session, its saved runs and snapshots. |
 | `POST` | `/api/ide/sessions/{session_id}/revert` | Restore pre-session files. |

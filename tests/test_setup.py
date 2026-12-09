@@ -250,6 +250,10 @@ def test_reexec_switches_a_script_to_the_project_venv(tmp_path, monkeypatch):
                             (path, arguments, environment)))
     monkeypatch.delenv("MARIANA_VENV_ACTIVE", raising=False)
     monkeypatch.delenv("MARIANA_NO_VENV", raising=False)
+    monkeypatch.delenv(setup.NOGIL_ACTIVE, raising=False)
+    monkeypatch.delenv("MARIANA_NOGIL", raising=False)
+    monkeypatch.delenv("MARIANA_NOGIL_PYTHON", raising=False)
+    monkeypatch.delenv("MARIANA_NOGIL_VENV", raising=False)
 
     setup.reexec_in_venv()
     assert calls and calls[0][0] == str(python)
@@ -272,6 +276,9 @@ def test_reexec_uses_the_module_form_for_python_m_mariana(tmp_path, monkeypatch)
                         lambda path, arguments, environment: calls.append(arguments))
     monkeypatch.delenv("MARIANA_VENV_ACTIVE", raising=False)
     monkeypatch.delenv("MARIANA_NO_VENV", raising=False)
+    monkeypatch.delenv("MARIANA_NOGIL", raising=False)
+    monkeypatch.delenv("MARIANA_NOGIL_PYTHON", raising=False)
+    monkeypatch.delenv("MARIANA_NOGIL_VENV", raising=False)
 
     setup.reexec_in_venv(module=True)
     assert calls == [[str(python), "-m", "mariana", "studio"]]
@@ -288,6 +295,10 @@ def test_reexec_stays_put_inside_a_venv_or_when_disabled(tmp_path, monkeypatch):
     monkeypatch.setattr(setup.sys, "base_prefix", "/system")
     monkeypatch.delenv("MARIANA_VENV_ACTIVE", raising=False)
     monkeypatch.delenv("MARIANA_NO_VENV", raising=False)
+    monkeypatch.delenv(setup.NOGIL_ACTIVE, raising=False)
+    monkeypatch.delenv("MARIANA_NOGIL", raising=False)
+    monkeypatch.delenv("MARIANA_NOGIL_PYTHON", raising=False)
+    monkeypatch.delenv("MARIANA_NOGIL_VENV", raising=False)
 
     setup.reexec_in_venv()
     assert calls == []
@@ -295,6 +306,161 @@ def test_reexec_stays_put_inside_a_venv_or_when_disabled(tmp_path, monkeypatch):
     monkeypatch.setattr(setup.sys, "prefix", "/system")
     monkeypatch.setenv("MARIANA_NO_VENV", "1")
     setup.reexec_in_venv()
+    assert calls == []
+
+
+def test_reexec_selects_the_free_threaded_venv_when_requested(tmp_path, monkeypatch):
+    python = setup.venv_python(tmp_path / ".venv-nogil")
+    python.parent.mkdir(parents=True)
+    python.write_text("", encoding="utf-8")
+    calls = []
+
+    monkeypatch.setattr(setup, "repository_root", lambda: tmp_path)
+    monkeypatch.setattr(setup.sys, "prefix", "/system/venv")
+    monkeypatch.setattr(setup.sys, "base_prefix", "/system")
+    monkeypatch.setattr(setup.sys, "executable", "/usr/bin/python3")
+    monkeypatch.setattr(setup.sys, "argv", ["mariana.py", "studio"])
+    monkeypatch.setattr(setup.os, "execve",
+                        lambda path, arguments, environment: calls.append(
+                            (path, arguments, environment)))
+    monkeypatch.delenv("MARIANA_VENV_ACTIVE", raising=False)
+    monkeypatch.delenv(setup.NOGIL_ACTIVE, raising=False)
+    monkeypatch.delenv("MARIANA_NOGIL_PYTHON", raising=False)
+    monkeypatch.delenv("MARIANA_NOGIL_VENV", raising=False)
+    monkeypatch.setattr(setup, "nogil_python", lambda root=None: python)
+
+    setup.reexec_in_venv(nogil=True)
+    assert calls and calls[0][0] == str(python)
+    assert calls[0][1] == [str(python), "mariana.py", "studio"]
+    assert calls[0][2]["MARIANA_VENV_ACTIVE"] == "1"
+    assert calls[0][2][setup.NOGIL_ACTIVE] == "1"
+    assert calls[0][2]["PYTHON_GIL"] == "0"
+
+
+def test_an_explicit_gpu_request_warns_about_a_cpu_only_nogil_lane(
+        tmp_path, monkeypatch, capsys):
+    python = setup.venv_python(tmp_path / ".venv-nogil")
+    python.parent.mkdir(parents=True)
+    python.write_text("", encoding="utf-8")
+    calls = []
+
+    monkeypatch.setattr(setup, "repository_root", lambda: tmp_path)
+    monkeypatch.setattr(setup.sys, "prefix", "/system/venv")
+    monkeypatch.setattr(setup.sys, "base_prefix", "/system")
+    monkeypatch.setattr(setup.sys, "executable", "/usr/bin/python3")
+    monkeypatch.setattr(setup.sys, "argv", ["mariana.py", "train", "--device", "cuda"])
+    monkeypatch.setattr(setup.os, "execve",
+                        lambda path, arguments, environment: calls.append(
+                            (path, arguments, environment)))
+    monkeypatch.delenv("MARIANA_VENV_ACTIVE", raising=False)
+    monkeypatch.delenv(setup.NOGIL_ACTIVE, raising=False)
+    monkeypatch.delenv(setup.NOGIL_ENV, raising=False)
+    monkeypatch.setattr(setup, "nogil_python", lambda root=None: python)
+    monkeypatch.setattr(setup, "torch_capabilities", lambda path, **kwargs: {
+        "torch": True, "version": "2.15.0+cpu", "cuda_available": False,
+    })
+    monkeypatch.setattr(setup, "accelerator", lambda caps: "")
+
+    setup.reexec_in_venv(nogil=True)
+    output = capsys.readouterr().out
+    assert "without CUDA support" in output
+    assert "--profile cuda --reinstall" in output
+    assert calls and calls[0][0] == str(python)
+
+
+def test_a_missing_nogil_lane_falls_back_to_the_gil_venv(tmp_path, monkeypatch, capsys):
+    python = setup.venv_python(tmp_path / ".venv")
+    python.parent.mkdir(parents=True)
+    python.write_text("", encoding="utf-8")
+    calls = []
+
+    monkeypatch.setattr(setup, "repository_root", lambda: tmp_path)
+    monkeypatch.setattr(setup.sys, "prefix", "/system")
+    monkeypatch.setattr(setup.sys, "base_prefix", "/system")
+    monkeypatch.setattr(setup.sys, "executable", "/usr/bin/python3")
+    monkeypatch.setattr(setup.sys, "argv", ["mariana.py", "studio"])
+    monkeypatch.setattr(setup.os, "execve",
+                        lambda path, arguments, environment: calls.append(
+                            (path, arguments, environment)))
+    monkeypatch.delenv("MARIANA_VENV_ACTIVE", raising=False)
+    monkeypatch.delenv(setup.NOGIL_ACTIVE, raising=False)
+    monkeypatch.delenv("MARIANA_NOGIL_PYTHON", raising=False)
+    monkeypatch.delenv("MARIANA_NOGIL_VENV", raising=False)
+    monkeypatch.setattr(setup, "nogil_python", lambda root=None: None)
+
+    setup.reexec_in_venv(nogil=True)
+    assert "missing or not usable" in capsys.readouterr().out
+    assert calls and calls[0][0] == str(python)
+    assert setup.NOGIL_ACTIVE not in calls[0][2] or calls[0][2][setup.NOGIL_ACTIVE] != "1"
+
+
+def test_the_free_threaded_lane_is_the_default_when_verified(tmp_path, monkeypatch):
+    gil = setup.venv_python(tmp_path / ".venv")
+    gil.parent.mkdir(parents=True)
+    gil.write_text("", encoding="utf-8")
+    nogil = setup.venv_python(tmp_path / ".venv-nogil")
+    nogil.parent.mkdir(parents=True)
+    nogil.write_text("", encoding="utf-8")
+    calls = []
+
+    monkeypatch.setattr(setup, "repository_root", lambda: tmp_path)
+    monkeypatch.setattr(setup.sys, "prefix", "/system")
+    monkeypatch.setattr(setup.sys, "base_prefix", "/system")
+    monkeypatch.setattr(setup.sys, "executable", "/usr/bin/python3")
+    monkeypatch.setattr(setup.sys, "argv", ["mariana.py", "studio"])
+    monkeypatch.setattr(setup.os, "execve",
+                        lambda path, arguments, environment: calls.append(
+                            (path, arguments, environment)))
+    monkeypatch.delenv("MARIANA_VENV_ACTIVE", raising=False)
+    monkeypatch.delenv(setup.NOGIL_ACTIVE, raising=False)
+    monkeypatch.delenv("MARIANA_NOGIL", raising=False)
+    monkeypatch.setattr(setup, "nogil_python", lambda root=None: nogil)
+
+    setup.reexec_in_venv()
+    assert calls and calls[0][0] == str(nogil)
+    assert calls[0][2][setup.NOGIL_ACTIVE] == "1"
+    assert calls[0][2]["PYTHON_GIL"] == "0"
+
+
+def test_an_explicit_gil_choice_wins_over_the_default(tmp_path, monkeypatch):
+    gil = setup.venv_python(tmp_path / ".venv")
+    gil.parent.mkdir(parents=True)
+    gil.write_text("", encoding="utf-8")
+    nogil = setup.venv_python(tmp_path / ".venv-nogil")
+    nogil.parent.mkdir(parents=True)
+    nogil.write_text("", encoding="utf-8")
+    calls = []
+
+    monkeypatch.setattr(setup, "repository_root", lambda: tmp_path)
+    monkeypatch.setattr(setup.sys, "prefix", "/system")
+    monkeypatch.setattr(setup.sys, "base_prefix", "/system")
+    monkeypatch.setattr(setup.sys, "executable", "/usr/bin/python3")
+    monkeypatch.setattr(setup.sys, "argv", ["mariana.py", "studio"])
+    monkeypatch.setattr(setup.os, "execve",
+                        lambda path, arguments, environment: calls.append(
+                            (path, arguments, environment)))
+    monkeypatch.delenv("MARIANA_VENV_ACTIVE", raising=False)
+    monkeypatch.delenv(setup.NOGIL_ACTIVE, raising=False)
+    monkeypatch.delenv("MARIANA_NOGIL", raising=False)
+    monkeypatch.setattr(setup, "nogil_python", lambda root=None: nogil)
+
+    setup.reexec_in_venv(nogil=False)
+    assert calls and calls[0][0] == str(gil)
+    assert setup.NOGIL_ACTIVE not in calls[0][2]
+
+
+def test_the_nogil_marker_prevents_a_reenactment_loop(tmp_path, monkeypatch):
+    python = setup.venv_python(tmp_path / ".venv-nogil")
+    python.parent.mkdir(parents=True)
+    python.write_text("", encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(setup, "repository_root", lambda: tmp_path)
+    monkeypatch.setattr(setup.os, "execve", lambda *arguments: calls.append(arguments))
+    monkeypatch.setattr(setup.sys, "executable", str(python))
+    monkeypatch.setenv(setup.NOGIL_ACTIVE, "1")
+    monkeypatch.setenv("MARIANA_VENV_ACTIVE", "1")
+
+    setup.reexec_in_venv(nogil=True)
     assert calls == []
 
 

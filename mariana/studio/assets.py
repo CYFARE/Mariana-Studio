@@ -49,10 +49,26 @@ class AssetEntry:
 _cache_lock = threading.RLock()
 _file_cache: dict[str, tuple[tuple[int, int], AssetEntry]] = {}
 _index_cache: tuple[tuple, str, AssetEntry] | None = None
+# The views folder is flat, so its mtime is enough to know when the set of
+# files changed.  Re-walking it on every page request cost more than the ETag
+# comparison itself; individual file mtimes still decide whether to rebuild.
+_index_files_cache: tuple[int, list[Path]] | None = None
 
 
 def _index_files() -> list[Path]:
-    return sorted([WEB / "index.html", *WEB.joinpath("views").rglob("*.html")])
+    global _index_files_cache
+    views = WEB / "views"
+    try:
+        signature = views.stat().st_mtime_ns
+    except OSError:
+        signature = 0
+    cached = _index_files_cache
+    if cached is not None and cached[0] == signature:
+        return cached[1]
+    files = sorted([WEB / "index.html", *views.glob("*.html")])
+    with _cache_lock:
+        _index_files_cache = (signature, files)
+    return files
 
 
 def _index_fingerprint() -> tuple:
@@ -139,7 +155,8 @@ def read_asset(url_path: str) -> tuple[bytes, str] | None:
 
 def clear_asset_cache() -> None:
     """Drop cached bytes; used by tests and after a development edit."""
-    global _index_cache
+    global _index_cache, _index_files_cache
     with _cache_lock:
         _file_cache.clear()
         _index_cache = None
+        _index_files_cache = None

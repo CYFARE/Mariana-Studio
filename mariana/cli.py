@@ -44,6 +44,31 @@ def _add_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--n-core", type=int, default=2)
     p.add_argument("--n-post", type=int, default=2)
     p.add_argument("--loops", type=int, default=None, help="max_loops override")
+    p.add_argument("--cf-loopt", action="store_true",
+                   help="enable CF-LoopT: depth-conditioned, input-injected, "
+                        "cross-frequency loop state with any-depth supervision")
+    p.add_argument("--w-cf-depth", type=float, default=None,
+                   help="CF-LoopT any-depth probe loss weight (default: 0.2)")
+    p.add_argument("--w-cf-entropy", type=float, default=None,
+                   help="CF-LoopT early-exit entropy weight (default: 0.01)")
+    p.add_argument("--w-cf-consistency", type=float, default=None,
+                   help="CF-LoopT probe-to-final self-distillation weight (default: 0.05)")
+    p.add_argument("--w-cf-exit", type=float, default=None,
+                   help="CF-LoopT exit-policy BCE weight (default: 0.1)")
+    p.add_argument("--w-cf-ponder", type=float, default=None,
+                   help="CF-LoopT expected-depth ponder cost weight (default: 0.01)")
+    p.add_argument("--w-cf-prior", type=float, default=None,
+                   help="CF-LoopT geometric halting-prior KL weight (default: 0.01)")
+    p.add_argument("--cf-prior-lambda", type=float, default=None,
+                   help="CF-LoopT halting-prior continuation rate in (0,1) "
+                        "(default: 0.5)")
+    p.add_argument("--cf-halt-threshold", type=float, default=None,
+                   help="mean exit probability for cache-free inference halting "
+                        "(default: 0, disabled)")
+    p.add_argument("--no-cf-curriculum", action="store_true",
+                   help="sample CF-LoopT depths uniformly instead of ramping them")
+    p.add_argument("--cf-full-depth-prob", type=float, default=None,
+                   help="fraction of CF-LoopT steps that use max_loops (default: 0.25)")
     p.add_argument("--block-size", type=int, default=32)
     p.add_argument("--moe", action="store_true", help="enable sparse-MoE FFN")
     p.add_argument("--no-grouped-moe", action="store_true",
@@ -100,13 +125,17 @@ def _add_model_args(p: argparse.ArgumentParser) -> None:
 def _add_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--checkpoint", type=str, default=DEFAULT_CHECKPOINT)
     p.add_argument("--device", type=str, default="auto",
-                   help="auto|cuda|xpu|mps|cpu (auto prefers GPU, falls back to CPU)")
+                   help="auto|cuda|cuda:N|xpu|xpu:N|mps|cpu (auto prefers GPU, falls back to CPU)")
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mariana",
         description="Mariana: One-stop Research and Development Studio for language models",
+        epilog=("Interpreter lane: a verified .venv-nogil free-threaded environment "
+                "is used by default; `--gil` forces the standard GIL environment, "
+                "`--nogil` makes a missing lane explicit, and "
+                "`python mariana.py runtime` prints the GIL/nogil matrix."),
     )
     sub = parser.add_subparsers(dest="cmd")
 
@@ -141,7 +170,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--freeze-embeddings", action="store_true",
                    help="freeze token/time/region embeddings (fine-tuning)")
     p.add_argument("--pause-file")
-    p.add_argument("--compile", action="store_true")
+    p.add_argument("--compile", action=argparse.BooleanOptionalAction, default=None,
+                   help="torch.compile the training step; default auto-on for CUDA "
+                        "dense runs of at least 1000 steps (use --no-compile to "
+                        "force eager)")
     p.add_argument("--compile-mode", type=str, default="default",
                    choices=["default", "max-autotune-no-cudagraphs"],
                    help="torch.compile mode; CUDA-graph modes are unsafe for the "
@@ -231,6 +263,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="interface to listen on (keep the default; Studio has no authentication)")
         p.add_argument("--port", type=int, default=8765)
         p.add_argument("--no-browser", action="store_true")
+        p.add_argument("--allow-remote", action="store_true",
+                       help="accept a non-loopback bind without an authenticating proxy; "
+                            "anyone who can reach the port can run jobs and agents")
 
     p = sub.add_parser("ncm", add_help=False, help="advanced Next-Concept Modeling commands")
     p.add_argument("ncm_args", nargs=argparse.REMAINDER)
@@ -267,6 +302,56 @@ def parse_args(argv=None) -> argparse.Namespace:
 # ---------------------------------------------------------------------------
 # Checkpoint helpers
 # ---------------------------------------------------------------------------
+def _apply_loops_override(args, cfg: Config, allow_resize: bool = False) -> None:
+    """Apply --loops, refusing to resize CF-LoopT's per-depth parameters."""
+    loops = getattr(args, "loops", None)
+    if loops is None:
+        return
+    if cfg.cf_loopt and loops != cfg.max_loops and not allow_resize:
+        raise SystemExit(
+            f"This CF-LoopT checkpoint uses max_loops={cfg.max_loops}; --loops "
+            "would resize its per-depth parameters (loop embeddings, FiLM, "
+            "slow-state rates). Resume with the checkpoint's depth, or warm-start "
+            "a new depth from a non-CF base checkpoint with --init-from."
+        )
+    cfg.max_loops = loops
+
+
+def _apply_cf_loopt_args(args, cfg: Config, enable: bool = False) -> None:
+    """Apply explicit CF-LoopT flags to a resolved config."""
+    if enable and not cfg.cf_loopt:
+        cfg.cf_loopt = True
+        print(
+            "CF-LoopT enabled; the new loop-state parameters start at zero, "
+            "so the first step matches the base checkpoint."
+        )
+    if not cfg.cf_loopt:
+        return
+    if getattr(args, "w_cf_depth", None) is not None:
+        cfg.w_cf_depth = args.w_cf_depth
+    if getattr(args, "w_cf_entropy", None) is not None:
+        cfg.w_cf_entropy = args.w_cf_entropy
+    if getattr(args, "w_cf_consistency", None) is not None:
+        cfg.w_cf_consistency = args.w_cf_consistency
+    if getattr(args, "w_cf_exit", None) is not None:
+        cfg.w_cf_exit = args.w_cf_exit
+    if getattr(args, "w_cf_ponder", None) is not None:
+        cfg.w_cf_ponder = args.w_cf_ponder
+    if getattr(args, "w_cf_prior", None) is not None:
+        cfg.w_cf_prior = args.w_cf_prior
+    if getattr(args, "cf_prior_lambda", None) is not None:
+        cfg.cf_prior_lambda = args.cf_prior_lambda
+    if getattr(args, "cf_halt_threshold", None) is not None:
+        cfg.cf_halt_threshold = args.cf_halt_threshold
+    if getattr(args, "cf_full_depth_prob", None) is not None:
+        cfg.cf_full_depth_prob = args.cf_full_depth_prob
+    if getattr(args, "no_cf_curriculum", False):
+        cfg.cf_loop_curriculum = False
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint helpers
+# ---------------------------------------------------------------------------
 def load_cfg_and_model(args, device):
     from .model import MarianaLM
     from .train import load_checkpoint
@@ -275,8 +360,7 @@ def load_cfg_and_model(args, device):
         raise SystemExit(f"Checkpoint {args.checkpoint} not found. Train first.")
     ckpt = load_checkpoint(args.checkpoint, map_location="cpu")
     cfg = Config.from_dict(ckpt["cfg"])
-    if getattr(args, "loops", None) is not None:
-        cfg.max_loops = args.loops
+    _apply_loops_override(args, cfg)
     model = MarianaLM(cfg).to(device)
     model.load_state_dict(ckpt["model"])
     model.eval()
@@ -318,6 +402,40 @@ def cfg_from_args(args) -> Config:
         fast_train=bool(getattr(args, "fast_train", False)),
         use_axiom=bool(getattr(args, "axiom", False)),
         axiom_profile=getattr(args, "axiom_profile", "auto"),
+        cf_loopt=bool(getattr(args, "cf_loopt", False)),
+        w_cf_depth=(
+            0.2 if getattr(args, "w_cf_depth", None) is None else args.w_cf_depth
+        ),
+        w_cf_entropy=(
+            0.01 if getattr(args, "w_cf_entropy", None) is None else args.w_cf_entropy
+        ),
+        w_cf_consistency=(
+            0.05 if getattr(args, "w_cf_consistency", None) is None
+            else args.w_cf_consistency
+        ),
+        w_cf_exit=(
+            0.1 if getattr(args, "w_cf_exit", None) is None else args.w_cf_exit
+        ),
+        w_cf_ponder=(
+            0.01 if getattr(args, "w_cf_ponder", None) is None
+            else args.w_cf_ponder
+        ),
+        w_cf_prior=(
+            0.01 if getattr(args, "w_cf_prior", None) is None else args.w_cf_prior
+        ),
+        cf_prior_lambda=(
+            0.5 if getattr(args, "cf_prior_lambda", None) is None
+            else args.cf_prior_lambda
+        ),
+        cf_halt_threshold=(
+            0.0 if getattr(args, "cf_halt_threshold", None) is None
+            else args.cf_halt_threshold
+        ),
+        cf_loop_curriculum=not getattr(args, "no_cf_curriculum", False),
+        cf_full_depth_prob=(
+            0.25 if getattr(args, "cf_full_depth_prob", None) is None
+            else args.cf_full_depth_prob
+        ),
     )
     if args.loops is not None:
         cfg.max_loops = args.loops
@@ -372,6 +490,17 @@ def _run_ncm(argv):
 def _cmd_ncm_train(args):
     if (args.moe or args.no_grouped_moe or args.latent or args.bench
             or args.no_mtp or args.no_adaln or args.axiom
+            or getattr(args, "cf_loopt", False)
+            or getattr(args, "w_cf_depth", None) is not None
+            or getattr(args, "w_cf_entropy", None) is not None
+            or getattr(args, "w_cf_consistency", None) is not None
+            or getattr(args, "w_cf_exit", None) is not None
+            or getattr(args, "w_cf_ponder", None) is not None
+            or getattr(args, "w_cf_prior", None) is not None
+            or getattr(args, "cf_prior_lambda", None) is not None
+            or getattr(args, "cf_halt_threshold", None) is not None
+            or getattr(args, "no_cf_curriculum", False)
+            or getattr(args, "cf_full_depth_prob", None) is not None
             or args.fast_train is not None):
         raise SystemExit("DRV-LM-only training flags cannot be combined with --ncm.")
     if getattr(args, "init_from", None) or getattr(args, "freeze_layers", 0) or getattr(args, "freeze_embeddings", False):
@@ -439,7 +568,8 @@ def cmd_ncm(args):
 def cmd_studio(args):
     from .studio import run
 
-    run(args.host, args.port, open_browser=not args.no_browser)
+    run(args.host, args.port, open_browser=not args.no_browser,
+        allow_remote=getattr(args, "allow_remote", False))
 
 
 def cmd_train(args) -> None:
@@ -466,8 +596,9 @@ def cmd_train(args) -> None:
         if base.get("stage") not in {None, "drv"}:
             raise SystemExit("--init-from must point to a DRV-LM checkpoint.")
         cfg = Config.from_dict(base["cfg"])
-        if args.loops is not None:
-            cfg.max_loops = args.loops
+        enable_cf = bool(getattr(args, "cf_loopt", False)) and not cfg.cf_loopt
+        _apply_loops_override(args, cfg, allow_resize=enable_cf)
+        _apply_cf_loopt_args(args, cfg, enable=enable_cf)
         if args.fast_train is not None:
             cfg.fast_train = args.fast_train
         if args.axiom and not cfg.use_axiom:
@@ -485,8 +616,14 @@ def cmd_train(args) -> None:
                 "NCM checkpoints resume with --ncm or the ncm commands."
             )
         cfg = Config.from_dict(ckpt["cfg"])
-        if args.loops is not None:
-            cfg.max_loops = args.loops
+        if getattr(args, "cf_loopt", False) and not cfg.cf_loopt:
+            raise SystemExit(
+                "--resume cannot add CF-LoopT parameters to a checkpoint trained "
+                "without it. Use --init-from with the base checkpoint to warm-start "
+                "CF-LoopT, or start a fresh checkpoint."
+            )
+        _apply_loops_override(args, cfg)
+        _apply_cf_loopt_args(args, cfg)
         if args.latent and not cfg.use_latent:
             print(
                 "Checkpoint was trained without --latent; keeping the latent "
@@ -732,7 +869,7 @@ def cmd_update(args) -> None:
 
 def main(argv=None) -> None:
     args = parse_args(argv)
-    {
+    handlers = {
         "train": cmd_train,
         "gen": cmd_gen,
         "think": cmd_think,
@@ -743,7 +880,17 @@ def main(argv=None) -> None:
         "update": cmd_update,
         "gui": cmd_studio,
         "studio": cmd_studio,
-    }[args.cmd](args)
+    }
+    try:
+        handlers[args.cmd](args)
+    except Exception as error:
+        from .memory import MemoryPressureError, is_oom_error, oom_hint
+
+        if isinstance(error, MemoryPressureError):
+            raise SystemExit(str(error)) from error
+        if is_oom_error(error):
+            raise SystemExit(oom_hint(error, f"The '{args.cmd}' command")) from error
+        raise
 
 
 if __name__ == "__main__":

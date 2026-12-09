@@ -6,25 +6,31 @@
   const Studio = window.Studio;
 
   class ApiError extends Error {
-    constructor(message, status, code) {
+    constructor(message, status, code, requestId) {
       super(message);
       this.name = "ApiError";
       this.status = status;
       this.code = code || "";
+      this.requestId = requestId || "";
     }
   }
 
   async function readError(response) {
     let message = `Request failed (${response.status})`;
     let code = "";
+    let requestId = "";
     try {
       const data = await response.json();
       if (data && data.error) message = String(data.error);
       if (data && data.code) code = String(data.code);
+      if (data && data.detail && data.detail.request_id) {
+        requestId = String(data.detail.request_id);
+        message = `${message} (request ${requestId})`;
+      }
     } catch (error) {
       /* a non-JSON error body keeps the generic message */
     }
-    return new ApiError(message, response.status, code);
+    return new ApiError(message, response.status, code, requestId);
   }
 
   function request(path, options) {
@@ -49,13 +55,31 @@
     return type.includes("json") ? response.json() : response.text();
   }
 
-  /* POST a body and read the server-sent events of the reply as they arrive. */
+  /* POST a body and read the server-sent events of the reply as they arrive.
+     Returns ``{terminal}``: true when the stream carried a ``done`` or
+     ``error`` event, so a dropped connection is not mistaken for success. */
   async function stream(path, body, options = {}) {
     const response = await request(path, { body, signal: options.signal, accept: "text/event-stream" });
     if (!response.ok) throw await readError(response);
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
+    let terminal = false;
+    const consume = frame => {
+      for (const line of frame.split("\n")) {
+        if (!line.startsWith("data:")) continue;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === "[DONE]") continue;
+        let event = null;
+        try {
+          event = JSON.parse(payload);
+        } catch (error) {
+          continue;
+        }
+        if (event && (event.type === "done" || event.type === "error")) terminal = true;
+        if (options.onEvent) options.onEvent(event);
+      }
+    };
     for (;;) {
       const { value, done } = await reader.read();
       if (done) break;
@@ -64,20 +88,12 @@
       while ((end = buffer.indexOf("\n\n")) >= 0) {
         const frame = buffer.slice(0, end);
         buffer = buffer.slice(end + 2);
-        for (const line of frame.split("\n")) {
-          if (!line.startsWith("data:")) continue;
-          const payload = line.slice(5).trim();
-          if (!payload || payload === "[DONE]") continue;
-          let event = null;
-          try {
-            event = JSON.parse(payload);
-          } catch (error) {
-            continue;
-          }
-          if (options.onEvent) options.onEvent(event);
-        }
+        consume(frame);
       }
     }
+    buffer += decoder.decode();
+    if (buffer.trim()) consume(buffer);
+    return { terminal };
   }
 
   /* Follow a server-sent event feed.  ``path`` may be a function so a consumer

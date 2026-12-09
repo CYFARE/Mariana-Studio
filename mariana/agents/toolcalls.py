@@ -30,30 +30,107 @@ import re
 from typing import NamedTuple
 
 MAX_CALLS = 8
+# ``length`` is the OpenAI/Anthropic token-limit reason; some compatible servers
+# send ``max_tokens`` instead.  Both mean the same thing.
+LENGTH_FINISH_REASONS = frozenset({"length", "max_tokens"})
 
 _CALL_TAGS = frozenset({"invoke", "tool_call", "function_call"})
-_WRAPPERS = frozenset({"calls", "tool_calls"})
+_WRAPPERS = frozenset({"calls", "tool_calls", "function_calls"})
+_FINAL_INVOKES = frozenset({"final", "answer", "result", "summary"})
 _GENERIC_INVOKES = frozenset({
     "call", "calls", "function", "function_call", "invoke", "tool_call", "tool_calls",
 })
+# An invoke can also be named after an envelope key when the model swaps the
+# name and the ``tool`` parameter (``<invoke name="input">`` with
+# ``<parameter name="tool">file.read</parameter>``).  It is generic only while
+# that parameter is present, so a custom ability may still be called ``input``.
+_DAMAGED_ENVELOPE_INVOKES = frozenset({"input", "arguments", "args"})
 ACTION_KEYS = frozenset({
-    "tool", "calls", "tools", "final", "plan", "say", "memory", "actions",
+    "tool", "calls", "tools", "tool_calls", "function_call", "final", "plan", "say",
+    "memory", "actions",
 })
 
 # A tag name may sit behind a chat-template marker ("<｜｜DSML｜｜ invoke") or a
-# namespace ("<antml:invoke"); only the tag name itself is significant.
+# namespace ("<antml:invoke").  The keyword must be the tag name itself: a
+# generic prefix would also match ordinary HTML such as
+# ``<span title="calls">`` and could erase a legitimate answer.
+_DSML_MARKER = r"(?:[|｜]{1,2}\s*DSML\s*[|｜]{1,2}|DSML)"
 _TAG = re.compile(
-    r"<\s*(?P<slash>/?)\s*(?:[^<>]{0,80}?\b)?"
-    r"(?P<kind>invoke|parameter|tool_calls|tool_call|function_call|calls)\b"
+    r"<\s*(?P<slash>/?)\s*"
+    rf"(?:(?P<marker>{_DSML_MARKER})\s*)?"
+    r"(?:(?P<namespace>[A-Za-z_][\w.-]*):)?"
+    r"(?P<kind>function_calls|function_call|tool_calls|tool_call|invoke|parameter|calls)\b"
     r"(?P<attrs>[^<>]*)>",
     re.IGNORECASE,
 )
+# A DSML-marked tag whose element name is unknown is still protocol noise.  The
+# parser only needs known kinds, but a thought row must not display the rest.
+_MARKED_TAG = re.compile(
+    rf"<\s*/?\s*{_DSML_MARKER}[^<>]*>", re.IGNORECASE)
+_MARKED_BLOCK = re.compile(
+    rf"<\s*{_DSML_MARKER}[^<>]*>.*?<\s*/\s*{_DSML_MARKER}[^<>]*>",
+    re.IGNORECASE | re.DOTALL)
+_MARKED_OPEN = re.compile(
+    rf"<\s*{_DSML_MARKER}[^<>]*>.*$", re.IGNORECASE | re.DOTALL)
+# DeepSeek V3.1 predates DSML and uses dedicated special tokens.  It is not part
+# of the current format, but local open-weight deployments still emit it; parse
+# it instead of silently erasing the block from the answer.
+_V31_BLOCK = re.compile(
+    r"<｜tool\u2581calls\u2581begin｜>(?P<body>.*?)(?:<｜tool\u2581calls\u2581end｜>|$)",
+    re.DOTALL)
+_V31_CALL = re.compile(
+    r"<｜tool\u2581call\u2581begin｜>\s*(?P<name>[^<｜\s]+?)\s*"
+    r"<｜tool\u2581sep｜>(?P<args>.*?)(?=<｜tool\u2581call\u2581end｜>|$)",
+    re.DOTALL)
+_V31_TOKEN = re.compile(r"<｜tool\u2581(?:calls|call|sep)\u2581(?:begin|end)｜>")
+_THINK = re.compile(r"<think\b[^>]*>(.*?)</think\s*>", re.IGNORECASE | re.DOTALL)
 _ATTRIBUTE = re.compile(
     r"([A-Za-z_][\w:.-]*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'<>`]+))")
+# A bare ``</｜｜DSML｜｜>`` closer can lose the ``parameter`` word while the
+# payload itself is intact.  It still ends the current parameter value.
+_BARE_DSML_CLOSER = re.compile(
+    r"<\s*/\s*(?:[｜|]{2}\s*)?DSML(?:[｜|]{2})?\s*>", re.IGNORECASE)
 # A marker or tag cut off mid-stream has no closing ">"; it is still markup.
 _TRUNCATED_TAG = re.compile(r"<[^<>]{0,80}(?:dsml|invoke|parameter)[^<>]{0,80}$",
                             re.IGNORECASE)
 _DSML_FRAGMENT = re.compile(r"<\s*[^<>]{0,40}dsml", re.IGNORECASE)
+# Chat templates sometimes leave the sentinel in the payload itself, including
+# when the ``parameter`` word is lost: ``</｜｜DSML｜｜>`` or
+# ``｜｜DSML｜｜ parameter>``.  Only strip a trailing fragment, so file content
+# that merely mentions the marker is not rewritten.
+_DSML_RESIDUE = re.compile(
+    r"(?:\s*(?:<\s*/?\s*)?[｜|]{2}\s*DSML\s*[｜|]{2}\s*(?:parameter\s*)?[<>/]*)+$",
+    re.IGNORECASE | re.MULTILINE,
+)
+# A marker without tag syntax is still protocol noise in a thought row.
+_DSML_MARKER_TOKEN = re.compile(
+    r"[ \t]*[|｜]{1,2}[ \t]*DSML[ \t]*[|｜]{1,2}[ \t]*", re.IGNORECASE)
+# A code span may quote the model's own call envelope.  Such a span is protocol
+# noise, not a code example, so it is removed whole before the tag stripper can
+# open an unclosed span and swallow the prose that follows.  Other code is
+# protected while tags are removed, then restored unchanged.
+_REASONING_CODE = re.compile(r"```.*?```|`[^`\n]+`", re.DOTALL)
+_REASONING_CODE_TOKEN = "\x00REASONING_CODE_{}\x00"
+
+
+def clean_tool_text(value) -> str:
+    """Remove leaked chat-template sentinels from one string value."""
+    text = str(value or "")
+    return _DSML_RESIDUE.sub("", text) if text else ""
+
+
+def clean_tool_value(value):
+    """Recursively remove leaked sentinels from JSON-like tool input."""
+    if isinstance(value, str):
+        return clean_tool_text(value)
+    if isinstance(value, list):
+        return [clean_tool_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(clean_tool_value(item) for item in value)
+    if isinstance(value, dict):
+        return {clean_tool_text(str(key)): clean_tool_value(item)
+                for key, item in value.items()}
+    return value
 
 
 class _Tag(NamedTuple):
@@ -63,6 +140,7 @@ class _Tag(NamedTuple):
     attributes: dict[str, str]
     start: int
     end: int
+    marked: bool = False
 
     @property
     def name(self) -> str:
@@ -78,7 +156,14 @@ def _attributes(raw: str) -> dict[str, str]:
 
 
 def _iter_tags(text: str):
-    """Every call-related tag, in order, with tolerant closing-tag detection."""
+    """Every structural call tag, in order, with tolerant closing detection.
+
+    Tags inside a parameter value are literal text, never structure.  Scanning
+    them would let file content such as ``<invoke name="shell.exec">`` inject a
+    second call; the DSML reference has no escape for delimiter text, so the
+    only safe reading is that the next parameter closer ends the value.
+    """
+    found: list[_Tag] = []
     for match in _TAG.finditer(text):
         raw = match.group("attrs") or ""
         kind = match.group("kind").lower()
@@ -88,55 +173,125 @@ def _iter_tags(text: str):
             # ``<invoke>`` / ``<parameter>`` with no attributes is a closer whose
             # slash was lost; an opening tag always carries a name.
             closing = True
-        yield _Tag(kind, closing, raw.rstrip().endswith("/"), attributes,
-                   match.start(), match.end())
+        found.append(_Tag(kind, closing, raw.rstrip().endswith("/"), attributes,
+                          match.start(), match.end(), bool(match.group("marker"))))
+    for match in _BARE_DSML_CLOSER.finditer(text):
+        found.append(_Tag("marker", True, False, {}, match.start(), match.end(), True))
+    found.sort(key=lambda tag: tag.start)
+
+    in_invoke = False
+    index = 0
+    while index < len(found):
+        tag = found[index]
+        if tag.kind in _CALL_TAGS:
+            in_invoke = not tag.closing
+        if (tag.kind == "parameter" and not tag.closing and not tag.self_closing
+                and in_invoke):
+            yield tag
+            # Skip every tag inside the value until its closer.  A bare marker
+            # closer (``</｜｜DSML｜｜>``) also closes the current parameter.
+            closers = [probe for probe in range(index + 1, len(found))
+                       if found[probe].kind == "marker"
+                       or (found[probe].kind == "parameter" and found[probe].closing)]
+            # In the documented format every structural tag carries the DSML
+            # marker.  A bare ``</parameter>`` inside a string value is literal,
+            # so prefer a marked closer and only fall back to a bare one for
+            # damaged markup that has no markers at all.
+            close_at = next((probe for probe in closers if found[probe].marked),
+                            closers[0] if closers else len(found))
+            if close_at < len(found):
+                yield found[close_at]
+                index = close_at + 1
+            else:
+                index = len(found)
+            continue
+        yield tag
+        index += 1
 
 
 def _value(text: str, is_string: bool = False):
-    """A parameter value with its JSON type, unless the tag marks it as a string."""
-    stripped = html.unescape(text).strip()
-    if not stripped or is_string:
+    """A parameter value with its JSON type, unless the tag marks it as a string.
+
+    The public DSML reference treats ``string="true"`` content as literal bytes:
+    leading/trailing whitespace, quotes and entities are part of the value.  That
+    matters for file content and exact replacements.  JSON-typed values still
+    tolerate XML entities because some clients escape the JSON text itself.
+    """
+    raw = str(text or "")
+    cleaned = clean_tool_text(raw)
+    if is_string:
+        return cleaned
+    stripped = html.unescape(cleaned).strip()
+    if not stripped:
         return stripped
     try:
-        return json.loads(stripped)
+        return clean_tool_value(json.loads(stripped))
     except (TypeError, ValueError):
         return stripped
 
 
 def _canonical_call(name: str,
                     parameters: dict[str, tuple[str, bool]]) -> dict | None:
-    """One invoke reduced to ``{"tool": id, "input": {...}}``."""
-    raw_tool, _ = parameters.pop("tool", (None, True))
-    tool_id = html.unescape(raw_tool or "").strip()
+    """One invoke reduced to ``{"tool": id, "input": {...}}``.
+
+    ``tool``/``input``/``arguments`` are ordinary parameter names on a named
+    invoke.  They only act as an envelope when the invoke itself is generic
+    (``name="calls"`` or empty), which is Mariana's damaged-output spelling.
+    The reverse damage names the invoke ``input`` and keeps ``tool`` as a
+    parameter; that is treated as generic while the parameter is present.
+    """
+    generic = (not name or name.lower() in _GENERIC_INVOKES
+               or (name.lower() in _DAMAGED_ENVELOPE_INVOKES and "tool" in parameters))
+    tool_id = ""
     arguments: dict = {}
-    raw_input, input_is_string = parameters.pop("input", (None, False))
-    if raw_input is not None:
-        parsed = _value(raw_input, input_is_string)
-        if isinstance(parsed, dict):
-            arguments = parsed
-        elif parsed not in (None, ""):
-            arguments = {"input": parsed}
-        else:
-            arguments = {"input": html.unescape(raw_input).strip()}
+    if generic:
+        raw_tool, _ = parameters.pop("tool", (None, True))
+        tool_id = clean_tool_text(html.unescape(raw_tool or "")).strip()
+        raw_input, input_is_string = parameters.pop("input", (None, False))
+        if raw_input is not None:
+            parsed = _value(raw_input, input_is_string)
+            if isinstance(parsed, dict):
+                arguments = parsed
+            elif parsed not in (None, ""):
+                arguments = {"input": parsed}
+            else:
+                arguments = {"input": clean_tool_text(html.unescape(raw_input)).strip()}
+    else:
+        tool_id = name
     for key, (raw, is_string) in parameters.items():
-        if key in {"arguments", "args"}:
+        if generic and key in {"arguments", "args"}:
             parsed = _value(raw, is_string)
             if isinstance(parsed, dict):
                 arguments.update(parsed)
                 continue
         if key not in arguments:
             arguments[key] = _value(raw, is_string)
-    if not tool_id:
-        if name.lower() not in _GENERIC_INVOKES:
-            tool_id = name
-        elif isinstance(arguments.get("tool"), str):
-            tool_id = arguments.pop("tool").strip()
+    if not tool_id and isinstance(arguments.get("tool"), str):
+        tool_id = arguments.pop("tool").strip()
     if not tool_id:
         return None
     return {"tool": tool_id[:200], "input": arguments}
 
 
-def parse_dsml_action(text: str) -> tuple[dict, list[dict]]:
+def _direct_call(name: str, value, known_tools: set[str] | None = None) -> dict | None:
+    """An invoke without parameters: a dotted id, or a known custom ability id.
+
+    A damaged reply can turn ``<parameter name="input">`` into
+    ``<invoke name="input">``.  Treating that as a tool produced a call to a
+    non-existent ``input`` tool, so a dotless name is only accepted when the
+    caller supplies the granted ability ids.  A JSON body is kept as the input.
+    """
+    if not name or any(character.isspace() for character in name):
+        return None
+    if "." not in name and name not in (known_tools or set()):
+        return None
+    if isinstance(value, dict):
+        return {"tool": name[:200], "input": clean_tool_value(value)}
+    return {"tool": name[:200], "input": {}}
+
+
+def parse_dsml_action(text: str,
+                      known_tools: set[str] | None = None) -> tuple[dict, list[dict]]:
     """Action hints and tool calls from DeepSeek-style tool markup.
 
     Models trained on the JSON protocol do not always spell the markup the way
@@ -149,11 +304,20 @@ def parse_dsml_action(text: str) -> tuple[dict, list[dict]]:
     """
     if not isinstance(text, str):
         return {}, []
+    # DeepSeek puts reasoning in a separate field for API calls, but raw local
+    # completions include ``<think>``.  Calls quoted in reasoning are examples;
+    # only the content after the final ``</think>`` is executable.
+    if "</think" in text.lower():
+        text = _THINK.sub("", text)
     lowered = text.lower()
     if not any(marker in lowered for marker in
                ("invoke", "tool_call", "function_call", "parameter", "calls")):
-        return {}, []
+        calls = _v31_calls(text)
+        return {}, calls
+    v31 = _v31_calls(text)
     action: dict = {}
+    if v31:
+        return action, v31
     calls: list[dict] = []
     invoke: dict | None = None
     param: dict | None = None
@@ -166,22 +330,38 @@ def parse_dsml_action(text: str) -> tuple[dict, list[dict]]:
     def close_parameter(end: int) -> None:
         nonlocal param
         if param is not None and invoke is not None and param["key"]:
-            invoke["parameters"].setdefault(
-                param["key"], (text[param["start"]:max(end, param["start"])],
-                               param["string"]))
+            if param["key"] in invoke["parameters"]:
+                # Duplicate parameter names are unparseable in the reference
+                # implementation; dropping the call is safer than first-wins.
+                invoke["duplicate"] = True
+            else:
+                invoke["parameters"][param["key"]] = (
+                    text[param["start"]:max(end, param["start"])], param["string"])
         param = None
 
     def close_invoke(end: int) -> None:
         nonlocal invoke
         if invoke is None:
             return
-        name = str(invoke["name"] or "").strip()
+        name = clean_tool_text(str(invoke["name"] or "")).strip()
         lowered_name = name.lower()
         parameters = invoke["parameters"]
+        if invoke.get("duplicate"):
+            invoke = None
+            return
         if parameters:
-            call = _canonical_call(name, parameters)
-            if call:
-                calls.append(call)
+            if lowered_name in _FINAL_INVOKES:
+                for key in ("text", "final", "answer", "result", "summary"):
+                    if key in parameters:
+                        raw, is_string = parameters[key]
+                        value = _value(raw, is_string)
+                        action["final"] = value if isinstance(value, str) else (
+                            json.dumps(value, ensure_ascii=False) if value is not None else "")
+                        break
+            else:
+                call = _canonical_call(name, parameters)
+                if call:
+                    calls.append(call)
         else:
             body = body_of(invoke["start"], end)
             value = _json_value(body)
@@ -191,7 +371,7 @@ def parse_dsml_action(text: str) -> tuple[dict, list[dict]]:
                     plan = plan.get("items") or plan.get("steps") or plan
                 if isinstance(plan, list) and plan:
                     action["plan"] = plan
-            elif lowered_name in {"final", "answer", "result", "summary"}:
+            elif lowered_name in _FINAL_INVOKES:
                 if body:
                     action["final"] = value if isinstance(value, str) else body
             else:
@@ -199,17 +379,23 @@ def parse_dsml_action(text: str) -> tuple[dict, list[dict]]:
                 if expanded:
                     calls.extend(expanded)
                 elif name and lowered_name not in _GENERIC_INVOKES:
-                    calls.append({"tool": name[:200], "input": {}})
+                    call = _direct_call(name, value, known_tools)
+                    if call:
+                        calls.append(call)
         invoke = None
 
     for tag in _iter_tags(text):
         if len(calls) >= MAX_CALLS:
             break
+        if tag.kind == "marker":
+            close_parameter(tag.start)
+            continue
         if tag.kind in _CALL_TAGS:
             close_parameter(tag.start)
             close_invoke(tag.start)  # a new opening tag also ends an unclosed block
             if not tag.closing:
-                invoke = {"name": tag.name, "parameters": {}, "start": tag.end}
+                invoke = {"name": tag.name, "parameters": {}, "start": tag.end,
+                          "duplicate": False}
         elif tag.kind == "parameter":
             close_parameter(tag.start)
             if tag.closing:
@@ -217,13 +403,17 @@ def parse_dsml_action(text: str) -> tuple[dict, list[dict]]:
             if invoke is None and "." in tag.name and " " not in tag.name:
                 # ``<parameter name="file.read">`` with nested parameters is a
                 # tool call whose opening tag lost the ``invoke`` spelling.
-                invoke = {"name": tag.name, "parameters": {}, "start": tag.end}
+                invoke = {"name": tag.name, "parameters": {}, "start": tag.end,
+                          "duplicate": False}
                 continue
             if invoke is None:
                 continue
             if tag.self_closing:
                 if tag.name:
-                    invoke["parameters"].setdefault(tag.name, ("", False))
+                    if tag.name in invoke["parameters"]:
+                        invoke["duplicate"] = True
+                    else:
+                        invoke["parameters"][tag.name] = ("", False)
                 continue
             param = {
                 "key": tag.name,
@@ -255,18 +445,41 @@ def parse_dsml_action(text: str) -> tuple[dict, list[dict]]:
     return action, calls[:MAX_CALLS]
 
 
-def parse_dsml_tool_calls(text: str) -> list[dict]:
+def parse_dsml_tool_calls(text: str,
+                          known_tools: set[str] | None = None) -> list[dict]:
     """Canonical tool calls from DeepSeek-style DSML markup, or ``[]``."""
-    return parse_dsml_action(text)[1]
+    return parse_dsml_action(text, known_tools)[1]
+
+
+def _v31_calls(text: str) -> list[dict]:
+    """DeepSeek V3.1 special-token calls, for local open-weight deployments."""
+    if "<｜tool\u2581" not in text:
+        return []
+    calls: list[dict] = []
+    blocks = _V31_BLOCK.finditer(text)
+    bodies = [match.group("body") for match in blocks] or [text]
+    for body in bodies:
+        for match in _V31_CALL.finditer(body):
+            name = clean_tool_text(match.group("name") or "").strip()
+            if not name:
+                continue
+            raw_args = (match.group("args") or "").strip()
+            value = _json_value(raw_args)
+            if not isinstance(value, dict):
+                value = {"input": raw_args} if raw_args else {}
+            calls.append({"tool": name[:200], "input": clean_tool_value(value)})
+            if len(calls) >= MAX_CALLS:
+                return calls
+    return calls
 
 
 def _json_value(text: str):
     """A JSON value, or ``None`` when the text is not JSON."""
-    stripped = str(text or "").strip()
+    stripped = clean_tool_text(text).strip()
     if not stripped or stripped[0] not in "[{\"":
         return None
     try:
-        return json.loads(stripped)
+        return clean_tool_value(json.loads(stripped))
     except (TypeError, ValueError):
         return None
 
@@ -291,19 +504,19 @@ def _call_from_object(item) -> dict | None:
     """One ``{"tool": id, "input": {...}}`` object from a JSON batch."""
     if not isinstance(item, dict):
         return None
-    tool_id = str(item.get("tool") or item.get("name") or "").strip()
+    tool_id = clean_tool_text(item.get("tool") or item.get("name") or "").strip()
     if not tool_id:
         return None
     arguments = item.get("input", item.get("arguments", item.get("args", {})))
     if isinstance(arguments, str):
-        arguments = _json_value(arguments) or arguments
+        arguments = _json_value(arguments) or clean_tool_text(arguments)
     if isinstance(arguments, dict):
         payload = arguments
     elif arguments in (None, ""):
         payload = {}
     else:
         payload = {"input": arguments}
-    return {"tool": tool_id[:200], "input": payload}
+    return {"tool": tool_id[:200], "input": clean_tool_value(payload)}
 
 
 def _call_array_in(text: str) -> list[dict]:
@@ -335,10 +548,12 @@ def has_tool_markup(value) -> bool:
     """
     if not isinstance(value, str) or not value:
         return False
+    if _V31_TOKEN.search(value) or _V31_CALL.search(value):
+        return True
     for tag in _iter_tags(value):
         if tag.kind in _CALL_TAGS or tag.kind in _WRAPPERS or tag.kind == "parameter":
             return True
-    return bool(_DSML_FRAGMENT.search(value))
+    return bool(_DSML_FRAGMENT.search(value) or _DSML_RESIDUE.search(value))
 
 
 def _markup_spans(text: str) -> list[tuple[int, int]]:
@@ -362,6 +577,9 @@ def _markup_spans(text: str) -> list[tuple[int, int]]:
             loose_at = None
 
     for tag in _iter_tags(text):
+        if tag.kind == "marker":
+            close_parameter(tag.start)
+            continue
         if tag.kind in _CALL_TAGS:
             close_parameter(tag.start)
             if tag.closing:
@@ -405,26 +623,71 @@ def _markup_spans(text: str) -> list[tuple[int, int]]:
         else:
             merged.append((start, end))
     return merged
-    merged: list[tuple[int, int]] = []
-    for start, end in sorted(spans):
-        if merged and start <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
-        else:
-            merged.append((start, end))
-    return merged
+
+
+def _strip_markup(text: str, *, keep_think: bool) -> str:
+    for start, end in reversed(_markup_spans(text)):
+        text = text[:start] + text[end:]
+    text = _V31_BLOCK.sub("", text)
+    text = _V31_TOKEN.sub("", text)
+    for _ in range(4):
+        updated = _MARKED_BLOCK.sub("", text)
+        if updated == text:
+            break
+        text = updated
+    text = _MARKED_OPEN.sub("", text)
+    text = _MARKED_TAG.sub("", text)
+    text = _TAG.sub("", text)
+    text = _BARE_DSML_CLOSER.sub("", text)
+    text = _TRUNCATED_TAG.sub("", text)
+    text = _DSML_RESIDUE.sub("", text)
+    if not keep_think:
+        text = _THINK.sub("", text)
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
 def strip_tool_markup(value) -> str:
     """Text with every call block, parameter, and stray tag removed."""
     text = str(value or "")
+    return _strip_markup(text, keep_think=False) if text else ""
+
+
+def strip_reasoning_markup(value) -> str:
+    """Thinking prose without native tool-call markup.
+
+    The reasoning channel is display-only, but providers sometimes put their
+    call envelope there.  A raw block is noise in the thought row and makes the
+    saved transcript larger than the prose it contains, so remove whole call
+    blocks and bare markers.  Unlike :func:`strip_tool_markup`, a literal
+    ``<think>`` wrapper is left intact because its body is already the thought.
+    """
+    text = str(value or "").strip()
     if not text:
         return ""
-    for start, end in reversed(_markup_spans(text)):
-        text = text[:start] + text[end:]
-    text = _TAG.sub("", text)
-    text = _TRUNCATED_TAG.sub("", text)
-    text = re.sub(r"[ \t]+\n", "\n", text)
-    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+    def drop_markup_code(match: re.Match) -> str:
+        block = match.group(0)
+        if not has_tool_markup(block) and not _DSML_MARKER_TOKEN.search(block):
+            return block
+        return "" if block.startswith("```") else " "
+
+    text = _REASONING_CODE.sub(drop_markup_code, text)
+    code: list[str] = []
+
+    def hold(match: re.Match) -> str:
+        code.append(match.group(0))
+        return _REASONING_CODE_TOKEN.format(len(code) - 1)
+
+    protected = _REASONING_CODE.sub(hold, text)
+    if has_tool_markup(protected):
+        protected = _strip_markup(protected, keep_think=True)
+    if _DSML_MARKER_TOKEN.search(protected):
+        protected = _DSML_MARKER_TOKEN.sub(" ", protected)
+    for index, block in enumerate(code):
+        protected = protected.replace(_REASONING_CODE_TOKEN.format(index), block)
+    protected = re.sub(r"[ \t]+\n", "\n", protected)
+    return re.sub(r"\n{3,}", "\n\n", protected).strip()
 
 
 def usable_text(value) -> str:
@@ -483,6 +746,108 @@ def extract_action_span(text: str) -> tuple[dict, int, int] | None:
     return found[-1]
 
 
+def _canonical_tool_call(value) -> dict | None:
+    """One call object in canonical form, accepting the provider's function shape."""
+    if not isinstance(value, dict):
+        return None
+    function = value.get("function") if isinstance(value.get("function"), dict) else {}
+    name = clean_tool_text(function.get("name") or value.get("tool")
+                           or value.get("name") or "").strip()
+    if not name:
+        return None
+    arguments = function.get(
+        "arguments", value.get("input", value.get("arguments", value.get("args", {}))))
+    if arguments is None:
+        arguments = {}
+    # A provider may double-encode ``function.arguments`` as a JSON string that
+    # itself contains a JSON string.  Decode two layers, never a whole payload.
+    for _ in range(2):
+        if not isinstance(arguments, str):
+            break
+        text = clean_tool_text(arguments).strip()
+        if text[:1] not in {"{", "[", '"'}:
+            break
+        try:
+            arguments = json.loads(text)
+        except (TypeError, ValueError):
+            break
+    return {"tool": name, "input": clean_tool_value(arguments)}
+
+
+def _tool_calls_in(value) -> list[dict] | None:
+    """The single calls in one action object, without a final answer or plan."""
+    if not isinstance(value, dict):
+        return None
+    if "tool" in value or "function" in value:
+        allowed = {"tool", "input", "arguments", "args", "name",
+                   "id", "type", "function", "index"}
+        if set(value) <= allowed:
+            call = _canonical_tool_call(value)
+            return [call] if call else None
+        return None
+    raw = value.get("calls", value.get("tools", value.get("tool_calls")))
+    if (set(value) <= {"calls", "tools", "tool_calls"} and isinstance(raw, list) and raw):
+        calls = [_canonical_tool_call(item) for item in raw]
+        if all(calls):
+            return calls
+    return None
+
+
+def _is_tool_call_object(value) -> bool:
+    return _tool_calls_in(value) is not None
+
+
+def _batch_separator(text: str) -> bool:
+    return not text.strip(" \t\r\n,")
+
+
+def extract_tool_call_batch(text: str) -> list[dict] | None:
+    """All tool calls when a reply is *only* a batch of sibling calls.
+
+    Some models answer with two complete action objects instead of the
+    documented ``{"calls": [...]}`` envelope::
+
+        {"tool": "file.read", "input": {"path": "a.py"}}
+        {"tool": "file.read", "input": {"path": "b.py"}}
+
+    The ordinary last-action-wins rule would silently drop the first call.  A
+    reply that contains only call objects (whitespace, commas or a code fence
+    between them) is unambiguous, so it is returned as one batch.  Any prose or
+    non-call JSON keeps the last-action rule, because that is how a model quotes
+    an example inside an answer.
+    """
+    if not isinstance(text, str):
+        return None
+    body = text.strip()
+    if body.startswith("```"):
+        newline = body.find("\n")
+        if newline < 0:
+            return None
+        body = body[newline + 1:]
+    if body.endswith("```"):
+        body = body[:-3]
+    # A bare JSON array of calls is the same batch; the DSML reader already
+    # accepts the array form inside a <calls> wrapper.
+    try:
+        value = json.loads(body)
+    except (TypeError, ValueError):
+        value = None
+    if isinstance(value, list) and len(value) >= 2 and all(
+            _is_tool_call_object(item) for item in value):
+        return [call for item in value for call in _tool_calls_in(item)][:MAX_CALLS]
+    found = list(_json_objects(body))
+    if len(found) < 2 or not all(_is_tool_call_object(item) for item, _start, _end in found):
+        return None
+    cursor = 0
+    for _item, start, end in found:
+        if not _batch_separator(body[cursor:start]):
+            return None
+        cursor = end
+    if not _batch_separator(body[cursor:]):
+        return None
+    return [call for item, _start, _end in found for call in _tool_calls_in(item)][:MAX_CALLS]
+
+
 def extract_action_object(text: str) -> dict | None:
     """The last action-shaped JSON object; falls back to the last object."""
     found = extract_action_span(text)
@@ -509,6 +874,7 @@ def json_action_outranks_markup(text: str, action_span: tuple[int, int]) -> bool
 
 __all__ = [
     "extract_action_object", "extract_action_span", "extract_json_objects",
-    "first_call_span", "has_tool_markup", "json_action_outranks_markup",
-    "parse_dsml_action", "parse_dsml_tool_calls", "strip_tool_markup", "usable_text",
+    "extract_tool_call_batch", "first_call_span", "has_tool_markup",
+    "json_action_outranks_markup", "parse_dsml_action", "parse_dsml_tool_calls",
+    "strip_tool_markup", "usable_text", "clean_tool_text", "clean_tool_value",
 ]

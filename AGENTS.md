@@ -1,7 +1,42 @@
 # Mariana engineering standard
 
 The single reference for anyone — human or LLM agent — changing this repository.
-Read it before writing code. `tests/test_standards.py` enforces the checkable parts.
+Read it before writing code. `tests/test_standards.py` enforces the checkable
+parts. If the code and this document disagree, report the mismatch and fix
+whichever is wrong in the same change.
+
+## 0. Working agreement for coding agents
+
+You are changing a live working tree, not a clean sandbox. Work in this order:
+
+1. **Orient.** Read this file, run `git --no-optional-locks status --short`, then
+   read the owning source file, its mapped test and the nearest runbook. Search
+   with `grep`/`find_path` before opening large files. Never read or modify
+   `trained-model/`, `models/`, `datasets/`, `exports/`, `backups/` or
+   `agent-workspace/`.
+2. **Plan.** Name the smallest coherent change and the files it touches. Reuse
+   the existing service, helper, component or protocol before adding a new one.
+   If the task needs a new dependency, a public-spec change or a data migration,
+   explain why before implementing.
+3. **Preserve.** The tree may contain unrelated edits. Do not revert, reformat,
+   stash, commit or "clean up" work you did not make. Do not rewrite a file just
+   to change its style.
+4. **Edit.** Fix the root cause at the owning layer. Update every call site and
+   add the test that proves the behaviour. A bug fix without a regression test
+   is incomplete.
+5. **Validate.** Run the narrowest relevant test first, then the gate in §7.
+   A browser view is not verified by a unit test; say exactly what you exercised.
+6. **Hand off.** Use the template in §7. Never claim a command passed unless you
+   ran it and saw it pass.
+
+Ground rules: code and tests are the source of truth; this document explains
+intent. Do not weaken, delete or skip an existing test to get green. Do not add
+network access, a new package or a GPU requirement to a test. Do not commit
+unless asked. If you must deviate from the standard, say why in the hand-off and
+update the standard if the rule was wrong.
+
+Use the repository virtualenv (`.venv/bin/python`) or activate it first. Do not
+upgrade or pin dependencies to make a test pass.
 
 ## 1. Map
 
@@ -24,6 +59,27 @@ datasets downloaded from hubs), `exports/`, `backups/`,
 `agent-workspace/` (agents, runs, chats, endpoints, settings). The repository
 ships without checkpoints, corpora, or model weights; these directories are
 created on demand and their generated contents can be deleted at any time.
+
+### Task router
+
+| If you are changing… | Start here | First tests |
+| --- | --- | --- |
+| Core model, training, generation, latent/SAINT, AXIOM | `mariana/model.py`, `train.py`, `generate.py`, `config.py`, `saint.py`, `latent.py`, `axiom.py` | `test_model`, `test_train`, `test_generate`, `test_latent`, `test_saint`, `test_axiom` |
+| Loop transformer / CF-LoopT | `mariana/cf_loopt.py`, `model.py`, `train.py` | `test_cf_loopt`, `test_model`, `test_train` |
+| NCM or export | `mariana/ncm/`, `mariana/export/` | `test_ncm`, `test_export` |
+| CLI, bootstrap, setup | `mariana.py`, `mariana/cli.py`, `mariana/bootstrap.py`, `mariana/setup.py` | `test_bootstrap`, `test_setup`; add `test_cli.py` for testable CLI logic |
+| Studio transport and API | `mariana/studio/http.py`, `server.py`, `api/<resource>.py`, `api/__init__.py` | `test_studio_http`, `test_studio_server`, `test_studio_api_*` |
+| Studio services | `mariana/studio/training.py`, `jobs.py`, `corpus.py`, `chats.py`, `ide.py`, `deploy.py`, `updates.py`, `telemetry.py` | the same-named `test_studio_*` |
+| Models and fine-tuning | `mariana/studio/models/`, `mariana/studio/finetune/` | `test_studio_models_*`, `test_studio_finetune_*` |
+| Agents, AML/AMP, abilities | `mariana/agents/aml.py`, `runtime.py`, `tools.py`, `schema.py`, `store.py`, `specs/` | `test_agents`, `test_agents_schema`, `test_agents_tools`, `test_agents_toolcalls` |
+| Swarm and mission ledger | `mariana/agents/swarm.py`, `mariana/agents/mission.py` | `test_agents_swarm`, `test_agents_mission` (including the long-run scenario) |
+| Chat, Solo and swarm UI | `mariana/studio/chats.py`, `chat_solo.py`, `chat_swarm.py`, `api/chat.py`, `web/js/views/chat.js`, `web/js/swarm.js` | `test_studio_chats`, `test_studio_chat_solo`, `test_studio_chat_swarm`, `test_studio_api_chat` |
+| IDE | `mariana/studio/ide.py`, `web/js/views/ide.js`, `web/js/editor.js`, `web/js/highlight.js`, `web/js/agent-output.js` | `test_studio_ide`, `test_studio_api_ide`, `test_studio_assets` |
+| Frontend shell and shared modules | `web/index.html`, `web/views/*.html`, `web/js/*.js`, `web/css/*.css` | `test_studio_assets` plus the view/API test |
+| Docs and release metadata | `docs/`, `AGENTS.md`, `CHANGELOG.md`, `VERSION.txt`, `CITATION.cff`, `README.md` | `test_standards`, `test_update` |
+
+Test names above are short forms of `tests/<name>.py`. Use the task router as a
+starting point, not a substitute for reading the code.
 
 ## 2. Naming
 
@@ -58,7 +114,8 @@ the UI, or `agent-workspace/` on disk).
 1. `server.py`, `http.py` — transport: sockets, static files, security headers, routing.
 2. `api/<resource>.py` — handlers: read the request, call one service, return a dict.
 3. Services — `training.py`, `jobs.py`, `corpus.py`, `models/`, `finetune/`, `chats.py`,
-   `ide.py`, `deploy.py`, `dependencies.py`, `updates.py`, and `mariana.agents`. Plain Python, no HTTP types, unit-testable.
+   `ide.py`, `deploy.py`, `dependencies.py`, `updates.py`, `telemetry.py`, and
+   `mariana.agents`. Plain Python, no HTTP types, unit-testable.
 
 **Add an endpoint**
 
@@ -71,13 +128,16 @@ router = Router()
 
 @router.get("/api/widgets/{id}")
 def read_widget(app, request):
+    """Return one widget by id."""
     widget = app.widgets.get(request.params["id"])      # service call
     if widget is None:
         raise NotFoundError("Widget not found; refresh the list")
     return {"widget": widget}                            # dict -> 200 JSON
 ```
 
-Register the router in `api/__init__.py`, add a test in `tests/test_studio_api_widgets.py`.
+Register the router in `api/__init__.py`, add a test in
+`tests/test_studio_api_widgets.py`. Every handler has a docstring; the standards
+test enforces it.
 
 **Rules**
 
@@ -94,6 +154,12 @@ Register the router in `api/__init__.py`, add a test in `tests/test_studio_api_w
   backend yields a catalog entry with `"available": false` and a `"reason"` containing the
   exact `pip install …` line — never an import error at startup. Tests use
   `pytest.importorskip`.
+- **Memory safety.** Allocation-heavy entry points use `mariana.memory`
+  (`snapshot`, `check`, `estimate_training_bytes`, `is_oom_error`) before a large
+  load or training step. An OOM becomes an actionable `MemoryPressureError` or
+  `ModelError` with the original detail; `MARIANA_ALLOW_LOW_MEMORY=1` is the only
+  override. Never let a routine test or server process allocate unbounded GPU
+  memory.
 - **Filesystem.** Write only under the runtime directories in §1. Resolve, then check
   `relative_to()` before touching a user-supplied path. Write atomically (temp file +
   `replace`). Never overwrite a base model; back up before replacing a checkpoint.
@@ -128,7 +194,8 @@ Register the router in `api/__init__.py`, add a test in `tests/test_studio_api_w
   (floating panels, menus, modals, path picker), `js/components.js` (composed
   cards, result cards, list rows, section headings), `js/form.js` (declarative
   form fields and value collection), `js/highlight.js` (the stateful, line-based
-  syntax tokenizer), `js/editor.js` (the code editor used by the IDE),
+  syntax tokenizer), `js/agent-output.js` (tool output classification),
+  `js/editor.js` (the code editor used by the IDE),
   `js/split.js` (resizable, collapsible and auto-stacking panes),
   `js/tokens.js` (the context meter's client estimate), `js/voice.js`
   (dictation, transcription jobs and narration) and `js/dependencies.js` (the
@@ -140,27 +207,171 @@ Register the router in `api/__init__.py`, add a test in `tests/test_studio_api_w
   `Studio.markdown.render()`, which escapes first.
 - Colours, spacing, radii and type sizes come from `css/tokens.css`. No raw hex values in
   component or view CSS. Body text is never below 12px.
+- Canvas backing stores go through `Studio.canvasScale(width, height, dpr)`: it
+  caps the device-pixel ratio at 2 and the surface at 8,000,000 pixels while
+  keeping the CSS size. Never assign `devicePixelRatio` to `canvas.width`
+  directly.
 - Every control is reachable by keyboard, has a visible focus ring and an accessible name.
   Destructive actions go through `Studio.confirm()`; never `window.confirm`.
 - Every id passed to `$()` exists exactly once in the assembled page (test-enforced).
+- Add a new view's `<script>` to `index.html` in dependency order; the asset test checks
+  module order, CSP safety, unique ids and asset existence.
 
 ## 5. Tests
 
 - pytest only: `python -m pytest`. No `sys.path` edits, no `__main__` runners.
+- The default suite is **CPU-only**: `tests/conftest.py` hides CUDA unless
+  `MARIANA_TEST_CUDA=1`. A test must never require a GPU, and a routine run must
+  not initialize a display/compute driver.
 - One test file per source path (§2). Shared fixtures live in `tests/conftest.py`;
   reusable non-fixture helpers live in `tests/helpers.py`.
 - Use `tmp_path`. Mock remote services with a server on `127.0.0.1:0`. Use `device="cpu"`
   and tiny configs; a test should finish in seconds. Poll with `wait_for`, never bare `sleep`.
 - Tests that write under the repository use a unique name and clean up in `finally`.
 - A bug fix lands with the regression test that would have caught it.
+- Test the real code path, not a mock of the thing under test. Mock only the boundary
+  (provider, clock, filesystem root, subprocess).
+- Prefer one behaviour per test and `pytest.raises(..., match="...")` for errors.
+- For frontend helpers, use the existing Node/`vm` harness in `tests/test_studio_assets.py`;
+  run `node --check` on changed JavaScript as a syntax smoke test.
 
-## 6. Definition of done
+## 6. Change recipes
+
+**Bug fix**
+
+1. Read the owning module and its mapped test. Reproduce the failure with a new test.
+2. Fix the root cause at the owning layer; keep messages actionable.
+3. Run the mapped test, then the full gate. Update docs/changelog only if the
+   behaviour is user-visible.
+
+**Backend endpoint or service**
+
+1. Handler: validate input, call one service, return a `snake_case` dict, raise a
+   `StudioError` on failure, and include a docstring.
+2. Register the router in `api/__init__.py`; keep HTTP types out of services.
+3. Test success plus validation, not-found and conflict paths. Long work goes
+   through `JobRegistry`, never a blocking request.
+
+**Agent ability / tool**
+
+1. Define the ability in `mariana/agents/tools.py`, its schema/allow-list and
+   any AML/AMP surface changes.
+2. Enforce the workspace sandbox, write scopes and limits at the executor; never
+   interpolate request text into a shell.
+3. Add `tests/test_agents_tools.py` / `test_agents_schema.py` coverage. Dangerous
+   abilities stay opt-in and documented.
+
+**Swarm / mission ledger**
+
+1. `swarm.py` owns orchestration; `mission.py` owns the bounded graph, traces,
+   todos and timeline. Neither may import `studio`.
+2. Route every ledger write through the bounded API; preserve first-wins
+   evidence, one live result node per member and explicit blockers.
+3. A failed member or phase must close its intent and owned steps.
+4. Update `docs/whitepapers/swarm-mission.md` and `docs/agentic.md`; run
+   `test_agents_swarm.py`, `test_agents_mission.py` and the Chat swarm tests.
+
+**Frontend view or component**
+
+1. Add `js/views/<name>.js` and `web/views/<name>.html`; register the view and
+   add the script tag in dependency order.
+2. Reuse `Studio.ui`, `Studio.components`, `Studio.form`, `Studio.overlay` and
+   the CSS tokens. Keep every id unique and every control keyboard reachable.
+3. Test with `test_studio_assets.py` plus the API/service test; run
+   `node --check` and exercise the view in a browser if possible.
+
+**Training, model or technique**
+
+1. Keep CPU/tiny-config tests in the mapped `test_*.py`; use `tmp_path` and
+   avoid real datasets or GPUs.
+2. Preserve checkpoint compatibility or document the migration; never overwrite
+   a base model.
+3. Update the technique's whitepaper and runbook, with measurements conditional
+   on the hardware and protocol that produced them.
+
+**Docs or release**
+
+1. Docs are kebab-case. Update the nearest index (`docs/README.md`,
+   `docs/whitepapers/README.md`, root `README.md`) in the same change.
+2. The release procedure is in §8.
+3. Run `test_standards` and `test_update` after metadata changes.
+
+## 7. Validation and hand-off
+
+Run the narrowest check that can fail, then widen:
+
+| Scope | Command |
+| --- | --- |
+| One source path | `python -m pytest tests/test_<mapped>.py -q` |
+| One behaviour | `python -m pytest tests/test_<mapped>.py -q -k "<name>"` |
+| Studio API / assets / standards | `python -m pytest tests/test_studio_api_*.py tests/test_studio_assets.py tests/test_standards.py -q` |
+| JavaScript syntax | `node --check mariana/studio/web/js/<file>.js` |
+| Whole project | `python -m pytest -q` |
+| Lint | `python -m pyflakes mariana tests` |
+| Live Studio | `python mariana.py studio --no-browser` |
+
+**Definition of done**
 
 ```bash
-python -m pytest -q                 # everything green
-python -m pyflakes mariana tests    # no unused imports or undefined names
+python -m pytest -q                     # everything green
+python -m pyflakes mariana tests        # no unused imports or undefined names
 python mariana.py studio --no-browser   # starts; exercise the changed view by hand
 ```
 
-Then: update `README.md` / `docs/` if behaviour changed, keep generated files out of git,
-and describe what was verified — and what was not — in the hand-off.
+Then update `README.md` / `docs/` if behaviour changed, keep generated files out
+of git, and describe what was verified — and what was not.
+
+**Hand-off template**
+
+```
+Changed: <the behaviour and the files>
+Verified: <commands run and their actual result>
+Not verified: <manual/browser/GPU paths you did not exercise>
+Risks / follow-ups: <compatibility, migration, known gaps>
+```
+
+A view is not "verified" because its unit tests pass. Say "not exercised in a
+browser" when that is true. If the full suite was not run, say so and why.
+
+## 8. Release checklist
+
+1. `CHANGELOG.md`: replace `## Unreleased` with `## vX.Y.Z — YYYY-MM-DD`; keep
+   every entry, grouped by Fixes, Security, Studio, Agents, Chat and IDE.
+2. Set the same version in `VERSION.txt` and `mariana/__init__.py`; `test_update`
+   requires them to match.
+3. Update `CITATION.cff` version, `date-released`, abstract and keywords.
+4. Update the `README.md` version badge.
+5. Update the project citation and current-release text in
+   `docs/whitepapers/README.md`.
+6. For a new or revised paper, update its header and BibTeX version. Leave the
+   header of an untouched paper at the release it was last revised for.
+7. Add new docs and whitepapers to `README.md`, `docs/README.md` and the
+   whitepaper index.
+8. Run `python -m pytest tests/test_update.py tests/test_standards.py -q`, then
+   the full gate. Do not tag or commit unless asked.
+
+## 9. Hard stops and sharp edges
+
+- **Never touch runtime data.** `trained-model/`, `models/`, `datasets/`,
+  `exports/`, `backups/` and `agent-workspace/` are user data, not source.
+- **Never rewrite unrelated work.** Check `git status`; preserve existing edits
+  and untracked files that are not yours. If an unrelated test already fails,
+  report it; do not "fix" it as part of this change unless asked.
+- **Never weaken a test.** No deleting assertions, `skip`, `xfail` or loosening a
+  match to get green. Add the missing regression test instead.
+- **No network, GPU or real model in tests.** Use `127.0.0.1:0`, `tmp_path`,
+  `device="cpu"`, `pytest.importorskip` and small fixtures.
+- **No `sys.path` hacks or `__main__` test runners.** One test file per source.
+- **No secrets in code, logs, responses or tests.** Return `has_api_key`, never
+  the key; never echo a traceback or request body in an error.
+- **No shell from request text.** Validate and use the ability/executor boundary.
+- **Keep core torch-free.** `mariana/*.py` must not import `studio` or `agents`;
+  `tests/test_standards.py` checks the core subset.
+- **Keep AML/AMP additive.** Bump the minor version and update the canonical
+  specs with the code.
+- **Keep the frontend offline.** No CDN, no inline script/style/handlers, no raw
+  hex outside `tokens.css`, no `innerHTML` except escaped Markdown output.
+- **Keep tests fast.** The suite must stay CPU-only and finish in seconds per
+  test; use the long-run swarm test as the model for a realistic, bounded test.
+- **Commit only when asked.** A clean hand-off is a diff and a validation record,
+  not a commit or a branch.

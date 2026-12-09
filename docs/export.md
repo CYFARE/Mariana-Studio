@@ -31,6 +31,25 @@ converter only unrolls the recurrent core and permutes Q/K rows from the
 interleaved to the half-split RoPE layout. A numeric parity test
 (`tests/test_export.py::test_llama_compat_parity`) verifies bit-exactness.
 
+### MoE and CF-LoopT checkpoints
+
+Sparse-MoE and CF-LoopT checkpoints cannot be represented by the
+LLaMA-architecture conversion. They still have two full-model paths:
+
+```bash
+# full graph, including MoE routing and the CF loop state
+python -m mariana export --checkpoint trained-model/moe-cf.pt \
+  --format onnx --out exports
+
+# lossless Mariana state dict plus the matching .config.json
+python -m mariana export --checkpoint trained-model/moe-cf.pt \
+  --format safetensors --raw --out exports
+```
+
+ONNX is verified against the PyTorch AR forward with `onnxruntime`. Raw
+safetensors is an archival weights format for Mariana, not a LLaMA-compatible
+file; keep the `.pt` checkpoint for training and resuming.
+
 ## Run it
 
 ```bash
@@ -56,7 +75,11 @@ raw bytes end-to-end.
 
 ## What is not exported
 
-MoE checkpoints and NCM checkpoints do not use this export path; train a dense
-DRV-LM checkpoint to export. SAINT latent modules are omitted from every export,
-which still contains the lossless ordinary AR path. Deploying compressed thought
-requires the custom PyTorch graph.
+MoE and CF-LoopT checkpoints are not converted to GGUF or LLaMA-format
+safetensors; both refuse with an actionable error. Use ONNX or raw safetensors
+for those architectures. NCM checkpoints have no export path yet. SAINT latent
+modules are omitted from every export, which still contains the lossless
+ordinary AR path; deploying compressed thought requires the custom PyTorch
+graph. The Studio Deploy workspace exposes ONNX and Safetensors for MoE and
+CF-LoopT checkpoints (including the combination) and rejects GGUF/All before
+starting a job; safetensors jobs pass `--raw` automatically.

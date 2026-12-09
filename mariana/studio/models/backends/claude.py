@@ -60,11 +60,38 @@ def client_for(endpoint: dict):
     return anthropic.Anthropic(**arguments)
 
 
+def _content_blocks(content):
+    """OpenAI-style content parts as Anthropic image/text blocks."""
+    if not isinstance(content, list):
+        return content
+    blocks = []
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") == "image_url":
+            url = str((part.get("image_url") or {}).get("url") or "")
+            if not url.startswith("data:image/") or "," not in url:
+                continue
+            header, data = url.split(",", 1)
+            mime = header[5:].split(";", 1)[0]
+            blocks.append({"type": "image", "source": {
+                "type": "base64", "media_type": mime, "data": data,
+            }})
+        elif part.get("type", "text") == "text":
+            text = str(part.get("text") or "")
+            if text:
+                blocks.append({"type": "text", "text": text})
+    return blocks or ""
+
+
 def split_messages(messages: list[dict]) -> tuple[str, list[dict]]:
     """Separate the system prompt and make the history start with a user turn."""
-    system = "\n\n".join(item["content"] for item in messages if item["role"] == "system")
+    system = "\n\n".join(
+        str(item["content"]) if not isinstance(item.get("content"), list) else ""
+        for item in messages if item["role"] == "system"
+    )
     turns = [
-        {"role": item["role"], "content": item["content"]}
+        {"role": item["role"], "content": _content_blocks(item["content"])}
         for item in messages if item["role"] in {"user", "assistant"}
     ]
     while turns and turns[0]["role"] != "user":

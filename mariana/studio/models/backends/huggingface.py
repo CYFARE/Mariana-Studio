@@ -7,7 +7,8 @@ from pathlib import Path
 
 import torch
 
-from ....device import pick_device
+from ....device import configure_inference, pick_device, vram_snapshot
+from ....memory import (DEFAULT_RESERVE, MemoryPressureError, check, snapshot)
 from ..catalog import TRANSFORMERS_HINT, ModelError
 from . import StopFilter, delta, done, status, transcript_prompt
 
@@ -23,6 +24,26 @@ def load_model(entry: dict, device):
         folder = folder.parent
     detail = entry.get("detail") or {}
     source = Path(detail["base"]) if detail.get("adapter") else folder
+    parameters = int(detail.get("parameters") or 0)
+    if parameters and not detail.get("adapter"):
+        # Refuse a model whose weights alone would not fit, instead of letting
+        # the allocator fragment the GPU or push the host into swap.
+        required = parameters * (2 if device.type == "cuda" else 4)
+        if device.type in {"cuda", "xpu"}:
+            available = int((vram_snapshot(device) or {}).get("free") or 0)
+            where = "VRAM"
+        else:
+            info = snapshot()
+            available = (int(info.get("available") or 0)
+                         if info.get("source") == "/proc/meminfo" else 0)
+            where = "RAM"
+        try:
+            check(required, what=f"Loading {entry.get('name') or folder.name}",
+                  available=available, reserve=DEFAULT_RESERVE,
+                  suggestions=(f"Close other GPU applications, choose a smaller or 4-bit {where} "
+                               "model, or use a shorter context."))
+        except MemoryPressureError as error:
+            raise ModelError(str(error)) from error
     tokenizer = AutoTokenizer.from_pretrained(str(source), local_files_only=True)
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
     try:
@@ -53,6 +74,7 @@ def build_prompt(tokenizer, messages: list[dict], prompt_format: str) -> tuple[s
 
 def stream(gateway, entry, request):
     device = pick_device(request.device)
+    configure_inference(device)
     folder = Path(entry["absolute_path"])
     key = ("transformers", str(folder), folder.stat().st_mtime_ns, str(device))
     if not gateway.is_cached(key):
@@ -88,7 +110,7 @@ def stream(gateway, entry, request):
 
         def run():
             try:
-                with torch.no_grad():
+                with torch.inference_mode():
                     outcome["output"] = model.generate(**arguments)
             except BaseException as error:  # noqa: BLE001 - re-raised on the request thread
                 outcome["error"] = error

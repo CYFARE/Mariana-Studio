@@ -21,6 +21,11 @@
       const line = String(rawLine).trim();
       if (line.includes("Tokenizer parameters:")) stage = "tokenizer";
       if (line.includes("Generator trainable parameters:")) stage = "generator";
+      /* Most log lines are not step rows: reject them by their first character
+         before running the anchored regex. */
+      if (line.length < 6) return;
+      const first = line.charCodeAt(0);
+      if (first !== 115 && first !== 83) return;
       const match = line.match(/^step\s+(\d+)\/(\d+)\s*\|(.+)$/i);
       if (!match) return;
       const step = Number(match[1]);
@@ -43,11 +48,16 @@
         points.push({ step, loss, stage });
       }
     });
-    const losses = points.map(point => point.loss);
+    let latestLoss = null;
+    let bestLoss = null;
+    for (const point of points) {
+      latestLoss = point.loss;
+      if (bestLoss === null || point.loss < bestLoss) bestLoss = point.loss;
+    }
     return {
       points,
-      latestLoss: losses.length ? losses[losses.length - 1] : null,
-      bestLoss: losses.length ? Math.min(...losses) : null,
+      latestLoss,
+      bestLoss,
       throughput,
       throughputUnit,
     };
@@ -95,8 +105,32 @@
     return Math.abs(series[low][0] - step) <= Math.abs(series[high][0] - step) ? low : high;
   }
 
+  let tokenValues = null;
+
+  /* getComputedStyle forces style resolution.  The chart reads a handful of
+     colours on every draw, and hover redraws are frequent, so resolve each
+     token once per theme. */
   function token(name) {
-    return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    if (!tokenValues) tokenValues = new Map();
+    let value = tokenValues.get(name);
+    if (value === undefined) {
+      value = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+      tokenValues.set(name, value);
+    }
+    return value;
+  }
+
+  let chartPalette = null;
+
+  function colors() {
+    if (!chartPalette) {
+      chartPalette = {
+        training: token("--series-1"), validation: token("--series-2"), grid: token("--chart-grid"),
+        text: token("--subtle"), surface: token("--panel"), cursor: token("--border-bright"),
+        font: `12px ${token("--font-sans") || "sans-serif"}`,
+      };
+    }
+    return chartPalette;
   }
 
   class LossChart {
@@ -146,7 +180,12 @@
       this.canvas.addEventListener("blur", () => this.setHover(null));
       this.canvas.addEventListener("keydown", event => this.onKey(event));
       if (window.ResizeObserver) new ResizeObserver(() => this.draw()).observe(this.canvas);
-      Studio.on("theme", () => this.draw());
+      Studio.on("theme", () => {
+        tokenValues = null;
+        chartPalette = null;
+        this._base = null;
+        this.draw();
+      });
       this.refresh();
       if (Studio.accelerate) {
         Studio.accelerate.warmup().then(() => this.draw());
@@ -197,14 +236,18 @@
     refresh() {
       const stages = this.stages();
       if (!this.pinned || !stages.includes(this.stage)) this.stage = stages.length ? stages[stages.length - 1] : null;
-      Studio.clear(this.stageGroup);
-      for (const name of stages) {
-        this.stageGroup.append(h("button", {
-          type: "button", "data-value": name, "aria-pressed": String(name === this.stage),
-          text: STAGE_LABELS[name] || format.title(name),
-        }));
+      const stageKey = `${stages.join("\u0000")}\u0001${this.stage}`;
+      if (stageKey !== this._stageKey) {
+        this._stageKey = stageKey;
+        Studio.clear(this.stageGroup);
+        for (const name of stages) {
+          this.stageGroup.append(h("button", {
+            type: "button", "data-value": name, "aria-pressed": String(name === this.stage),
+            text: STAGE_LABELS[name] || format.title(name),
+          }));
+        }
+        this.stageGroup.classList.toggle("hidden", stages.length < 2);
       }
-      this.stageGroup.classList.toggle("hidden", stages.length < 2);
       const { training, validation } = this.series();
       const hasData = training.length > 0;
       this.placeholder.classList.toggle("hidden", hasData);
@@ -214,7 +257,8 @@
       this.title.textContent = validation.length ? "Loss" : "Training loss";
       if (hasData) {
         const last = training[training.length - 1];
-        const best = Math.min(...training.map(point => point[1]));
+        let best = Infinity;
+        for (const point of training) if (point[1] < best) best = point[1];
         this.canvas.setAttribute("aria-label",
           `Loss chart. Latest training loss ${formatLoss(last[1])} at step ${last[0]}; best ${formatLoss(best)}.`
           + (validation.length ? ` Latest validation loss ${formatLoss(validation[validation.length - 1][1])}.` : ""));
@@ -265,20 +309,81 @@
       const height = canvas.clientHeight;
       const { training, validation } = this.series();
       this.geometry = null;
-      if (!width || !height || !training.length) return;
-      const ratio = window.devicePixelRatio || 1;
-      if (canvas.width !== Math.round(width * ratio) || canvas.height !== Math.round(height * ratio)) {
-        canvas.width = Math.round(width * ratio);
-        canvas.height = Math.round(height * ratio);
+      if (!width || !height || !training.length) {
+        this._base = null;
+        return;
+      }
+      const scaled = Studio.canvasScale(
+        width, height, window.devicePixelRatio || 1);
+      const ratio = scaled.ratio;
+      const pixelWidth = scaled.width;
+      const pixelHeight = scaled.height;
+      if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+        canvas.width = pixelWidth;
+        canvas.height = pixelHeight;
+        this._base = null;
+      }
+      const context = canvas.getContext("2d");
+      const palette = colors();
+      /* Grid, lines, labels and the scale only change with the data, the size or
+         the theme.  A hover repaint just blits that base layer and draws markers. */
+      let base = this._base;
+      if (!base || base.training !== training || base.validation !== validation
+          || base.width !== width || base.height !== height || base.ratio !== ratio
+          || base.colors !== palette) {
+        base = this.renderBase(training, validation, width, height, ratio, palette);
+        this._base = base;
+        if (!base) return;
+      }
+      context.setTransform(1, 0, 0, 1, 0, 0);
+      context.clearRect(0, 0, pixelWidth, pixelHeight);
+      context.drawImage(base.canvas, 0, 0, pixelWidth, pixelHeight);
+      context.setTransform(ratio, 0, 0, ratio, 0, 0);
+      this.geometry = base.geometry;
+
+      const { x, y } = base.geometry;
+      const marker = (point, color, radius = 4) => {
+        context.beginPath();
+        context.arc(x(point[0]), y(point[1]), radius + 2, 0, Math.PI * 2);
+        context.fillStyle = palette.surface;
+        context.fill();
+        context.beginPath();
+        context.arc(x(point[0]), y(point[1]), radius, 0, Math.PI * 2);
+        context.fillStyle = color;
+        context.fill();
+      };
+      if (this.hover !== null && training[this.hover]) {
+        const point = training[this.hover];
+        const position = Math.round(x(point[0])) + 0.5;
+        context.strokeStyle = palette.cursor;
+        context.lineWidth = 1;
+        context.beginPath();
+        context.moveTo(position, PADDING.top);
+        context.lineTo(position, height - PADDING.bottom);
+        context.stroke();
+        const partner = this.validationNear(point[0]);
+        if (partner) marker(partner, palette.validation);
+        marker(point, palette.training);
+      } else {
+        if (validation.length) marker(validation[validation.length - 1], palette.validation);
+        marker(training[training.length - 1], palette.training);
+      }
+    }
+
+    /* Paint the expensive, data-dependent layer into an offscreen canvas. */
+    renderBase(training, validation, width, height, ratio, palette) {
+      let canvas = this._baseCanvas;
+      if (!canvas) canvas = this._baseCanvas = document.createElement("canvas");
+      const pixelWidth = Math.round(width * ratio);
+      const pixelHeight = Math.round(height * ratio);
+      if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+        canvas.width = pixelWidth;
+        canvas.height = pixelHeight;
       }
       const context = canvas.getContext("2d");
       context.setTransform(ratio, 0, 0, ratio, 0, 0);
       context.clearRect(0, 0, width, height);
 
-      const colors = {
-        training: token("--series-1"), validation: token("--series-2"), grid: token("--chart-grid"),
-        text: token("--subtle"), surface: token("--panel"), cursor: token("--border-bright"),
-      };
       /* One pass avoids the argument limit of Math.min(...array) on long runs. */
       let minStep = Infinity;
       let maxStep = -Infinity;
@@ -296,7 +401,7 @@
         if (point[1] < minValue) minValue = point[1];
         if (point[1] > maxValue) maxValue = point[1];
       }
-      if (!Number.isFinite(minStep) || !Number.isFinite(minValue)) return;
+      if (!Number.isFinite(minStep) || !Number.isFinite(minValue)) return null;
       if (minStep === maxStep) {
         minStep -= 1;
         maxStep += 1;
@@ -308,7 +413,7 @@
       const plotHeight = height - PADDING.top - PADDING.bottom;
       const x = step => PADDING.left + ((step - minStep) / (maxStep - minStep)) * plotWidth;
       const y = value => PADDING.top + (1 - (value - low) / (high - low)) * plotHeight;
-      this.geometry = { x, y, minStep, maxStep, plotWidth, training, validation };
+      const geometry = { x, y, minStep, maxStep, plotWidth, training, validation };
 
       const bins = Math.max(2, Math.min(8192, Math.floor(plotWidth)));
       const lineTraining = this.decimateLine("training", training, minStep, maxStep, bins);
@@ -320,11 +425,11 @@
       if (Studio.accelerate && !this._gpuFailed) {
         const commands = ticks.map(tick => ({
           points: [[PADDING.left, y(tick)], [width - PADDING.right, y(tick)]],
-          color: colors.grid, width: 1,
+          color: palette.grid, width: 1,
         }));
-        commands.push({ points: toPixels(lineTraining), color: colors.training, width: 2 });
+        commands.push({ points: toPixels(lineTraining), color: palette.training, width: 2 });
         if (lineValidation.length) {
-          commands.push({ points: toPixels(lineValidation), color: colors.validation, width: 2 });
+          commands.push({ points: toPixels(lineValidation), color: palette.validation, width: 2 });
         }
         gpuCanvas = Studio.accelerate.drawGpu(width, height, commands, ratio);
         if (gpuCanvas) {
@@ -338,7 +443,7 @@
       }
 
       if (!gpuCanvas) {
-        context.strokeStyle = colors.grid;
+        context.strokeStyle = palette.grid;
         context.lineWidth = 1;
         for (const tick of ticks) {
           const position = Math.round(y(tick)) + 0.5;
@@ -361,12 +466,12 @@
           });
           context.stroke();
         };
-        line(lineTraining, colors.training);
-        if (lineValidation.length) line(lineValidation, colors.validation);
+        line(lineTraining, palette.training);
+        if (lineValidation.length) line(lineValidation, palette.validation);
       }
 
-      context.font = `12px ${token("--font-sans") || "sans-serif"}`;
-      context.fillStyle = colors.text;
+      context.font = palette.font;
+      context.fillStyle = palette.text;
       context.textAlign = "right";
       context.textBaseline = "middle";
       for (const tick of ticks) {
@@ -380,32 +485,19 @@
         context.fillText(format.compact(tick), x(tick), height - PADDING.bottom + 8);
       });
 
-      const marker = (point, color, radius = 4) => {
-        context.beginPath();
-        context.arc(x(point[0]), y(point[1]), radius + 2, 0, Math.PI * 2);
-        context.fillStyle = colors.surface;
-        context.fill();
-        context.beginPath();
-        context.arc(x(point[0]), y(point[1]), radius, 0, Math.PI * 2);
-        context.fillStyle = color;
-        context.fill();
-      };
-      if (this.hover !== null && training[this.hover]) {
-        const point = training[this.hover];
-        const position = Math.round(x(point[0])) + 0.5;
-        context.strokeStyle = colors.cursor;
-        context.lineWidth = 1;
-        context.beginPath();
-        context.moveTo(position, PADDING.top);
-        context.lineTo(position, height - PADDING.bottom);
-        context.stroke();
-        const partner = this.validationNear(point[0]);
-        if (partner) marker(partner, colors.validation);
-        marker(point, colors.training);
-      } else {
-        if (validation.length) marker(validation[validation.length - 1], colors.validation);
-        marker(training[training.length - 1], colors.training);
+      return { canvas, training, validation, width, height, ratio, colors: palette, geometry };
+    }
+
+    scheduleDraw() {
+      if (this._drawFrame) return;
+      if (typeof requestAnimationFrame !== "function") {
+        this.draw();
+        return;
       }
+      this._drawFrame = requestAnimationFrame(() => {
+        this._drawFrame = 0;
+        this.draw();
+      });
     }
 
     /* The validation measurement that belongs to a step: the latest one at or before it. */
@@ -447,7 +539,7 @@
     setHover(index) {
       if (index === this.hover) return;
       this.hover = index;
-      this.draw();
+      this.scheduleDraw();
       if (index === null || !this.geometry || !this.geometry.training[index]) {
         this.tooltip.classList.add("hidden");
         return;
@@ -541,16 +633,40 @@
       const percent = total ? 100 * current / total : 0;
       this.progress.update(percent, job.status === "failed" ? "failed" : job.status === "completed" ? "done" : total ? "active" : "indeterminate");
       const summary = summarize(job.metrics || {});
-      const stats = Studio.clear(document.getElementById(this.ids.stats));
-      stats.append(Studio.ui.stat({ compact: true, label: "Steps", value: `${format.number(current)} / ${total ? format.number(total) : "—"}` }),
-        Studio.ui.stat({ compact: true, label: "Latest loss", value: summary.loss }),
-        Studio.ui.stat({ compact: true, label: "Best loss", value: summary.best }),
-        Studio.ui.stat({ compact: true, label: "Throughput", value: summary.throughput }));
+      const stats = document.getElementById(this.ids.stats);
+      /* The tiles are stable nodes: mutate their values instead of rebuilding
+         four elements on every progress poll. */
+      if (!this.statNodes) {
+        this.statNodes = [
+          Studio.ui.stat({ compact: true, label: "Steps", value: "" }),
+          Studio.ui.stat({ compact: true, label: "Latest loss", value: "" }),
+          Studio.ui.stat({ compact: true, label: "Best loss", value: "" }),
+          Studio.ui.stat({ compact: true, label: "Throughput", value: "" }),
+        ];
+        Studio.clear(stats).append(...this.statNodes);
+      }
+      const values = [
+        `${format.number(current)} / ${total ? format.number(total) : "—"}`,
+        summary.loss, summary.best, summary.throughput,
+      ];
+      this.statNodes.forEach((node, index) => {
+        const value = node.querySelector(".stat-value");
+        if (value && value.textContent !== values[index]) value.textContent = values[index];
+      });
       this.chart.update(job.metrics || { points: [], validation: [] });
       const logs = document.getElementById(this.ids.logs);
-      const atBottom = logs.scrollHeight - logs.scrollTop - logs.clientHeight < 30;
-      logs.textContent = (job.logs || []).join("\n");
-      if (atBottom) logs.scrollTop = logs.scrollHeight;
+      const lines = job.logs || [];
+      const lastLine = lines.length ? lines[lines.length - 1] : "";
+      /* Logs only grow within a job: skip the join and the text replacement when
+         the tail is unchanged. */
+      if (job.id !== this._logJob || lines.length !== this._logCount || lastLine !== this._logLast) {
+        this._logJob = job.id;
+        this._logCount = lines.length;
+        this._logLast = lastLine;
+        const atBottom = logs.scrollHeight - logs.scrollTop - logs.clientHeight < 30;
+        logs.textContent = lines.join("\n");
+        if (atBottom) logs.scrollTop = logs.scrollHeight;
+      }
       const active = ["preparing", "running"].includes(job.status);
       document.getElementById(this.ids.pause).disabled = !active || job.pause_requested;
       document.getElementById(this.ids.cancel).disabled = !active || job.cancel_requested;

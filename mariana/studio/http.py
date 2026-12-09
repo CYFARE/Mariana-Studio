@@ -132,12 +132,45 @@ def accepted(value) -> Response:
 _PARAMETER = re.compile(r"\{([a-z_][a-z0-9_]*)\}")
 
 
+def _split_path(path: str) -> list[str] | None:
+    """Split an origin-form path into segments, or ``None`` when it cannot match.
+
+    A route pattern never contains an empty segment, so ``//`` is invalid for
+    every route.  One trailing slash is accepted, matching the old ``/?``
+    regex suffix.
+    """
+    if not path.startswith("/"):
+        return None
+    if path == "/":
+        return []
+    value = path[1:]
+    if value.endswith("/"):
+        value = value[:-1]
+    if not value:
+        return []
+    segments = value.split("/")
+    return None if any(segment == "" for segment in segments) else segments
+
+
+class _Node:
+    """One segment position in the route trie."""
+
+    __slots__ = ("literals", "parameter", "routes")
+
+    def __init__(self):
+        self.literals: dict[str, "_Node"] = {}
+        self.parameter: "_Node | None" = None
+        self.routes: list["Route"] = []
+
+
 class Route:
     def __init__(self, method: str, pattern: str, handler: Callable):
         self.method = method
         self.pattern = pattern
         self.handler = handler
+        self.index = 0
         segments = [segment for segment in pattern.strip("/").split("/") if segment]
+        self.segments = segments
         self.size = len(segments)
         self.literals = sum(1 for segment in segments if not _PARAMETER.fullmatch(segment))
         expression = "".join(
@@ -159,9 +192,15 @@ class Router:
 
     def __init__(self):
         self.routes: list[Route] = []
+        self._root: _Node | None = None
+        self._sequence = 0
 
     def add(self, method: str, pattern: str, handler: Callable) -> Callable:
-        self.routes.append(Route(method.upper(), pattern, handler))
+        route = Route(method.upper(), pattern, handler)
+        route.index = self._sequence
+        self._sequence += 1
+        self.routes.append(route)
+        self._root = None
         return handler
 
     def _decorator(self, method: str, pattern: str):
@@ -183,26 +222,69 @@ class Router:
         return self._decorator("DELETE", pattern)
 
     def include(self, other: "Router") -> None:
-        self.routes.extend(other.routes)
+        """Merge another router, keeping this router's registration order."""
+        for route in other.routes:
+            merged = Route(route.method, route.pattern, route.handler)
+            merged.index = self._sequence
+            self._sequence += 1
+            self.routes.append(merged)
+        self._root = None
+
+    def _index(self) -> _Node:
+        """Build the segment trie once per mutation; requests then walk it."""
+        if self._root is not None:
+            return self._root
+        root = _Node()
+        for route in self.routes:
+            node = root
+            for segment in route.segments:
+                if _PARAMETER.fullmatch(segment):
+                    if node.parameter is None:
+                        node.parameter = _Node()
+                    node = node.parameter
+                else:
+                    node = node.literals.setdefault(segment, _Node())
+            node.routes.append(route)
+        self._root = root
+        return root
 
     def resolve(self, method: str, path: str) -> tuple[Callable, dict]:
         """Return ``(handler, params)``; literal segments beat ``{parameters}``."""
-        best = None
+        segments = _split_path(path)
+        if segments is None:
+            raise NotFoundError("Not found")
+        candidates: list[Route] = []
+
+        def walk(node: _Node, position: int) -> None:
+            if position == len(segments):
+                candidates.extend(node.routes)
+                return
+            literal = node.literals.get(segments[position])
+            if literal is not None:
+                walk(literal, position + 1)
+            if node.parameter is not None:
+                walk(node.parameter, position + 1)
+
+        walk(self._index(), 0)
+        if not candidates:
+            raise NotFoundError("Not found")
+        wanted = method.upper()
         allowed: set[str] = set()
-        for route in self.routes:
-            params = route.match(path)
-            if params is None:
-                continue
+        best: Route | None = None
+        for route in candidates:
             allowed.add(route.method)
-            if route.method != method.upper():
+            if route.method != wanted:
                 continue
-            if best is None or route.literals > best[0].literals:
-                best = (route, params)
+            if (best is None or route.literals > best.literals
+                    or (route.literals == best.literals and route.index < best.index)):
+                best = route
         if best is not None:
-            return best[0].handler, best[1]
+            params = best.match(path)
+            if params is not None:
+                return best.handler, params
         if allowed:
             raise MethodNotAllowedError(
-                f"{method.upper()} is not supported here; use {', '.join(sorted(allowed))}"
+                f"{wanted} is not supported here; use {', '.join(sorted(allowed))}"
             )
         raise NotFoundError("Not found")
 

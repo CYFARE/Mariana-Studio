@@ -22,6 +22,17 @@ EXPORT_HINT = "pip install -r requirements-export.txt"
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,60}")
 _OLLAMA_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,60}(:[a-z0-9._-]{1,40})?")
 _ARTIFACT_SUFFIXES = (".gguf", ".onnx", ".safetensors")
+CF_EXPORT_FORMATS = ("onnx", "safetensors")
+MOE_EXPORT_FORMATS = ("onnx", "safetensors")
+
+
+def _export_formats(detail: dict) -> list[str]:
+    """Formats a checkpoint can actually produce without losing architecture."""
+    if detail.get("moe"):
+        return list(MOE_EXPORT_FORMATS)
+    if detail.get("cf_loopt"):
+        return list(CF_EXPORT_FORMATS)
+    return list(FORMATS)
 
 
 class DeployService:
@@ -55,12 +66,32 @@ class DeployService:
         for entry in self.gateway.catalog():
             if entry["kind"] != "mariana-drv" or not entry["available"]:
                 continue
-            moe = bool(entry["detail"].get("moe"))
+            detail = entry["detail"]
+            moe = bool(detail.get("moe"))
+            cf_loopt = bool(detail.get("cf_loopt"))
+            formats = _export_formats(detail)
+            if moe and cf_loopt:
+                reason = (
+                    "Sparse-MoE + CF-LoopT checkpoints export to ONNX or raw "
+                    "safetensors; GGUF and LLaMA-format safetensors are not available."
+                )
+            elif moe:
+                reason = (
+                    "Sparse-MoE checkpoints export to ONNX or raw safetensors; "
+                    "GGUF and LLaMA-format safetensors are not available."
+                )
+            elif cf_loopt:
+                reason = (
+                    "CF-LoopT checkpoints export to ONNX or raw safetensors; "
+                    "GGUF and LLaMA-format safetensors are not available."
+                )
+            else:
+                reason = ""
             result.append({
                 "id": entry["id"], "name": entry["name"], "bytes": entry["bytes"],
-                "exportable": not moe,
-                "reason": "Sparse-MoE checkpoints cannot be exported; train a dense model." if moe else "",
-                "latent": bool(entry["detail"].get("latent")),
+                "exportable": bool(formats), "formats": formats,
+                "cf_loopt": cf_loopt, "reason": reason,
+                "latent": bool(detail.get("latent")),
             })
         return result
 
@@ -71,9 +102,26 @@ class DeployService:
                 "Only Mariana DRV-LM checkpoints are exported here. Third-party models are "
                 "already in a portable format; NCM checkpoints have no export path yet."
             )
-        if entry["detail"].get("moe"):
-            raise BadRequestError("Sparse-MoE checkpoints cannot be exported; train a dense model")
         model_format = choice(config, "format", "gguf", FORMATS, "Format")
+        available = _export_formats(entry["detail"])
+        if model_format not in available:
+            detail = entry["detail"]
+            if detail.get("moe") and detail.get("cf_loopt"):
+                raise BadRequestError(
+                    "Sparse-MoE + CF-LoopT checkpoints support ONNX and raw "
+                    "safetensors only; choose format ONNX or Safetensors"
+                )
+            if detail.get("moe"):
+                raise BadRequestError(
+                    "Sparse-MoE checkpoints support ONNX and raw safetensors only; "
+                    "choose format ONNX or Safetensors"
+                )
+            if detail.get("cf_loopt"):
+                raise BadRequestError(
+                    "CF-LoopT checkpoints support ONNX and raw safetensors only; "
+                    "choose format ONNX or Safetensors"
+                )
+            raise BadRequestError(f"Format {model_format} is not available for this checkpoint")
         dtype = choice(config, "dtype", "f16", DTYPES, "Precision")
         name = str(config.get("name") or Path(entry["name"]).stem).strip()
         if not _NAME.fullmatch(name):
@@ -85,6 +133,9 @@ class DeployService:
             "--checkpoint", entry["absolute_path"], "--format", model_format,
             "--out", str(self.folder), "--dtype", dtype, "--name", name,
         ]
+        if (entry["detail"].get("cf_loopt") or entry["detail"].get("moe")) \
+                and model_format == "safetensors":
+            command.append("--raw")
         job = self.registry.create(
             "export", f"Export {entry['name']} → {model_format.upper()}",
             meta={"model": entry["id"], "format": model_format, "name": name, "view": "deploy"},

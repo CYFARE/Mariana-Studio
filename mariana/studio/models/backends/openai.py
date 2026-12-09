@@ -18,6 +18,7 @@ from ..context import model_context, positive_int
 from ..endpoints import resolve_key
 from . import (
     canonical_calls,
+    content_text,
     delta,
     done,
     native_tools,
@@ -121,6 +122,12 @@ def adapt_payload(payload: dict, error: UpstreamError) -> dict | None:
         # prompted path is the safe fallback when that history is not available.
         adapted.pop("tools", None)
         adapted.pop("tool_choice", None)
+    elif "image" in text and any(isinstance(item.get("content"), list)
+                                 for item in adapted.get("messages") or []):
+        adapted["messages"] = [
+            {**item, "content": content_text(item.get("content"))}
+            for item in adapted["messages"]
+        ]
     elif "tool" in text and ("tools" in adapted or "tool_choice" in adapted):
         # An endpoint that cannot call functions still gets the prompted JSON path.
         adapted.pop("tools", None)
@@ -196,6 +203,59 @@ def usage_counts(raw: dict) -> dict:
     return counts
 
 
+def _complete_arguments(value) -> bool:
+    """Whether a streamed argument value is already one complete JSON value."""
+    if isinstance(value, (dict, list)):
+        return True
+    text = str(value or "").strip()
+    if not text or text[:1] not in "{[":
+        return False
+    try:
+        json.loads(text)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _tool_slot(slots: dict[int, dict], id_slots: dict[str, int], call: dict) -> dict:
+    """The stream slot for one tool-call fragment.
+
+    Providers usually send an integer ``index``.  Some send only a call ``id``,
+    and some send neither.  An index-less fragment that names a different
+    function starts a new call instead of merging two calls into one.
+    Two complete JSON argument objects for the same function also start a new
+    call; partial argument chunks keep appending to the current one.
+    """
+    index = call.get("index")
+    call_id = str(call.get("id") or "").strip()
+    if isinstance(index, int):
+        slot = slots.setdefault(index, {"name": "", "arguments": ""})
+        if call_id:
+            id_slots.setdefault(call_id, index)
+        return slot
+    if call_id and call_id in id_slots:
+        return slots[id_slots[call_id]]
+    function = call.get("function") if isinstance(call.get("function"), dict) else {}
+    name = str(function.get("name") or "").strip()
+    arguments = function.get("arguments")
+    if call_id:
+        key = max(slots) + 1 if slots else 0
+        id_slots[call_id] = key
+    elif not slots:
+        key = 0
+    else:
+        key = max(slots)
+        current = slots[key]
+        current_name = str(current.get("name") or "")
+        if name and current_name not in {"", name}:
+            key += 1
+        elif (name and current_name == name
+              and _complete_arguments(current.get("arguments"))
+              and _complete_arguments(arguments)):
+            key += 1
+    return slots.setdefault(key, {"name": "", "arguments": ""})
+
+
 def stream_chat(url: str, payload: dict, headers: dict, request, prompt_format: str = "openai-chat"):
     """Yield chat events from one OpenAI-compatible completion call."""
     response = None
@@ -213,6 +273,7 @@ def stream_chat(url: str, payload: dict, headers: dict, request, prompt_format: 
     usage: dict = {}
     finish = None
     slots: dict[int, dict] = {}
+    id_slots: dict[str, int] = {}
     _, aliases = native_tools(request.options.get("tools"))
     try:
         content_type = response.headers.get("Content-Type", "")
@@ -235,7 +296,8 @@ def stream_chat(url: str, payload: dict, headers: dict, request, prompt_format: 
                 yield delta(text)
             for index, call in enumerate(message.get("tool_calls") or []):
                 if isinstance(call, dict):
-                    function = call.get("function") or {}
+                    function = (call.get("function")
+                                if isinstance(call.get("function"), dict) else {})
                     slots[index] = {"name": function.get("name"),
                                     "arguments": function.get("arguments")}
             legacy = message.get("function_call")
@@ -275,13 +337,9 @@ def stream_chat(url: str, payload: dict, headers: dict, request, prompt_format: 
                     for call in part.get("tool_calls") or []:
                         if not isinstance(call, dict):
                             continue
-                        index = call.get("index")
-                        if not isinstance(index, int):
-                            # A provider that omits the index streams one call; keep
-                            # appending its fragments to that slot.
-                            index = len(slots) - 1 if slots else 0
-                        slot = slots.setdefault(index, {"name": "", "arguments": ""})
-                        function = call.get("function") or {}
+                        slot = _tool_slot(slots, id_slots, call)
+                        function = (call.get("function")
+                                    if isinstance(call.get("function"), dict) else {})
                         name = function.get("name")
                         if name:
                             if not slot["name"]:
@@ -310,8 +368,9 @@ def stream_chat(url: str, payload: dict, headers: dict, request, prompt_format: 
                     finish = choice.get("finish_reason") or finish
     finally:
         response.close()
+    truncated = finish in {"length", "max_tokens"}
     calls = canonical_calls([slots[index] for index in sorted(slots)], aliases)
-    if calls and finish != "cancelled":
+    if calls and finish != "cancelled" and not truncated:
         # The loops already understand this canonical JSON; the text path and DSML
         # remain available when an endpoint ignores or rejects native tools.
         yield delta(tool_calls_text(calls))

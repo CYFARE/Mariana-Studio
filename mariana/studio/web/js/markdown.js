@@ -7,17 +7,93 @@
 (function () {
   const Studio = window.Studio;
   const ESCAPES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-  const FENCE = /```([A-Za-z0-9_+.#-]*)[ \t]*\n([\s\S]*?)(?:\n?```|$)/g;
+  const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})[ \t]*([^\n]*)$/;
+  const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
   const ITEM = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
+  const TASK = /^\[([ xX])\][ \t]+/;
   const RULE = /^\s*([-*_])(?:\s*\1){2,}\s*$/;
-  const HEADING = /^(#{1,4})\s+(.+?)\s*#*$/;
-  const TABLE_DIVIDER = /^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?\s*$/;
+  const SETEXT = /^ {0,3}(=+|-+)[ \t]*$/;
+  const HEADING = /^(#{1,6})\s+(.+?)\s*#*$/;
+  const TABLE_DIVIDER = /^\s*\|?\s*:?-{1,}:?\s*(?:\|\s*:?-{1,}:?\s*)*\|?\s*$/;
   const SAFE_LINK = /^(?:https?:\/\/|mailto:)[^\s<>"']+$/i;
+  const SAFE_IMAGE = /^(?:https?:\/\/|data:image\/(?:png|jpe?g|webp|gif);base64,)[^\s<>"']+$/i;
   const COPY_BUTTON = '<button class="icon-button small code-copy" type="button" data-copy-code aria-label="Copy code">'
     + '<svg class="icon small" aria-hidden="true"><use href="#i-copy"/></svg></button>';
 
+  const ESCAPE_TEST = /[&<>"']/;
+  const ESCAPE_ALL = /[&<>"']/g;
+
   function escapeHtml(value) {
-    return String(value).replace(/[&<>"']/g, character => ESCAPES[character]);
+    const text = String(value);
+    /* Most prose carries nothing to escape: return the same string instead of
+       scanning it a second time in replace(). */
+    return ESCAPE_TEST.test(text) ? text.replace(ESCAPE_ALL, character => ESCAPES[character]) : text;
+  }
+
+  function normalise(text) {
+    let source = String(text === null || text === undefined ? "" : text);
+    if (source.indexOf("\r") >= 0) source = source.replace(/\r\n?/g, "\n");
+    if (source.indexOf("\u0000") >= 0 || source.indexOf("\u0001") >= 0) {
+      source = source.replace(/[\u0000\u0001]/g, "");
+    }
+    return source;
+  }
+
+  function fenceLanguage(info) {
+    const token = String(info || "").trim().split(/\s+/)[0] || "";
+    const braced = /^\{\.?([A-Za-z0-9_+.#-]+)\}$/.exec(token);
+    return braced ? braced[1] : token;
+  }
+
+  function closesFence(line, marker, size) {
+    const match = FENCE_CLOSE.exec(line);
+    return Boolean(match) && match[1][0] === marker && match[1].length >= size;
+  }
+
+  /* Replace every fenced block with a placeholder line before escaping.  A
+     fence may use backticks or tildes, an info string and a longer closer; an
+     unclosed fence runs to the end so streaming output is never dropped.
+     ``sources`` maps each body line back to its source line so a stream can
+     slice at a block boundary without re-scanning the whole document. */
+  function extractFences(lines, blocks, fenceCache, sources) {
+    const body = [];
+    const keep = index => { if (sources) sources.push(index); };
+    let index = 0;
+    while (index < lines.length) {
+      const open = FENCE_OPEN.exec(lines[index]);
+      if (!open) {
+        body.push(lines[index]);
+        keep(index);
+        index += 1;
+        continue;
+      }
+      const marker = open[1][0];
+      const size = open[1].length;
+      const language = fenceLanguage(open[2]);
+      const content = [];
+      let close = index + 1;
+      while (close < lines.length && !closesFence(lines[close], marker, size)) {
+        content.push(lines[close]);
+        close += 1;
+      }
+      const code = content.join("\n");
+      let html;
+      if (fenceCache) {
+        const key = `${language}\u0000${code}`;
+        html = fenceCache.get(key);
+        if (html === undefined) {
+          html = codeBlock(code, language);
+          fenceCache.set(key, html);
+        }
+      } else html = codeBlock(code, language);
+      blocks.push(html);
+      body.push("", `\u0000${blocks.length - 1}\u0000`, "");
+      keep(index);
+      keep(index);
+      keep(index);
+      index = close < lines.length ? close + 1 : close;
+    }
+    return body;
   }
 
   function codeBlock(code, language) {
@@ -25,13 +101,21 @@
     return `<div class="code-block">${label}${COPY_BUTTON}<pre><code>${escapeHtml(code.replace(/\n$/, ""))}</code></pre></div>`;
   }
 
+  const INLINE_SPECIAL = /[`!\[*_~]|https?:\/\//;
+
   /* Inline formatting.  The input is already escaped. */
   function inline(escaped) {
+    if (!INLINE_SPECIAL.test(escaped)) return escaped;
     const held = [];
     const hold = html => `\u0001${held.push(html) - 1}\u0001`;
     let text = escaped
       .replace(/```([^`\n]+)```/g, (_, code) => hold(`<code>${code}</code>`))
       .replace(/`([^`\n]+)`/g, (_, code) => hold(`<code>${code}</code>`));
+    text = text.replace(/!\[([^\]\n]*)\]\(([^\s)]+)\)/g, (whole, alt, url) => (
+      SAFE_IMAGE.test(url)
+        ? hold(`<img src="${url}" alt="${alt}" loading="lazy">`)
+        : whole
+    ));
     text = text.replace(/\[([^\]\n]+)\]\(([^\s)]+)\)/g, (whole, label, url) => (
       SAFE_LINK.test(url) ? hold(`<a href="${url}" target="_blank" rel="noreferrer noopener">${label}</a>`) : whole
     ));
@@ -67,7 +151,18 @@
   function startsBlock(lines, index) {
     const line = lines[index];
     return /^\u0000\d+\u0000$/.test(line.trim()) || HEADING.test(line) || RULE.test(line)
-      || /^&gt;/.test(line) || ITEM.test(line) || isTable(lines, index);
+      || /^&gt;/.test(line) || ITEM.test(line) || isTable(lines, index)
+      || setextLevel(lines, index) > 0;
+  }
+
+  /* A paragraph line immediately followed by === or --- is a setext heading,
+     but only when the line itself is not already another block. */
+  function setextLevel(lines, index) {
+    if (index + 1 >= lines.length || !SETEXT.test(lines[index + 1])) return 0;
+    const line = lines[index];
+    if (!line.trim() || /^\u0000\d+\u0000$/.test(line.trim()) || HEADING.test(line)
+        || RULE.test(line) || /^&gt;/.test(line) || ITEM.test(line) || isTable(lines, index)) return 0;
+    return /^=/.test(lines[index + 1].trim()) ? 1 : 2;
   }
 
   function renderList(lines, start, render = true) {
@@ -106,19 +201,40 @@
         continue;
       }
       if (isOrdered(match[2]) !== ordered) break;
-      items.push({ text: match[3], children: "" });
+      let task = null;
+      let text = match[3];
+      const checkbox = TASK.exec(text);
+      if (checkbox) {
+        task = checkbox[1].toLowerCase() === "x";
+        text = text.slice(checkbox[0].length);
+      }
+      items.push({ text, task, children: "" });
       index += 1;
     }
     if (!render) return ["", index];
     const tag = ordered ? "ol" : "ul";
     const number = ordered ? parseInt(first[2], 10) : 1;
-    const open = ordered && number > 1 ? `<ol start="${number}">` : `<${tag}>`;
-    const body = items.map(item => `<li>${inline(item.text).replace(/\n/g, "<br>")}${item.children}</li>`).join("");
+    const taskList = items.some(item => item.task !== null);
+    let open = ordered && number > 1 ? `<ol start="${number}"` : `<${tag}`;
+    if (taskList) open += ' class="task-list"';
+    open += ">";
+    const body = items.map(item => {
+      const check = item.task === null ? ""
+        : `<input type="checkbox" disabled${item.task ? " checked" : ""}>`;
+      const className = item.task === null ? "" : ' class="task-list-item"';
+      return `<li${className}>${check}${inline(item.text).replace(/\n/g, "<br>")}${item.children}</li>`;
+    }).join("");
     return [`${open}${body}</${tag}>`, index];
   }
 
   function renderTable(lines, start, render = true) {
     const head = cells(lines[start]);
+    const dividers = cells(lines[start + 1]);
+    const aligns = dividers.map(cell => {
+      const left = cell.startsWith(":");
+      const right = cell.endsWith(":");
+      return left && right ? "align-center" : right ? "align-right" : left ? "align-left" : "";
+    });
     let index = start + 2;
     const rows = [];
     while (index < lines.length && lines[index].trim() && lines[index].includes("|")) {
@@ -126,8 +242,10 @@
       index += 1;
     }
     if (!render) return ["", index];
-    const header = head.map(cell => `<th>${inline(cell)}</th>`).join("");
-    const body = rows.map(row => `<tr>${head.map((_, column) => `<td>${inline(row[column] || "")}</td>`).join("")}</tr>`).join("");
+    const header = head.map((cell, column) => `<th${aligns[column] ? ` class="${aligns[column]}"` : ""}>${inline(cell)}</th>`).join("");
+    const body = rows.map(row => `<tr>${head.map((_, column) => (
+      `<td${aligns[column] ? ` class="${aligns[column]}"` : ""}>${inline(row[column] || "")}</td>`
+    )).join("")}</tr>`).join("");
     return [`<table><thead><tr>${header}</tr></thead><tbody>${body}</tbody></table>`, index];
   }
 
@@ -149,6 +267,7 @@
         continue;
       }
       const cached = cachedAt(output.length);
+      if (options.starts) options.starts.push(index);
       const placeholder = /^\u0000(\d+)\u0000$/.exec(line.trim());
       if (placeholder) {
         output.push(cached !== null ? cached : (blocks[Number(placeholder[1])] || ""));
@@ -160,6 +279,12 @@
         if (cached !== null) output.push(cached);
         else output.push(`<h${heading[1].length}>${inline(heading[2])}</h${heading[1].length}>`);
         index += 1;
+        continue;
+      }
+      const setext = setextLevel(lines, index);
+      if (setext) {
+        output.push(cached !== null ? cached : `<h${setext}>${inline(line.trim())}</h${setext}>`);
+        index += 2;
         continue;
       }
       if (RULE.test(line)) {
@@ -190,7 +315,8 @@
       }
       const paragraph = [line];
       index += 1;
-      while (index < lines.length && lines[index].trim() && !startsBlock(lines, index)) {
+      while (index < lines.length && lines[index].trim() && !startsBlock(lines, index)
+          && !setextLevel(lines, index)) {
         paragraph.push(lines[index]);
         index += 1;
       }
@@ -203,24 +329,30 @@
   /* Markdown text -> one HTML string per top-level block.  Closed code fences
      are cached by source so an unchanged fence is escaped once, not per tick. */
   function renderDocument(text, options = {}) {
-    const source = String(text === null || text === undefined ? "" : text)
-      .replace(/\r\n?/g, "\n").replace(/[\u0000\u0001]/g, "");
+    const lines = normalise(text).split("\n");
     const blocks = [];
-    const fenceCache = options.fenceCache;
-    const body = source.replace(FENCE, (whole, language, code) => {
-      let html;
-      if (fenceCache && whole.endsWith("```")) {
-        const key = `${language}\u0000${code}`;
-        html = fenceCache.get(key);
-        if (html === undefined) {
-          html = codeBlock(code, language);
-          fenceCache.set(key, html);
-        }
-      } else html = codeBlock(code, language);
-      blocks.push(html);
-      return `\n\u0000${blocks.length - 1}\u0000\n`;
+    const sources = options.sources || null;
+    const body = extractFences(lines, blocks, options.fenceCache, sources);
+    return renderBlocks(escapeHtml(body.join("\n")).split("\n"), blocks, options);
+  }
+
+  /* Render a source-line slice and report where its last top-level block
+     starts, relative to the slice.  Streaming uses that boundary to keep the
+     finished prefix untouched on the next tick. */
+  function renderSlice(lines, fenceCache) {
+    const blocks = [];
+    const sources = [];
+    const body = extractFences(lines, blocks, fenceCache, sources);
+    const starts = [];
+    const pieces = renderBlocks(escapeHtml(body.join("\n")).split("\n"), blocks, {
+      output: [], starts,
     });
-    return renderBlocks(escapeHtml(body).split("\n"), blocks, options);
+    let start = 0;
+    if (starts.length) {
+      const mapped = sources[starts[starts.length - 1]];
+      start = typeof mapped === "number" && mapped >= 0 ? mapped : 0;
+    }
+    return { pieces, start };
   }
 
   /* Markdown text -> HTML string.  Safe to assign to innerHTML. */
@@ -238,14 +370,16 @@
   function highlightBlock(block) {
     if (block.dataset.highlighted || !Studio.highlight) return;
     const label = block.querySelector(".code-lang");
-    const language = label ? label.textContent.trim() : "";
-    if (!language) return;
-    const grammar = Studio.highlight.resolve(language);
-    if (!Studio.highlight.hasGrammar(grammar)) return;
     const code = block.querySelector("pre code");
     if (!code) return;
     const source = code.textContent;
     if (source.length > 40000) return;
+    let language = label ? label.textContent.trim() : "";
+    if (!language && Studio.agentOutput) language = Studio.agentOutput.guessLanguage(source);
+    if (!language) return;
+    const grammar = Studio.highlight.resolve(language);
+    if (!Studio.highlight.hasGrammar(grammar)) return;
+    if (grammar === "diff") block.classList.add("code-diff");
     const lines = source.split("\n");
     let state = null;
     const fragment = document.createDocumentFragment();
@@ -311,7 +445,7 @@
 
   function enhance(root, options = {}) {
     if (!root) return root;
-    if (Studio.diagrams) Studio.diagrams.enhance(root);
+    if (options.diagrams !== false && Studio.diagrams) Studio.diagrams.enhance(root);
     for (const block of Array.from(root.querySelectorAll(".code-block"))) {
       if (block.dataset.enhanced) continue;
       if (options.lazy) queueHighlight(block);
@@ -334,32 +468,59 @@
     streamStates.delete(element);
   }
 
+  /* Grow the cached source line list by the appended chunk.  Returns false
+     when the new text is not an append (an edit, a replacement, or a CR at the
+     old boundary whose normalisation would change). */
+  function extendSource(state, raw) {
+    if (!raw.startsWith(state.raw)) return false;
+    if (state.raw.endsWith("\r")) return false;
+    const tail = raw.slice(state.raw.length);
+    const normal = normalise(tail);
+    state.raw = raw;
+    if (!normal) return true;
+    const parts = normal.split("\n");
+    const lines = state.lines;
+    lines[lines.length - 1] += parts[0];
+    for (let index = 1; index < parts.length; index += 1) lines.push(parts[index]);
+    return true;
+  }
+
   /* Incremental paint for append-only model output.  Completed top-level
-     blocks are left alone; only the growing last block is replaced.  Call into()
-     once the stream ends for the authoritative render and highlighting. */
+     blocks are left alone; only the source lines from the start of the last
+     block onward are parsed again.  Call into() once the stream ends for the
+     authoritative render and highlighting. */
   function stream(element, text) {
     element.classList.add("markdown");
+    const raw = String(text === null || text === undefined ? "" : text);
     let state = streamStates.get(element);
     if (!state) {
       /* A fresh stream owns the whole content: clear any text or blocks left by
          a previous render or by the reset() before a slid preview window. */
       element.replaceChildren();
-      state = { rendered: [], count: 0, tail: null, fenceCache: new Map() };
+      state = {
+        raw: "", lines: [""], stableLine: 0, stablePieces: [],
+        rendered: [], count: 0, tail: null, fenceCache: new Map(),
+      };
       streamStates.set(element, state);
     }
-    let options = {
-      output: [], reuse: state.count > 0 ? state.count - 1 : 0,
-      rendered: state.rendered, fenceCache: state.fenceCache,
-    };
-    let pieces = renderDocument(text, options);
-    /* Content was replaced or edited backwards: rebuild the block list. */
-    if (pieces.length < state.count) {
-      element.replaceChildren();
-      state.tail = null;
-      state.count = 0;
+    if (raw === state.raw) return element;
+    if (!extendSource(state, raw)) {
+      /* Content was replaced or edited backwards: the owned DOM and every
+         cached piece are stale, so rebuild from the first line. */
+      state.raw = raw;
+      state.lines = normalise(raw).split("\n");
+      state.stableLine = 0;
+      state.stablePieces = [];
       state.rendered = [];
-      pieces = renderDocument(text, { output: [], reuse: 0, rendered: [], fenceCache: state.fenceCache });
+      state.count = 0;
+      state.tail = null;
+      element.replaceChildren();
     }
+    const sliceStart = state.stableLine;
+    const slice = sliceStart > 0 ? state.lines.slice(sliceStart) : state.lines;
+    const result = renderSlice(slice, state.fenceCache);
+    const pieces = state.stablePieces.length
+      ? state.stablePieces.concat(result.pieces) : result.pieces;
     /* The old tail may have become a stable block with final content. */
     if (state.tail) {
       state.tail.remove();
@@ -386,6 +547,8 @@
     }
     state.count = pieces.length;
     state.rendered = pieces;
+    state.stablePieces = pieces.length > 1 ? pieces.slice(0, -1) : [];
+    if (result.pieces.length) state.stableLine = sliceStart + result.start;
     return element;
   }
 

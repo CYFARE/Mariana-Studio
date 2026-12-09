@@ -30,13 +30,14 @@ def estimate_tokens(text: str, unit: str = "tokens") -> int:
         return 0
     if unit == "bytes":
         return utf8_length(value)
-    ascii_chars = 0
-    wide_chars = 0
-    for char in value:
-        if ord(char) < 128:
-            ascii_chars += 1
-        else:
-            wide_chars += 1
+    # Count ASCII code points in C rather than one Python iteration per
+    # character.  Chat and IDE budgets re-estimate whole histories on every
+    # step, so this is the hot path of the context meter.
+    if value.isascii():
+        ascii_chars, wide_chars = len(value), 0
+    else:
+        ascii_chars = len(value.encode("ascii", "ignore"))
+        wide_chars = len(value) - ascii_chars
     return max(1, math.ceil(ascii_chars / 4 + wide_chars / 1.6))
 
 

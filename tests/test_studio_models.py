@@ -13,7 +13,7 @@ from mariana.studio.errors import ConflictError
 from mariana.studio.models import ModelGateway, ModelError
 from mariana.studio.models import gateway as gateway_module
 from mariana.studio.models.catalog import safetensors_summary, transformers_entry
-from mariana.studio.models.endpoints import endpoint_entry, endpoint_id
+from mariana.studio.models.endpoints import EndpointStore, endpoint_entry, endpoint_id
 from tests.helpers import tiny_drv_checkpoint, tiny_ncm_checkpoints
 
 OFFLINE = {"discover_local": False}
@@ -294,6 +294,31 @@ def test_endpoint_secrets_are_write_only_and_ids_are_stable(tmp_path, gateway):
     ):
         with pytest.raises(ModelError, match=message):
             gateway.add_endpoint(bad)
+
+
+def test_endpoint_store_reuses_an_unchanged_file_and_sees_saves(tmp_path, monkeypatch):
+    from mariana.studio.models import endpoints as endpoints_module
+
+    store = EndpointStore(tmp_path)
+    entry = {"id": "endpoint:cache", "kind": "openai", "name": "Cache",
+             "base_url": "http://127.0.0.1:1/v1", "model": "m"}
+    store.save([entry])
+    calls = {"count": 0}
+    original = endpoints_module.read_json
+
+    def counted(*args, **kwargs):
+        calls["count"] += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(endpoints_module, "read_json", counted)
+    assert store.load() == [entry]
+    assert store.load() == [entry] and calls["count"] == 1
+
+    store.save([{**entry, "name": "Renamed"}])
+    assert store.load()[0]["name"] == "Renamed" and calls["count"] == 2
+
+    store.path.write_text(json.dumps([{**entry, "name": "External"}]), encoding="utf-8")
+    assert store.load()[0]["name"] == "External" and calls["count"] == 3
 
 
 def test_endpoint_entries_describe_what_the_backend_supports(monkeypatch):

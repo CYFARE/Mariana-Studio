@@ -1,5 +1,5 @@
 /* Design tokens: every colour, size and radius used by Studio.
-   Light is the default; dark uses Zed's One Dark palette.  Component and view CSS
+   Light is the default; dark uses the One Dark palette.  Component and view CSS
    must reference these custom properties and never a raw colour. */
 
 :root {
@@ -52,6 +52,16 @@
   --log-bg: #f7f8fa;
   --log-text: #414854;
 
+  /* editor chrome, following the One Light surface hierarchy */
+  --editor-bg: #fafafa;
+  --editor-gutter: #fafafa;
+  --editor-active-line: #ebebecbf;
+  --tab-bar-bg: #ebebec;
+  --ide-sidebar-bg: #f7f8fa;
+  --status-bg: #dcdcdd;
+  --scrollbar: #383a414c;
+  --scrollbar-hover: #dfdfe0;
+
   /* syntax highlighting: verified for contrast on --panel and --panel-soft */
   --syntax-comment: #6f7178;
   --syntax-keyword: #7a3e9d;
@@ -71,7 +81,7 @@
   --syntax-added: #4a7040;
   --syntax-removed: #b8424d;
   --code-selection: #4c64c533;
-  --code-line: #4c64c50d;
+  --code-line: #ebebecbf;
   --code-find: #f0c36d66;
   --code-find-current: #e39b3f8c;
 
@@ -86,6 +96,26 @@
   --series-1: #4c64c5;
   --series-2: #d9662b;
   --chart-grid: #e3e6eb;
+
+  /* Agent graph.  Aliases keep the 3D view on the same palette as the rest of
+     Studio in both themes; the canvas resolves these through getComputedStyle. */
+  --graph-bg: var(--panel-soft);
+  --graph-edge: var(--border-bright);
+  --graph-task: var(--accent-strong);
+  --graph-leader: var(--violet);
+  --graph-agent: var(--series-2);
+  --graph-thought: var(--syntax-type);
+  --graph-answer: var(--syntax-string);
+  --graph-tool: var(--syntax-function);
+  --graph-file: var(--success);
+  --graph-plan: var(--warning);
+  --graph-step: var(--syntax-variable);
+  --graph-verify: var(--syntax-constant);
+  --graph-conflict: var(--danger);
+  --graph-result: var(--success);
+  --graph-memory: var(--syntax-keyword);
+  --graph-gate: var(--warning);
+  --graph-message: var(--muted);
 
   /* type: body text is never below 12px */
   --font-sans: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
@@ -160,6 +190,14 @@
   --warning-border: #66573a;
   --log-bg: #282c34;
   --log-text: #abb2bf;
+  --editor-bg: #282c33;
+  --editor-gutter: #282c33;
+  --editor-active-line: #2f343ebf;
+  --tab-bar-bg: #2f343e;
+  --ide-sidebar-bg: #2f343e;
+  --status-bg: #3b414d;
+  --scrollbar: #c8ccd44c;
+  --scrollbar-hover: #363c46;
   --syntax-comment: #8a909b;
   --syntax-keyword: #c678dd;
   --syntax-string: #98c379;
@@ -178,7 +216,7 @@
   --syntax-added: #98c379;
   --syntax-removed: #e06c75;
   --code-selection: #74ade83d;
-  --code-line: #ffffff0a;
+  --code-line: #2f343ebf;
   --code-find: #e5c07b33;
   --code-find-current: #e5c07b66;
   --user-bg: #293b5b;

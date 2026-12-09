@@ -56,6 +56,12 @@ def to_llama_state(sd: dict, cfg: Config) -> dict[str, torch.Tensor]:
             "GGUF/ONNX export of MoE checkpoints is not supported yet; "
             "export a dense checkpoint (use_moe=False)."
         )
+    if cfg.cf_loopt:
+        raise ValueError(
+            "GGUF/LLaMA-safetensors export cannot represent CF-LoopT's "
+            "cross-frequency loop state; export a checkpoint trained without "
+            "--cf-loopt, or use ONNX / raw safetensors for the full model."
+        )
     out: dict[str, torch.Tensor] = {}
     perm = _rope_perm(cfg.dim, cfg.n_heads)
 

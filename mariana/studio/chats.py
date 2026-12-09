@@ -10,10 +10,12 @@ import json
 import math
 import re
 import shutil
+import threading
 import time
 import uuid
 from pathlib import Path
 
+from ..agents.aml import MAX_SWARM_AGENTS
 from ..workspace import chat_files_path, chats_path, read_json, write_json
 from .errors import BadRequestError, NotFoundError, TooLargeError
 
@@ -27,12 +29,19 @@ MAX_ATTACHMENT_DATA_CHARS = 8_000_000
 MAX_ATTACHMENT_TEXT_CHARS = 200_000
 MAX_ATTACHMENTS_TOTAL_CHARS = 12_000_000
 MAX_SWARM_CHARS = 200_000
-MAX_SWARM_AGENTS = 12
 MAX_SWARM_ITEMS = 20
 MAX_SWARM_AGENT_OUTPUT = 8_000
 MAX_SWARM_AGENT_TEXT = 4_000
 MAX_SWARM_TEXT_CHARS = 2_000
 MAX_SWARM_MEMORY_CHARS = 1_000
+MAX_SWARM_TODO_STEPS = 24
+MAX_SWARM_GRAPH_NODES = 48
+MAX_SWARM_GRAPH_EDGES = 60
+MAX_SWARM_GRAPH_TEXT = 600
+MAX_TOOL_CALLS = 32
+MAX_TOOL_ACTIVITY_CHARS = 120_000
+MAX_TOOL_INPUT_CHARS = 4_000
+MAX_TOOL_OUTPUT_CHARS = 8_000
 ROLES = ("system", "user", "assistant")
 ATTACHMENT_KINDS = ("image", "text", "file")
 MESSAGE_FIELDS = (
@@ -170,6 +179,185 @@ def _swarm_text(value, limit: int) -> str:
     return _bounded_text(value, limit)
 
 
+def _clean_swarm_todos(raw) -> dict | None:
+    """A bounded mission todolist; counts are derived from the kept steps."""
+    steps_value = raw.get("steps") if isinstance(raw, dict) else raw
+    if not isinstance(steps_value, list):
+        return None
+    steps = []
+    for item in steps_value[:MAX_SWARM_TODO_STEPS]:
+        if isinstance(item, str):
+            item = {"text": item}
+        if not isinstance(item, dict):
+            continue
+        text = _swarm_text(item.get("text") or item.get("title"), 320)
+        if not text:
+            continue
+        status = _swarm_text(item.get("status"), 20).lower()
+        if status not in {"pending", "active", "done", "blocked"}:
+            status = "pending"
+        depends_on = item.get("depends_on")
+        if isinstance(depends_on, str):
+            depends_on = [depends_on]
+        step = {
+            "id": _swarm_text(item.get("id"), 24),
+            "text": text,
+            "status": status,
+            "owner": _swarm_text(item.get("owner"), 48),
+            "depends_on": [_swarm_text(value, 24) for value in
+                           (depends_on if isinstance(depends_on, list) else [])[:8]
+                           if value],
+        }
+        if item.get("evidence"):
+            step["evidence"] = _swarm_text(item["evidence"], 300)
+        if item.get("blocked_reason"):
+            step["blocked_reason"] = _swarm_text(item["blocked_reason"], 300)
+        if isinstance(item.get("priority"), int):
+            step["priority"] = max(0, min(9, item["priority"]))
+        steps.append(step)
+    if not steps:
+        return None
+    counts = {state: sum(1 for step in steps if step["status"] == state)
+              for state in ("pending", "active", "done", "blocked")}
+    return {"steps": steps, "total": len(steps), "done": counts["done"],
+            "counts": counts}
+
+
+def _clean_swarm_graph(raw) -> dict | None:
+    """A bounded exploration graph; only edges between kept nodes survive."""
+    if not isinstance(raw, dict):
+        return None
+    nodes = []
+    for item in (raw.get("nodes") if isinstance(raw.get("nodes"), list) else [])[
+            -MAX_SWARM_GRAPH_NODES:]:
+        if not isinstance(item, dict):
+            continue
+        node = {
+            "id": _swarm_text(item.get("id"), 24),
+            "kind": _swarm_text(item.get("kind"), 20),
+            "label": _swarm_text(item.get("label"), 160),
+            "text": _swarm_text(item.get("text"), MAX_SWARM_GRAPH_TEXT),
+            "status": _swarm_text(item.get("status"), 20),
+            "author": _swarm_text(item.get("author"), 48),
+        }
+        anchors = item.get("anchors")
+        if isinstance(anchors, list):
+            node["anchors"] = [_swarm_text(value, 240) for value in anchors[:6] if value]
+        if isinstance(item.get("round"), int):
+            node["round"] = item["round"]
+        if node["id"] and (node["label"] or node["text"]):
+            nodes.append(node)
+    known = {node["id"] for node in nodes}
+    edges = []
+    for item in (raw.get("edges") if isinstance(raw.get("edges"), list) else [])[
+            -MAX_SWARM_GRAPH_EDGES:]:
+        if not isinstance(item, dict):
+            continue
+        edge = {
+            "source": _swarm_text(item.get("source"), 24),
+            "target": _swarm_text(item.get("target"), 24),
+            "kind": _swarm_text(item.get("kind"), 20),
+        }
+        if (edge["source"] in known and edge["target"] in known
+                and edge["source"] != edge["target"]):
+            if item.get("label"):
+                edge["label"] = _swarm_text(item["label"], 160)
+            edges.append(edge)
+    counts = raw.get("counts") if isinstance(raw.get("counts"), dict) else {}
+    clean_counts = {}
+    for key in ("nodes", "edges", "anchors", "files", "tools", "intents",
+                "facts", "findings", "hints", "open_intents", "blocked_intents",
+                "blocked_hints", "criteria", "open_criteria", "met_criteria",
+                "contributors"):
+        if isinstance(counts.get(key), int):
+            clean_counts[key] = counts[key]
+    clean_counts.setdefault("nodes", len(nodes))
+    clean_counts.setdefault("edges", len(edges))
+    if not nodes and not clean_counts:
+        return None
+    return {"nodes": nodes, "edges": edges, "counts": clean_counts}
+
+
+def _clean_swarm_trace(raw) -> dict | None:
+    """Only aggregate trace counters are persisted for the card."""
+    if not isinstance(raw, dict):
+        return None
+    trace = {}
+    for key in ("entries", "terms", "members", "tools", "failures", "rounds",
+                "capacity"):
+        if isinstance(raw.get(key), int):
+            trace[key] = raw[key]
+    return trace or None
+
+
+def _clean_swarm_timeline(raw) -> list | None:
+    """The bounded mission activity log, newest entries kept."""
+    entries = raw.get("entries") if isinstance(raw, dict) else raw
+    if not isinstance(entries, list):
+        return None
+    rows = []
+    for item in entries[-MAX_SWARM_ITEMS:]:
+        if not isinstance(item, dict):
+            continue
+        text = _swarm_text(item.get("text"), 400)
+        if not text:
+            continue
+        row = {
+            "id": _swarm_text(item.get("id"), 24),
+            "kind": _swarm_text(item.get("kind"), 20),
+            "text": text,
+            "actor": _swarm_text(item.get("actor"), 48),
+            "ref": _swarm_text(item.get("ref"), 80),
+        }
+        if isinstance(item.get("round"), int):
+            row["round"] = item["round"]
+        if _finite(item.get("at")):
+            row["at"] = item["at"]
+        rows.append(row)
+    return rows or None
+
+
+def _clean_swarm_trace_agents(raw) -> list | None:
+    """Per-member process counters, without the trace bodies."""
+    if not isinstance(raw, list):
+        return None
+    rows = []
+    for item in raw[:16]:
+        if not isinstance(item, dict):
+            continue
+        row = {"member": _swarm_text(item.get("member"), 48)}
+        for key in ("entries", "failed", "tools", "rounds"):
+            if isinstance(item.get(key), int):
+                row[key] = item[key]
+        if _finite(item.get("last")):
+            row["last"] = item["last"]
+        if row["member"]:
+            rows.append(row)
+    return rows or None
+
+
+def _clean_swarm_criteria(raw) -> list | None:
+    """The seeded success criteria and their verified state."""
+    if not isinstance(raw, list):
+        return None
+    rows = []
+    for item in raw[:8]:
+        if not isinstance(item, dict):
+            continue
+        row = {
+            "id": _swarm_text(item.get("id"), 24),
+            "label": _swarm_text(item.get("label"), 160),
+            "text": _swarm_text(item.get("text"), MAX_SWARM_GRAPH_TEXT),
+            "status": _swarm_text(item.get("status"), 20),
+        }
+        anchors = item.get("anchors")
+        if isinstance(anchors, list):
+            row["anchors"] = [_swarm_text(value, 240) for value in anchors[:6] if value]
+        if row["id"] or row["label"]:
+            rows.append(row)
+    return rows or None
+
+
 def _clean_swarm(raw) -> dict | None:
     """Keep the bounded, renderable parts of a Chat swarm card."""
     if not isinstance(raw, dict):
@@ -207,17 +395,30 @@ def _clean_swarm(raw) -> dict | None:
     raw_meta = raw.get("meta") if isinstance(raw.get("meta"), dict) else {}
     for key, limit in (("id", 80), ("strategy", 40), ("leader", 200), ("model", 200),
                        ("phase", 20), ("status", 20), ("summary", 1_000),
-                       ("reason", 600), ("leaderNote", 600)):
+                       ("reason", 600), ("leaderNote", 600),
+                       ("missionReport", 6_000)):
         if raw_meta.get(key) is not None:
             meta[key] = _swarm_text(raw_meta[key], limit)
     for key in ("round", "rounds", "messageCount", "reviewCount", "memoryCount"):
         if isinstance(raw_meta.get(key), int):
             meta[key] = raw_meta[key]
+    if isinstance(raw_meta.get("changedFiles"), list):
+        meta["changedFiles"] = [_swarm_text(value, 400)
+                              for value in raw_meta["changedFiles"][:20] if value]
+    elif isinstance(raw.get("changed_files"), list):
+        meta["changedFiles"] = [_swarm_text(value, 400)
+                              for value in raw["changed_files"][:20] if value]
+    for key, limit in (("criteria", 8), ("unmetCriteria", 8), ("gaps", 8)):
+        if isinstance(raw_meta.get(key), list):
+            meta[key] = [_swarm_text(value, 400)
+                         for value in raw_meta[key][:limit] if value]
     if _finite(raw_meta.get("elapsed")):
         meta["elapsed"] = raw_meta["elapsed"]
-    for key in ("finished", "ok"):
+    for key in ("finished", "ok", "timedOut", "assembled"):
         if key in raw_meta:
             meta[key] = bool(raw_meta[key])
+    if raw_meta.get("error"):
+        meta["error"] = _swarm_text(raw_meta["error"], 600)
     if isinstance(raw_meta.get("warnings"), list):
         meta["warnings"] = [_swarm_text(value, 400)
                             for value in raw_meta["warnings"][:8] if value]
@@ -270,10 +471,31 @@ def _clean_swarm(raw) -> dict | None:
         if item.get("author"):
             entry["author"] = _swarm_text(item["author"], 48)
         memory.append(entry)
-    if not (agents or reviews or messages or memory or meta):
+    todos = _clean_swarm_todos(raw.get("todos"))
+    graph = _clean_swarm_graph(raw.get("graph"))
+    trace = _clean_swarm_trace(raw.get("trace"))
+    timeline = _clean_swarm_timeline(raw.get("timeline"))
+    trace_agents = _clean_swarm_trace_agents(
+        raw.get("trace_agents") if raw.get("trace_agents") is not None
+        else raw.get("traceAgents"))
+    criteria = _clean_swarm_criteria(raw.get("criteria"))
+    if not (agents or reviews or messages or memory or meta or todos or graph or trace
+            or timeline or trace_agents or criteria):
         return None
     entry = {"agents": agents, "meta": meta, "reviews": reviews,
              "messages": messages, "memory": memory}
+    if todos:
+        entry["todos"] = todos
+    if graph:
+        entry["graph"] = graph
+    if trace:
+        entry["trace"] = trace
+    if timeline:
+        entry["timeline"] = timeline
+    if trace_agents:
+        entry["trace_agents"] = trace_agents
+    if criteria:
+        entry["criteria"] = criteria
     if len(json.dumps(entry, ensure_ascii=False, allow_nan=False, default=str)) > MAX_SWARM_CHARS:
         for agent in agents:
             agent.pop("text", None)
@@ -281,10 +503,109 @@ def _clean_swarm(raw) -> dict | None:
         entry["reviews"] = reviews[:6]
         entry["messages"] = messages[:10]
         entry["memory"] = memory[:10]
+        if graph:
+            for node in graph["nodes"]:
+                node["text"] = node["text"][:200]
+            graph["edges"] = graph["edges"][:20]
+        if timeline:
+            entry["timeline"] = timeline[-8:]
+        if criteria:
+            entry["criteria"] = criteria[:4]
+        if isinstance(meta.get("missionReport"), str):
+            meta["missionReport"] = meta["missionReport"][:2_000]
+        if (len(json.dumps(entry, ensure_ascii=False, allow_nan=False, default=str))
+                > MAX_SWARM_CHARS):
+            entry.pop("graph", None)
+        if (len(json.dumps(entry, ensure_ascii=False, allow_nan=False, default=str))
+                > MAX_SWARM_CHARS):
+            # A full 64-member team can still exceed the card budget after the
+            # first trim.  Keep every member's identity and status rather than
+            # throwing the whole card away.
+            for agent in agents:
+                agent["output"] = agent["output"][:500]
+                agent["task"] = agent["task"][:300]
+                agent["summary"] = agent["summary"][:200]
+                agent["error"] = agent["error"][:200]
+                agent["note"] = agent["note"][:200]
+        if (len(json.dumps(entry, ensure_ascii=False, allow_nan=False, default=str))
+                > MAX_SWARM_CHARS):
+            for agent in agents:
+                for key in ("output", "text", "summary", "error", "note"):
+                    agent.pop(key, None)
+                agent["task"] = agent["task"][:120]
         if (len(json.dumps(entry, ensure_ascii=False, allow_nan=False, default=str))
                 > MAX_SWARM_CHARS):
             return None
     return entry
+
+
+def _clean_tool_activity(raw) -> dict | None:
+    """Keep a bounded, renderable record of one Solo turn's tool calls."""
+    if not isinstance(raw, dict):
+        return None
+    calls = []
+    for item in (raw.get("calls") if isinstance(raw.get("calls"), list) else [])[:MAX_TOOL_CALLS]:
+        if not isinstance(item, dict):
+            continue
+        entry = {
+            "id": _bounded_text(item.get("id"), 20),
+            "tool": _bounded_text(item.get("tool"), 80),
+            "label": _bounded_text(item.get("label"), 80),
+            "error": _bounded_text(item.get("error"), 1_000),
+        }
+        if "ok" in item:
+            entry["ok"] = bool(item["ok"])
+        if "input" in item:
+            value = _bounded_json(item["input"], MAX_TOOL_INPUT_CHARS)
+            if value is not None:
+                entry["input"] = value
+        if "output" in item:
+            value = _bounded_json(item["output"], MAX_TOOL_OUTPUT_CHARS)
+            if value is not None:
+                entry["output"] = value
+        if _finite(item.get("elapsed")):
+            entry["elapsed"] = item["elapsed"]
+        if isinstance(item.get("attempts"), int):
+            entry["attempts"] = max(1, min(10, item["attempts"]))
+        if item.get("cached"):
+            entry["cached"] = True
+        if entry["tool"] or entry["label"]:
+            calls.append(entry)
+    changed = []
+    for value in (raw.get("changed_files")
+                  if isinstance(raw.get("changed_files"), list) else [])[:32]:
+        path = _bounded_text(value, 300)
+        if path and path not in changed:
+            changed.append(path)
+    if isinstance(raw.get("changedFiles"), list):
+        for value in raw["changedFiles"][:32]:
+            path = _bounded_text(value, 300)
+            if path and path not in changed:
+                changed.append(path)
+    if not calls and not changed:
+        return None
+    activity = {"calls": calls, "changed_files": changed}
+    for key in ("rounds", "limit"):
+        if isinstance(raw.get(key), int):
+            activity[key] = max(0, raw[key])
+    encoded = json.dumps(activity, ensure_ascii=False, allow_nan=False, default=str)
+    if len(encoded) > MAX_TOOL_ACTIVITY_CHARS:
+        for call in calls:
+            if "output" in call:
+                call["output"] = _bounded_json(call["output"], 2_000)
+            if "input" in call:
+                call["input"] = _bounded_json(call["input"], 1_000)
+        encoded = json.dumps(activity, ensure_ascii=False, allow_nan=False, default=str)
+    while len(encoded) > MAX_TOOL_ACTIVITY_CHARS and len(calls) > 1:
+        calls.pop(0)
+        encoded = json.dumps(activity, ensure_ascii=False, allow_nan=False, default=str)
+    if len(encoded) > MAX_TOOL_ACTIVITY_CHARS:
+        for call in calls:
+            call.pop("output", None)
+            if "input" in call:
+                call["input"] = _bounded_json(call["input"], 500)
+        encoded = json.dumps(activity, ensure_ascii=False, allow_nan=False, default=str)
+    return activity
 
 
 def _clean_messages(raw) -> list[dict]:
@@ -321,6 +642,9 @@ def _clean_messages(raw) -> list[dict]:
         swarm = _clean_swarm(item.get("swarm"))
         if swarm:
             message["swarm"] = swarm
+        tools = _clean_tool_activity(item.get("tools"))
+        if tools:
+            message["tools"] = tools
         messages.append(message)
     return messages
 
@@ -330,7 +654,7 @@ def _read_messages(raw) -> list[dict]:
     if not isinstance(raw, list):
         return []
     try:
-        return _clean_messages(raw[:MAX_MESSAGES])
+        return _clean_messages(raw[-MAX_MESSAGES:])
     except BadRequestError:
         return []
 
@@ -376,6 +700,15 @@ class ChatStore:
         # metadata by file state so image attachments are not parsed again on
         # every refresh.
         self._listing: dict[Path, tuple[tuple[int, int], dict | None]] = {}
+        # Read-modify-write requests for the same conversation are serialised;
+        # two saves, or a save racing a delete, must not lose a message.
+        self._locks_guard = threading.Lock()
+        self._save_locks: dict[str, threading.Lock] = {}
+
+    def _lock_for(self, chat_id: str) -> threading.Lock:
+        """One lock per conversation, created on first use."""
+        with self._locks_guard:
+            return self._save_locks.setdefault(chat_id, threading.Lock())
 
     def _path(self, chat_id: str) -> Path:
         if not _ID.fullmatch(str(chat_id or "")):
@@ -460,50 +793,59 @@ class ChatStore:
         if not isinstance(document, dict):
             raise BadRequestError("A conversation must be a JSON object")
         now = time.time()
+        new_id = f"chat-{uuid.uuid4().hex[:12]}"
+        target_id = str(chat_id or new_id)
         if chat_id:
-            current = self.get(chat_id)
-        else:
-            current = {"id": f"chat-{uuid.uuid4().hex[:12]}", "created": now, "messages": [],
-                       "title": "", "titled": False, "pinned": False}
-        if "messages" in document:
-            current["messages"] = _clean_messages(document["messages"])
-        for key in ("model", "model_name", "system_prompt"):
-            if key in document:
-                current[key] = None if document[key] is None else str(document[key])[:20_000]
-        if isinstance(document.get("settings"), dict):
-            current["settings"] = _clean_settings(document["settings"])
-        if "pinned" in document:
-            current["pinned"] = bool(document["pinned"])
-        title = str(document.get("title") or "").strip()[:MAX_TITLE_CHARS]
-        if title:
-            current["title"] = title
-            current["titled"] = True
-        elif not current.get("titled"):
-            current["title"] = _title_from(current["messages"])
-        current["updated"] = now
-        try:
-            json.dumps(current, ensure_ascii=False, allow_nan=False, default=str)
-        except (TypeError, ValueError, RecursionError):
-            raise BadRequestError(
-                "The conversation contains a value JSON cannot store (NaN, infinity or "
-                "excessive nesting); remove it and save again"
-            ) from None
-        write_json(self._path(current["id"]), current, indent=None)
-        self._listing.pop(self._path(current["id"]), None)
-        return current
+            self._path(target_id)  # validate the identifier before taking the lock
+        with self._lock_for(target_id):
+            if chat_id:
+                current = self.get(target_id)
+            else:
+                current = {"id": target_id, "created": now, "messages": [],
+                           "title": "", "titled": False, "pinned": False}
+            if "messages" in document:
+                current["messages"] = _clean_messages(document["messages"])
+            for key in ("model", "model_name", "system_prompt"):
+                if key in document:
+                    current[key] = (None if document[key] is None
+                                    else str(document[key])[:20_000])
+            if isinstance(document.get("settings"), dict):
+                current["settings"] = _clean_settings(document["settings"])
+            if "pinned" in document:
+                current["pinned"] = bool(document["pinned"])
+            title = str(document.get("title") or "").strip()[:MAX_TITLE_CHARS]
+            if title:
+                current["title"] = title
+                current["titled"] = True
+            elif not current.get("titled"):
+                current["title"] = _title_from(current["messages"])
+            current["updated"] = now
+            try:
+                json.dumps(current, ensure_ascii=False, allow_nan=False, default=str)
+            except (TypeError, ValueError, RecursionError):
+                raise BadRequestError(
+                    "The conversation contains a value JSON cannot store (NaN, infinity or "
+                    "excessive nesting); remove it and save again"
+                ) from None
+            write_json(self._path(current["id"]), current, indent=None)
+            self._listing.pop(self._path(current["id"]), None)
+            return current
 
     def delete(self, chat_id: str) -> None:
         path = self._path(chat_id)
-        if not path.exists():
-            raise NotFoundError("Conversation not found")
-        path.unlink()
-        self._listing.pop(path, None)
+        with self._lock_for(str(chat_id)):
+            if not path.exists():
+                raise NotFoundError("Conversation not found")
+            path.unlink()
+            self._listing.pop(path, None)
         shutil.rmtree(chat_files_path(self.root, chat_id, create=False), ignore_errors=True)
 
     def clear(self) -> int:
         count = 0
         for path in self.folder.glob("chat-*.json"):
+            with self._lock_for(path.stem):
+                path.unlink(missing_ok=True)
+            self._listing.pop(path, None)
             shutil.rmtree(chat_files_path(self.root, path.stem, create=False), ignore_errors=True)
-            path.unlink(missing_ok=True)
             count += 1
         return count

@@ -27,22 +27,29 @@ Version comparison is numeric (`2.10.0` is newer than `2.9.9`), and a leading
 
 ## Studio
 
-Studio checks once after boot on a daemon thread and shows a non-modal panel
-when a release is available. The panel follows the git job and asks for a
-restart when it completes. Automatic checks can be turned off in
-**Models → Runtimes & settings**; **Check for updates** next to that setting
-runs a manual check either way.
+Studio checks after boot and then on a daemon timer (every six hours by
+default; set `update_check_hours`, clamped to 1–168, to change it) and shows a
+non-modal panel when a release is available. A failed check backs off from two
+minutes up to one hour and reports `retry_in`; a manual **Check again** bypasses
+the cache and the backoff. The panel follows the git job, shows the full release
+notes, and asks for a restart when it completes. It also runs a local preflight
+before offering **Update now**, so uncommitted tracked files or a detached HEAD
+are shown as blockers instead of failing halfway through a job. Automatic checks
+can be turned off in **Models → Runtimes & settings**; **Check for updates** next
+to that setting runs a manual check either way.
 
 The HTTP surface is small:
 
 | Route | Purpose |
 | --- | --- |
-| `GET /api/updates` | Cached status (local version, release, git facts, latest job); starts a background check when none exists. |
+| `GET /api/updates` | Cached status (local version, release, git facts, preflight, retry window, latest job); starts a background check when none exists. |
 | `POST /api/updates/check` | Starts a fresh background check. |
 | `POST /api/updates/apply` | Starts the update job (`202`), visible in the job centre. |
 
 A completed update reports `restart_required: true` when the checkout changed;
-the running process keeps the code it imported until it is restarted.
+the running process keeps the code it imported until it is restarted. The
+preflight is a read-only `git status`/`git rev-parse` pair and does not fetch or
+modify anything.
 
 ## What the update does
 

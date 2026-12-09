@@ -1,14 +1,14 @@
-# Agent Management Protocol (AMP) v1.10
+# Agent Management Protocol (AMP) v1.19
 
 AMP is the HTTP/JSON protocol for creating, validating, running, testing,
 debugging and scheduling AML agents in Mariana Studio. It is intentionally
 small enough for another LLM to use from a prompt and complete enough for a
 local automation suite.
 
-- Current version: `1.10` (a superset of `1.9`, `1.8`, `1.7`, `1.6`, `1.5`, `1.4`, `1.3`, `1.2`, `1.1` and `1.0`; see [Changes in 1.10](#12-changes-in-110))
+- Current version: `1.19` (a superset of `1.18`, `1.17`, `1.16`, `1.15`, `1.14`, `1.13`, `1.12`, `1.11`, `1.10`, `1.9`, `1.8`, `1.7`, `1.6`, `1.5`, `1.4`, `1.3`, `1.2`, `1.1` and `1.0`; see [Changes in 1.19](#119))
 - Transport: HTTP/1.1, JSON bodies, UTF-8
 - Base path: `/api/agents`
-- Language: [Agent Management Language (AML) v1.9](./AML.md)
+- Language: [Agent Management Language (AML) v1.19](./AML.md)
 - Discovery: `GET /api/agents/protocol`
 - Server default: `http://127.0.0.1:8765`
 
@@ -31,8 +31,8 @@ instead of hardcoding the schema.
 ```json
 {
   "protocol": "AMP",
-  "version": "1.10",
-  "aml_version": "1.9",
+  "version": "1.19",
+  "aml_version": "1.19",
   "tool_calling": {
     "formats": ["json", "dsml", "native"],
     "native_backends": ["openai-compatible", "anthropic", "ollama"],
@@ -42,7 +42,21 @@ instead of hardcoding the schema.
   "guardrails": {
     "assert": "A safe expression must be true; message explains the failure.",
     "validate": "A bounded JSON schema subset validates structured output.",
-    "model_fallback": "llm and agent nodes accept fallback_model."
+    "model_fallback": "llm and agent nodes accept fallback_model.",
+    "input_schema": "A top-level input_schema validates every manual, scheduled and subagent input before a run starts."
+  },
+  "input_schema": {
+    "field": "input_schema",
+    "applies_to": ["manual", "schedule", "subagent", "foreach"],
+    "empty": "An absent or empty schema accepts any JSON input.",
+    "on_mismatch": {"status": 400, "code": "invalid_run_input", "detail": "issues"},
+    "sample": "POST /api/agents/validate with the document and an input field",
+    "keywords": ["type", "required", "properties", "additionalProperties", "items",
+                 "enum", "const", "minimum", "maximum", "minLength", "maxLength",
+                 "minItems", "maxItems", "pattern", "anyOf", "title", "description"],
+    "limits": {"depth": 12, "schema_chars": 100000, "errors": 50,
+               "pattern_chars": 300, "enum_items": 100, "properties": 200,
+               "required": 100, "any_of": 10}
   },
   "transport": "HTTP/JSON",
   "base_path": "/api/agents",
@@ -57,6 +71,7 @@ instead of hardcoding the schema.
   "field_types": ["text", "template", "expression", "number", "select", "boolean", "json",
                   "model", "ability", "abilities", "agent"],
   "abilities": {"http.fetch": {"label": "HTTP request", "description": "...", "config": {},
+                               "required": ["url"],
                                "params": [{"key": "url", "label": "URL", "type": "template"}]},
                 "news.headlines": {"label": "News headlines", "description": "...", "config": {},
                                    "params": [{"key": "query", "label": "Search or topic", "type": "text"}]},
@@ -77,7 +92,8 @@ instead of hardcoding the schema.
                "swarm_agent_start", "swarm_agent_step", "swarm_agent_delta",
                "swarm_agent_status", "swarm_agent_tool", "swarm_agent_plan",
                "swarm_agent_end",
-               "swarm_message", "swarm_memory", "swarm_review", "swarm_context", "swarm_end"]
+               "swarm_message", "swarm_memory", "swarm_review", "swarm_context",
+               "swarm_mission", "swarm_verify", "swarm_conflict", "swarm_end"]
   },
   "run_statuses": ["queued", "running", "paused", "completed", "failed", "cancelled"],
   "polling": {"run": "GET /api/agents/runs/{run_id}?since=<seq>",
@@ -90,6 +106,11 @@ instead of hardcoding the schema.
 `min` / `max` / `step` (numbers) or `options` (`[[value, label], …]`, selects).
 `defaults` is the `data` of a new node. A client can render a complete editor
 for any node, including types added later, from this metadata alone.
+
+`input_schema` describes the document-level run contract: the position, the
+entry points it guards, the bounded keyword set and its limits, and the error
+shape returned on a mismatch. Clients should read it rather than hardcoding the
+schema subset.
 
 AMP 1.4 added `sqlite.query`, `csv.read` and `git.inspect` to the same discovery
 document, alongside the earlier coding abilities. The **IDE** workspace has its
@@ -167,6 +188,34 @@ Validate without saving. Always returns HTTP 200 with:
  "agent": {}}
 ```
 
+The body is the AML document. When the document declares `input_schema`, an
+`input` field alongside it checks a sample run input without starting a run:
+
+```json
+{
+  "name": "Digest",
+  "input_schema": {"type": "object", "required": ["message"]},
+  "input": {"message": ""},
+  "nodes": [
+    {"id": "start", "type": "start"},
+    {"id": "end", "type": "end"}
+  ],
+  "edges": [{"from": "start", "to": "end"}]
+}
+```
+
+The response then adds `input_ok` and `input_issues`:
+
+```json
+{"ok": true, "input_ok": false,
+ "input_issues": [{"path": "$.message", "rule": "required",
+                    "message": "missing required property 'message'"}]}
+```
+
+`input_ok` and `input_issues` are present when the request supplied `input`
+and the document itself validated. Input errors never change `ok`; the document
+contract and the sample value are reported separately.
+
 `ok` is false when `errors` is non-empty. Warnings never block saving or runs.
 `issues` carries the same messages with their location: `node` (a node id),
 `edge` (`[from, to]`) and `field` (a `data` key, or `"schedule"`), each `null`
@@ -231,7 +280,7 @@ Body:
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `input` | any JSON | `{}` | Passed to the start node. |
+| `input` | any JSON | `{}` | Passed to the start node and checked against `input_schema` when one is declared. |
 | `trigger` | string | `manual` | `manual`, `schedule`, or `subagent`. |
 | `dry_run` | bool | `false` | Mock LLMs; skip HTTP/file/shell/memory writes and delays. |
 | `debug` | bool | `false` | Enable breakpoints and single-step pauses. |
@@ -240,9 +289,14 @@ Body:
 The response is a run snapshot with HTTP 202. Execution continues in a
 background thread. Only one active run per agent is allowed. Field types are
 strict: a non-boolean `dry_run` or `debug`, an unknown `trigger`, a non-list
-`breakpoints`, or a breakpoint that names no node is rejected with 400. When
-Studio stops, active runs are cancelled; runs left active by a crash are marked
-failed on the next start.
+`breakpoints`, or a breakpoint that names no node is rejected with 400. When the
+document declares `input_schema`, the `input` is validated before a run is
+created; a mismatch returns 400, `code: invalid_run_input`, with
+`detail.issues` (`{path, rule, message}`, at most 50). The same check guards
+`scheduled` runs and `subagent`/`foreach` child calls, so a schedule that cannot
+satisfy the contract records the error instead of starting. When Studio stops,
+active runs are cancelled; runs left active by a crash are marked failed on the
+next start.
 
 ### `GET /api/agents/runs/{run_id}?since=<seq>`
 
@@ -275,10 +329,10 @@ Run statuses: `queued`, `running`, `paused`, `completed`, `failed`, `cancelled`.
 Node statuses: `pending`, `running`, `ok`, `error`, `paused`.
 
 Event types: `run_started`, `node_started`, `node_input`, `node_finished`,
-`node_failed`, `assistant_delta`, `reasoning_delta`, `tool_call`, `tool_result`,
-`validation`, `input_requested`, `input_received`, `input_timeout`, `breakpoint`,
-`resumed`, `log`, `run_completed`, `run_failed`, `run_cancelled`, and the swarm
-events in §3.1.
+`node_failed`, `assistant_delta`, `reasoning_delta`, `tool_call`, `tool_output`,
+`tool_result`, `validation`, `input_requested`, `input_received`, `input_timeout`,
+`breakpoint`, `resumed`, `log`, `run_completed`, `run_failed`, `run_cancelled`,
+and the swarm events in §3.1.
 
 - `node_input` carries the rendered `input` of a node (an LLM prompt, an ability
   input), truncated.
@@ -291,7 +345,9 @@ events in §3.1.
 - `tool_call` / `tool_result` report each ability an `agent` node used:
   `iteration`, `ability`, `input`, then `ok` and `output`. The event shape does
   not depend on how the model expressed the call: canonical JSON, DSML and
-  provider-native function calls produce the same pair.
+  provider-native function calls produce the same pair. Long local commands may
+  emit `tool_output` (`call`, `iteration`, `tool`, `text`) between them; it is
+  coalesced progress, and the complete bounded output remains on `tool_result`.
 - Swarm events carry `swarm` (the run-scoped swarm id), `node` (the owning flow
   node), `agent`, `round` and `phase`, so a UI can place every update on the
   right node, member and round.
@@ -365,6 +421,7 @@ The same object is available on its own:
   "unmet_criteria": [],
   "agents": [
     {"id": "profiler", "label": "Profiler", "role": "investigator",
+     "lead": "lead-1",
      "task": "Profile the training loop", "status": "done", "score": 4.5,
      "version": 2, "depends_on": [], "tool_calls": 3, "tool_retries": 1,
      "plan": [{"text": "Sample the loop", "status": "done"},
@@ -419,10 +476,11 @@ text is empty or too long.
 | `swarm_start` | `swarm`, `leader`, `strategy`, `requested_rounds`, `tools`, `limits` | The leader started planning. |
 | `swarm_plan` | `agents`, `strategy`, `rounds`, `success_criteria`, `notes` | The final team, plan, criteria and strategy. |
 | `swarm_leader` | `phase`, `text` | Leader status or plan notes. |
-| `swarm_round` | `round`, `phase` (`work`/`review`/`revise`/`stop`), `reviews` | A phase of the run started or ended. |
-| `swarm_agent_start` | `agent`, `label`, `role`, `phase`, `version` | A member started a phase. |
+| `swarm_round` | `round`, `phase` (`work`/`review`/`revise`/`verify`/`stop`), `reviews` | A phase of the run started or ended. |
+| `swarm_agent_start` | `agent`, `label`, `role`, `lead`, `phase`, `version` | A member started a phase. `lead` names the team lead when the member belongs to a team. |
 | `swarm_agent_step` | `agent`, `iteration`, `phase` | A model round began. |
 | `swarm_agent_delta` | `agent`, `iteration`, `text` | Streamed member content. |
+| `swarm_agent_reasoning` | `agent`, `iteration`, `phase`, `round`, `text` | Streamed member reasoning, kept separate from the visible answer. |
 | `swarm_agent_status` | `agent`, `message` | Reasoning or a status note. |
 | `swarm_agent_tool` | `agent`, `tool`, `input`, `ok`, `attempts`, `output` | A member's tool call and its result; `attempts` includes an automatic retry. |
 | `swarm_agent_plan` | `agent`, `plan`, `version`, `done`, `total` | A member replaced its plan. |
@@ -430,6 +488,8 @@ text is empty or too long.
 | `swarm_memory` | `agent`, `action`, `key`, `version`, `automatic` | A shared-blackboard change; `automatic` marks a runtime-published member result. |
 | `swarm_review` | `reviewer`, `target`, `score`, `issues`, `round` | A peer review was recorded. |
 | `swarm_context` | `agent`, `action` (`get`/`grant`/`denied`/`find`/`release`), `label`, `reference`, `granted`, `offset`, `total`, `context` | A context grant, denial, search or release. `context` is the current pool snapshot. |
+| `swarm_verify` | `command`, `check_kind`, `ok`, `output`, `round`, `phase` | One author-supplied or project-detected verification command completed. A failure is also added to `gaps` and `unmet_criteria`. |
+| `swarm_conflict` | `path`, `first`, `second` | Two members wrote the same file; the combined content needs review. |
 | `swarm_agent_end` | `agent`, `ok`, `status`, `output`, `summary`, `score`, `version`, `steps`, `usage` | A member finished or failed a phase. |
 | `swarm_end` | `ok`, `status`, `output`, `summary`, `agents`, `reviews` (count), `changed_files`, `timed_out` | The swarm finished and the leader returned its synthesis. `timed_out` is true when the work budget ended before every phase completed. |
 
@@ -701,6 +761,7 @@ Errors are `{"error": "<actionable detail>", "code": "<coarse code>"}`.
 | Code | HTTP | Meaning |
 |---|---:|---|
 | `bad_request` | 400 | Invalid JSON, AML, model selection, ability config, or request values. `error` contains the actionable detail. |
+| `invalid_run_input` | 400 | The run input does not match the agent's `input_schema`. `detail.issues` lists `{path, rule, message}`; the run was not started. |
 | `not_found` | 404 | Agent, run, template, model, endpoint or route missing. |
 | `conflict` | 409 | The agent already has an active run, the run is not active/debuggable, deletion conflicts with an active run, or a clone id already exists. |
 | `forbidden` | 403 | The request came from another web origin or was addressed to a non-local host name. |
@@ -746,7 +807,120 @@ Errors are `{"error": "<actionable detail>", "code": "<coarse code>"}`.
 
 ---
 
-## 12. Changes in 1.10
+## 12. Changes
+
+### 1.19
+
+- Swarm member snapshots and `swarm_agent_start`/`swarm_agent_end` events add
+  `lead`, the team-lead id when the leader groups a member under a coordinator.
+  The field is additive; a plan without team leads is unchanged. Unknown,
+  self-referential and cyclic lead ids are dropped without failing the run.
+- Discovery reports `version: "1.19"` and `aml_version: "1.19"`. The default
+  swarm model/tool concurrency rises to 32/64; routes and the document schema
+  are unchanged.
+
+### 1.18
+
+- Discovery reports `version: "1.18"` and `aml_version: "1.18"`. The language
+  change is additive: the new `download.fetch` ability (see the AML 1.18
+  changelog) with `tool=auto|builtin|aria2c|axel|lftp|bits|powershell|curl|wget|wget2|bitsadmin|certutil`
+  and result fields `command`, `connections`, `ranges`, `resumed`, `parallel`,
+  `native` and `platform`.
+
+### 1.17
+
+- Discovery reports `version: "1.17"` and `aml_version: "1.17"`. The language
+  change is additive (see the AML 1.17 changelog).
+- New `tool_output` events stream a long local command's progress before its
+  `tool_result`. New `swarm_agent_reasoning` events stream a member's reasoning
+  separately from `swarm_agent_delta`.
+
+### 1.16
+
+- Discovery reports `version: "1.16"` and `aml_version: "1.16"`. The language
+  change is additive (see the AML 1.16 changelog).
+- `code.verify` results add `unavailable` and `skipped` counters, the resolved
+  `python`/`python_version`, and an `unavailable` check with a `reason` and
+  `install` clue when a linter or module is missing.
+- `env.run` and `shell.exec` add `timeout_requested`/`timeout_clamped` when a
+  request exceeds 600 s; `shell.exec` adds `cwd`, `venv` and a `warning` for a
+  failed `cd`.
+
+### 1.15
+
+- Discovery reports `aml_version: "1.15"`. The language change is additive:
+  new `code.outline` and `code.verify` abilities, and `sha256` version guards on
+  `file.read`/`file.write`/`file.edit` (see the AML changelog).
+- `code.verify` runs each check without a shell and returns structured status,
+  output and failure lines. A result with no checks reports `verified: false`.
+
+### 1.14
+
+- Discovery reports `aml_version: "1.14"`. The language change is additive:
+  new `file.inspect`, `image.inspect`, `env.inspect`, `env.create`, `env.run`,
+  `browser.act`, `browser.screenshot` and `vision.analyze` abilities; a `swarm`
+  node `checks` field; and verify/conflict events (see the AML changelog).
+- `swarm_verify` reports each check's `command`, `check_kind`, `ok`, `output`,
+  `round` and `phase`; `swarm_conflict` reports `path`, `first` and `second`.
+  The run result and snapshot add `verification`, `verified`, `conflicts`,
+  `file_owners` and a bounded `coding` survey.
+
+### 1.13
+
+AMP 1.13 is additive; 1.12 clients keep working.
+
+- The leader plan may include `reads` (`path`, optional `start_line`/`end_line`)
+  and `edits` (`path`, `change`, optional `old`/`new`/`content`/`verify`). The
+  runtime reads every `reads` entry once in parallel before members start and
+  puts the survey in the prompt of every member that was granted `file.read` or
+  `file.inspect`; editors for `edits` run together in the first wave. Both
+  fields are optional and ignored by older clients.
+- Discovery reports `aml_version: "1.13"`. The language change is additive:
+  `code.diagnostics` now marks unsupported files as skipped and only reports
+  `ok` after checking at least one supported file, and `git.inspect` results
+  carry `repository: true` with an empty log for a repository without commits
+  (see the AML changelog).
+
+### 1.12
+
+AMP 1.12 is additive; 1.11 clients keep working.
+
+- Discovery's `abilities` entries now include `required`, the input keys the
+  ability cannot run without. `input_schema.applies_to` includes `foreach`.
+- The operation list publishes `GET /api/agents/templates` and
+  `GET /api/agents/templates/{template_id}`.
+- Discovery documents the swarm member `trace` action alongside `mission`, and
+  the `swarm` node exposes the tri-state `delegate` field.
+- Tool calling accepts the current DeepSeek DSML spellings. V4 uses
+  `<｜DSML｜tool_calls>`, V3.2 uses `<｜DSML｜function_calls>`, and V3.1's
+  special tokens are still read for local weights. String parameters are
+  literal, and markup inside a string value is never executed.
+
+### 1.11
+
+AMP 1.11 is additive; 1.10 clients keep working.
+
+- AML 1.11 adds the `ask_user` ability. An interactive client executes it and
+  returns the chosen answer; a non-interactive client receives an explanatory
+  error and the run continues without inventing a decision.
+- AML 1.10 adds the optional top-level `input_schema`. Manual, scheduled and
+  subagent run inputs are validated before the first node; a mismatch creates
+  no run and returns 400 with `code: invalid_run_input` and
+  `detail.issues`.
+- `POST /api/agents/validate` accepts an optional `input` sample and adds
+  `input_ok` and `input_issues` to the response. `ok` continues to describe the
+  document alone, so an invalid sample never turns a valid document into a
+  failed validation.
+- Discovery adds `input_schema` (entry points, error shape, keywords and
+  limits) and mentions it under `guardrails`, so a client can render and check
+  the contract without parsing the specification.
+- Swarm member objects accept `description`, `model`, `effort`, `fast` and
+  `deny_tools`, and a `swarm` node accepts `delegate`. A single supplied member
+  with the `auto` strategy returns the worker's answer directly, with no leader
+  planning or synthesis. This is the same delegation surface as the IDE's
+  `agent.swarm`; no separate subagent worker protocol is introduced.
+
+## 13. Changes in 1.10
 
 AMP 1.10 is additive; 1.9 clients keep working.
 
@@ -768,7 +942,7 @@ AMP 1.10 is additive; 1.9 clients keep working.
   `hits`, `misses`, `saved_seconds`, `entries`, `chars` and `inflight`, plus
   `prompt_cached_tokens` and `prompt_cache_hit_rate`.
 
-## 13. Changes in 1.9
+## 14. Changes in 1.9
 
 AMP 1.9 is additive; 1.8 clients keep working.
 
@@ -782,7 +956,7 @@ AMP 1.9 is additive; 1.8 clients keep working.
   `swarm` and `agent` nodes; writes are never retried. Failure observations may
   carry a `hint`, and an unknown tool id gets a closest-match suggestion.
 
-## 14. Changes in 1.8
+## 15. Changes in 1.8
 
 AMP 1.8 is additive; 1.7 clients keep working.
 
@@ -798,7 +972,7 @@ AMP 1.8 is additive; 1.7 clients keep working.
   node). Assert failures use the existing `node_failed` event and the normal
   retry/`on_error` policy.
 
-## 15. Changes in 1.7
+## 16. Changes in 1.7
 
 AMP 1.7 is additive; 1.6 clients keep working.
 
@@ -826,7 +1000,7 @@ AMP 1.7 is additive; 1.6 clients keep working.
 - AML 1.6 adds the matching `swarm` policy keys and the `context_chars` plan
   field.
 
-## 16. Changes in 1.6
+## 17. Changes in 1.6
 
 AMP 1.6 is additive; 1.5 clients keep working.
 
@@ -839,7 +1013,7 @@ AMP 1.6 is additive; 1.5 clients keep working.
   endpoint that rejects native tools falls back automatically.
 - AML 1.5 document syntax is unchanged; this is an interoperability addition.
 
-## 17. Changes in 1.5
+## 18. Changes in 1.5
 
 AMP 1.5 is additive; 1.4 clients keep working.
 
@@ -859,7 +1033,7 @@ AMP 1.5 is additive; 1.4 clients keep working.
 - Swarm IPC, shared memory and write scopes have explicit quotas, allow-lists
   and sanitisation; a malformed model turn is reported back to that model.
 
-## 18. Changes in 1.4
+## 19. Changes in 1.4
 
 AMP 1.4 is additive; 1.3 clients keep working.
 
@@ -873,7 +1047,7 @@ AMP 1.4 is additive; 1.3 clients keep working.
 - Top-level AML `vars` seed the run variables, and `llm` nodes with
   `format: "json"` return a parsed `json` value.
 
-## 19. Changes in 1.3
+## 20. Changes in 1.3
 
 AMP 1.3 is additive; 1.2 clients keep working.
 
@@ -890,7 +1064,7 @@ AMP 1.3 is additive; 1.2 clients keep working.
   process are marked failed on the next start.
 - HTTP abilities validate every redirect target and the connected peer address.
 
-## 20. Changes in 1.2
+## 21. Changes in 1.2
 
 AMP 1.2 is additive; 1.1 clients keep working.
 
@@ -905,7 +1079,7 @@ AMP 1.2 is additive; 1.1 clients keep working.
   search, diagnostic, session, revert and streaming-run operations under
   `/api/ide` without changing any `/api/agents` contract.
 
-## 21. Changes in 1.1
+## 22. Changes in 1.1
 
 AMP 1.1 is additive; 1.0 clients keep working.
 

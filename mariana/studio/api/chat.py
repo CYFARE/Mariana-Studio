@@ -13,28 +13,50 @@ MAX_CHAT_BYTES = 16_000_000
 
 def _chat_config(request) -> dict:
     """A chat request must be a JSON object, not an array or a scalar."""
-    config = request.json
+    config = request.large_json(MAX_CHAT_BYTES)
     if not isinstance(config, dict):
         raise BadRequestError("A chat request must be a JSON object with a model and messages")
     return config
 
 
+def _completion(app, config: dict):
+    """Plain completions stay on the gateway; a tool request runs a Solo loop."""
+    if "tools" not in config:
+        return app.gateway.chat(config)
+    prepared = app.chat_solo.prepare(config)
+    if prepared.tools:
+        return app.chat_solo.chat(prepared)
+    return app.gateway.chat(config)
+
+
+def _stream(app, config: dict, cancelled: threading.Event):
+    """Choose the plain stream or the Solo tool loop, validating before SSE opens."""
+    if "tools" not in config:
+        app.gateway.prepare(config)
+        return app.gateway.stream(config, cancelled)
+    prepared = app.chat_solo.prepare(config)
+    if prepared.tools:
+        return app.chat_solo.stream(prepared, cancelled)
+    app.gateway.prepare(config)
+    return app.gateway.stream(config, cancelled)
+
+
 @router.post("/api/chat")
 def complete_chat(app, request):
     """Run a chat to completion and return the reply."""
-    return app.gateway.chat(_chat_config(request))
+    return _completion(app, _chat_config(request))
 
 
 @router.post("/api/chat/stream")
 def stream_chat(app, request):
-    """Server-sent events: ``start``, ``status``, ``delta``, ``reasoning``, then ``done``."""
+    """Server-sent events: ``start``, ``status``, ``delta``/``tool_*``, then ``done``."""
     config = _chat_config(request)
-    app.gateway.prepare(config)  # fail with a proper status before the stream opens
     cancelled = threading.Event()
+    events = _stream(app, config, cancelled)  # fail with a status before the stream opens
 
-    def events():
+    def emit():
         try:
-            yield from app.gateway.stream(config, cancelled)
+            yield from events
         except StudioError as error:
             yield {"type": "error", **error.payload()}
         except Exception as error:  # noqa: BLE001 - the stream has started; report in-band
@@ -42,13 +64,13 @@ def stream_chat(app, request):
         finally:
             cancelled.set()
 
-    return EventStream(events())
+    return EventStream(emit())
 
 
 @router.post("/api/chat/swarm/stream")
 def stream_chat_swarm(app, request):
     """Server-sent events: ``swarm_*`` progress, then ``done`` with the reply."""
-    config = request.json
+    config = request.large_json(MAX_CHAT_BYTES)
     prepared = app.chat_swarm.prepare(config)  # fail with a proper status before the stream opens
     cancelled = threading.Event()
 

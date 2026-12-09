@@ -211,9 +211,13 @@
       };
     }
     if (status && status.error) {
+      const retry = Number(status.retry_in) || 0;
+      const retryText = retry > 0
+        ? ` Studio retries automatically in about ${Math.max(1, Math.ceil(retry / 60))} min.`
+        : "";
       return {
         title: "Update check failed",
-        subtitle: status.error,
+        subtitle: status.error + retryText,
         tone: "failed", percent: 0, stage: "Not checked",
       };
     }
@@ -270,15 +274,31 @@
     ]);
 
     const notes = status && status.release && status.release.notes ? status.release.notes.trim() : "";
-    $("update-notes").textContent = notes.slice(0, 360);
+    $("update-notes").textContent = notes.slice(0, 4000);
     $("update-notes").classList.toggle(
       "hidden", !notes || data.tone === "completed" || data.tone === "failed");
+
+    const preflight = status && status.preflight;
+    const blockers = preflight && preflight.ok === false
+      ? (Array.isArray(preflight.reasons) ? preflight.reasons : ["the checkout is not ready"])
+      : [];
+    const preflightBox = $("update-preflight");
+    preflightBox.classList.toggle("hidden", !blockers.length);
+    Studio.ui.render(preflightBox, blockers.length ? [
+      h("strong", { text: "Resolve before updating" }),
+      h("span", { text: blockers.join("; ") + "." }),
+      h("span", { class: "muted tiny",
+        text: "Commit or stash tracked changes, switch from a detached HEAD, then check again." }),
+    ] : []);
 
     const percent = Math.max(0, Math.min(100, Number(data.percent) || 0));
     $("update-bar").style.width = `${percent}%`;
     $("update-percent").textContent = `${Math.round(percent)}%`;
     $("update-progress").setAttribute("aria-valuenow", String(Math.round(percent)));
-    $("update-stage").textContent = data.stage || "";
+    const checked = status && status.checked_at
+      ? new Date(Number(status.checked_at) * 1000).toLocaleString() : "";
+    $("update-stage").textContent = [data.stage, checked ? `Checked ${checked}` : ""]
+      .filter(Boolean).join(" · ");
 
     const actions = Studio.ui.render($("update-actions"));
     if (job && job.active) {
@@ -289,6 +309,10 @@
     } else if ((job && job.status === "completed"
       && !(job.result && job.result.updated === false)) || (status && status.restart_required)) {
       actions.append(Studio.ui.button("Restart later", { small: true, kind: "primary", onclick: dismiss }));
+      actions.append(Studio.ui.button("Copy restart command", {
+        small: true, kind: "ghost",
+        onclick: () => Studio.copy("python mariana.py studio", "Restart command copied"),
+      }));
     } else if (status && status.checking) {
       actions.append(Studio.ui.button("Hide", { small: true, kind: "ghost", onclick: hide }));
     } else if (job && job.status === "failed") {
@@ -301,8 +325,12 @@
       actions.append(Studio.ui.button("Try again", { small: true, kind: "primary", onclick: apply }));
       actions.append(Studio.ui.button("Dismiss", { small: true, kind: "ghost", onclick: dismiss }));
     } else if (status && status.update_available) {
-      if (status.git && status.git.checkout && status.git.available) {
+      const git = status.git || {};
+      const blocked = Boolean(status.preflight && status.preflight.ok === false);
+      if (git.checkout && git.available && !blocked) {
         actions.append(Studio.ui.button("Update now", { small: true, kind: "primary", onclick: apply }));
+      } else if (blocked) {
+        actions.append(Studio.ui.button("Check again", { small: true, kind: "primary", onclick: open }));
       } else if (status.releases_url) {
         actions.append(h("a", {
           class: "button small primary", href: status.releases_url,
@@ -320,6 +348,7 @@
       actions.append(Studio.ui.button("Try again", { small: true, kind: "primary", onclick: open }));
       actions.append(Studio.ui.button("Dismiss", { small: true, kind: "ghost", onclick: hide }));
     } else {
+      actions.append(Studio.ui.button("Check again", { small: true, kind: "primary", onclick: open }));
       actions.append(Studio.ui.button("Close", { small: true, kind: "ghost", onclick: hide }));
     }
   }

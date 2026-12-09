@@ -7,9 +7,9 @@
 Mariana Studio's **Agents** workspace is a visual and programmatic automation suite.
 It has two public specifications:
 
-- [Agent Management Language (AML) v1.9](../mariana/agents/specs/AML.md) — the
+- [Agent Management Language (AML) v1.19](../mariana/agents/specs/AML.md) — the
   portable agent/flow document.
-- [Agent Management Protocol (AMP) v1.10](../mariana/agents/specs/AMP.md) — the
+- [Agent Management Protocol (AMP) v1.19](../mariana/agents/specs/AMP.md) — the
   HTTP/JSON protocol for creating, validating, running, testing, debugging and
   scheduling AML agents.
 
@@ -19,15 +19,111 @@ under `tool_calling`; every format shares the same allow-list, sandbox and event
 stream.
 
 Public web retrieval is available to Chat and the IDE: `http.fetch` reads a
-specific page and `news.headlines` reads an RSS/Atom feed (Google News by
-default, with Bing News as the automatic alternate) as dated headlines. Shell
+specific page, `news.headlines` reads an RSS/Atom feed (Google News by
+default, with Bing News as the automatic alternate) as dated headlines, and
+`download.fetch` moves a large public file into the sandbox (write permission
+required). Shell
 commands, a headless browser (`browser.fetch`) and private-network HTTP are a
 server-wide opt-in: enable **OS access** in Models → Runtimes, or start Studio
 with `MARIANA_AGENT_ALLOW_OS=1` / `MARIANA_AGENT_ALLOW_SHELL=1`. A node input or
 an imported document cannot widen that permission.
 
+Every tool call also passes the permission layer in
+`mariana/agents/permissions.py`. A hardcoded rule always denies a recursive
+delete of `/`, `~`, `$HOME`, `.` or `..`, including through `sh -c`, `sudo`,
+`env`, `eval`, `$(...)` or backticks. A recursive `rm` whose target is an
+unresolved variable or substitution is denied because it could expand to `/`.
+Server settings can then allow, confirm or deny a tool, with regular-expression
+rules per tool; a `confirm` call waits for a person and a non-interactive run
+treats it as denied. The same policy covers the IDE, Solo chat, AML flows and
+swarm members. See [IDE: tool permissions](ide.md#tool-permissions).
+
+Chat's **Solo** mode uses the same conversation workspace and tool catalogue as
+Swarm. With tools enabled, a solo turn is a short agent loop: the model either
+answers directly or asks for a tool, Chat runs it in
+`agent-workspace/files/chats/<chat-id>` and returns the observation, and the
+next call writes the answer. The final answer streams as the model writes it;
+the protocol JSON never reaches the chat bubble. Independent read-only calls run
+together, repeated reads reuse a run-scoped cache that a successful write
+clears, and a transient read failure is retried once. The reply card lists
+every call with its elapsed time and any changed files, and those files join the
+preview panel. Each turn is bounded to eight rounds and 180 seconds by default;
+both can be raised per request (`max_steps` up to 24, `max_seconds` up to 1800).
+File writes remain opt-in, public web retrieval is on by default, and OS access
+remains the server-wide setting described above.
+
 For the coding workspace and its dedicated `/api/ide` protocol, see
 [IDE: agentic coding in Studio](ide.md).
+
+## Coding, browser and environment abilities
+
+AML 1.14–1.19 add the abilities a long coding task needs beyond reading
+and editing text:
+
+- `file.inspect` is type-aware metadata for any file. It reports the MIME type,
+  kind, language, encoding and line count, a bounded text preview, JSON/CSV/TOML
+  structure, image dimensions and EXIF, archive entries (including Office
+  documents), SQLite tables, a PDF page count and a hex head for binary data,
+  then names the tool that can read the file next. `file.read` points a binary
+  hit at it instead of dead-ending and decodes UTF-8 or BOM-marked UTF-16 text.
+  `image.inspect` adds local pixel analysis
+  (brightness, contrast, dominant colours) and optional Tesseract OCR.
+- `code.outline` lists classes, functions, methods, types and imports with line
+  numbers (Python AST; bounded patterns elsewhere), so a large file can be read
+  and edited by symbol rather than in one pass. `code.verify` runs up to five
+  test/lint/build checks without a shell, detects a project venv (including
+  lane-named folders such as `.venv-gil`), returns each status, output tail,
+  parsed failure lines and the resolved python, marks a missing linter or module
+  as `unavailable` with an install clue, and refuses to call an empty run a pass.
+  `file.read` returns a whole-file `sha256`; `file.write` and
+  `file.edit` accept `expected_sha256` and refuse a stale write. A missed
+  `file.edit` block now returns the closest block with line numbers and a
+  similarity score, never an automatic fuzzy edit.
+- `env.inspect` surveys the project without starting a process: languages,
+  parsed manifests and dependencies, install/test/lint/build/run commands,
+  test files and frameworks, entry points, monorepo packages, Python virtual
+  environments and the toolchains available on the machine, including native
+  transfer and archive tools such as aria2c, curl, wget, BITS, PowerShell,
+  certutil, tar, unzip and 7z. `env.create`
+  creates a Python venv with `python -m venv` or installs Node dependencies from
+  the lockfile; `env.run` runs one command with `VIRTUAL_ENV` and the venv
+  scripts folder on PATH, and `shell.exec` accepts a `cwd` and uses a detected
+  project venv. Both honor a timeout up to 600 seconds and report a clamped
+  request. Long local commands emit live `tool_output` events while they run;
+  swarm members emit `swarm_agent_reasoning` separately from their answer. All
+  use fixed argument lists where they install or create anything, and require OS
+  access.
+- `browser.act` drives a page with up to twenty bounded actions (click, fill,
+  press, select, check, hover, wait, scroll, goto, upload) and returns the
+  resulting text, links, form fields and an optional ARIA snapshot.
+  `browser.screenshot` saves a page image in the sandbox and returns its path,
+  dimensions and local analysis. Both require Playwright and OS access; the
+  Playwright path also aborts private-address requests made by page JavaScript,
+  not only the URL the model supplied.
+- `download.fetch` moves large public files into the sandbox. The built-in path
+  uses parallel HTTP `Range` requests over one preallocated `.part` file, resumes
+  completed ranges from a small manifest, verifies size and optional SHA-256, and
+  removes a file that fails its checksum. When OS access is enabled, installed
+  Linux and Windows tools (aria2c, axel, lftp, BITS, PowerShell, curl, wget/wget2,
+  bitsadmin, certutil) are offered; the agent parses each candidate's own help
+  and builds an argument list only from the options it documents. No shell is
+  involved. A request carrying `Authorization`, `Cookie` or another sensitive
+  header stays on the built-in path so the value never appears in a process
+  list. The result reports the chosen transport, platform, parallel and native
+  flags, connection count, resumed state and command.
+  Chat offers it when writes are enabled and the IDE in Auto mode.
+- `vision.analyze` asks an author-configured OpenAI-compatible multimodal
+  endpoint about an image. The endpoint, model and API-key environment variable
+  live in the ability config, so a model cannot redirect the image; the key is
+  read from the environment and never returned. Use `image.inspect` when the
+  task can be answered offline.
+
+Chat grants `file.inspect`, `image.inspect`, `env.inspect` and `code.outline`
+whenever files are enabled; the browser, vision, environment and `code.verify`
+tools join the catalogue when OS access is enabled. The IDE exposes the same
+abilities in Ask, Edit and Auto where they make sense (outline, environment and
+image inspection in Ask/Edit; creation, verification, automation, screenshots
+and vision in Auto).
 
 Both are also served live by the Studio server and are readable in the designer's
 **Spec** panel:
@@ -52,7 +148,28 @@ a pause or a validation problem needs attention.
 
 A **Swarm** node uses the same inspector: pick the member model and goal, choose
 a strategy and feedback rounds, and optionally list member tasks, tools and
-write scopes. The document-wide **Swarm policy** in the agent settings caps
+write scopes. A swarm with one explicit member and the `auto` strategy is a
+delegation: the worker runs directly and its answer is the node output, with no
+leader plan, review loop or synthesis. Two or more members form a leader-planned
+team. A writing leader can return an `edits` plan with one entry per file; the
+runtime assigns one editor per file in the first wave, applies disjoint files in
+parallel under per-file locks, then reviews the edits in the configured feedback
+round. When the plan names more files than the team has agents, the entries are
+split into one editor batch per slot so every file keeps an owner. A swarm node
+with a project workspace also receives a bounded repository survey (languages,
+manifests, test/lint/build commands, venvs and entry points), adds likely test
+files to its parallel read survey, and runs verification after a write phase:
+`checks` commands or project-detected checks, with every result reported and a
+failure turned into a mission gap and an unmet criterion. Two members writing
+the same file emit `swarm_conflict`; the run result carries `verification`,
+`verified`, `conflicts`, `file_owners` and a bounded `coding` survey. A member
+that read a file also carries its `sha256` into the next `file.write`/`file.edit`
+automatically, so a peer's intervening change fails safely instead of being
+overwritten. Member objects may also set `description`, `model`, `effort`, `fast` and
+`deny_tools`, so a team can mix a strong planner model with cheap workers or a
+tool-free reasoning worker. This is the same mechanism the IDE exposes as
+`agent.swarm`; there is no separate subagent worker protocol. The document-wide
+**Swarm policy** in the agent settings caps
 agents, steps, rounds, time, messages, shared memory, write access and the
 run-wide context pool (`max_context_chars`, `max_agent_context_chars`,
 `max_context_item_chars`) for every swarm in that document. Members borrow from
@@ -62,15 +179,19 @@ only for the slice it actually returns, and an offset at or past the end is
 reported without touching the pool. Peer digests are ranked against the member's
 own task, identical results are sent once, and a result already shown in full (a
 review target, or an earlier pipeline stage) is not repeated. A review records
-its own feedback and keeps the member's work summary. A member that is still
-researching when it reaches its step budget gets one bounded extension, so a long
-coding or news task is not cut off mid-search; the run's time budget still caps
-the work.
+its own feedback and keeps the member's work summary. Compaction keeps the task
+at the head and tells the member to continue from the ledger and the newest
+observations, so a long member does not restart after its history is reduced. A
+member that is still researching when it reaches its step budget gets one bounded
+extension, so a long coding or news task is not cut off mid-search; the run's
+time budget still caps the work.
 
 The swarm inspector also exposes **Acceptance criteria**, **Reasoning effort**
 and **Self-check unfinished plans**. The leader derives testable criteria when
 none are supplied, gives every member a short plan, and may order members with
-`depends_on`; independent members run together while dependent waves wait.
+`depends_on`; independent members run together while dependent waves wait. If a
+plan accidentally closes a dependency cycle, only the edges that close it are
+dropped, so the rest of the chain keeps its order.
 Members update their plans as they work, and a member that tries to finish with
 open steps gets one chance to complete or justify them. After a review round the
 leader reports open gaps, which feed the next revision and the synthesis. The
@@ -83,6 +204,25 @@ lists run notes in a collapsible section. Files a swarm writes are added to
 Chat's preview panel; when automatic previews are on, the last previewable file
 opens as soon as the run finishes, so a built page, design or image is visible
 without selecting it by hand.
+
+The run also carries a bounded mission ledger. An exploration graph records
+`goal`, `criterion`, `intent`, `fact`, `finding` and `hint` nodes with
+`spawns`/`yields`/`derived_from`/`proves` lineage, file/tool/member/evidence
+anchors, per-author contribution counts and a planner-readable digest. Members
+can search the graph, attach evidence and add findings; the goal and the
+leader's criteria stay read-only to them. Every member tool step is indexed as a
+process trace that a peer can search and filter without repeating it; traces are
+leads, not verified facts. The leader's dependency-aware todolist persists across
+review rounds, supports claims, blockers, priorities and evidence, reports a
+percentage and ready frontier, and the review decision can advance it. A bounded
+timeline records every mission change with its actor. A member result is one
+fact node updated in place after each revision, repeating an identical claim is
+idempotent, an explicit blocker survives the member's later successful phase,
+and reviewer verification findings name their round. Chat cards and the IDE
+swarm card show mission progress, criterion coverage, blocked steps, activity,
+graph anchors and trace counts, while the result and snapshot expose the full
+bounded state under `todos`, `graph`, `trace`, `traces`, `trace_agents`,
+`timeline`, `criteria`, `progress` and a Markdown `mission.report`.
 
 ### Latency and cache reuse
 
@@ -101,14 +241,27 @@ surface the hits and hit rate while the run is live. The cache is never written
 to disk.
 
 The leader has a free hand to plan a large team. The safety ceiling is 64
-agents (default 16 in AML, 8 in Chat and 16 in the IDE); the leader is told to
+agents (default 16 in AML, 16 in Chat and 32 in the IDE); the leader is told to
 size the team to the work, give every independent workstream its own member in
-one wave, and never add filler. Model calls
-and tool executions are metered by separate semaphores (defaults 16 and 32
+one wave, and never add filler. When a plan has eight or more members the leader
+is told to appoint 2-5 **team leads** and put subagents under them with a `lead`
+field. A lead is an organisational grouping, not a dependency: the lead and its
+team start in the same first wave unless a task truly consumes another member's
+output, and each lead reviews its own team first, with up to half of the review
+slots reserved for team leads. The mission
+graph draws the `spawns` edge from the lead's intent to each subagent, and the
+IDE and Chat cards group the team under its lead. Model calls
+and tool executions are metered by separate semaphores (defaults 32 and 64
 concurrent, overridable with `MARIANA_SWARM_MODEL_CONCURRENCY` and
 `MARIANA_SWARM_TOOL_CONCURRENCY`) so a large plan queues safely instead of
-firing every provider and disk call at once. A single read pool serves every
-member, so a large team cannot create hundreds of per-turn threads. Planning
+firing every provider and disk call at once. The IDE and Chat size the model
+semaphore to the agent ceiling, so a full 64-agent first wave can call the
+provider together. A single read pool serves every
+member, so a large team cannot create hundreds of per-turn threads. The leader
+can list files in a `reads` plan; the runtime fetches the whole list in parallel
+before any member starts and puts the survey in every read-capable member
+prompt, avoiding a sequential first round of identical reads. Leader `edits` entries still become
+one editor per file in the first wave. Planning
 output grows with the team size, and reports from more than 12 agents are
 condensed in parallel groups before the final synthesis, so every member stays
 represented without exceeding the leader's prompt.
@@ -140,13 +293,35 @@ back with a short recovery hint, an unknown tool id gets a closest-match
 suggestion, and a third identical call is called out explicitly. These rules are
 published under `swarm.reliability` in AMP discovery.
 
+Project commands do not inherit Studio's virtual environment. `env.run`,
+`code.verify` and `shell.exec` detect a project venv at the workspace root,
+including lane-named folders such as `.venv-gil`, and report the resolved
+`python` path. Without one, the server's `VIRTUAL_ENV` and its `bin` folder are
+removed from the child environment, so a check cannot pass inside Studio's own
+packages by accident. `code.verify` marks a missing linter or module as
+`unavailable` with an install hint instead of counting it as a code failure.
+
 ### Real-project reads and the hot cache
 
-Below the run cache, a process-wide hot cache keeps decoded workspace files in
+Below the run cache, a process-wide hot cache keeps workspace file bytes in
 RAM, keyed by absolute path and `mtime_ns`/size so a changed file is never served
 stale. Its budget is a fifth of available memory (64 MiB–2 GiB) and can be set
 with `MARIANA_HOT_CACHE_MB`. Writes and shell commands that may change files
 invalidate entries; large and binary files are never stored.
+
+Agent and run store snapshots are cached the same way: listing parses only
+files whose `mtime_ns`/size changed, and saving, trimming or deleting an entry
+invalidates it. A long run history therefore opens without re-reading every run
+file, while a live run's latest save is always visible.
+
+The decoded layer above it keeps the text and a compact `array('Q')` table of
+line offsets, so a repeated `file.read`, `file.search`, `code.diagnostics` or
+`csv.read` reuses the decode, the line split and the SHA-256 digest. A line
+range is then a slice instead of a scan. Concurrent readers of one file
+share a single decode. Its budget is a tenth of free RAM (32 MiB–1 GiB,
+`MARIANA_TEXT_CACHE_MB`). These layers deliberately stay in portable Python:
+the offset table, C-level decode/split and hashlib digest need no compiler, GPU
+driver or operating-system change.
 
 `file.read` now lists a directory instead of failing, follows symlinks that stay
 inside the sandbox, reports binary files, streams files above 8 MB by line range,
@@ -164,6 +339,19 @@ reasoning consumes the visible output budget gets one compact evidence-only
 repair prompt. Short runs reserve 15% of their budget for synthesis, and member
 prompts keep the shared instruction/briefing prefix first so the first member
 warms the provider cache for the rest.
+
+A successful read-only result can also be reused by the *next* swarm run in the
+same workspace. The key is the workspace, tool, normalised input and the file's
+`mtime_ns`/size, so an edited file is an automatic miss; directory scans and
+repository-wide tools stay run-scoped. Set `MARIANA_SWARM_HOT_AGENTS=0` to keep
+reuse inside one run. The result and snapshot report `reuse_hits`,
+`reuse_saved_seconds`, `reuse_entries` and the decoded-text hit counters under
+`cache`.
+
+Member signals are delivered through one deque per recipient instead of a scan
+over the whole message history, and a condition variable lets a caller wait for
+the next message without polling. `swarm_end` and the result carry
+`signals: {sent, delivered, pending, history, quota}`.
 
 On the 3.5k-file Shotcut checkout with the saved DeepSeek endpoint, a read-only
 bug audit finished in 156 s with 46 tool calls and no failures, a targeted
@@ -211,6 +399,19 @@ characters, a 400,000-character context bank, 96,000 characters per agent and
 `compacted_chars`, `compression_ratio`, `context_episodes`, `context_items` and
 `evidence_anchors`.
 
+**Hierarchical memory.** CRAFT compresses the active context; a separate
+bounded memory keeps what should survive it. `mariana/agents/memory.py` stores
+`working`, `episodic` and `semantic` items with source, key, importance, access
+count and CRAFT anchors. Recall is a deterministic hybrid score: term overlap,
+anchor matching, importance, per-tier recency decay and access frequency, with
+a small semantic-tier prior. Consolidation merges repeated episodes, promotes
+durable decisions and verification findings to semantic memory, and prunes the
+store to its item budget. The IDE persists one store per workspace under
+`agent-workspace/ide/memory/` and adds the best few items to a prompt as
+background; `ask_user` answers become durable workspace preferences. Swarm
+blackboards use relevance recall for each member's task and for review and
+synthesis, instead of sending only the newest notes.
+
 Reference direction: *Context Compression for LLM Agents: A Survey of Methods,
 Failure Modes, and Evaluation* and its curated index
 [`YerbaPage/Awesome-Agent-Context-Compression`](https://github.com/YerbaPage/Awesome-Agent-Context-Compression).
@@ -235,7 +436,10 @@ for its **Live output** pane, hides token deltas from the event log by default,
 and keeps the full JSON behind each row's **Details** disclosure. The same
 deltas feed a one-line live preview on the flow canvas node and the swarm card,
 with character count, streaming rate and first-delta latency. Chat uses the same
-affordances for its live turn row and reasoning panel.
+affordances for its live turn row and reasoning panel. Reasoning is display
+only: native tool-call markup is stripped from the accumulated text, including
+inside fenced code samples, before it is shown, so a thought panel never turns
+into a copy of the DSML envelope.
 
 The **New agent** button offers the short starting paths: describe the agent in
 plain language, use a working template, import AML, or start blank. The same
@@ -284,15 +488,17 @@ An agent is a directed flowchart:
 - exactly one `start` node and at least one `end` node;
 - `llm`, `agent` (an LLM that picks abilities itself), `tool`, `condition`,
   `assert` (a guardrail), `validate` (structured-output schema check),
-  `transform`, `delay`, `human` (approval or input), `subagent`, `foreach`,
+  `transform`, `delay`, `human` (approval or input), `subagent` (a single-member
+  delegation), `foreach`,
   `memory`, and `note` nodes;
 - edges with an optional `true` / `false` branch;
 - explicitly granted abilities (HTTP, sandboxed files with edit/search/tree,
-  SQLite, CSV/TSV, Git inspection, memory, math, time, diagnostics, and opt-in
-  shell);
-- optional top-level `vars` for initial values and `format: "json"` on `llm`
-  nodes for parsed structured replies; `fallback_model` on `llm` and `agent`
-  nodes keeps a run alive when a provider fails;
+  SQLite, CSV/TSV, Git inspection, memory, math, time, diagnostics, `ask_user`,
+  and opt-in shell);
+- optional top-level `vars` for initial values, `input_schema` for a run-input
+  contract, and `format: "json"` on `llm` nodes for parsed structured replies;
+  `fallback_model` on `llm` and `agent` nodes keeps a run alive when a provider
+  fails;
 - a durable schedule (`interval`, `cron`, or `once`).
 
 Runs, run events, memory, sandbox files, and schedule state live in
@@ -307,7 +513,11 @@ arrays, enums, numeric/length bounds, patterns and `anyOf` — and can either
 stop the node or continue in warn mode with `valid` and `errors` available to a
 condition. Unknown schema keywords are rejected instead of silently ignored.
 Both are read-only and work in dry-run mode, so a flow can be tested without
-side effects. `llm` and `agent` nodes may also set `fallback_model`; a provider
+side effects. An optional top-level `input_schema` applies the same bounded
+schema subset to the run input before the first node, for manual, scheduled and
+subagent runs; AMP rejects a mismatch with `invalid_run_input` and the precise
+failing paths, and the validate endpoint can check a sample input without
+starting a run. `llm` and `agent` nodes may also set `fallback_model`; a provider
 failure is logged and the call is retried on the fallback model.
 
 While a run is active, `GET /api/agents/runs/{run_id}/events?since=<seq>` streams
@@ -372,5 +582,10 @@ with an empty `{}` body — the server uses it to refuse cross-site requests.
 - Private HTTP targets are blocked unless the specific ability sets
   `allow_private: true`.
 - `shell.exec` is disabled unless the server starts with
-  `MARIANA_AGENT_ALLOW_SHELL=1`.
+  `MARIANA_AGENT_ALLOW_SHELL=1` / `MARIANA_AGENT_ALLOW_OS=1` or `allow_os_access`
+  is enabled. Every call additionally passes the hardcoded recursive-delete
+  denylist and the configured tool permission policy; a `confirm` decision needs
+  an interactive client, otherwise the call is denied.
+- `ask_user` never guesses: a non-interactive client receives an explanatory
+  error instead of an invented answer.
 - Imported AML is executable. Review abilities and URLs before running.

@@ -5,6 +5,21 @@
   const Studio = window.Studio;
   const BYTE_UNITS = ["B", "KB", "MB", "GB", "TB"];
 
+  /* en-US grouping without entering the ICU formatter for integers, which the
+     tables and live meters call many times per update. */
+  function groupInteger(value) {
+    if (Object.is(value, -0)) return "-0";
+    if (Math.abs(value) >= 1e21) return value.toLocaleString("en-US");
+    const digits = String(Math.abs(value));
+    if (digits.length <= 3) return String(value);
+    let output = "";
+    for (let index = 0; index < digits.length; index += 1) {
+      if (index > 0 && (digits.length - index) % 3 === 0) output += ",";
+      output += digits[index];
+    }
+    return value < 0 ? `-${output}` : output;
+  }
+
   const format = {
     bytes(value) {
       if (!Number.isFinite(value) || value < 0) return "—";
@@ -17,7 +32,8 @@
       return `${amount.toFixed(unit === 0 || amount >= 100 ? 0 : 1)} ${BYTE_UNITS[unit]}`;
     },
     number(value) {
-      return Number.isFinite(value) ? value.toLocaleString("en-US") : "—";
+      if (!Number.isFinite(value)) return "—";
+      return Number.isInteger(value) ? groupInteger(value) : value.toLocaleString("en-US");
     },
     compact(value) {
       if (!Number.isFinite(value)) return "—";

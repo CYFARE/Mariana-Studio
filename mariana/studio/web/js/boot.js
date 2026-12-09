@@ -63,6 +63,7 @@
     const menuOpen = () => $("app").classList.contains("menu-open");
     const setMenu = (open, moveFocus = false) => {
       $("app").classList.toggle("menu-open", open);
+      document.body.classList.toggle("menu-open", open);
       $("shell-menu").setAttribute("aria-expanded", String(open));
       $("shell-menu").setAttribute("aria-label", open ? "Close navigation" : "Open navigation");
       if (!moveFocus) return;

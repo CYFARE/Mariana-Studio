@@ -1,6 +1,6 @@
 # Sprint-DRV: single-pass training for a hybrid diffusion–autoregressive language model
 
-**Whitepaper · Mariana v2.3.2 · 2026-11-20**
+**Whitepaper · Mariana v2.3.4 · 2026-12-08**
 
 | | |
 | --- | --- |
@@ -110,11 +110,12 @@ training device.
 ### 2.3 The legacy two-pass objective
 
 Let `x` be the clean byte sequence, `x̃` the corrupted hybrid input, `r_i` the
-region indicator, `t_i` the time bucket, and `f_θ` the backbone. The legacy
-trainer computes
+region indicator, `t_i` the time bucket, and `f_θ` the backbone. Each training
+row supplies `L + 1` bytes; the model reads `x_0..x_{L-1}` and predicts the
+next-byte targets `x_1..x_L`. The legacy trainer computes
 
 $$
-\mathcal{L}_{\text{AR}} = \frac{1}{L-1}\sum_{i=0}^{L-2}
+\mathcal{L}_{\text{AR}} = \frac{1}{L}\sum_{i=0}^{L-1}
   \mathrm{CE}\big(f_\theta(x)_i,\; x_{i+1}\big),
 $$
 
@@ -125,8 +126,8 @@ $$
 
 $$
 \mathcal{L}_{\text{align}} = \frac{1}{|D|}\sum_{i \in D}
-  \mathrm{KL}\Big(\mathrm{softmax}\big(f_\theta(\tilde{x},t,r)_i\big)
-  \;\Big\|\;\mathrm{softmax}\big(f_\theta(x)_{i-1}\big)\Big),
+  \mathrm{KL}\Big(\mathrm{softmax}\big(f_\theta(x)_{i-1}\big)
+  \;\Big\|\;\mathrm{softmax}\big(f_\theta(\tilde{x},t,r)_i\big)\Big),
 $$
 
 $$
@@ -274,7 +275,7 @@ inference graph.
 | Vectorized corruption and mask construction on the training device | Removes the Python loop over the batch and the synchronous host-to-device handoff. |
 | Pinned CUDA batches and nonblocking copies | Hides host-to-device latency behind compute. |
 | One fixed-shape CE with masked reductions | Avoids variable-sized boolean indexing and GPU synchronization; compilation-friendly. |
-| Detached on-device metrics | Host synchronization happens once at logging instead of once per metric per micro-batch. |
+| Detached on-device metrics | Metrics stay on the device; the scalar non-finite-gradient guard reads one value per optimizer step, and logging synchronizes once per interval instead of once per metric per micro-batch. |
 | Corpus buffer released after row construction | Large in-memory corpora are not retained while training. |
 | Optional grouped MoE GEMMs | Exact top-k grouped CUDA AMP GEMMs with a custom backward; dense and reference paths remain available. |
 
@@ -429,7 +430,7 @@ with a clearly bounded tradeoff in full-sequence alignment.
   author      = {{Mariana contributors}},
   institution = {Mariana},
   year        = {2026},
-  version     = {2.3.2},
+  version     = {2.3.4},
   url         = {https://github.com/CYFARE/Mariana/blob/main/docs/whitepapers/sprint-drv.md}
 }
 ```

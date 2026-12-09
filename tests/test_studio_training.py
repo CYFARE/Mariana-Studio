@@ -51,6 +51,10 @@ def test_studio_cli_and_ncm_command():
         {"technique": "fast", "compile": True}, "/tmp/corpus.txt", Path("/tmp/model.pt"), ROOT,
     )
     assert "--compile" in compiled
+    eager = build_training_command(
+        {"technique": "fast", "compile": False}, "/tmp/corpus.txt", Path("/tmp/model.pt"), ROOT,
+    )
+    assert "--no-compile" in eager and "--compile" not in eager
 
 
 def test_axiom_training_command_options():
@@ -111,6 +115,152 @@ def test_moe_and_latent_command_options():
         {**config, "technique": "ncm"}, "/tmp/corpus.txt", Path("/tmp/model.pt"), ROOT,
     )
     assert "--moe" not in ncm and "--latent" not in ncm
+
+
+def test_cf_loopt_command_options():
+    command = build_training_command(
+        {"technique": "fast", "cf_loopt": True, "w_cf_depth": 0.3,
+         "w_cf_entropy": 0.02, "w_cf_consistency": 0.07,
+         "w_cf_exit": 0.11, "w_cf_ponder": 0.012,
+         "w_cf_prior": 0.013, "cf_prior_lambda": 0.7,
+         "cf_halt_threshold": 0.75},
+        "/tmp/corpus.txt", Path("/tmp/model.pt"), ROOT,
+    )
+    assert "--cf-loopt" in command
+    assert command[command.index("--w-cf-depth") + 1] == "0.3"
+    assert command[command.index("--w-cf-entropy") + 1] == "0.02"
+    assert command[command.index("--w-cf-consistency") + 1] == "0.07"
+    assert command[command.index("--w-cf-exit") + 1] == "0.11"
+    assert command[command.index("--w-cf-ponder") + 1] == "0.012"
+    assert command[command.index("--w-cf-prior") + 1] == "0.013"
+    assert command[command.index("--cf-prior-lambda") + 1] == "0.7"
+    assert command[command.index("--cf-halt-threshold") + 1] == "0.75"
+    assert "--no-cf-curriculum" not in command
+    assert "--cf-full-depth-prob" not in command
+
+    tuned = build_training_command(
+        {"technique": "fast", "cf_loopt": True, "cf_loop_curriculum": False,
+         "cf_full_depth_prob": 0.5},
+        "/tmp/corpus.txt", Path("/tmp/model.pt"), ROOT,
+    )
+    assert "--no-cf-curriculum" in tuned
+    assert tuned[tuned.index("--cf-full-depth-prob") + 1] == "0.5"
+    assert tuned[tuned.index("--w-cf-exit") + 1] == "0.1"
+    assert tuned[tuned.index("--w-cf-ponder") + 1] == "0.01"
+    assert tuned[tuned.index("--w-cf-prior") + 1] == "0.01"
+    assert tuned[tuned.index("--cf-prior-lambda") + 1] == "0.5"
+    assert tuned[tuned.index("--cf-halt-threshold") + 1] == "0.0"
+    assert "--cf-loopt" not in build_training_command(
+        {"technique": "fast"}, "/tmp/corpus.txt", Path("/tmp/model.pt"), ROOT,
+    )
+
+    from mariana.studio.errors import BadRequestError
+
+    for invalid in (0.0, 1.0):
+        with pytest.raises(BadRequestError, match="cf_prior_lambda must be between"):
+            build_training_command(
+                {"technique": "fast", "cf_loopt": True,
+                 "cf_prior_lambda": invalid},
+                "/tmp/corpus.txt", Path("/tmp/model.pt"), ROOT,
+            )
+
+
+def test_cf_loopt_command_composes_with_moe_and_saint():
+    command = build_training_command(
+        {"technique": "fast", "moe": True, "latent_mode": "saint",
+         "cf_loopt": True, "cf_full_depth_prob": 0.5, "w_cf_prior": 0.02,
+         "thoughts": 4, "latent_symbols": 16, "latent_window": 8,
+         "latent_min_thoughts": 1, "latent_block_size": 2,
+         "latent_continuous_slots": 1, "latent_refine_steps": 0},
+        "/tmp/corpus.txt", Path("/tmp/model.pt"), ROOT,
+    )
+    for flag in ("--moe", "--latent", "--cf-loopt"):
+        assert flag in command
+    assert command[command.index("--cf-full-depth-prob") + 1] == "0.5"
+    assert command[command.index("--w-cf-prior") + 1] == "0.02"
+
+
+def test_continue_does_not_override_the_checkpoint_loop_depth():
+    config = {"technique": "fast", "mode": "continue", "loops": 3}
+    command = build_training_command(
+        config, "/tmp/corpus.txt", Path("/tmp/model.pt"), ROOT,
+    )
+    assert "--loops" not in command
+    fresh = build_training_command(
+        {**config, "mode": "fresh"}, "/tmp/corpus.txt", Path("/tmp/model.pt"), ROOT,
+    )
+    assert fresh[fresh.index("--loops") + 1] == "3"
+
+
+def test_continue_does_not_override_the_checkpoint_training_mode():
+    config = {"technique": "fast", "mode": "continue"}
+    command = build_training_command(
+        config, "/tmp/corpus.txt", Path("/tmp/model.pt"), ROOT,
+    )
+    assert "--fast" not in command and "--legacy" not in command
+    assert "--resume" in command
+    fresh = build_training_command(
+        {**config, "mode": "fresh"}, "/tmp/corpus.txt", Path("/tmp/model.pt"), ROOT,
+    )
+    assert "--fast" in fresh and "--legacy" not in fresh
+    legacy = build_training_command(
+        {**config, "mode": "fresh", "technique": "legacy"},
+        "/tmp/corpus.txt", Path("/tmp/model.pt"), ROOT,
+    )
+    assert "--legacy" in legacy and "--fast" not in legacy
+
+
+def test_continue_never_combines_resume_and_init_from():
+    command = build_training_command(
+        {"technique": "fast", "mode": "continue", "init_from": "/tmp/base.pt"},
+        "/tmp/corpus.txt", Path("/tmp/model.pt"), ROOT,
+    )
+    assert "--resume" in command
+    assert "--init-from" not in command
+
+
+def test_checkpoint_step_accepts_the_drv_stage_marker(tmp_path):
+    path = tmp_path / "drv.pt"
+    torch.save({"stage": "drv", "step": 4, "cfg": {}, "model": {}}, path)
+    assert _checkpoint_step(path, "drv") == 4
+    torch.save({"stage": "generator", "step": 4, "cfg": {}, "model": {}}, path)
+    with pytest.raises(ValueError, match="DRV-LM"):
+        _checkpoint_step(path, "drv")
+
+
+def test_continue_preserves_the_checkpoint_training_mode(tmp_path):
+    folder = make_corpus(tmp_path / "input")
+    (tmp_path / "trained-model").mkdir()
+    checkpoint = tmp_path / "trained-model" / "legacy.pt"
+    torch.save(
+        {"stage": None, "step": 3, "cfg": {"fast_train": False}, "model": {}},
+        checkpoint,
+    )
+    manager = TrainingManager(tmp_path)
+    with patch.object(TrainingManager, "_run", return_value=None):
+        job = manager.start({
+            "technique": "fast", "mode": "continue", "name": "legacy.pt",
+            "folder": str(folder), "steps": 2, "backup": False,
+        })
+    assert job["technique"] == "legacy"
+    assert "Legacy" in job["title"]
+
+
+def test_continue_rejects_a_base_checkpoint(tmp_path):
+    folder = make_corpus(tmp_path / "input")
+    (tmp_path / "trained-model").mkdir()
+    checkpoint = tmp_path / "trained-model" / "legacy.pt"
+    torch.save(
+        {"stage": None, "step": 3, "cfg": {"fast_train": False}, "model": {}},
+        checkpoint,
+    )
+    manager = TrainingManager(tmp_path)
+    with pytest.raises(ValueError, match="Continue resumes"):
+        manager.start({
+            "technique": "fast", "mode": "continue", "name": "legacy.pt",
+            "folder": str(folder), "steps": 2, "backup": False,
+            "init_from": str(tmp_path / "base.pt"),
+        })
 
 
 def test_training_mode_command_matrix():
@@ -453,12 +603,40 @@ def test_http_training_and_chat_workflow(tmp_path):
 
 
 @pytest.mark.slow
+def test_continue_keeps_cf_checkpoint_depth(tmp_path):
+    folder = make_corpus(tmp_path / "input")
+    with studio(tmp_path / "workspace") as (server, base):
+        first = {
+            **TINY_DRV, "folder": str(folder), "name": "cf-continue.pt",
+            "steps": 1, "loops": 2, "cf_loopt": True, "cf_full_depth_prob": 1.0,
+        }
+        request(base + "/api/train", first)
+        job = wait_for_job(base)
+        assert job["status"] == "completed", "\n".join(job["logs"])
+
+        request(base + "/api/train", {
+            **first, "mode": "continue", "steps": 2, "loops": 3,
+        })
+        job = wait_for_job(base)
+        assert job["status"] == "completed", "\n".join(job["logs"])
+        assert job["current_step"] == 2 and job["total_steps"] == 2
+        state = torch.load(
+            tmp_path / "workspace" / job["checkpoint"], weights_only=False,
+        )
+        assert state["step"] == 3
+        assert state["cfg"]["cf_loopt"] is True
+        assert state["cfg"]["max_loops"] == 2
+
+
+@pytest.mark.slow
 def test_moe_saint_training_workflow(tmp_path):
     folder = make_corpus(tmp_path / "input")
     with studio(tmp_path / "workspace") as (server, base):
         request(base + "/api/train", {
             **TINY_DRV, "folder": str(folder), "name": "moe-saint.pt", "steps": 1, "ctx": 64,
-            "moe": True, "latent_mode": "saint", "thoughts": 4, "latent_symbols": 16,
+            "loops": 2, "moe": True, "latent_mode": "saint", "cf_loopt": True,
+            "cf_full_depth_prob": 1.0, "w_cf_prior": 0.02,
+            "cf_prior_lambda": 0.7, "thoughts": 4, "latent_symbols": 16,
             "latent_window": 8, "latent_min_thoughts": 1, "latent_block_size": 2,
             "latent_continuous_slots": 1, "latent_refine_steps": 0, "latent_grammar_prob": 0.0,
             "w_latent_rl": 0.1,
@@ -467,9 +645,41 @@ def test_moe_saint_training_workflow(tmp_path):
         assert job["status"] == "completed", "\n".join(job["logs"])
         state = torch.load(tmp_path / "workspace" / job["checkpoint"], weights_only=False)
         assert state["cfg"]["use_moe"] is True and state["cfg"]["use_latent"] is True
+        assert state["cfg"]["cf_loopt"] is True
+        assert state["cfg"]["cf_prior_lambda"] == pytest.approx(0.7)
+        assert any(key.startswith("cf_loopt.") for key in state["model"])
+        assert any("CF-LoopT:" in line for line in job["logs"])
         assert state["cfg"]["latent_saint"] is True and state["cfg"]["n_latent_symbols"] == 16
         assert state["cfg"]["latent_continuous_slots"] == 1
         assert any("SAINT:" in line for line in job["logs"])
+
+
+@pytest.mark.slow
+def test_cf_loopt_training_workflow(tmp_path):
+    folder = make_corpus(tmp_path / "input")
+    with studio(tmp_path / "workspace") as (server, base):
+        request(base + "/api/train", {
+            **TINY_DRV, "folder": str(folder), "name": "cf-loopt.pt", "steps": 1,
+            "loops": 3, "cf_loopt": True, "cf_full_depth_prob": 0.9,
+            "cf_loop_curriculum": False,
+            "w_cf_depth": 0.15, "w_cf_entropy": 0.02, "w_cf_consistency": 0.04,
+            "w_cf_exit": 0.12, "w_cf_ponder": 0.02, "w_cf_prior": 0.015,
+            "cf_prior_lambda": 0.7, "cf_halt_threshold": 0.9,
+        })
+        job = wait_for_job(base)
+        assert job["status"] == "completed", "\n".join(job["logs"])
+        state = torch.load(tmp_path / "workspace" / job["checkpoint"], weights_only=False)
+        cfg = state["cfg"]
+        assert cfg["cf_loopt"] is True and cfg["max_loops"] == 3
+        assert cfg["cf_loop_curriculum"] is False
+        assert cfg["cf_full_depth_prob"] == pytest.approx(0.9)
+        assert cfg["w_cf_exit"] == pytest.approx(0.12)
+        assert cfg["w_cf_ponder"] == pytest.approx(0.02)
+        assert cfg["w_cf_prior"] == pytest.approx(0.015)
+        assert cfg["cf_prior_lambda"] == pytest.approx(0.7)
+        assert cfg["cf_halt_threshold"] == pytest.approx(0.9)
+        assert any(key.startswith("cf_loopt.") for key in state["model"])
+        assert any("CF-LoopT:" in line for line in job["logs"])
 
 
 @pytest.mark.slow

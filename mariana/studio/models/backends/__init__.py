@@ -19,6 +19,9 @@ import re
 import threading
 from dataclasses import dataclass, field
 
+from ....agents.aml import ABILITY_TYPES
+from ....agents.tools import required_arguments
+
 EMPTY_REPLY = "(No readable text generated)"
 TRANSCRIPT_LABELS = {"system": "System", "user": "User", "assistant": "Assistant"}
 TRANSCRIPT_STOPS = ("\nUser:", "\nSystem:")
@@ -44,6 +47,21 @@ class ChatRequest:
     cancelled: threading.Event = field(default_factory=threading.Event)
 
 
+def content_text(content) -> str:
+    """Plain text for one message; image parts become a short note."""
+    if not isinstance(content, list):
+        return "" if content is None else str(content)
+    text = "".join(
+        str(part.get("text", "")) for part in content
+        if isinstance(part, dict) and part.get("type", "text") == "text"
+    )
+    images = sum(1 for part in content
+                 if isinstance(part, dict) and part.get("type") == "image_url")
+    if images:
+        text += f"\n[{images} attached image{'s' if images != 1 else ''}]"
+    return text
+
+
 def transcript(messages: list[dict]) -> str:
     """Render messages as ``Role: text`` lines — the layout for models without a chat template.
 
@@ -51,7 +69,7 @@ def transcript(messages: list[dict]) -> str:
     fine-tuned on chat data sees the same layout at inference time.
     """
     return "".join(
-        f"{TRANSCRIPT_LABELS.get(message['role'], 'User')}: {message['content']}\n"
+        f"{TRANSCRIPT_LABELS.get(message['role'], 'User')}: {content_text(message['content'])}\n"
         for message in messages
     )
 
@@ -103,7 +121,9 @@ def _parameter_schema(param: dict) -> dict:
     elif kind == "boolean":
         schema["type"] = "boolean"
     elif kind == "json":
-        schema["type"] = "object"
+        # A JSON value may be an object, array or scalar.  Restricting it to an
+        # object made providers reject array inputs such as sqlite parameters.
+        schema = {}
     elif kind == "abilities":
         schema.update({"type": "array", "items": {"type": "string"}})
     elif kind == "select":
@@ -126,14 +146,24 @@ def _parameter_schema(param: dict) -> dict:
     return schema
 
 
-def tool_parameters(parameters) -> dict:
+def tool_parameters(parameters, tool_type: str = "", config=None) -> dict:
     """A JSON Schema object for one tool's parameters."""
     properties = {}
     for param in parameters if isinstance(parameters, list) else []:
         if isinstance(param, dict) and str(param.get("key") or "").strip():
             properties[str(param["key"]).strip()] = _parameter_schema(param)
     schema = {"type": "object", "properties": properties}
-    required = [key for key in properties if key in _REQUIRED_PARAMS]
+    if tool_type in ABILITY_TYPES:
+        # The ability table is the source of truth: an optional query on
+        # news.headlines must not be marked required just because file.search
+        # also uses a key called query.
+        required_keys = set(required_arguments(tool_type))
+    else:
+        required_keys = set(_REQUIRED_PARAMS)
+    # A value fixed by the grant does not need to be repeated by the model.
+    granted = config if isinstance(config, dict) else {}
+    required = [key for key in properties
+                if key in required_keys and granted.get(key) in (None, "")]
     if required:
         schema["required"] = required
     return schema
@@ -148,17 +178,25 @@ def native_tools(tools) -> tuple[list[dict], dict[str, str]]:
         if not isinstance(tool, dict):
             continue
         tool_id = str(tool.get("id") or tool.get("type") or "").strip()
+        tool_type = str(tool.get("type") or tool_id).strip()
         if not tool_id or tool.get("enabled") is False:
             continue
         alias = tool_alias(tool_id, used)
         aliases[alias] = tool_id
+        params = tool.get("params")
+        if not isinstance(params, list) or (not params and tool_type in ABILITY_TYPES):
+            # AML abilities are normalized to {id, type, label, enabled, config};
+            # the IDE builds the same shape.  The live ability table still owns
+            # their parameter schema, so a missing list must not become an empty
+            # provider schema.
+            params = ABILITY_TYPES.get(tool_type, {}).get("params") or []
         schemas.append({
             "type": "function",
             "function": {
                 "name": alias,
                 "description": str(tool.get("description") or tool.get("label")
                                    or tool_id)[:1024],
-                "parameters": tool_parameters(tool.get("params")),
+                "parameters": tool_parameters(params, tool_type, tool.get("config")),
             },
         })
     return schemas, aliases

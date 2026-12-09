@@ -3,26 +3,38 @@
 from __future__ import annotations
 
 import http.client
+import hashlib
+import io
 import os
+import shlex
 import shutil
 import sqlite3
+import struct
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
+import zipfile
+import zlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
+from mariana.agents.aml import ExpressionError
 from mariana.agents.tools import (
     ToolError,
     _GuardedRedirectHandler,
+    _capture_stream,
     _guarded_connection,
     _private_address,
     execute_ability,
+    json_safe,
     missing_required_arguments,
     normalise_tool_arguments,
     resolve_tool_id,
+    tool_failure_hint,
 )
 from tests.helpers import mock_provider, serving
 
@@ -34,6 +46,19 @@ def run(tmp_path: Path, ability_type: str, payload=None, **config):
         {"id": "probe", "type": ability_type, "config": config}, payload or {},
         {"agent": {"id": "test"}}, tmp_path, files_root=project,
     )
+
+
+def test_a_permission_denial_is_not_reported_as_a_path_problem():
+    hint = tool_failure_hint(
+        "shell.exec", "Blocked by the built-in safety rule: recursive deletion")
+    assert "safety" in hint and "manually" in hint
+    hint = tool_failure_hint(
+        "file.read", "file.read is denied by the tool permission policy")
+    assert "permission policy" in hint and "retry" in hint
+    assert "path or operation" not in hint
+    hint = tool_failure_hint(
+        "shell.exec", "This client cannot ask for permission; set the tool to allow")
+    assert "cannot prompt" in hint and "retry" in hint
 
 
 def test_file_root_override_edits_atomically_and_refuses_ambiguity(tmp_path):
@@ -53,6 +78,22 @@ def test_file_root_override_edits_atomically_and_refuses_ambiguity(tmp_path):
         run(tmp_path, "file.edit", {"path": "notes.txt", "old": "missing", "new": "x"})
     with pytest.raises(ToolError, match="inside"):
         run(tmp_path, "file.read", {"path": "../outside.txt"})
+
+
+def test_file_edit_preserves_a_utf8_bom_and_matches_the_visible_text(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    path = project / "bom.py"
+    path.write_bytes(b"\xef\xbb\xbfvalue = 1\n")
+    read = run(tmp_path, "file.read", {"path": "bom.py"})
+    assert read["content"] == "value = 1\n"
+    edited = run(tmp_path, "file.edit", {
+        "path": "bom.py", "old": "value = 1", "new": "value = 2",
+        "expected_sha256": read["sha256"],
+    })
+    assert edited["changed"] is True
+    assert path.read_bytes().startswith(b"\xef\xbb\xbf")
+    assert path.read_text(encoding="utf-8-sig") == "value = 2\n"
 
 
 def test_file_edit_refuses_to_corrupt_non_utf8_bytes(tmp_path):
@@ -86,6 +127,58 @@ def test_file_read_reports_the_last_included_line_and_the_continuation(tmp_path)
     assert second["start_line"] == first["next_start_line"]
     assert second["end_line"] >= second["start_line"]
     assert second["content"].startswith(f"value_{second['start_line']} = ")
+
+
+def test_file_read_handles_empty_files_and_past_the_end_starts(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "empty.txt").write_text("", encoding="utf-8")
+    (project / "short.txt").write_text("one\ntwo\n", encoding="utf-8")
+
+    empty = run(tmp_path, "file.read", {"path": "empty.txt"})
+    assert empty["content"] == "" and empty["total_lines"] == 0
+    assert empty["start_line"] == 1 and empty["end_line"] == 0
+
+    past = run(tmp_path, "file.read", {"path": "short.txt", "start_line": 99})
+    assert past["content"] == "" and past["total_lines"] == 2
+    assert past["start_line"] == 99 and "past the end" in past["hint"]
+
+
+def test_file_read_decodes_utf16_text_and_keeps_a_stable_hash(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    path = project / "notes.txt"
+    path.write_text("hello\nworld\n", encoding="utf-16")
+
+    result = run(tmp_path, "file.read", {"path": "notes.txt"})
+    assert result["content"] == "hello\nworld\n"
+    assert "binary" not in result and len(result["sha256"]) == 64
+
+    inspected = run(tmp_path, "file.inspect", {"path": "notes.txt"})
+    assert inspected["encoding"].startswith("utf-16")
+    assert inspected["preview"].startswith("hello")
+
+
+def test_file_inspect_handles_an_empty_csv(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "empty.csv").write_text("", encoding="utf-8")
+    result = run(tmp_path, "file.inspect", {"path": "empty.csv"})
+    assert result["kind"] == "data"
+    assert result["structured"]["columns"] == []
+    assert result["structured"]["rows_sampled"] == 0
+
+
+def test_infinite_numeric_arguments_fall_back_instead_of_crashing(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "a.txt").write_text("needle\n", encoding="utf-8")
+    read = run(tmp_path, "file.read", {
+        "path": "a.txt", "start_line": float("inf"), "end_line": float("inf"),
+    })
+    assert read["content"] == "needle\n" and read["start_line"] == 1
+    listed = run(tmp_path, "file.list", {"max_entries": float("inf")})
+    assert [item["path"] for item in listed["entries"]] == ["a.txt"]
 
 
 def test_file_read_marks_one_line_that_exceeds_the_character_budget(tmp_path):
@@ -126,6 +219,94 @@ def test_diagnostics_reports_python_and_json_problems(tmp_path):
     rules = {(issue["path"], issue["rule"]) for issue in report["issues"]}
     assert ("bad.py", "syntax") in rules and ("data.json", "json") in rules
     assert all(issue["line"] >= 1 for issue in report["issues"])
+
+
+def test_diagnostics_reuses_unmodified_file_results(tmp_path, monkeypatch):
+    from mariana.agents import tools as tools_module
+
+    calls = {"count": 0}
+    original = tools_module._pyflakes_issues
+
+    def counted(text, relative):
+        calls["count"] += 1
+        return original(text, relative)
+
+    monkeypatch.setattr(tools_module, "_pyflakes_issues", counted)
+    marker = f"# cache marker {tmp_path.name}\n"
+    project = tmp_path / "project"
+    project.mkdir()
+    source = project / "app.py"
+    source.write_text(marker + "import os\n\nprint(os.name)\n", encoding="utf-8")
+
+    first = run(tmp_path, "code.diagnostics", {})
+    second = run(tmp_path, "code.diagnostics", {})
+    assert first == second and calls["count"] == 1
+
+    source.write_text(marker + "import os\nimport sys\n\nprint(sys.version)\n",
+                      encoding="utf-8")
+    changed = run(tmp_path, "code.diagnostics", {})
+    assert calls["count"] == 2 and changed["files_checked"] == 1
+
+
+def test_diagnostics_never_passes_an_unsupported_file(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "page.php").write_text("<?php echo 'hi';\n", encoding="utf-8")
+
+    report = run(tmp_path, "code.diagnostics", {"path": "page.php"})
+    assert report["ok"] is False
+    assert report["files_checked"] == 0
+    assert report["files_skipped"] == 1 and report["files_unsupported"] == 1
+    assert report["unsupported_extensions"] == [".php"]
+    assert ".php" in report["note"] and "php -l" in report["note"]
+    assert ".pyw" in report["supported_extensions"]
+
+
+def test_diagnostics_checks_pyw_and_counts_unsupported_files(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "app.pyw").write_text("def broken(:\n    pass\n", encoding="utf-8")
+    (project / "site.js").write_text("const okay = true;\n", encoding="utf-8")
+
+    report = run(tmp_path, "code.diagnostics", {"path": "app.pyw"})
+    assert report["files_checked"] == 1 and report["ok"] is False
+    assert report["issues"][0]["path"] == "app.pyw"
+    assert report["issues"][0]["rule"] == "syntax"
+
+    report = run(tmp_path, "code.diagnostics", {})
+    assert report["files_checked"] == 1
+    assert report["files_skipped"] == 1 and report["files_unsupported"] == 1
+    assert report["unsupported_extensions"] == [".js"]
+    assert report["ok"] is False  # the .pyw syntax error is still reported
+
+
+def test_diagnostics_distinguishes_unreadable_files_from_unsupported(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "binary.py").write_bytes(b"\x00\x01")
+    report = run(tmp_path, "code.diagnostics", {"path": "binary.py"})
+    assert report["ok"] is False and report["files_checked"] == 0
+    assert report["files_skipped"] == 1 and report["files_unsupported"] == 0
+    assert "read as text" in report["note"]
+
+
+def test_diagnostics_bounds_the_file_and_issue_scan(tmp_path, monkeypatch):
+    from mariana.agents import tools as tools_module
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (project / "b.py").write_text("x = 2\n", encoding="utf-8")
+    monkeypatch.setattr(tools_module, "MAX_DIAGNOSTIC_FILES", 1)
+    bounded = run(tmp_path, "code.diagnostics", {})
+    assert bounded["files_checked"] == 1 and bounded["truncated"] is True
+
+    monkeypatch.setattr(tools_module, "MAX_DIAGNOSTIC_FILES", 200)
+    (project / "bad1.py").write_text("def broken(:\n", encoding="utf-8")
+    (project / "bad2.py").write_text("def broken2(:\n", encoding="utf-8")
+    monkeypatch.setattr(tools_module, "MAX_DIAGNOSTIC_ISSUES", 1)
+    limited = run(tmp_path, "code.diagnostics", {})
+    assert len(limited["issues"]) == 1 and limited["truncated"] is True
 
 
 def test_symlinks_cannot_expose_files_outside_the_sandbox(tmp_path):
@@ -484,6 +665,449 @@ def test_news_headlines_falls_back_from_google_to_bing(tmp_path, monkeypatch):
     assert result["fallbacks"] and "google" in result["fallbacks"][0]
 
 
+def png_bytes(width: int = 1, height: int = 1) -> bytes:
+    """A valid RGB PNG without third-party libraries."""
+    rows = b"".join(b"\x00" + b"\xff\x00\x00" * width for _ in range(height))
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+def test_file_read_versions_and_stale_writes_are_refused(tmp_path):
+    run(tmp_path, "file.write", {"path": "a.py", "content": "value = 1\n"})
+    read = run(tmp_path, "file.read", {"path": "a.py"})
+    assert len(read["sha256"]) == 64 and read["bytes"] == 10
+
+    edited = run(tmp_path, "file.edit", {
+        "path": "a.py", "old": "value = 1", "new": "value = 2",
+        "expected_sha256": read["sha256"],
+    })
+    assert edited["changed"] is True and edited["sha256"] != read["sha256"]
+
+    with pytest.raises(ToolError, match="SHA-256 mismatch"):
+        run(tmp_path, "file.edit", {
+            "path": "a.py", "old": "value = 2", "new": "value = 3",
+            "expected_sha256": read["sha256"],
+        })
+    assert (tmp_path / "project" / "a.py").read_text(encoding="utf-8") == "value = 2\n"
+
+    with pytest.raises(ToolError, match="expected_sha256"):
+        run(tmp_path, "file.write", {
+            "path": "new.py", "content": "x = 1\n", "expected_sha256": read["sha256"],
+        })
+
+
+def test_file_edit_suggests_the_closest_block_on_a_whitespace_mismatch(tmp_path):
+    run(tmp_path, "file.write", {
+        "path": "module.py", "content": "def run():\n    return 1\n",
+    })
+    with pytest.raises(ToolError) as failure:
+        run(tmp_path, "file.edit", {
+            "path": "module.py", "old": "def run():\n  return 1\n", "new": "changed",
+        })
+    message = str(failure.value)
+    assert "Closest match" in message and "lines 1-2" in message
+    assert "def run():" in message
+
+
+def test_code_outline_returns_symbols_without_reading_the_whole_file(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "module.py").write_text(
+        "class Box:\n    def open(self):\n        return True\n\n"
+        "def build(value):\n    return value\n", encoding="utf-8")
+    result = run(tmp_path, "code.outline", {"path": "module.py"})
+    assert result["engine"] == "ast"
+    assert {item["name"] for item in result["symbols"]} == {"Box", "open", "build"}
+    (project / "blob.bin").write_bytes(b"\x00\x01")
+    binary = run(tmp_path, "code.outline", {"path": "blob.bin"})
+    assert binary["ok"] is False and "binary" in binary["error"]
+
+
+def test_code_verify_runs_checks_without_a_shell_and_reports_failures(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    passing = [sys.executable, "-c", "print('ok')"]
+    failing = [sys.executable, "-c", "print('boom'); raise SystemExit(2)"]
+    result = execute_ability(
+        {"id": "verify", "type": "code.verify", "config": {}},
+        {"commands": [passing, failing], "timeout": 30},
+        {"agent": {"id": "test"}}, tmp_path, files_root=project, os_access=True)
+    assert result["ok"] is False and result["verified"] is True
+    assert result["passed"] == 1 and result["failed"] == 1
+    assert result["checks"][0]["ok"] is True
+    assert result["checks"][0]["failures"] == []
+    assert result["checks"][1]["ok"] is False
+    assert result["checks"][1]["failures"]
+
+    dry = execute_ability(
+        {"id": "verify", "type": "code.verify", "config": {}},
+        {"commands": [passing]}, {"agent": {"id": "test"}}, tmp_path,
+        files_root=project, os_access=True, dry_run=True)
+    expected = " ".join(shlex.quote(value) for value in passing)
+    assert dry["dry_run"] is True and dry["commands"] == [expected]
+
+
+def test_code_verify_does_not_claim_verification_when_no_check_can_run(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    result = execute_ability(
+        {"id": "verify", "type": "code.verify", "config": {}},
+        {"commands": ["echo 'unterminated"], "timeout": 30},
+        {"agent": {"id": "test"}}, tmp_path, files_root=project, os_access=True)
+    assert result["ok"] is False and result["verified"] is False
+    assert result["checks"][0]["error"] and "returncode" not in result["checks"][0]
+
+
+def test_code_verify_labels_a_missing_tool_as_unavailable(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    missing = [sys.executable, "-m", "mariana_missing_module_xyz"]
+    result = execute_ability(
+        {"id": "verify", "type": "code.verify", "config": {}},
+        {"commands": [missing], "timeout": 30},
+        {"agent": {"id": "test"}}, tmp_path, files_root=project, os_access=True)
+    assert result["ok"] is False and result["verified"] is True
+    assert result["failed"] == 0 and result["unavailable"] == 1
+    check = result["checks"][0]
+    assert check["unavailable"] is True
+    assert "mariana_missing_module_xyz" in check["reason"]
+    assert check["install"] == "python -m pip install mariana_missing_module_xyz"
+    assert "could not run" in result["hint"]
+
+
+def test_code_verify_refuses_no_checks_and_requires_os_access(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    result = execute_ability(
+        {"id": "verify", "type": "code.verify", "config": {}}, {},
+        {"agent": {"id": "test"}}, tmp_path, files_root=project, os_access=True)
+    assert result["ok"] is False and result["verified"] is False
+    assert "did not run" in result["note"]
+    with pytest.raises(ToolError, match="OS access"):
+        execute_ability(
+            {"id": "verify", "type": "code.verify", "config": {}}, {},
+            {"agent": {"id": "test"}}, tmp_path, files_root=project)
+
+
+def test_file_inspect_reads_type_specific_metadata(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "main.py").write_text("print('hi')\n", encoding="utf-8")
+    (project / "shot.png").write_bytes(png_bytes(4, 3))
+    with zipfile.ZipFile(project / "bundle.zip", "w") as archive:
+        archive.writestr("word/document.xml", "<doc/>")
+    connection = sqlite3.connect(project / "data.db")
+    connection.execute("create table item (id integer)")
+    connection.commit()
+    connection.close()
+
+    text = run(tmp_path, "file.inspect", {"path": "main.py"})
+    assert text["kind"] == "source" and text["language"] == "Python"
+    assert "print('hi')" in text["preview"] and text["line_count"] == 1
+
+    image = run(tmp_path, "file.inspect", {"path": "shot.png"})
+    assert image["kind"] == "image" and image["width"] == 4 and image["height"] == 3
+
+    archive = run(tmp_path, "file.inspect", {"path": "bundle.zip"})
+    assert archive["format"] == "docx" and archive["office"] == "docx"
+
+    database = run(tmp_path, "file.inspect", {"path": "data.db"})
+    assert database["format"] == "sqlite" and database["tables"][0]["name"] == "item"
+
+
+def test_image_inspect_analyses_an_image_and_rejects_other_files(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "shot.png").write_bytes(png_bytes(2, 2))
+    (project / "notes.txt").write_text("text", encoding="utf-8")
+    result = run(tmp_path, "image.inspect", {"path": "shot.png"})
+    assert result["kind"] == "image" and result["width"] == 2
+    with pytest.raises(ToolError, match="not an image"):
+        run(tmp_path, "image.inspect", {"path": "notes.txt"})
+
+
+def test_env_inspect_surveys_the_project(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\ndependencies = ["pytest"]\n', encoding="utf-8")
+    (project / "tests").mkdir()
+    (project / "tests" / "test_demo.py").write_text("def test_x(): pass\n",
+                                                       encoding="utf-8")
+    result = run(tmp_path, "env.inspect", {})
+    assert any(item["name"] == "Python" for item in result["languages"])
+    assert result["commands"]["test"]
+    assert result["summary"]
+
+
+def test_env_inspect_uses_workspace_relative_paths_for_a_subfolder(tmp_path):
+    project = tmp_path / "project"
+    package = project / "pkg"
+    (package / "src").mkdir(parents=True)
+    (package / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\ndependencies = ["pytest"]\n', encoding="utf-8")
+    (package / "src" / "app.py").write_text("print('hi')\n", encoding="utf-8")
+    scan = execute_ability(
+        {"id": "env", "type": "env.inspect", "config": {}},
+        {"path": "pkg"}, {"agent": {"id": "test"}}, tmp_path, files_root=project)
+    assert scan["path"] == "pkg"
+    assert "pkg/src/app.py" in scan["files"]
+    assert scan["manifests"][0]["path"] == "pkg/pyproject.toml"
+    assert "pkg/pyproject.toml" in scan["summary"]
+
+
+def test_env_create_validates_a_dry_run(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "requirements.txt").write_text("pytest\n", encoding="utf-8")
+    result = execute_ability(
+        {"id": "env", "type": "env.create", "config": {}},
+        {"kind": "python", "install": True}, {"agent": {"id": "test"}}, tmp_path,
+        files_root=project, dry_run=True, os_access=True)
+    assert result["dry_run"] is True and result["kind"] == "python"
+    assert result["install_command"] == ["-r", "requirements.txt"]
+    with pytest.raises(ToolError, match="OS access"):
+        execute_ability(
+            {"id": "env", "type": "env.create", "config": {}}, {"kind": "python"},
+            {"agent": {"id": "test"}}, tmp_path, files_root=project, dry_run=True)
+
+
+def test_env_create_installs_from_a_setup_cfg_project(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "setup.cfg").write_text("[metadata]\nname = demo\n", encoding="utf-8")
+    result = execute_ability(
+        {"id": "env", "type": "env.create", "config": {}},
+        {"kind": "python", "install": True}, {"agent": {"id": "test"}}, tmp_path,
+        files_root=project, dry_run=True, os_access=True)
+    assert result["kind"] == "python"
+    assert result["install_command"] == ["-e", "."]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX virtualenv layout")
+def test_env_run_puts_the_virtual_environment_on_path(tmp_path):
+    project = tmp_path / "project"
+    scripts = project / ".venv" / "bin"
+    scripts.mkdir(parents=True)
+    (project / ".venv" / "pyvenv.cfg").write_text("version = 3.12.1\n", encoding="utf-8")
+    fake = scripts / "python"
+    fake.write_text("#!/bin/sh\nprintf 'venv:%s' \"$VIRTUAL_ENV\"\n", encoding="utf-8")
+    fake.chmod(0o755)
+    result = execute_ability(
+        {"id": "run", "type": "env.run", "config": {}},
+        {"command": ["python"]}, {"agent": {"id": "test"}}, tmp_path,
+        files_root=project, os_access=True)
+    assert result["ok"] is True
+    assert result["venv"] == ".venv" and "venv:" in result["stdout"]
+
+
+def test_env_run_detects_a_lane_specific_virtual_environment(tmp_path):
+    project = tmp_path / "project"
+    scripts = project / ".venv-gil" / "bin"
+    scripts.mkdir(parents=True)
+    (project / ".venv-gil" / "pyvenv.cfg").write_text(
+        "version = 3.14.0\n", encoding="utf-8")
+    fake = scripts / "python"
+    fake.write_text(
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'Python 3.14.0'; exit 0; fi\n"
+        "printf 'lane:%s' \"$VIRTUAL_ENV\"\n", encoding="utf-8")
+    fake.chmod(0o755)
+    result = execute_ability(
+        {"id": "run", "type": "env.run", "config": {}},
+        {"command": ["python"]}, {"agent": {"id": "test"}}, tmp_path,
+        files_root=project, os_access=True)
+    assert result["ok"] is True
+    assert result["venv"] == ".venv-gil" and "lane:" in result["stdout"]
+    assert result["python"].endswith(".venv-gil/bin/python")
+
+
+def test_a_project_command_does_not_inherit_studios_virtual_environment(
+        tmp_path, monkeypatch):
+    host = tmp_path / "host-venv"
+    (host / "bin").mkdir(parents=True)
+    monkeypatch.setenv("VIRTUAL_ENV", str(host))
+    monkeypatch.setenv("PATH", str(host / "bin") + os.pathsep + os.environ.get("PATH", ""))
+    project = tmp_path / "project"
+    project.mkdir()
+    result = execute_ability(
+        {"id": "run", "type": "env.run", "config": {}},
+        {"command": ["sh", "-c", "printf 'venv:%s' \"$VIRTUAL_ENV\""]},
+        {"agent": {"id": "test"}}, tmp_path, files_root=project, os_access=True)
+    assert result["ok"] is True
+    assert result["stdout"] == "venv:"
+
+
+def test_shell_exec_puts_the_project_venv_on_path(tmp_path):
+    project = tmp_path / "project"
+    scripts = project / ".venv" / "bin"
+    scripts.mkdir(parents=True)
+    (project / ".venv" / "pyvenv.cfg").write_text("version = 3.12.1\n", encoding="utf-8")
+    fake = scripts / "python"
+    fake.write_text("#!/bin/sh\nprintf 'lane:%s' \"$VIRTUAL_ENV\"\n", encoding="utf-8")
+    fake.chmod(0o755)
+    result = execute_ability(
+        {"id": "shell", "type": "shell.exec", "config": {}},
+        {"command": "python"}, {"agent": {"id": "test"}}, tmp_path,
+        files_root=project, os_access=True)
+    assert result["ok"] is True and result["venv"] == ".venv"
+    assert "lane:" in result["stdout"]
+
+
+def test_shell_exec_uses_cwd_and_reports_a_failed_cd(tmp_path):
+    project = tmp_path / "project"
+    (project / "sub").mkdir(parents=True)
+    result = execute_ability(
+        {"id": "shell", "type": "shell.exec", "config": {}},
+        {"command": "pwd", "cwd": "sub"}, {"agent": {"id": "test"}}, tmp_path,
+        files_root=project, os_access=True)
+    assert result["ok"] is True and result["cwd"] == "sub"
+    assert result["stdout"].strip().endswith("/sub")
+
+    missing = execute_ability(
+        {"id": "shell", "type": "shell.exec", "config": {}},
+        {"command": "cd /definitely/missing-mariana-path && echo started; echo finished"},
+        {"agent": {"id": "test"}}, tmp_path, files_root=project, os_access=True)
+    assert missing["returncode"] == 0 and "finished" in missing["stdout"]
+    assert missing["ok"] is False and "cd" in missing["warning"]
+
+
+def test_shell_exec_streams_output_before_the_command_returns(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    chunks = []
+    result = execute_ability(
+        {"id": "shell", "type": "shell.exec", "config": {}},
+        {"command": "printf 'first line\\n'; printf 'second line\\n'"},
+        {"agent": {"id": "test"}}, tmp_path, files_root=project, os_access=True,
+        on_output=lambda stream, chunk: chunks.append((stream, chunk)),
+    )
+    assert result["ok"] is True and "second line" in result["stdout"]
+    assert any(stream == "stdout" and "first line" in chunk for stream, chunk in chunks)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell syntax")
+def test_project_commands_flush_python_progress_to_the_stream(tmp_path):
+    result = execute_ability(
+        {"id": "shell", "type": "shell.exec", "config": {}},
+        {"command": "printf '%s' \"${PYTHONUNBUFFERED-unset}\""},
+        {"agent": {"id": "test"}}, tmp_path, os_access=True)
+    assert result["ok"] is True
+    assert result["stdout"] == "1"
+
+
+def test_shell_exec_reports_a_clamped_timeout(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    command = f"{shlex.quote(sys.executable)} -c 'print(1)'"
+    result = execute_ability(
+        {"id": "shell", "type": "shell.exec", "config": {}},
+        {"command": command, "timeout": 900}, {"agent": {"id": "test"}}, tmp_path,
+        files_root=project, os_access=True)
+    assert result["ok"] is True
+    assert result["timeout"] == 600
+    assert result["timeout_requested"] == 900 and result["timeout_clamped"] is True
+
+
+def test_browser_act_validates_actions_and_requires_os_access(tmp_path):
+    with pytest.raises(ToolError, match="OS access"):
+        execute_ability(
+            {"id": "act", "type": "browser.act", "config": {}},
+            {"url": "https://example.com"}, {"agent": {"id": "test"}}, tmp_path)
+    result = execute_ability(
+        {"id": "act", "type": "browser.act", "config": {}},
+        {"url": "https://example.com",
+         "actions": [{"type": "click", "selector": "#go"},
+                     {"type": "wait", "ms": 50}]},
+        {"agent": {"id": "test"}}, tmp_path, dry_run=True, os_access=True)
+    assert [item["type"] for item in result["actions"]] == ["click", "wait"]
+    with pytest.raises(ToolError, match="Unknown browser action"):
+        execute_ability(
+            {"id": "act", "type": "browser.act", "config": {}},
+            {"url": "https://example.com", "actions": [{"type": "evaluate"}]},
+            {"agent": {"id": "test"}}, tmp_path, dry_run=True, os_access=True)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a POSIX script stands in for Chromium")
+def test_browser_screenshot_normalises_an_unsupported_image_suffix(tmp_path):
+    result = execute_ability(
+        {"id": "shot", "type": "browser.screenshot", "config": {}},
+        {"url": "https://example.com", "path": "shots/page.webp"},
+        {"agent": {"id": "test"}}, tmp_path, dry_run=True, os_access=True)
+    assert result["dry_run"] is True
+    assert result["path"].endswith(".png")
+
+
+def test_browser_screenshot_falls_back_to_a_chromium_binary(tmp_path, monkeypatch):
+    fake = tmp_path / "chromium"
+    fake.write_text(
+        "#!" + sys.executable + "\n"
+        "import pathlib, sys\n"
+        "for arg in sys.argv[1:]:\n"
+        "    if arg.startswith('--screenshot='):\n"
+        "        pathlib.Path(arg.split('=', 1)[1]).write_bytes(bytes.fromhex(\n"
+        f"            '{png_bytes(3, 2).hex()}'))\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("MARIANA_BROWSER_BIN", str(fake))
+    monkeypatch.setitem(sys.modules, "playwright", None)
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", None)
+    result = execute_ability(
+        {"id": "shot", "type": "browser.screenshot", "config": {}},
+        {"url": "http://127.0.0.1:1/", "path": "shots/page.png"},
+        {"agent": {"id": "test"}}, tmp_path, os_access=True)
+    assert result["ok"] is True and result["engine"] == "chromium"
+    assert result["width"] == 3 and result["height"] == 2
+    assert (tmp_path / "agent-workspace" / "files" / "shots" / "page.png").is_file()
+
+
+def test_vision_analyze_accepts_an_empty_question_and_uses_the_default(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "shot.png").write_bytes(png_bytes())
+    result = execute_ability(
+        {"id": "vision", "type": "vision.analyze",
+         "config": {"endpoint": "https://vision.example/v1", "model": "fake-vision"}},
+        {"path": "shot.png", "question": ""},
+        {"agent": {"id": "test"}}, tmp_path, files_root=project, dry_run=True,
+        os_access=True)
+    assert result["dry_run"] is True
+    assert result["question"].startswith("Describe this screenshot")
+
+
+def test_vision_analyze_uses_a_configured_endpoint_without_leaking_the_key(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "shot.png").write_bytes(png_bytes())
+    provider = mock_provider({
+        ("POST", "/v1/chat/completions"): lambda handler, payload: (
+            200, {"choices": [{"message": {"content": "A red square."}}],
+                  "usage": {"total_tokens": 9}}),
+    })
+    with serving(provider) as base:
+        result = execute_ability(
+            {"id": "vision", "type": "vision.analyze",
+             "config": {"endpoint": base + "/v1/chat/completions", "model": "fake-vision"}},
+            {"path": "shot.png", "question": "What is shown?"},
+            {"agent": {"id": "test"}}, tmp_path, files_root=project, os_access=True)
+    assert result["ok"] is True and result["answer"] == "A red square."
+    assert result["has_api_key"] is False and result["model"] == "fake-vision"
+    assert result["host"] == "127.0.0.1"
+    # A model cannot redirect the image by supplying its own endpoint/model.
+    with pytest.raises(ToolError, match="endpoint and model"):
+        execute_ability(
+            {"id": "vision", "type": "vision.analyze", "config": {}},
+            {"path": "shot.png", "question": "What?",
+             "endpoint": base + "/v1/chat/completions", "model": "attacker-model"},
+            {"agent": {"id": "test"}}, tmp_path, files_root=project, os_access=True)
+
+
 def test_browser_fetch_requires_os_access(tmp_path):
     with pytest.raises(ToolError, match="OS access"):
         execute_ability(
@@ -562,6 +1186,30 @@ def test_os_access_enables_shell_without_the_environment_flag(tmp_path, monkeypa
                         {"agent": {"id": "test"}}, tmp_path, os_access=False)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell syntax")
+def test_shell_does_not_inherit_the_free_threaded_lane_flag(tmp_path, monkeypatch):
+    monkeypatch.setenv("MARIANA_AGENT_ALLOW_SHELL", "1")
+    ability = {"id": "probe", "type": "shell.exec", "config": {}}
+
+    def child_gil() -> str:
+        result = execute_ability(
+            ability, {"command": "printf '%s' \"${PYTHON_GIL-unset}\""},
+            {"agent": {"id": "test"}}, tmp_path, os_access=True,
+        )
+        assert result["ok"] is True
+        return result["stdout"]
+
+    # The nogil lane exports this to its own interpreter; a regular python3
+    # aborts before running a script when it inherits the value.
+    monkeypatch.setenv("PYTHON_GIL", "0")
+    assert child_gil() == "unset"
+    monkeypatch.setenv("PYTHON_GIL", "false")
+    assert child_gil() == "unset"
+    # An explicit request to re-enable the GIL is still honoured.
+    monkeypatch.setenv("PYTHON_GIL", "1")
+    assert child_gil() == "1"
+
+
 def test_os_access_allows_private_http(tmp_path):
     provider = mock_provider({("GET", "/ok"): lambda handler, payload: (200, {"ok": True})})
     with serving(provider) as base:
@@ -578,12 +1226,15 @@ def test_shell_timeout_stops_the_whole_process_tree(tmp_path, monkeypatch):
     monkeypatch.setenv("MARIANA_AGENT_ALLOW_SHELL", "1")
     project = tmp_path / "project"
     project.mkdir()
-    with pytest.raises(ToolError, match="timed out"):
-        execute_ability(
-            {"id": "probe", "type": "shell.exec", "config": {}},
-            {"command": "sleep 2; touch late.txt", "timeout": 1},
-            {"agent": {"id": "test"}}, tmp_path, files_root=project,
-        )
+    result = execute_ability(
+        {"id": "probe", "type": "shell.exec", "config": {}},
+        {"command": "printf started; sleep 2; touch late.txt", "timeout": 1},
+        {"agent": {"id": "test"}}, tmp_path, files_root=project,
+    )
+    assert result["ok"] is False and result["timed_out"] is True
+    assert "timed out" in result["error"]
+    # Output produced before the deadline is kept instead of discarded.
+    assert result["stdout"] == "started"
     time.sleep(1.5)
     assert not (project / "late.txt").exists()
 
@@ -638,6 +1289,53 @@ def test_shell_cancellation_stops_the_whole_process_tree(tmp_path, monkeypatch):
     assert not (project / "cancelled-late.txt").exists()
 
 
+def test_edit_text_keeps_whitespace_and_quotes():
+    assert normalise_tool_arguments("file.edit", {
+        "path": "src/app.py", "old": "    pass\n", "new": "        pass\n",
+    })["old"] == "    pass\n"
+    assert normalise_tool_arguments("file.edit", {
+        "path": "src/app.py", "old": "'x'", "new": "\"y\"",
+    })["new"] == "\"y\""
+
+
+def test_timeout_arguments_fail_with_an_actionable_error(tmp_path):
+    shell = {"id": "probe", "type": "shell.exec", "config": {}}
+    for value in ("soon", float("inf")):
+        with pytest.raises(ToolError, match="timeout must be"):
+            execute_ability(shell, {"command": "printf x", "timeout": value},
+                            {"agent": {"id": "test"}}, tmp_path, os_access=True)
+    for value in ("30s", "30\n<｜｜DSML｜｜ </"):
+        result = execute_ability(shell, {"command": "printf x", "timeout": value},
+                                 {"agent": {"id": "test"}}, tmp_path, os_access=True)
+        assert result["ok"] is True and result["stdout"] == "x"
+    with pytest.raises(ToolError, match="timeout must be"):
+        execute_ability({"id": "fetch", "type": "http.fetch", "config": {}},
+                        {"url": "https://example.com", "timeout": "soon"},
+                        {"agent": {"id": "test"}}, tmp_path)
+
+
+def test_process_output_capture_keeps_a_bounded_tail():
+    captured = []
+    _capture_stream(io.StringIO("abcdefghij"), captured, limit=4)
+    assert captured[1] == 10
+    assert captured[0].endswith("ghij")
+    assert "6 characters omitted" in captured[0]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell syntax")
+def test_shell_output_truncation_keeps_both_ends_and_reports_it(tmp_path, monkeypatch):
+    monkeypatch.setenv("MARIANA_AGENT_ALLOW_SHELL", "1")
+    result = execute_ability(
+        {"id": "probe", "type": "shell.exec", "config": {}},
+        {"command": "printf BEGIN; yes x | head -c 70000; printf END"},
+        {"agent": {"id": "test"}}, tmp_path, os_access=True,
+    )
+    assert result["ok"] is True and result["stdout_truncated"] is True
+    assert result["stdout"].startswith("BEGIN")
+    assert result["stdout"].endswith("END")
+    assert "characters omitted" in result["stdout"]
+
+
 def test_tool_arguments_accept_bare_strings_and_alias_spellings():
     assert normalise_tool_arguments("file.search", "needle") == {"query": "needle"}
     assert normalise_tool_arguments("file.read", {"filePath": "src/main.py", "offset": "10",
@@ -650,6 +1348,19 @@ def test_tool_arguments_accept_bare_strings_and_alias_spellings():
     assert normalise_tool_arguments("file.write", {
         "file_path": "notes.txt", "contents": "body",
     }) == {"path": "notes.txt", "content": "body"}
+    assert normalise_tool_arguments("agent.swarm", "read main.py") == {
+        "task": "read main.py"}
+    assert normalise_tool_arguments("agent.swarm", {"input": "check the tests"}) == {
+        "task": "check the tests"}
+    assert normalise_tool_arguments("file.list", {
+        "path": "tools/mapinate</｜｜DSML｜｜>",
+        "max_entries": "300</｜｜DSML｜｜>",
+        "recursive": "true</｜｜DSML｜｜>",
+    }) == {"path": "tools/mapinate", "max_entries": 300, "recursive": True}
+    assert normalise_tool_arguments("file.read", {
+        "path": "tools/mapinate/index.php",
+        "start_line": "1｜｜DSML｜｜ parameter>",
+    }) == {"path": "tools/mapinate/index.php", "start_line": 1}
 
     assert resolve_tool_id("file_search", ["file.read", "file.search"]) == "file.search"
     assert resolve_tool_id("file.search", ["file.read", "file.search"]) == "file.search"
@@ -664,3 +1375,587 @@ def test_missing_required_tool_arguments_are_reported_by_canonical_key():
     assert missing_required_arguments(
         "file.write", normalise_tool_arguments("file.write", {"path": "a.txt"})) == ["content"]
     assert missing_required_arguments("time.now", {}) == []
+
+
+def test_required_arguments_accept_ability_config_and_intentional_empty_values():
+    assert missing_required_arguments(
+        "http.fetch", {}, {"url": "https://example.com"}) == []
+    assert missing_required_arguments(
+        "file.write", {"path": "a.txt"}, {"content": "from config"}) == []
+    assert missing_required_arguments("file.write", {"path": "a.txt", "content": ""}) == []
+    assert missing_required_arguments(
+        "file.edit", {"path": "a.txt", "old": "x", "new": ""}) == []
+    assert missing_required_arguments(
+        "file.edit", {"path": "a.txt", "old": "x"}) == ["new"]
+
+
+def test_execute_ability_refuses_a_write_without_content(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    ability = {"id": "write", "type": "file.write", "config": {}}
+    with pytest.raises(ToolError, match="missing content"):
+        execute_ability(ability, {"path": "blank.txt"}, {}, tmp_path, files_root=project)
+    assert not (project / "blank.txt").exists()
+
+    execute_ability(ability, {"path": "blank.txt", "content": ""}, {}, tmp_path,
+                    files_root=project)
+    assert (project / "blank.txt").read_text(encoding="utf-8") == ""
+
+
+def test_execute_ability_uses_config_for_required_arguments_and_allows_deletion(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    execute_ability({"id": "write", "type": "file.write",
+                     "config": {"content": "from config"}}, {"path": "config.txt"},
+                    {}, tmp_path, files_root=project)
+    assert (project / "config.txt").read_text(encoding="utf-8") == "from config"
+
+    (project / "edit.txt").write_text("alpha beta", encoding="utf-8")
+    execute_ability({"id": "edit", "type": "file.edit", "config": {}},
+                    {"path": "edit.txt", "old": " beta", "new": ""},
+                    {}, tmp_path, files_root=project)
+    assert (project / "edit.txt").read_text(encoding="utf-8") == "alpha"
+
+
+def test_git_search_falls_back_for_python_regex_syntax(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=project, check=True)
+    (project / "a.txt").write_text("abc123\n", encoding="utf-8")
+
+    result = run(tmp_path, "file.search", {"query": r"\d+", "regex": True})
+
+    assert result["engine"] == "python"
+    assert any("123" in item["text"] for item in result["matches"])
+
+
+def test_file_tree_honours_a_subfolder_path(tmp_path):
+    project = tmp_path / "project"
+    (project / "src").mkdir(parents=True)
+    (project / "other").mkdir()
+    (project / "src" / "a.py").write_text("print('a')\n", encoding="utf-8")
+    (project / "other" / "b.py").write_text("print('b')\n", encoding="utf-8")
+
+    result = run(tmp_path, "file.tree", {"path": "src"})
+
+    paths = {item["path"] for item in result["entries"]}
+    assert "src/a.py" in paths
+    assert "other/b.py" not in paths
+    assert all(path.startswith("src/") for path in paths)
+
+
+def test_a_huge_numeric_argument_is_ignored_instead_of_raising():
+    parsed = normalise_tool_arguments("file.read", {
+        "path": "a.py", "limit": "1e309",
+    })
+    assert parsed["path"] == "a.py"
+    assert parsed["limit"] == "1e309"
+
+
+def test_a_read_limit_without_a_start_reads_from_the_first_line():
+    parsed = normalise_tool_arguments("file.read", {"path": "a.py", "limit": 5})
+    assert parsed["end_line"] == 5
+    assert "limit" not in parsed
+
+
+# -- edge cases: paths, writes and read ranges ------------------------------
+
+def test_file_tools_reject_empty_or_unresolvable_paths(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    for value in ("", "   ", None):
+        with pytest.raises(ToolError):
+            execute_ability({"id": "p", "type": "file.read"}, {"path": value},
+                            {}, tmp_path, files_root=project)
+    for value in ("a\x00b", "a\ud800b"):
+        with pytest.raises(ToolError, match="resolve|path"):
+            execute_ability({"id": "p", "type": "file.read"}, {"path": value},
+                            {}, tmp_path, files_root=project)
+
+
+def test_file_read_and_write_stay_inside_the_sandbox(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+    for tool, payload in [
+        ("file.read", {"path": "../outside.txt"}),
+        ("file.write", {"path": "../outside.txt", "content": "changed"}),
+        ("file.read", {"path": str(outside)}),
+        ("file.write", {"path": str(outside), "content": "changed"}),
+    ]:
+        with pytest.raises(ToolError, match="outside"):
+            execute_ability({"id": "p", "type": tool}, payload, {}, tmp_path,
+                            files_root=project)
+    assert outside.read_text(encoding="utf-8") == "secret"
+
+
+def test_file_write_creates_parents_and_preserves_exact_bytes(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    payload = "alpha\r\nbeta\n\u2603\n"
+    result = run(tmp_path, "file.write", {"path": "nested/dir/file.txt", "content": payload})
+    assert result["written"] is True and result["bytes"] == len(payload.encode("utf-8"))
+    assert (project / "nested/dir/file.txt").read_bytes() == payload.encode("utf-8")
+    assert not list((project / "nested/dir").glob("*.tmp"))
+
+
+def test_file_write_rejects_directory_targets_and_file_parents(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "folder").mkdir()
+    (project / "plain").write_text("file", encoding="utf-8")
+    with pytest.raises(ToolError, match="directory|not a file"):
+        run(tmp_path, "file.write", {"path": "folder", "content": "x"})
+    with pytest.raises(ToolError, match="directory|not a file|parent"):
+        run(tmp_path, "file.write", {"path": "plain/child.txt", "content": "x"})
+    assert (project / "plain").read_text(encoding="utf-8") == "file"
+    assert (project / "folder").is_dir()
+
+
+def test_file_write_rejects_invalid_unicode_content(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    with pytest.raises(ToolError, match="UTF-8|unicode|surrogate"):
+        run(tmp_path, "file.write", {"path": "bad.txt", "content": "x\ud800"})
+    assert not (project / "bad.txt").exists()
+
+
+def test_file_tools_protect_the_workspace_manifest(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    manifest = project / ".mariana-ide.json"
+    manifest.write_text('{"id": "keep"}', encoding="utf-8")
+    for tool, payload in [
+        ("file.read", {"path": ".mariana-ide.json"}),
+        ("file.write", {"path": ".mariana-ide.json", "content": "{}"}),
+        ("file.edit", {"path": ".mariana-ide.json", "old": "keep", "new": "x"}),
+        ("file.delete", {"path": ".mariana-ide.json"}),
+    ]:
+        with pytest.raises(ToolError, match="manifest"):
+            run(tmp_path, tool, payload)
+    assert manifest.read_text(encoding="utf-8") == '{"id": "keep"}'
+    listed = run(tmp_path, "file.list", {"path": "."})
+    assert ".mariana-ide.json" not in {item["path"] for item in listed["entries"]}
+
+
+def test_file_read_handles_bom_crlf_invalid_utf8_and_missing_newline(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "bom.txt").write_bytes(b"\xef\xbb\xbfhello\n")
+    assert run(tmp_path, "file.read", {"path": "bom.txt"})["content"] == "hello\n"
+    (project / "crlf.txt").write_bytes(b"one\r\ntwo\r\n")
+    crlf = run(tmp_path, "file.read", {"path": "crlf.txt"})
+    assert crlf["content"] == "one\r\ntwo\r\n" and crlf["end_line"] == 2
+    (project / "invalid.txt").write_bytes(b"ok\xff\n")
+    assert "\ufffd" in run(tmp_path, "file.read", {"path": "invalid.txt"})["content"]
+    (project / "tail.txt").write_text("one\ntwo", encoding="utf-8")
+    tail = run(tmp_path, "file.read", {"path": "tail.txt"})
+    assert tail["total_lines"] == 2 and tail["content"] == "one\ntwo"
+
+
+def test_file_read_clamps_odd_line_ranges(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "lines.txt").write_text("a\nb\nc\n", encoding="utf-8")
+    assert run(tmp_path, "file.read", {"path": "lines.txt", "start_line": 0})["content"].startswith("a")
+    assert run(tmp_path, "file.read", {"path": "lines.txt", "start_line": "oops"})["content"].startswith("a")
+    assert run(tmp_path, "file.read", {
+        "path": "lines.txt", "start_line": 2, "end_line": 1,
+    })["content"] == "b\n"
+    beyond = run(tmp_path, "file.read", {
+        "path": "lines.txt", "start_line": 2, "end_line": 99,
+    })
+    assert beyond["content"] == "b\nc\n" and beyond["end_line"] == 3
+    past = run(tmp_path, "file.read", {"path": "lines.txt", "start_line": 99})
+    assert past["content"] == "" and "past the end" in past["hint"]
+
+
+def test_file_edit_edge_cases(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "folder").mkdir()
+    path = project / "edit.txt"
+    path.write_text("alpha beta alpha\n", encoding="utf-8")
+    with pytest.raises(ToolError, match="occurs 2 times"):
+        run(tmp_path, "file.edit", {"path": "edit.txt", "old": "alpha", "new": "gamma"})
+    replaced = run(tmp_path, "file.edit", {
+        "path": "edit.txt", "old": "alpha", "new": "gamma", "replace_all": True,
+    })
+    assert replaced["replacements"] == 2 and path.read_text(encoding="utf-8") == "gamma beta gamma\n"
+    removed = run(tmp_path, "file.edit", {"path": "edit.txt", "old": "beta ", "new": ""})
+    assert removed["changed"] is True and path.read_text(encoding="utf-8") == "gamma gamma\n"
+    intact = path.read_text(encoding="utf-8")
+    unchanged = run(tmp_path, "file.edit", {
+        "path": "edit.txt", "old": "gamma gamma", "new": "gamma gamma",
+    })
+    assert unchanged["changed"] is False and path.read_text(encoding="utf-8") == intact
+    with pytest.raises(ToolError, match="old"):
+        run(tmp_path, "file.edit", {"path": "edit.txt", "old": "", "new": "x"})
+    with pytest.raises(ToolError, match="not found"):
+        run(tmp_path, "file.edit", {"path": "edit.txt", "old": "missing", "new": "x"})
+    with pytest.raises(ToolError, match="File not found"):
+        run(tmp_path, "file.edit", {"path": "folder", "old": "a", "new": "b"})
+
+
+def test_file_edit_refuses_to_grow_past_the_limit(tmp_path, monkeypatch):
+    from mariana.agents import tools as tools_module
+
+    monkeypatch.setattr(tools_module, "MAX_FILE_BYTES", 8)
+    project = tmp_path / "project"
+    project.mkdir()
+    path = project / "small.txt"
+    path.write_text("a\n", encoding="utf-8")
+    with pytest.raises(ToolError, match="exceeds|limit"):
+        run(tmp_path, "file.edit", {"path": "small.txt", "old": "a", "new": "123456789"})
+    assert path.read_text(encoding="utf-8") == "a\n"
+
+
+def test_file_list_and_tree_edge_cases(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "a.py").write_text("print('a')\n", encoding="utf-8")
+    (project / "b.txt").write_text("b\n", encoding="utf-8")
+    single = run(tmp_path, "file.list", {"path": "a.py"})
+    assert [item["path"] for item in single["entries"]] == ["a.py"]
+    with pytest.raises(ToolError, match="traverse|sandbox"):
+        run(tmp_path, "file.list", {"pattern": "../*"})
+    clipped = run(tmp_path, "file.list", {"path": ".", "max_entries": 1})
+    assert len(clipped["entries"]) == 1 and clipped["truncated"] is True
+    with pytest.raises(ToolError, match="directory"):
+        run(tmp_path, "file.tree", {"path": "a.py"})
+    with pytest.raises(ToolError, match="directory|not found"):
+        run(tmp_path, "file.tree", {"path": "missing"})
+    shallow = run(tmp_path, "file.tree", {"depth": 1})
+    assert {item["path"] for item in shallow["entries"]} == {"a.py", "b.txt"}
+
+
+def test_csv_handles_empty_duplicate_headers_and_binary(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "empty.csv").write_text("", encoding="utf-8")
+    empty = run(tmp_path, "csv.read", {"path": "empty.csv"})
+    assert empty["columns"] == [] and empty["rows"] == [] and empty["row_count"] == 0
+
+    (project / "dup.csv").write_text("name,name\nAda,Byron\n", encoding="utf-8")
+    duplicate = run(tmp_path, "csv.read", {"path": "dup.csv"})
+    assert duplicate["columns"] == ["name", "name_2"]
+    assert duplicate["rows"] == [{"name": "Ada", "name_2": "Byron"}]
+
+    (project / "wide.csv").write_text("a,b\n1,2,3\n", encoding="utf-8")
+    wide = run(tmp_path, "csv.read", {"path": "wide.csv"})
+    assert wide["columns"] == ["a", "b", "column_3"]
+    assert wide["rows"] == [{"a": "1", "b": "2", "column_3": "3"}]
+
+    (project / "binary.csv").write_bytes(b"\x00\x01")
+    with pytest.raises(ToolError, match="not text|too large"):
+        run(tmp_path, "csv.read", {"path": "binary.csv"})
+    with pytest.raises(ToolError, match="not found"):
+        run(tmp_path, "csv.read", {"path": "missing.csv"})
+
+
+def test_sqlite_rejects_multiple_statements_and_handles_blobs(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    with pytest.raises(ToolError, match="not found"):
+        run(tmp_path, "sqlite.query", {"sql": "SELECT 1"}, path="missing.db")
+
+    connection = sqlite3.connect(project / "blob.db")
+    connection.execute("CREATE TABLE payloads (id INTEGER PRIMARY KEY, body BLOB)")
+    connection.execute("INSERT INTO payloads (body) VALUES (?)", (sqlite3.Binary(b"\x00\x01"),))
+    connection.commit()
+    connection.close()
+    blob = run(tmp_path, "sqlite.query", {"sql": "SELECT id, body FROM payloads"},
+               path="blob.db")
+    assert blob["rows"] == [[1, "AAE="]]
+    named = run(tmp_path, "sqlite.query", {
+        "sql": "SELECT :value + 1 AS n", "params": {"value": 2},
+    }, path="blob.db")
+    assert named["rows"] == [[3]]
+
+    with pytest.raises(ToolError, match="one statement"):
+        run(tmp_path, "sqlite.query", {"sql": "SELECT 1; SELECT 2"}, path="blob.db")
+    with pytest.raises(ToolError, match="10,000"):
+        run(tmp_path, "sqlite.query", {"sql": "SELECT 1" + "x" * 10_000}, path="blob.db")
+    with pytest.raises(ToolError, match="list or object"):
+        run(tmp_path, "sqlite.query", {"sql": "SELECT 1", "params": "nope"},
+            path="blob.db")
+
+
+@pytest.mark.skipif(not shutil.which("git"), reason="git is not installed")
+def test_git_inspect_handles_an_empty_repository_and_staged_diff(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=project, check=True)
+    status = run(tmp_path, "git.inspect", {"action": "status"})
+    assert status["repository"] is True and status["files"] == []
+    log = run(tmp_path, "git.inspect", {"action": "log"})
+    assert log["repository"] is True and log["commits"] == []
+
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=project, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=project, check=True)
+    (project / "a.txt").write_text("one\n", encoding="utf-8")
+    subprocess.run(["git", "add", "a.txt"], cwd=project, check=True)
+    staged = run(tmp_path, "git.inspect", {"action": "diff", "staged": True})
+    assert "+one" in staged["diff"] and staged["staged"] is True
+    assert staged["repository"] is True
+
+    with pytest.raises(ToolError, match="outside"):
+        run(tmp_path, "git.inspect", {"action": "diff", "path": "../outside.txt"})
+
+
+def test_memory_actions_are_scoped_and_handle_none_values(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    run(tmp_path, "memory", {"action": "set", "key": "note", "value": {"a": 1}})
+    fetched = run(tmp_path, "memory", {"action": "get", "key": "note"})
+    assert fetched["found"] is True and fetched["value"] == {"a": 1}
+    listed = run(tmp_path, "memory", {"action": "list"})
+    assert listed["keys"] == ["note"]
+
+    run(tmp_path, "memory", {"action": "set", "key": "empty", "value": None})
+    deleted = run(tmp_path, "memory", {"action": "delete", "key": "empty"})
+    assert deleted["deleted"] is True
+    assert run(tmp_path, "memory", {"action": "get", "key": "empty"})["found"] is False
+
+    with pytest.raises(ToolError, match="key"):
+        run(tmp_path, "memory", {})
+    with pytest.raises(ToolError, match="get, set, list"):
+        run(tmp_path, "memory", {"action": "clear", "key": "note"})
+
+    other = execute_ability(
+        {"id": "p", "type": "memory"}, {"action": "get", "key": "note"},
+        {"agent": {"id": "other"}}, tmp_path, files_root=project,
+    )
+    assert other["found"] is False
+
+    dry = execute_ability(
+        {"id": "p", "type": "memory"}, {"action": "set", "key": "dry", "value": 1},
+        {"agent": {"id": "test"}}, tmp_path, files_root=project, dry_run=True,
+    )
+    assert dry["dry_run"] is True
+    assert run(tmp_path, "memory", {"action": "get", "key": "dry"})["found"] is False
+
+
+def test_math_eval_rejects_code_execution_and_bad_values(tmp_path):
+    assert run(tmp_path, "math.eval", {"expression": "2 + 3 * 4"})["value"] == 14
+    with pytest.raises(ToolError, match="expression"):
+        run(tmp_path, "math.eval", {"expression": ""})
+    with pytest.raises(ExpressionError, match="Unknown function"):
+        run(tmp_path, "math.eval", {"expression": "__import__('os')"})
+    with pytest.raises(ExpressionError, match="division"):
+        run(tmp_path, "math.eval", {"expression": "1 / 0"})
+    with pytest.raises(ExpressionError, match="too large"):
+        run(tmp_path, "math.eval", {"expression": "'x' * 10**9"})
+
+
+def test_time_now_and_ask_user_contracts(tmp_path):
+    now = run(tmp_path, "time.now", {})
+    assert set(now) >= {"local", "utc", "epoch"}
+    assert isinstance(now["epoch"], (int, float))
+    with pytest.raises(ToolError, match="interactive"):
+        run(tmp_path, "ask_user", {"question": "Pick one", "options": ["a", "b"]})
+
+
+def test_execute_ability_rejects_unknown_disabled_and_denied_calls(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    with pytest.raises(ToolError, match="Unknown ability type"):
+        execute_ability({"id": "p", "type": "nope"}, {}, {}, tmp_path, files_root=project)
+    with pytest.raises(ToolError, match="disabled"):
+        execute_ability({"id": "p", "type": "file.write", "enabled": False},
+                        {"path": "a.txt", "content": "x"}, {}, tmp_path,
+                        files_root=project)
+
+    policy = {"default": "allow", "tools": {"file.write": {"default": "deny"}}}
+    denied = execute_ability(
+        {"id": "p", "type": "file.write"}, {"path": "denied.txt", "content": "x"},
+        {}, tmp_path, files_root=project, permissions=policy,
+    )
+    assert denied["ok"] is False and denied["permission"] == "deny"
+    assert not (project / "denied.txt").exists()
+
+    confirm_policy = {"default": "allow", "tools": {"file.write": {"default": "confirm"}}}
+    unconfirmed = execute_ability(
+        {"id": "p", "type": "file.write"}, {"path": "confirm.txt", "content": "x"},
+        {}, tmp_path, files_root=project, permissions=confirm_policy,
+    )
+    assert unconfirmed["ok"] is False and unconfirmed["permission"] == "confirm"
+    refused = execute_ability(
+        {"id": "p", "type": "file.write"}, {"path": "confirm.txt", "content": "x"},
+        {}, tmp_path, files_root=project, permissions=confirm_policy,
+        confirm=lambda *_: False,
+    )
+    assert refused["ok"] is False and not (project / "confirm.txt").exists()
+    approved = execute_ability(
+        {"id": "p", "type": "file.write"}, {"path": "confirm.txt", "content": "x"},
+        {}, tmp_path, files_root=project, permissions=confirm_policy,
+        confirm=lambda *_: True,
+    )
+    assert approved["permission"] == "confirm" and (project / "confirm.txt").read_text() == "x"
+
+
+def test_execute_ability_dry_run_and_result_metadata(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    result = execute_ability(
+        {"id": "writer", "type": "file.write"},
+        {"path": "dry.txt", "content": "x"}, {}, tmp_path,
+        files_root=project, dry_run=True,
+    )
+    assert result["dry_run"] is True and "written" not in result
+    assert result["ability"] == "writer" and result["type"] == "file.write"
+    assert result["permission"] == "allow"
+    assert not (project / "dry.txt").exists()
+
+    (project / "a.txt").write_text("needle\n", encoding="utf-8")
+    read = execute_ability(
+        {"id": "reader", "type": "file.read"}, {"path": "a.txt"}, {}, tmp_path,
+        files_root=project,
+    )
+    assert read["ability"] == "reader" and read["type"] == "file.read"
+    assert read["content"] == "needle\n"
+
+
+def test_bare_string_inputs_map_to_the_primary_argument(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "a.txt").write_text("needle\n", encoding="utf-8")
+    read = execute_ability({"id": "p", "type": "file.read"}, "a.txt", {}, tmp_path,
+                           files_root=project)
+    assert read["content"] == "needle\n"
+    searched = execute_ability({"id": "p", "type": "file.search"}, "needle", {}, tmp_path,
+                               files_root=project)
+    assert searched["matches"][0]["path"] == "a.txt"
+    evaluated = execute_ability({"id": "p", "type": "math.eval"}, "1 + 1", {}, tmp_path,
+                                files_root=project)
+    assert evaluated["value"] == 2
+
+
+@pytest.mark.parametrize(("tool", "expected"), [
+    ("http.fetch", ["url"]),
+    ("browser.fetch", ["url"]),
+    ("file.read", ["path"]),
+    ("file.write", ["path", "content"]),
+    ("file.edit", ["path", "old", "new"]),
+    ("file.delete", ["path"]),
+    ("file.search", ["query"]),
+    ("sqlite.query", ["sql"]),
+    ("shell.exec", ["command"]),
+    ("math.eval", ["expression"]),
+    ("csv.read", ["path"]),
+    ("skill.read", ["name"]),
+    ("file.inspect", ["path"]),
+    ("code.outline", ["path"]),
+    ("code.verify", []),
+    ("image.inspect", ["path"]),
+    ("vision.analyze", ["path", "question"]),
+    ("browser.act", ["url"]),
+    ("browser.screenshot", ["url"]),
+    ("env.run", ["command"]),
+    ("env.inspect", []),
+    ("env.create", []),
+    ("ask_user", ["question"]),
+    ("agent.delegate", ["task"]),
+    ("go_to_definition", ["symbol"]),
+    ("find_references", ["symbol"]),
+    ("get_code_actions", ["path"]),
+    ("apply_code_action", ["path", "action"]),
+])
+def test_required_argument_contract_for_every_ability(tool, expected):
+    assert missing_required_arguments(tool, {}) == expected
+
+
+def test_json_safe_bounds_a_large_result():
+    bounded = json_safe({"text": "x" * 100}, limit=20)
+    assert bounded["truncated"] is True and bounded["chars"] > 20
+    assert isinstance(bounded["preview"], str) and len(bounded["preview"]) == 20
+    assert json_safe({"ok": True}, limit=20) == {"ok": True}
+
+
+def test_download_fetch_dry_run_reports_its_sandbox_and_skips_bytes(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    result = execute_ability(
+        {"id": "get", "type": "download.fetch", "config": {"allow_private": True}},
+        {"url": "http://127.0.0.1:9/file.bin", "path": "assets/file.bin",
+         "connections": "6", "sha256": "0" * 64},
+        {"agent": {"id": "test"}}, tmp_path, files_root=project, dry_run=True,
+    )
+    assert result["dry_run"] is True
+    assert result["path"] == "assets/file.bin"
+    assert result["connections"] == 6
+    assert not (project / "assets").exists()
+
+    with pytest.raises(ToolError, match="url"):
+        execute_ability(
+            {"id": "get", "type": "download.fetch", "config": {}}, {},
+            {"agent": {"id": "test"}}, tmp_path, files_root=project, dry_run=True)
+    with pytest.raises(ToolError, match="sha256"):
+        execute_ability(
+            {"id": "get", "type": "download.fetch", "config": {"allow_private": True}},
+            {"url": "http://127.0.0.1:9/file.bin", "sha256": "not-a-hash"},
+            {"agent": {"id": "test"}}, tmp_path, files_root=project, dry_run=True)
+
+
+def test_download_fetch_probe_does_not_create_the_destination(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    calls = []
+
+    def fake_download(url, destination, **kwargs):
+        calls.append((destination, kwargs))
+        return {"path": str(destination), "tool": "builtin"}
+
+    monkeypatch.setattr("mariana.agents.tools.transfer.download", fake_download)
+    result = execute_ability(
+        {"id": "get", "type": "download.fetch", "config": {"allow_private": True}},
+        {"url": "http://127.0.0.1:9/file.bin", "path": "newdir/", "probe": True},
+        {"agent": {"id": "test"}}, tmp_path, files_root=project,
+    )
+    assert result["path"] == "newdir"
+    assert not (project / "newdir").exists()
+    assert calls and calls[0][1]["probe_only"] is True
+    assert str(calls[0][0]).endswith(os.sep)
+
+
+def test_download_fetch_writes_a_verified_file_inside_the_sandbox(tmp_path):
+    payload = b"downloaded bytes"
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_HEAD(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    project = tmp_path / "project"
+    project.mkdir()
+    try:
+        url = f"http://127.0.0.1:{httpd.server_address[1]}/file.bin"
+        result = execute_ability(
+            {"id": "get", "type": "download.fetch",
+             "config": {"allow_private": True}},
+            {"url": url, "path": "downloads/file.bin", "connections": 2,
+             "sha256": hashlib.sha256(payload).hexdigest()},
+            {"agent": {"id": "test"}}, tmp_path, files_root=project,
+        )
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+    assert (project / "downloads" / "file.bin").read_bytes() == payload
+    assert result["path"] == "downloads/file.bin"
+    assert result["written"] is True
+    assert result["verified"] is True

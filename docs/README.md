@@ -11,17 +11,22 @@ See [`whitepapers/`](whitepapers/) for the index and citation details.
 | Paper | Topic |
 | --- | --- |
 | [Sprint-DRV](whitepapers/sprint-drv.md) | Single-pass training for the hybrid diffusion-AR model, including the legacy two-pass baseline and measurements. |
+| [CF-LoopT](whitepapers/cf-loopt.md) | Cross-frequency fast/slow loop state, depth FiLM and input injection, curriculum depth sampling, self-distilled any-depth supervision, and a prior-regularised exit policy with an expected-depth ponder cost and optional cache-free halting. |
 | [SAINT](whitepapers/saint.md) | Adaptive hierarchical discrete/continuous thought memory, curricula, policy learning, and ablations. |
 | [AXIOM](whitepapers/axiom.md) | The connector algebra and domain-adaptive corpus codec: English operators, lossless dictionaries, DNA/protein packing, compression measurements and the evaluation protocol. |
 | [NCM](whitepapers/ncm.md) | Multiscale residual VQ and parallel next-concept generation. |
 | [AML and AMP](whitepapers/aml-amp.md) | The portable agent document language and the local HTTP/JSON runtime protocol. |
+| [Swarm mission ledger](whitepapers/swarm-mission.md) | The bounded exploration graph, success criteria, peer traces, shared todolist, activity timeline and the member mission actions. |
 
 ## Runbooks and design notes
 
 | Document | Contents |
 | --- | --- |
 | [setup.md](setup.md) | The cross-platform `mariana setup` command: pyenv, virtual environment, requirements profiles, extras and troubleshooting. |
+| [parallel-python.md](parallel-python.md) | The optional free-threaded (nogil) virtual environment, the `--nogil` lane, GPU wheels in that lane, the GIL/nogil benchmark, Studio's ordered lane-aware worker layer and its safety boundary. |
 | [fast-training.md](fast-training.md) | Sprint-DRV flags, benchmark command, tradeoffs, and MoE kernels. |
+| [cuda-training.md](cuda-training.md) | CUDA audit: accelerator paths, automatic compilation, FlashAttention/FlexAttention behaviour, measurements, verification and current limits. |
+| [cf-loopt.md](cf-loopt.md) | CF-LoopT flags, warm starts, depth changes, metrics, ablations, and export limits. |
 | [latent-language.md](latent-language.md) | SAINT commands, metrics, ablations, and limitations. |
 | [axiom.md](axiom.md) | AXIOM commands, profiles, corpus cache, generation decoding, metrics, and limits. |
 | [ncm.md](ncm.md) | NCM training/inference recipes, controls, and evaluation requirements. |
@@ -30,17 +35,22 @@ See [`whitepapers/`](whitepapers/) for the index and citation details.
 | [update.md](update.md) | CLI and Studio update checks against GitHub releases, the git fast-forward, and restart rules. |
 | [low-vram.md](low-vram.md) | External-disk Common Corpus run with MoE + MTP + SAINT on an 8 GB GPU. |
 | [low-vram-finetuning.md](low-vram-finetuning.md) | QLoRA, fp16, auto batch sizing and large-dataset caps for fine-tuning on 6-8 GB GPUs. |
+| [resource-safety.md](resource-safety.md) | RAM/VRAM preflight, CPU-only tests, OOM handling, canvas pixel budgets and the diagnostics for a desktop freeze. |
 | [agentic.md](agentic.md) | Studio Agents workspace, AML/AMP quick loop, and security. |
+| [fast-transfers.md](fast-transfers.md) | `download.fetch`: parallel range downloads, resume manifests, checksum verification, and help-derived Linux/Windows native tool commands. |
 | [ide.md](ide.md) | The coding workspace and its `/api/ide` protocol. |
+| [architecture.md](architecture.md) | Studio runtime topology, request lifecycle, trust boundaries, persistence, concurrency and observability. |
 | [web-acceleration.md](web-acceleration.md) | Optional WebGPU/WASM chart acceleration, the static asset cache, and how to rebuild `chart.wasm`. |
+| [frontend-performance.md](frontend-performance.md) | Streaming Markdown, token estimation, chart painting and highlighter hot paths: measured results and the rules that keep them fast. |
 | [../architecture.txt](../architecture.txt) | The full implemented DRV-LM architecture tree. |
 | [../README_training.md](../README_training.md) | Training quickstart and Studio training workflow. |
 
 ## Engineering standard
 
 [`AGENTS.md`](../AGENTS.md) is the project's backend and frontend engineering
-standard. It covers the package map, naming, layering, error contracts,
-security, tests, and the definition of done. [`tests/test_standards.py`](../tests/test_standards.py)
+standard. It covers the package map, task router, naming, layering, error
+contracts, security, tests, change recipes, the validation ladder, the release
+checklist and the agent hand-off format. [`tests/test_standards.py`](../tests/test_standards.py)
 enforces the checkable parts.
 
 ## Contributing

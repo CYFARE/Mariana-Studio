@@ -15,6 +15,7 @@ import torch
 import torch.nn.functional as F
 
 from .config import Config
+from .device import configure_inference
 
 
 def _sample(logits, codebook, temperature: float, training: bool):
@@ -58,7 +59,7 @@ def _masked_mean(loss: torch.Tensor, mask: torch.Tensor):
 
 def summarize_saint(model, context, cfg: Config, device, training: bool,
                     temperature: float):
-    from .latent import _causal_mask, _check_cfg
+    from .latent import _check_cfg
 
     _check_cfg(cfg)
     if cfg.latent_continuous_slots < 1:
@@ -75,8 +76,8 @@ def summarize_saint(model, context, cfg: Config, device, training: bool,
     context = context[:, -C:]
     zeros = torch.zeros(B, C, dtype=torch.long, device=device)
     _, _, extras = model(
-        context, zeros, zeros, _causal_mask(C, device),
-        return_kv=True, need_hidden=True,
+        context, zeros, zeros, None,
+        return_kv=True, need_hidden=True, causal_attn=True,
     )
     kv = extras["kv"]
     context_hidden = extras["hidden"].mean(dim=1)
@@ -96,11 +97,13 @@ def summarize_saint(model, context, cfg: Config, device, training: bool,
     grammar_logits = []
     actions, contents, continuous, kl_steps = [], [], [], []
     n_steps = cfg.n_thoughts
+    z = torch.zeros(B, 1, dtype=torch.long, device=device)
+    pad_emb = model.codebook.weight[pad].view(1, -1).expand(B, -1)
     for i in range(cfg.n_thoughts):
-        z = torch.zeros(B, 1, dtype=torch.long, device=device)
-        mask = torch.ones(B, 1, 1, C + i + 1, dtype=torch.bool, device=device)
+        # All cached context/thought keys are valid, so the all-true mask is
+        # equivalent to no mask; this keeps the fused SDPA kernel eligible.
         _, _, ex = model(
-            input_embeds=emb, times=z, region=z, mask=mask,
+            input_embeds=emb, times=z, region=z, mask=None,
             kv_cache=kv, return_kv=True, need_hidden=True,
         )
         if "moe_lb" in ex:
@@ -117,7 +120,6 @@ def summarize_saint(model, context, cfg: Config, device, training: bool,
         active = ~ended
         content = active & (idx != eos)
         emitted = torch.where(active, idx, torch.full_like(idx, pad))
-        pad_emb = model.codebook.weight[pad].view(1, -1).expand(B, -1)
         raw_emb = torch.where(active.unsqueeze(-1), sampled_emb, pad_emb)
 
         params = model.continuous_head(hidden).view(
@@ -329,7 +331,12 @@ def make_grammar_batch(batch: int, cfg: Config, device, length: int):
     from .latent import _row_permutations
 
     N, window = cfg.n_thoughts, cfg.latent_local_window
-    queries = min(max(1, cfg.latent_recall_pairs), max(1, window // 3))
+    # A query triple is three bytes (left, operator, right); a narrower local
+    # window cannot hold one, and forcing a single query would write the right
+    # operand into the continuation target. Skip the task instead.
+    if window < 3:
+        return None
+    queries = min(max(1, cfg.latent_recall_pairs), window // 3)
     capacity = max(1, int(N * math.log2(cfg.n_latent_symbols)) // 8)
     pairs = min(max(2, cfg.latent_recall_pairs), capacity // 2, 64)
     queries = min(queries, pairs)
@@ -378,18 +385,25 @@ def make_grammar_batch(batch: int, cfg: Config, device, length: int):
     return x[:, :cutoff + queries], cutoff
 
 
+def _next_symbol_loss(logits, symbols, actions, eos: int):
+    """CE for the action sampled from each step's own policy logits."""
+    target = symbols.clamp_max(eos)
+    return _masked_mean(
+        F.cross_entropy(
+            logits.reshape(-1, eos + 1), target.reshape(-1), reduction="none"
+        ).view(target.shape), actions.float(),
+    )
+
+
 def _grammar_losses(model, sym, cfg: Config):
     logits = sym["grammar_logits"].float()
     actions = sym["action_mask"]
     contents = sym["content_mask"]
     symbols = sym["symbols"]
     eos = cfg.n_latent_symbols
-    target = symbols[:, 1:].clamp_max(eos)
-    next_loss = _masked_mean(
-        F.cross_entropy(
-            logits[:, :-1].reshape(-1, eos + 1), target.reshape(-1), reduction="none"
-        ).view(target.shape), actions[:, 1:].float(),
-    )
+    # ``logits[i]`` produced ``symbols[i]``; train the same step, never a
+    # one-position lookahead the hidden state has not observed.
+    next_loss = _next_symbol_loss(logits, symbols, actions, eos)
 
     left, right = sym["symbol_embeds"][:, :-1], sym["symbol_embeds"][:, 1:]
     ordered_pair = torch.cat([left, right, left * right], dim=-1)
@@ -409,7 +423,9 @@ def _grammar_losses(model, sym, cfg: Config):
     else:
         pair_loss = next_loss.new_zeros(())
 
-    adjacent = contents[:, :-1] & contents[:, 1:]
+    # Equal symbols make the ordered and reversed pair features identical, so
+    # their opposite labels would fight to an uninformative 50/50 split.
+    adjacent = contents[:, :-1] & contents[:, 1:] & (symbols[:, :-1] != symbols[:, 1:])
     order_logits = model.order_head(ordered_pair)
     reverse_logits = model.order_head(reversed_pair)
     order_target = torch.ones_like(adjacent, dtype=torch.long)
@@ -454,7 +470,7 @@ def _hierarchy_loss(model, sym, cfg: Config):
 
 
 def latent_batch_loss_saint(model, x, cfg: Config, device, cutoff=None,
-                            training: bool = True):
+                            training: bool = True, diffusion_floor: int | None = None):
     from .latent import (
         _check_cfg, _make_recall_batch, _mask_local_windows,
         _normalised_entropy, _prepare_batch, _symbol_usage_entropy,
@@ -477,7 +493,25 @@ def latent_batch_loss_saint(model, x, cfg: Config, device, cutoff=None,
                 x, cutoff = made
                 is_grammar = True
 
+    # A natural-batch memory may only read bytes before the diffusion draft.
+    # Otherwise the draft cross-attention can decode clean copies of the very
+    # bytes it is asked to denoise. Choose a cutoff at or before the earliest
+    # draft position; fall back to dropping the memory when the configured
+    # window leaves no safe natural context.
+    c_min = int(cfg.n_thoughts) + int(cfg.latent_local_window) - 1
+    if diffusion_floor is not None and not (is_recall or is_grammar):
+        if cutoff is None:
+            c_max = min(int(cfg.ctx_len) - int(cfg.n_thoughts), length - 1)
+            upper = min(c_max, int(diffusion_floor))
+            if upper >= c_min:
+                cutoff = upper if not training else random.randint(c_min, upper)
+
     context, local, targets, cutoff = _prepare_batch(x, cfg, device, cutoff)
+    memory_safe = (
+        diffusion_floor is None
+        or is_recall or is_grammar
+        or int(cutoff) <= int(diffusion_floor)
+    )
     sym = summarize_saint(
         model, context, cfg, device, training,
         cfg.latent_temperature if training else 0.0,
@@ -572,10 +606,12 @@ def latent_batch_loss_saint(model, x, cfg: Config, device, cutoff=None,
         "parent_symbols": sym["parent_symbols"].detach(),
         "context_len": cutoff,
         "diffusion_memory": (
-            memory if cfg.latent_diffusion and not (is_recall or is_grammar) else None
+            memory if cfg.latent_diffusion and memory_safe
+            and not (is_recall or is_grammar) else None
         ),
         "diffusion_memory_mask": (
-            memory_mask if cfg.latent_diffusion and not (is_recall or is_grammar) else None
+            memory_mask if cfg.latent_diffusion and memory_safe
+            and not (is_recall or is_grammar) else None
         ),
     }
     if latent_moe_lb is not None:
@@ -590,6 +626,7 @@ def memory_prefill(model, memory, memory_mask, local, cfg: Config):
     logits, _, extras = model(
         input_embeds=emb, times=zeros, region=zeros,
         mask=_attention_mask(memory_mask, local.shape[1]), return_kv=True,
+        grow_cache=True,
     )
     return logits[:, -1], extras["kv"], emb.shape[1]
 
@@ -619,7 +656,7 @@ def prompt_memory(model, prompt_bytes, cfg: Config, device,
     return memory, memory_mask, sym, context
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def generate_saint(model, prompt_bytes, cfg: Config, device,
                    max_new_tokens: int, temperature: float, top_p: float,
                    code_temperature: float):
@@ -627,6 +664,7 @@ def generate_saint(model, prompt_bytes, cfg: Config, device,
 
     model.eval()
     device = torch.device(device)
+    configure_inference(device)
     with _autocast(device):
         memory, memory_mask, sym, context = prompt_memory(
             model, prompt_bytes, cfg, device, code_temperature
@@ -644,6 +682,7 @@ def generate_saint(model, prompt_bytes, cfg: Config, device,
         )
 
     output = []
+    token_single = torch.zeros(1, 1, dtype=torch.long, device=device)
     for _ in range(max_new_tokens):
         tok, _ = sample_logits(
             last_logits, temperature, top_p, greedy=temperature <= 0.0,
@@ -651,10 +690,10 @@ def generate_saint(model, prompt_bytes, cfg: Config, device,
         )
         tok = int(tok.item())
         output.append(tok)
+        token_single[0, 0] = tok
         with _autocast(device):
-            token = torch.tensor([[tok]], dtype=torch.long, device=device)
             logits, _, extras = _cached_byte_forward(
-                model, token, kv, memory_mask, local.shape[1] + len(output)
+                model, token_single, kv, memory_mask, local.shape[1] + len(output)
             )
         kv = extras["kv"]
         last_logits = logits[:, -1]

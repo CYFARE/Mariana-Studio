@@ -2,6 +2,1286 @@
 
 All notable changes to Mariana Studio are recorded here, newest first.
 
+## v2.3.4 — 2026-12-08
+
+### Training
+
+- CUDA training now configures TF32/high-precision fp32 matmuls, enables the
+  fused SDPA backends, and uses `causal_attn=True` (FlashAttention with no
+  materialised mask) for clean causal passes in legacy AR training,
+  generation prefill and latent summarisation. adaLN modulation and residual
+  gating use `addcmul`, and SwiGLU uses an in-place SiLU. Dense and
+  latent/SAINT CUDA runs of 1000+ steps enable `torch.compile` automatically;
+  `--no-compile` forces eager and `--compile` forces it earlier. SAINT's cached
+  thought steps no longer allocate all-true attention masks, and its dynamic
+  cached shapes compile profitably before falling back to eager. Sparse-MoE
+  auto-compilation stays off: `torch.compile` graph-breaks the grouped FFN to
+  preserve its CUDA kernel, and the net gain is architecture-dependent (faster
+  on a shallow profile, slower on the default deep MoE + SAINT profile).
+  Studio passes its compile toggle through explicitly. See
+  `docs/cuda-training.md`.
+- Sparse-MoE training no longer reads the expert sizes back to the host during
+  the forward pass; the grouped weight-gradient backward performs that one read
+  and keeps the serial per-expert GEMMs, which measured faster than a padded
+  batched GEMM on the reference GPU. Gate/up fusion and all routing and
+  gradient-parity guarantees are unchanged.
+- FlexAttention is now selected only with `torch.compile` and a head size of at
+  least 16. Its eager fallback materialises the score matrix and measured more
+  than five times slower than the equivalent SDPA mask, so a `--flex` request
+  without compilation is declined with an explanation instead of silently
+  taking the slow path.
+- Added CF-LoopT (`--cf-loopt`): a cross-frequency fast/slow loop state with
+  zero-initialised depth FiLM and input injection, curriculum depth sampling,
+  and any-depth loop probes with weighted CE, an entropy-regularised
+  early-exit signal, and KL self-distillation from the stop-gradient
+  final-output distribution. Every main-path output is zero-initialised, so
+  enabling it on a base checkpoint starts at the baseline forward. GGUF/LLaMA-
+  safetensors export refuses CF checkpoints; ONNX and raw safetensors keep the
+  full model.
+- CF-LoopT now trains an auxiliary exit head with an agreement BCE, a
+  ponder-style expected-depth cost, and a geometric halting-prior KL
+  (`--w-cf-exit`, `--w-cf-ponder`, `--w-cf-prior`, `--cf-prior-lambda`), and
+  exposes an eval-only, cache-free sequence halting rule through
+  `--cf-halt-threshold`. The head never changes the returned logits, halting is
+  ignored for cached or training forwards, and `0` keeps canonical depth.
+  Resuming a CF checkpoint saved before FiLM or the exit head existed upgrades
+  only those known additive keys; any other layout mismatch is still refused.
+- CF-LoopT construction no longer consumes RNG before the shared model is
+  initialised, so a same-seed baseline and CF arm start from identical weights.
+  Cached forwards now reject `n_loops != max_loops` instead of building a cache
+  whose length does not match the flattened depth, and NCM training rejects
+  CF-only flags instead of silently ignoring them. Studio Deploy now offers CF
+  checkpoints only ONNX and raw Safetensors, and the export job passes `--raw`
+  for that format instead of failing on the LLaMA conversion.
+
+### Fixes
+
+- Added project-wide memory failsafes. `tests/conftest.py` now keeps the
+  default suite CPU-only (`MARIANA_TEST_CUDA=1` opts into the CUDA parity
+  tests); `mariana train` preflights RAM/VRAM and reduces batch and gradient
+  accumulation before a step can thrash the host, with
+  `MARIANA_ALLOW_LOW_MEMORY=1` as the only override. Studio's Transformers and
+  Mariana backends check a model's weight size before loading and convert any
+  backend OOM into an actionable `ModelError` after freeing the device cache.
+  Fine-tuning also checks host RAM before loading base weights. On the
+  frontend, every canvas now goes through `Studio.canvasScale`, capping the
+  backing store at 8 MP and DPR at 2 so a 4K/high-DPI window cannot allocate an
+  unbounded surface. See `docs/resource-safety.md`.
+- The IDE terminal now runs `cd pkg && command` through the shell instead of
+  treating the whole line as a folder name, can enter ignored folders such as
+  `node_modules` and `.venv`, applies a `cd` back to the workspace root, reports
+  a failed `cd` as a warning, rejects invalid UTF-8 and oversized timeouts, and
+  stops its child process when the panel is closed, the workspace is deleted or
+  Studio shuts down.
+- Terminal streaming and the agent panel no longer force-scroll a reader who has
+  scrolled up; long output shows an explicit omission marker instead of silently
+  dropping its head.
+- A 64-member swarm prompt now lists its own lead and subagents plus a bounded
+  peer sample, so tools and the member's task survive elision; the shared plan
+  seed is compacted to fit `max_memory_chars` instead of silently disappearing.
+- Team-lead reviews are guaranteed a share of `max_reviews`, and pipeline swarms
+  run in dependency order rather than plan order.
+- Nested or cyclic team leads render each agent once in the swarm card, failed
+  members keep delivered output visible beside their error, and a model that
+  streams visible text without separate reasoning no longer shows only
+  "Waiting for the model…".
+- A truncated final swarm card is merged by member id, so it no longer drops
+  agents the live board already displayed; the card also preserves an expanded
+  member's scroll position and focus across live repaints.
+- Swarm `review_count` reports the real total rather than the number of review
+  rows left after truncation, and a persisted swarm card keeps its timeout,
+  assembly, criteria, gap and error fields.
+- AML flow swarms render the `lead` field and accept up to 64 explicit members
+  instead of 12.
+- SAINT's next-action grammar loss now trains the logits that produced each
+  sampled symbol instead of a one-step lookahead the hidden state had not seen;
+  the order head ignores equal adjacent symbols instead of fitting contradictory
+  labels; a local window narrower than one `key op key` triple skips the
+  grammar curriculum instead of writing the right operand into the continuation;
+  and over-subscribed recall/grammar fractions are rejected instead of silently
+  starving the grammar task (`saint.py`, `latent.py`).
+- SAINT's draft cross-attention no longer reads its own denoising targets. The
+  latent context ends at or before the earliest diffusion draft position; when
+  the configured window leaves no safe natural context, the compressed loss is
+  still trained but its memory is withheld from the draft (`train.py`,
+  `saint.py`, `latent.py`).
+- NCM's legacy optimizer migration maps every saved moment to the parameter
+  that produced it rather than to the same position in the reordered
+  decay/no-decay groups; integrated `train --resume` keeps the checkpoint's
+  prefix-noise, prefix-dropout, byte-weight and free-byte-weight settings; and
+  `--flex` is rejected on CPU/MPS with an actionable message instead of failing
+  at the first backward (`ncm/train.py`, `ncm/cli.py`, `ncm/generator.py`).
+  Fine-tuning also refuses an output name that would overwrite the base NCM
+  generator's companion tokenizer (`studio/finetune/native.py`).
+- Hugging Face fine-tuning accumulates token sums and normalises once per
+  optimizer step, so the objective no longer changes with `grad_accum` or with
+  unequal assistant-token counts; validation OOM retries keep their starting
+  index and no longer double-count earlier examples or skip the tail; and a
+  context limit discovered only after the weights load rebuilds the tokenized
+  examples at the model's real limit (`studio/finetune/trainer.py`).
+
+- Graph consolidation no longer leaves an edge pointing at a merged-away node
+  when the redirected edge already exists: the duplicate's key is removed before
+  the replacement is inserted, so `coverage()` cannot count edges that the
+  snapshot and card would hide.
+- A malformed agent dependency cycle drops only the edges that close the cycle.
+  The rest of the plan keeps its order, so a chain such as *read → patch → test*
+  still runs in waves instead of being flattened into one parallel burst.
+- A planned todo can no longer stay owned by an agent that the hard agent
+  ceiling dropped: owners are pruned against the members that are actually
+  built, not the untruncated leader plan.
+- A later successful phase clears a blocker that a failed phase imposed, while
+  an explicit blocker (one with a recorded reason) still survives; the todolist
+  now matches the documented rule instead of leaving recovered work `blocked`.
+- An ability definition with a malformed `params` entry no longer aborts leader
+  planning: non-object entries are dropped at the tool boundary and input keys
+  are rendered defensively.
+- A work or revise turn can no longer record a peer review through the generic
+  `actions` list; reviews are accepted only in the review phase, matching the
+  protocol and the top-level review action.
+- The graph frontier lists intents before unresolved hints, keeps intents when
+  the view is truncated, and fills the remaining room with the newest hints.
+- A saved Chat swarm card keeps its `timedOut`, `assembled` and `error` state,
+  so a reloaded time-limited or assembled run no longer reads as a plain "Done".
+- The mission graph protects exactly one goal from eviction, so a run that adds
+  several goals cannot push out every intent and fact. Todo dependencies that
+  point at steps omitted by a later planner update are dropped, so a completed
+  prerequisite no longer blocks its dependants forever. A single-string anchor
+  is treated as one anchor instead of individual characters.
+- Saved Chat swarm cards keep the bounded `todos`, `graph` and `trace` state
+  across a reload instead of silently dropping it during sanitisation.
+- Chat file previews read at most the preview window instead of loading an
+  arbitrarily large text file. Chat swarm admission is checked again when the
+  stream starts, closing the prepare/stream race.
+- `JobRegistry` closes a child's stdout, replaces invalid UTF-8 instead of
+  aborting on it, terminates an orphaned child after a reader failure, and uses
+  daemon timers so cancellation cannot delay process shutdown. Other subprocess
+  readers use the same replacement decoding.
+- The IDE external-workspace registry accepts a single string where a path list
+  is expected, and the test HTTP helper closes its `HTTPError` response.
+- Mission ledger integrity: todo ids stay unique when a generated id collides
+  with an explicit one, `mark_owner` can no longer reopen completed steps, and
+  member `todo_add`, `done` and `block` refuse pre-completed, pre-assigned or
+  unowned steps. Priority `0` now outranks `5`, planner todos naming unknown
+  members are unassigned instead of stranded, abandoned members no longer leave
+  intents or todos active, and an abandoned run does not duplicate the member's
+  fact. Criterion matching no longer accepts substring collisions (`error`
+  matching `no error`), unknown `link` kinds are rejected instead of coerced,
+  and a failing mission operation returns an actionable message instead of
+  aborting the member turn.
+- Trace storage: trimming no longer calls `popitem(last=False)` on a plain dict,
+  `get()` accepts scalar, list and object ids, `kinds` filters accept a scalar
+  or any case, and `search`/`frontier` replies stay valid JSON instead of being
+  cut off mid-object.
+- Mission views: a graph snapshot no longer overflows its node limit when the
+  protected goal and criteria fill it, blocked hints and intents remain visible
+  in the frontier, digest and report, the IDE keeps the goal and criteria in the
+  graph instead of slicing to the last 14 nodes, and a saved swarm card with a
+  non-object `mission` no longer breaks the summary.
+- A worker that raises now closes its mission state: its intent and owned steps
+  become `blocked` and its error becomes a hint, instead of leaving `active`
+  work in an otherwise successful run. A member abandoned at the deadline can
+  no longer mutate the ledger.
+- An appended todo starts from its own fields, so adding a step with the same
+  text as a finished step no longer inherits its `done` status, owner, evidence
+  or priority. Criterion ids are matched as whole normalised labels, so
+  `{"id": "error"}` cannot verify `no error`, and members can no longer anchor
+  the leader-owned goal or criteria. A graph snapshot clamps a zero or negative
+  edge limit instead of returning an unbounded slice.
+- Planner-authored todo ids, dependencies and owners are canonicalised, so a
+  member can claim, complete or block a step whose id contains spaces or capital
+  letters instead of receiving "No mission todo has id …".
+- Reviewers can use the mission and peer-trace actions during a review turn;
+  those operations were parsed and then silently dropped.
+- The IDE swarm tool result carries the mission report, criteria, timeline,
+  progress, trace agents and terminal flags, and uses a card-sized bound
+  separate from the parent model's 6 KB observation. The mission report now
+  renders and survives a session reload instead of collapsing to an opaque
+  preview.
+- The IDE swarm card reports failed, cancelled and tool-failed runs instead of
+  "Done", and shows the time-limit, assembled and error state that Chat already
+  displayed.
+
+### Studio
+
+- Added an IDE terminal panel, collapsed by default and opened from a small
+  toolbar icon, **More → View → Terminal** or ``Ctrl+` ``. It streams bounded
+  command output over SSE, follows `cd`, keeps command history, clears and stops
+  a running command, and respects the same server-wide shell opt-in as
+  `shell.exec`.
+- The IDE agent panel now renders a running swarm as the panel itself: a
+  sticky status row and full-width agent rows, with active reasoning streamed in
+  place and completed members collapsed to one line. Older entries scroll above
+  the live board, and a running thought owns the panel width and height until
+  the answer starts. Tool rows use per-tool glyphs.
+- Swarm cards group subagents under their team lead, and the live board keeps
+  the mission progress visible while the team works.
+- Studio's HTTP transport is now buffered and Nagle-free. The handler sets
+  `TCP_NODELAY`, buffers status/headers/body, and accepts a 128-deep connection
+  backlog (`server.py`). A small JSON request on a keep-alive loopback
+  connection dropped from about 42 ms to 0.23 ms on the reference machine;
+  the old delay was Nagle plus delayed ACK, not handler work.
+- Route dispatch uses a segment trie instead of scanning every route regex
+  (`http.py`). With 150 routes, resolution fell from 20–25 µs to 3.5–4.8 µs
+  while keeping literal-beats-parameter matching and registration-order ties.
+- Added `mariana/parallel.py`, an ordered lane-aware mapper: CPU-bound batches
+  use threads on the verified nogil lane and a process pool on the GIL lane,
+  I/O uses threads, small batches stay serial, and a missing importable
+  `__main__` falls back to threads. `MARIANA_PARALLEL=off|threads|processes`
+  pins a lane. Corpus inspection and extraction use it (`corpus.py`): 3,000
+  tiny files inspect in 71 ms instead of 268 ms on the nogil lane, and 3,000
+  files use 183 ms instead of 299 ms through the GIL process pool; a 400-file
+  extraction dropped from 210 ms to 62 ms on the nogil lane. Output, skip
+  reports and fingerprints remain byte-for-byte ordered.
+- The IDE context meter's token estimate counts ASCII in C instead of one
+  Python iteration per character (`tokens.py`); an all-ASCII string now uses
+  the interpreter's cached ASCII flag and a mixed string uses
+  `encode("ascii", "ignore")`. Estimating 1 MB of context fell from 28.8 ms
+  to microseconds.
+- Local Mariana generation now runs under `torch.inference_mode()`, reuses the
+  1×1 decode token and mask tensors, and applies the CUDA TF32/high-precision
+  matmul and fused-SDPA policy through `device.configure_inference`
+  (`generate.py`, `latent.py`, `saint.py`, `device.py`). This removes autograd
+  bookkeeping and per-token allocations from the decode loop.
+
+- Cached decoding now uses a growable preallocated KV cache (`model.py`,
+  `generate.py`, `latent.py`, `saint.py`). Prefill opts in with
+  `grow_cache=True`; each step writes only new rows instead of concatenating
+  the whole prefix, speculative rejection truncates the logical end without a
+  copy, and the buffer doubles only when needed. The reference RTX 4060
+  measured 96 decode steps in 0.225 s instead of 0.601 s (2.67×). CPU decode
+  was unchanged; the list cache remains the default for callers that do not
+  opt in, so exports and training are untouched.
+
+- IDE work now reuses content-addressed results. Outline and definition rows,
+  quick-fix lists and per-file diagnostics are cached by a bounded digest, so a
+  repeated check of 200 unchanged files fell from 340 ms to 12 ms and a cached
+  27 KB outline fell from 5.5 ms to about 30–80 µs; edits change the digest and
+  recompute. `read_file` shares the agent hot byte cache, and every atomic IDE
+  write invalidates its entry. The static index also caches its view-file list
+  by directory mtime, cutting a warm `/` request from 0.34 ms to 0.25 ms.
+- Hugging Face generation uses `torch.inference_mode()` and applies the same
+  CUDA TF32/fused-SDPA policy as local Mariana generation.
+
+- Saved endpoint metadata is cached by file signature (`endpoints.py`), so the
+  model catalog no longer reads and parses `endpoints.json` twice on every
+  warm `/api/models` request. A save or an external edit invalidates it.
+
+- Agent and run metadata is cached by file signature (`agents/store.py`). A
+  listing parses only changed files, and save/trim/delete invalidates the
+  entry; 300 agents plus 1,000 runs listed in 12.7 ms instead of 36.4 ms. Live
+  run saves stay visible because they evict their own path.
+- Checkpoint-backed chat memory-maps the CPU state and builds the model on its
+  final device before loading weights (`checkpoint.py`, `backends/mariana.py`),
+  avoiding a full random-weight CPU copy and a second resident copy of the
+  state. Training/continue validation uses the same mmap path.
+- Production startup warms CUDA, the hardware snapshot and model discovery in a
+  daemon thread (`server.run`), so the first page request does not pay CUDA
+  initialization or local-server probing.
+- The Studio frontend no longer re-renders whole documents on every live tick.
+  `markdown.stream` caches normalised source lines and re-parses only from the
+  start of the last top-level block; a streamed 142 KB reply costs 0.23 ms per
+  append tick instead of 4.3 ms for a full block pass (worst tick 0.95 ms). The
+  token meter takes an ASCII fast path (1 MB in 0.52 ms instead of 3.87 ms) and
+  mixed text scans only non-ASCII runs; inline Markdown returns immediately when
+  no marker is present and escaping skips the replace pass for ordinary prose
+  (`markdown.js`, `tokens.js`). Chat's live meter accumulates character counts
+  per delta instead of re-estimating the whole reply every 250 ms, and reasoning
+  sanitising is cached by exact input (`chat.js`, `agent-output.js`). The loss
+  chart caches theme colours and its data layer in an offscreen canvas,
+  coalesces hover redraws to one animation frame, updates stat tiles in place,
+  and skips unchanged log joins and long-array spreads (`training-viz.js`). The
+  highlighter uses char-code tables for whitespace, operators, digits and
+  identifiers, and agent-graph bounds JSON previews instead of stringifying huge
+  tool payloads; shared DOM/primitive helpers skip identical writes and integer
+  counts format without the ICU formatter (`highlight.js`, `agent-graph.js`,
+  `dom.js`, `ui.js`, `format.js`). See
+  `docs/frontend-performance.md`.
+
+- The IDE agent panel now starts the plan collapsed. While the model is
+  thinking, the thought row fills the panel vertically and shows the complete
+  sanitized transcript, then collapses to its short summary when the answer
+  starts; the longer streamed text is kept for a later expand. Reasoning
+  Markdown gains setext headings, task lists, aligned tables, safe images and
+  tilde/longer fenced blocks, code fences are highlighted while they stream,
+  and DSML sanitising removes unknown marked envelopes and partial tags split
+  across chunks. File-changing tool cards stay expanded so additions,
+  removals and adjacent context remain inline in the transcript. See
+  `docs/ide.md`.
+- The IDE agent context picker is now a browse-first dialog: one filter with
+  folder/file counts, the active file with a single **Pin** action, and **Add
+  context…** for typed paths, diffs, URLs and conversations. Attached, pinned
+  and hidden paths are collapsed groups that open only when populated, and
+  Enter pins the first unpinned match or the typed path. Result rows update
+  their Pin state in place and refresh after hiding, loading, empty and error
+  states no longer claim list semantics, counts are announced politely, and the
+  dialog re-renders after the refreshed token estimate instead of on a fixed
+  timer. See `docs/ide.md`.
+- The IDE agent panel gains a per-project **3D Agents** mode, toggled beside
+  the mode selector, in the project menu, or from a project tab. It replaces the
+  transcript with an interactive three-dimensional graph built from the live run
+  event stream: task and plan, tool calls and changed files, swarm leaders and
+  members, their parallel thoughts, messages, reviews, shared memory, conflicts,
+  verification checks, synergy links between members that touch the same file,
+  and the final synthesis. Drag orbits, scroll or `+`/`-` zooms, click inspects a
+  node, and Enter opens its file. The preference is remembered per project, a
+  mid-run toggle replays the saved transcript first, the graph is bounded and
+  honours reduced motion, and it needs no new endpoint, network access or
+  third-party library. See `docs/ide.md`.
+- The 3D Agents renderer is substantially faster and more robust on large runs:
+  spatial hashing limits force and collision checks to nearby nodes, the camera
+  basis and screen projections are reused per frame, node glows come from cached
+  sprites, only the 28 newest active pipes animate, and a settled layout stops
+  the force simulation until the next event. Node size, label size, spacing and
+  fit now adapt to the pane size and node count. Screen-space boundary steering
+  keeps nodes clear of the HUD and legend, iterative collision separation
+  prevents overlap, and labels clamp and flip near edges. Active connectors carry animated glowing
+  packets and comet trails, with animated dashes for handoffs and dependencies;
+  pause and reduced-motion freeze them. Headless JS coverage now asserts the
+  responsive metrics, screen bounds, separation and active-pipeline count.
+- 3D Agents input and lifecycle bugs are fixed: keyboard shortcuts ignore
+  Ctrl/Meta/Alt so Ctrl+R still reloads the page, Ctrl/Meta+wheel keeps browser
+  zoom instead of orbiting, a lost pointer capture no longer breaks dragging,
+  closing the mode returns focus to the composer, and toggling the graph from an
+  inactive project's tab changes that project's preference without disturbing
+  the active panel. A collapsed or hidden pane stops doing layout work, stale
+  hover cards are cleared, streamed token deltas are batched instead of
+  restarting the layout per token, and the narrow-pane help remains available as
+  the canvas description after it is visually hidden.
+- 3D Agents nodes can now be navigated from the keyboard, and links inspected
+  with a click or tap: `[`/`]` cycle nodes, `A` jumps to the most recently
+  active node, and every selection is announced through the status line. Links
+  show their kind, endpoints and recorded detail, directed links carry an
+  arrowhead at the target, incident links emphasise with the selected node, and
+  a two-finger pinch zooms on touch screens. The canvas accessible name now
+  reports the node/link count and phase.
+- 3D Agents data-flow links now arc through world space instead of bending only
+  on the screen, so they change silhouette as the camera orbits. Active pipes
+  carry a tapered comet trail and a direction chevron; messages and synergy
+  links animate a second dimmer packet, and links are drawn far to near for a
+  stable depth read. The projected arc for every link is cached once per frame
+  for drawing, hit testing and packets, dense graphs drop arc resolution from 14
+  to 10 or 8 samples, the animated-pipe budget scales with the pane area, and
+  packets use cached glow sprites instead of per-packet shadow blur.
+- 3D Agents motion is now continuous rather than event-snapped: releasing a
+  drag keeps orbit inertia, wheel zoom eases to its target, and Reset tweens
+  the camera home. New nodes scale and fade in, new links draw themselves along
+  their cached 3D arc, updates emit expanding ripples, the selected link keeps
+  a packet animating unless paused or reduced motion, and deterministic
+  parallax dust adds depth behind the graph. The panel and inspector fade in
+  with the phase badge, and `prefers-reduced-motion` makes the motion instant
+  or static.
+- 3D Agents state bugs are fixed: pruned file and tool maps are cleaned up and
+  a file reappears when it changes again, deletions are shown as successful
+  changes, completed/failed/cancelled runs finish every running or waiting
+  node, cancelled runs leave the working phase, a replayed finished session
+  starts with no running nodes, plan revisions drop removed steps, completed
+  tools release their pending map entry, results without call ids update the
+  active tool, and a new turn no longer attaches file changes to the previous
+  tool. Cancelled swarm members are no longer rendered as failures. Completed
+  swarm groups are pruned as a unit so the node cap holds without dropping the
+  live swarm, and a seeded finished swarm ends its leader instead of leaving it
+  planning. A click during the camera reset no longer cancels it, and a
+  cancelled pointer no longer selects a node.
+- The IDE agent panel is cleaner and harder to misuse: **Send** stays disabled
+  until the composer has text and while a request is in flight, so a double
+  click cannot start two runs. Closing the last project now clears the agent
+  status, queue, attachments and plan and shows an empty state; without a
+  project the task box, model, effort, mode, context and send controls are
+  disabled. The queue, pinned context and attachments have labelled list/group
+  semantics, the token ring is a described button instead of an invalid nested
+  meter, the running badge pulses, and narrow agent panes wrap the model and
+  mode controls instead of overflowing. Conversation naming is consistent across
+  the title, menus and empty states.
+- The Train view defaults to three recurrent loops (`loops: 3`), and Smart
+  Options now respects an explicitly requested loop depth instead of always
+  recommending two. The loop count remains fully editable for DRV runs.
+- Deploy now exports sparse-MoE and MoE + CF-LoopT checkpoints to ONNX or raw
+  safetensors instead of blocking them. GGUF and LLaMA-format safetensors still
+  refuse those architectures; safetensors jobs pass `--raw` automatically.
+- `code.diagnostics` no longer reports `ok` when it checked no files. The
+  result now counts unsupported files in `files_skipped`, returns
+  `files_unsupported`, `unsupported_extensions` and a `note` that names the
+  extension, and only raises `ok` after at least one supported file was checked.
+  The IDE auto-runs diagnostics only for the files the checker actually covers
+  (`.py`, `.pyw`, `.json`), and the coding prompt now requires a project-specific
+  check (`php -l`, `node --check`, …) or an explicit "not verified" statement
+  for other languages. The diagnostics view no longer says "No problems found"
+  for a zero-file result. This is the additive AML 1.13 result-shape change.
+- Large tool calls keep their structure in the IDE transcript: a long
+  `file.write` now shortens its content in place instead of replacing the whole
+  input with an opaque preview, so the call still shows its path and other keys.
+- File abilities now fail with an actionable `ToolError` instead of leaking an
+  exception: invalid Unicode in a path or write body, a directory as a
+  `file.write` target, a file where a parent directory is expected, and
+  OS-level write, edit or delete failures. `file.write` creates missing parent
+  folders, and a dry run no longer reports a `written` key. The IDE workspace
+  manifest (`.mariana-ide.json`) can no longer be read or written by the file
+  tools.
+- `execute_ability` maps a bare string input to the primary argument of every
+  ability instead of a hardcoded subset, so a bare `file.search` call works the
+  same way as `file.read`.
+- `git.inspect` now reports `"repository": true` for status, diff and log
+  results, and an empty repository's log returns `commits: []` with a hint
+  instead of failing.
+- `memory.delete` now reports `deleted: true` when the removed entry was stored
+  as `None`, and `math.eval` wraps arithmetic failures such as division by zero
+  in an `ExpressionError` instead of leaking `ZeroDivisionError`.
+- The ability suite now covers file, diagnostics, CSV, SQLite, Git, memory,
+  math and `ask_user` edge cases, plus a full agentic coding run against a
+  temporary sample repository that edits, tests, diagnoses and reverts real
+  files.
+- An IDE step that exhausts its output budget on hidden reasoning now retries
+  with the saved endpoint's declared `max_output_tokens` when that is above the
+  normal 16,384-token per-step cap (up to 131,072), so raising the setting on
+  the endpoint can actually rescue the run. If the endpoint is already at its
+  configured limit, the retry keeps that budget and lowers reasoning effort.
+  `max_tokens` is treated as a token-limit finish reason alongside `length` in
+  the IDE, Chat Solo and swarms, and the retry's usage is counted even when the
+  first empty attempt reported none.
+- IDE thought rows now render the cleaned reasoning as Markdown while it
+  streams and once more when the turn ends, instead of showing Markdown syntax
+  in a plain text block. Reasoning sanitisation removes DSML and `<invoke>` call
+  envelopes even when the model wraps them in backticks or a fenced code sample,
+  without letting an unclosed inline tag swallow the prose that follows;
+  ordinary code and markup such as `<kml>` are preserved.
+- The updater now checks periodically in the background (default every 6 hours,
+  clamped 1–168), backs off after a failed check from 2 minutes doubling to 1
+  hour instead of retrying on every poll, and lets a manual check bypass the
+  backoff. The panel reports when the automatic retry happens. Before applying,
+  a git preflight lists a dirty tracked checkout or detached HEAD as blockers
+  and refuses to start, while untracked files are allowed. Release notes show
+  up to 4,000 characters and a completed update offers **Copy restart command**.
+  See `docs/update.md`.
+
+- New `mariana/studio/telemetry.py` records bounded request, status, error,
+  latency-bucket, route and SSE-stream counters without input data.
+  `GET /api/health` and `GET /api/metrics` expose the snapshot for monitors.
+  At most 64 SSE streams are admitted at once; the extra request gets a 503 with
+  an actionable message instead of another blocked thread.
+- The IDE name/stats caches now expire after 30/60 seconds, and a `shell.exec`
+  step invalidates both so an external or shell-driven tree change cannot leave
+  the explorer stale indefinitely.
+- Added [docs/architecture.md](docs/architecture.md): runtime topology, request
+  lifecycle, trust boundaries, persistence, concurrency, observability and the
+  extension checklist.
+- Added a GitHub Actions quality workflow for pyflakes and the CPU test suite.
+
+### Fine-tuning
+
+- A Hugging Face fine-tune can no longer choose an output folder that is the
+  base model or one of its parents; the plan and the job starter both refuse it
+  before an existing base can be moved into backups. Native fine-tuning also
+  refuses an output path that is a directory or an ancestor of its base
+  checkpoint.
+- The trainer's parameter estimate now imports the Studio model catalog
+  correctly. Previously an unknown parameter count silently fell back to zero
+  and could underestimate memory. Job files are also validated for
+  `eval_every`, `eval_batches`, `warmup`, `log_every`, `trainable_layers`, LoRA
+  rank/alpha/dropout, weight decay, finite `lr`, and well-formed `lora`/`data`
+  objects.
+- A cancelled or killed trainer no longer leaves stale staging folders next to
+  the output, and a malformed `config.json` context field falls back to the
+  default instead of raising a traceback.
+
+### Fixes
+
+- `file.read` now decodes BOM-marked UTF-16 text instead of reporting it as
+  binary, while unmarked invalid UTF-8 still becomes U+FFFD. `file.edit`
+  preserves a UTF-8 BOM while matching the visible first line, and write, edit
+  and delete results use the same forward-slash paths as reads.
+- `file.inspect` no longer raises on an empty CSV, reads only a bounded prefix
+  of a large text file, treats SVG as source text, and identifies HEIC/AVIF
+  images and M4A audio whose container magic is shared with MP4. Local image
+  analysis skips pixel decoding above its memory budget but still reports header
+  dimensions, parses JPEGs with legal fill bytes before the frame header, and
+  falls back to the decoder's size for formats the header parser does not know
+  (TIFF, ICO).
+- Project scanning uses the actual nested-venv interpreter path, quotes venv
+  and requirements paths containing spaces, prefers `requirements.txt` over its
+  dev variant, runs ruff through the venv interpreter, matches manifest names
+  case-insensitively (including a lower-case `makefile`), survives malformed
+  `pyproject.toml` dependency fields, and stops after a bounded directory count
+  instead of walking an enormous tree.
+- `code.verify` reports failure lines only for checks that failed and keeps
+  `verified` false when no check actually started. Child output is captured
+  through a bounded buffer, commands cannot wait on inherited stdin, and
+  cancellation stops the verification loop instead of being recorded as a
+  failed check.
+- Swarm verification uses a granted `env.run` or `code.verify` when `shell.exec`
+  is absent, honours a verifier result that reports only `returncode`, preserves
+  a leading dot in conflict paths, and cannot be disabled by an empty
+  `expected_sha256`. Verification is skipped with a warning when no OS-access
+  tool can run the checks.
+- Browser screenshots reject the unsupported `.webp` suffix and normalise it to
+  `.png`, and an empty `vision.analyze` question uses the documented screenshot
+  default. `env.create` installs `setup.cfg` projects in editable mode.
+- `code.outline` now lists C/C++ `#include` lines and TypeScript arrow functions
+  with a type annotation, and marks the result `truncated` when the import or
+  line budget cut the scan short.
+- A swarm node with `tools: ["*"]` now expands to every enabled ability instead
+  of running with an empty tool list. Swarm limits, AML numeric fields and IDE
+  swarm arguments ignore non-finite or overflowing numbers instead of raising,
+  and the IDE `agent.swarm` schema exposes the verification `checks` result.
+- The final training step now emits a progress line, so a short run or a Studio
+  continuation reaches `current_step == total_steps` instead of stopping one
+  step behind while the checkpoint is already saved.
+- Studio continuation no longer sends the form's loop count; the checkpoint
+  config owns the depth. Continuing a 2-loop CF-LoopT checkpoint with the new
+  3-loop GUI default used to fail with a resize error.
+- Studio continuation also preserves the checkpoint's stored Sprint-DRV/legacy
+  objective instead of sending the selected technique card as an override, and
+  the job title and Smart Options use the stored technique. Continuing a legacy
+  checkpoint with the default Sprint-DRV card no longer switches the objective
+  or rewrites `cfg.fast_train`.
+- Legacy two-pass training accepts the narrow smoke-test batches that
+  `corrupt_batch` advertises; the clean AR pass uses the fused causal SDPA flag
+  instead of a materialised mask, and validation builds corruption and masks on
+  the model device instead of the CPU.
+- The short-row error now states the real three-byte minimum, Studio checkpoint
+  validation accepts a `stage: drv` marker, and Continue refuses an
+  `--init-from` base instead of launching a command the CLI rejects.
+- The Sprint-DRV whitepaper states the legacy AR denominator (`1/L`), the
+  `KL(AR || diffusion)` alignment direction used by the code, and the scalar
+  non-finite-gradient synchronization.
+- The grouped MoE CUDA path now falls back to the reference experts when
+  autocast is requested with a dtype other than bf16/fp16, so an fp32 autocast
+  context no longer silently computes the experts in fp16. Its fused gate/up
+  cache is also cleared by device/dtype moves, so a warmed module cannot reuse
+  a tensor from another GPU or precision. Compiled FlexAttention falls back to
+  the equivalent SDPA masks when the head size is below the Triton kernel's
+  minimum of 16 instead of failing inside Inductor.
+- Explicit indexed devices (`--device cuda:0`, `cuda:1`, `xpu:1`) are now
+  resolved against the real device count: a valid ordinal is used, and a
+  missing one falls back to CPU with the promised warning instead of being
+  rejected or failing later.
+- Legacy two-pass training now applies MoE load balancing to both the clean AR
+  and the hybrid pass (averaged to keep the auxiliary scale comparable with
+  Sprint-DRV). `moe_lb` reports the average and `moe_lb_ar` the clean pass.
+- Negative `--freeze-layers` values are rejected instead of silently training
+  the whole model, and a checkpoint that is not a dictionary is rejected with
+  an actionable message instead of failing later on `.get()`.
+- Generation accepts the documented CPU string device (the helpers previously
+  assumed a `torch.device`), normalises numeric token/step bounds, and rejects
+  `--refine-steps 0` with an actionable error instead of reading an unbound
+  draft tensor.
+- A model with `n_pre=n_core=n_post=0` no longer divides by zero during residual
+  initialisation, and negative block counts are rejected before training
+  instead of silently becoming empty block lists.
+- GGUF and Safetensors export validate the checkpoint architecture before
+  requiring the optional writer, so a CF-LoopT/MoE checkpoint reports its real
+  export limitation instead of a misleading missing-package error.
+- The hardcoded shell denylist now inspects command substitutions recursively,
+  so `echo $(rm -rf /)`, `rm -rf /$(printf '')` or a backtick wrapper cannot
+  slip past an allow policy. A recursive `rm` whose target is only an
+  unresolved variable/substitution is also denied because it could expand to
+  `/`. A substitution inside single quotes is a literal command argument, not a
+  nested command; a recursive `rm` still refuses an unresolved target.
+- IDE tool flags now treat the string `"false"` as false for
+  `ask_user.allow_free_text`, delegated `isolate`, and diff `staged`. An
+  elicitation answer must be one of the offered options unless free text is
+  allowed, so a malformed client cannot inject an arbitrary choice.
+- The Home dashboard re-renders when the monitor's accelerator state changes,
+  so a GPU that appears after startup gets its meter and a lost GPU shows the
+  reason instead of a stale reading.
+- A permission-policy denial now tells the model not to retry the call and to
+  explain or ask for approval, instead of the generic path/scope hint.
+- A `plan` or `todos` pseudo-tool is moved back into the plan action in every
+  mode, including Auto, instead of failing as an unknown ability. Plan payloads
+  using `items`, `tasks`, `task` or `step` are accepted too.
+- Reasoning sanitizing leaves `<think>`/`<thinking>` wrappers, ordinary markup
+  and fenced or inline code intact; only DSML call envelopes and their bare
+  markers outside those components are hidden.
+- DSML and tool-call markup no longer appear in thinking output. The IDE, Chat
+  and Agents reasoning views strip whole call blocks and bare markers from the
+  accumulated stream, final reasoning is sanitized before it is saved or
+  returned, markup-only thoughts are omitted, and saved reasoning is bounded
+  after stripping so protocol tags cannot crowd out the thought.
+
+- Chat Solo, Chat swarms and AML runs now apply the server `tool_permissions`
+  policy, not only the IDE. A denied or failed ability is also reported as a
+  failed step in an AML agent or swarm member instead of a success. A `confirm`
+  rule in a client with no permission prompt now says it cannot ask, instead of
+  implying the user denied the call.
+- An explicit `--device cuda` request now warns before entering a CPU-only
+  nogil lane even when the wrapper passes no explicit argv, and a CPU device
+  label no longer says the GPU is unavailable when CUDA is present but simply
+  not selected. MPS and a failed accelerator reading now explain why the GPU
+  meter is empty.
+
+- Studio reports the interpreter lane, torch build and GPU availability in the
+  dashboard instead of hiding a missing accelerator, and re-resolves the device
+  after a short interval rather than caching a CPU fallback forever. The cause
+  of the missing GPU was a CPU-only `.venv-nogil` created by the old default
+  `--profile cpu`; `scripts/venv_matrix.py` now defaults to `auto`, forces a
+  reinstall when switching a lane from CPU to GPU, and `python mariana.py
+  runtime` prints the torch/GPU state of both lanes. On the reference machine
+  the free-threaded lane now runs a CUDA matmul with the GIL disabled, and
+  `/api/system` reports `type: cuda` with a live memory meter.
+- An IDE run that consolidates its context now adds a resume note to the newest
+  user turn and republishes the live budget event, so the model continues the
+  same task from the recap instead of stalling or restarting. Auto-continue also
+  keeps an active plan going after a successful tool round, not only after a
+  plan step is marked done; the "Stopped after N steps" reply remains for a run
+  whose budget is genuinely exhausted.
+- The agent-panel diff, thinking row, scrollbars and theme docs describe their
+  editor-style design without naming an external editor.
+
+- An IDE run can no longer extend its step budget from read-only exploration
+  alone, but a plan with a completed step and unfinished work no longer stops
+  at the budget either. Auto-continue keeps the same run going in 40-step
+  segments up to the 512-step ceiling, logs the new budget and tells the model
+  to make the next concrete change; the time budget remains the hard stop. A
+  plan with no completed step still stops at its budget.
+- Context recaps keep the original task at the top and no longer nest a previous
+  recap inside the new one. A long run consolidates repeatedly without burying
+  the task under repeated "Earlier conversation, consolidated" text.
+- IDE title generation treats the gateway's empty-reply sentinel as empty and
+  keeps the fallback title. A damaged DSML parameter tag named `input` no longer
+  becomes a call to a non-existent `input` tool; an invoke with a JSON body and
+  a dotted tool id now keeps that body as its input.
+- DeepSeek DSML sentinels can no longer leak into tool arguments. A closer that
+  lost the `parameter` word (`</｜｜DSML｜｜>`) no longer becomes part of a path or
+  line number, and a trailing sentinel in a JSON value is removed before type
+  conversion. The swarm now uses the same action reader as the IDE, Solo chat and
+  flow agents, so its `calls` envelope repair is applied there too.
+- DeepSeek replies that copy a protocol envelope key into the tool name now do
+  what they mean: `{"tool": "calls", "input": [...]}` runs the batch it wraps
+  and `{"tool": "plan", ...}` records a plan update, instead of failing with
+  "Tool 'calls' is not enabled in Auto mode". The shared action parser repairs
+  this, so the IDE, Solo chat and flow agents all accept it.
+- Studio no longer renders a stray `""` at the bottom of the page. A literal
+  pair of quotes in `web/index.html` was parsed as a visible text node; the
+  asset test now rejects visible text outside the page shell.
+- A model reply that contains two sibling JSON tool calls now runs both. The
+  parser previously kept only the last action-shaped object, so the earlier call
+  was silently dropped; this was observed in a live DeepSeek swarm run where a
+  member's first `file.read` never executed. DSML, `calls` arrays and the
+  last-action-wins rule for quoted JSON are unchanged.
+- Chat swarm's `rounds` request is now the hard round cap it reports. The
+  caller's validated value was stored on the request while `limits.max_rounds`
+  stayed at the default maximum, so the two budget fields disagreed. The
+  coordinator still used the requested value; the request is now internally
+  consistent for 0 through the maximum.
+- The IDE no longer reports an in-band ability failure as a successful tool
+  call. A `shell.exec` with a nonzero exit code or an `http.fetch` error
+  response is marked failed, records no change, and a failed first write no
+  longer leaves an orphaned `.orig` snapshot behind.
+- Chat Solo clears its cached reads after any write-class tool, even when that
+  tool reports failure: a shell command can change files before it exits
+  nonzero, so a stale `file.read` could otherwise be replayed from the cache.
+- Native tool schemas fall back to the central ability parameter table when an
+  IDE or AML tool definition has no `params`, so the provider receives a real
+  argument schema instead of an empty object.
+- A response truncated by the token limit (`finish_reason` `length` or
+  `max_tokens`) no longer executes the partial native tool call it contains.
+- Two streamed tool calls that arrive without an index and without an id stay
+  separate when they name different functions, instead of merging into one
+  invalid call.
+- Swarm tool normalisation preserves the grant's `config`, so required values
+  supplied by a grant are no longer demanded again from the model.
+- Chat completion routes accept the larger bodies the conversation store already
+  allows: a conversation above 1 MB no longer fails with a 413 before reaching
+  the model. Chat saves and deletes are serialised per conversation, so a pin,
+  rename or second save cannot overwrite the newest message.
+- Reading a legacy conversation with more than the message cap keeps the newest
+  messages instead of the oldest; a later field-only save no longer writes the
+  truncated old window back.
+- Chat Solo treats the gateway's empty-reply sentinel as empty and reports an
+  exhausted output budget instead of returning the sentinel as an answer. A tool
+  call cut off by the token limit is reported as a truncation rather than echoed
+  as prose, and a batch of large tool results shares one observation budget.
+- A saved swarm card keeps every reported member and its changed-file list, and
+  restores a stored mission todolist when the conversation is reopened.
+- Chat no longer offers **Regenerate** on the reply that is still streaming, and
+  **Stop** marks a partial swarm cancelled, keeps tool activity, and records why
+  the answer was cut short. An SSE stream that ends without a terminal event is
+  reported as an error instead of being saved as a successful reply.
+- A recurring IDE watcher state, an idle pause or a server restart now forces a
+  reset instead of silently missing edits, and a bounded scan never reports a
+  file as deleted when it may simply be outside the scan limit. Studio's own
+  saves, deletes and reverts are recorded so they are not reported as external
+  changes.
+- The IDE preview marks a file with invalid UTF-8 outside its sample window as
+  read-only, so replacement characters can no longer overwrite the original
+  bytes. Skill creation and discovery reject a symlinked `.agents` folder that
+  escapes the workspace.
+- Several IDE view races are fixed: a save keeps a tab dirty when more typing
+  arrived during the request, a background reload cannot discard newer edits,
+  background project runs no longer overwrite the visible project's usage and
+  tab strip, and reopening a closed tab or creating a file from another
+  project's menu uses that project.
+- Tool-call and command execution are hardened. `file.edit` keeps the exact
+  `old`/`new` text instead of trimming whitespace and quotes, a bad `timeout`
+  reports the accepted units, `file.read` handles empty files and starts past
+  EOF, and shell output keeps both its head and tail with
+  `stdout_truncated`/`stderr_truncated` markers. Non-GET HTTP calls are never
+  retried, so a timeout cannot repeat a write; a truncated or malformed action
+  reply is repaired instead of being returned as the answer, and batched
+  observations stay valid JSON inside the 18k budget.
+- Keeping a file and then editing it again returns it to the pending review
+  list. Recording a new agent write now clears the stored `accepted` flag and
+  hunk decisions instead of leaving the newer edit hidden.
+- `shell.exec` no longer forwards `PYTHON_GIL=0` from Studio's free-threaded
+  lane to child commands. A regular `python3` inherited the flag and aborted
+  before running its script with `config_read_gil: Disabling the GIL is not
+  supported by this build`; the shell now drops `PYTHON_GIL` unless it is an
+  explicit `1`, and the IDE prompt asks the agent to use the project's
+  virtualenv instead of bare `python3`. The prompt also forbids embedding API
+  keys or tokens in a command, log or reply.
+- A DSML closer that lost its final `>` no longer leaks into a tool argument,
+  so a timeout such as `30\n<｜｜DSML｜｜ </` is read as `30`. Numeric arguments
+  also accept a unit suffix (`30s`), and a single-step plan written as
+  `{"tool": "plan", "input": {"text": ..., "status": ...}}` is a plan update
+  instead of an unknown ability.
+- A shell command that hits its timeout now returns the output produced before
+  the deadline with `timed_out: true` instead of discarding it behind an
+  exception, and every failed command carries a concise `error` naming its exit
+  code so the model gets a next-step hint. The IDE prompt steers
+  repository-wide searches to `file.search` instead of recursive `grep`.
+- Agent and swarm failures no longer lose completed work: a failed or
+  budget-ended revision keeps the previous answer and version, a timed-out
+  leader review decision assembles the collected results instead of aborting,
+  failed members are excluded from review and synthesis, and a node that fails
+  on a deadline publishes `node_failed`. A dependency cycle now drops only its
+  internal edges, and member token usage is included in the run totals.
+- Tool calling is stricter and more predictable: configured `POST` and writing
+  SQLite abilities are not retried, nested calls and plan envelopes under
+  `tools`/`tool_calls` are repaired instead of executed as literal tools,
+  compaction keeps each observation beside its call, Git regex search falls
+  back to Python when the dialects differ, `file.tree` honours `path`, and a
+  `file.read` limit without `start_line` reads from line 1.
+- AML schedules and expressions are bounded: timezone-aware `once_at` values
+  run, cron accepts Sunday as 7 inside a range and finds leap-day schedules, and
+  expression results are capped so a large string or list multiplication cannot
+  exhaust memory.
+
+### Security
+
+- The permission layer expands a JSON-list `code.verify.commands` before the
+  hardcoded denylist and allow/deny rules, inspects browser action URLs and
+  upload paths, and follows environment wrappers such as `sudo -u user` when
+  checking recursive deletes. A catastrophic command can no longer hide in an
+  opaque list string or behind wrapper options.
+- Every tool call now passes a shared permission layer. A hardcoded rule always
+  denies a recursive delete of `/`, `~`, `$HOME`, `.`, `..` or a chain that
+  reaches one, including through `sh -c`, `sudo`, `env` and `eval`. Server
+  `tool_permissions` adds a global default and per-tool `always_allow`,
+  `always_confirm` and `always_deny` patterns, validated when settings are saved;
+  a non-`allow` shell policy also rejects substitutions that cannot be checked.
+  A `confirm` call opens an IDE modal, and a client that cannot answer denies it.
+  The denial reason is always actionable, including a default-deny rule.
+- A server `always_allow` rule must match every command segment: `git status; rm
+  -rf build` no longer inherits the allow rule for `git status`. Path deny rules
+  see normalised paths (`./secrets`, backslash separators, `..`), the same keys
+  cover read, inspect, list, tree, CSV, git and code-action abilities, and the
+  hard deny also catches an unclosed substitution such as `rm -rf $(echo /)`.
+- Swarm write gating now follows the granted ability type, not only the tool id.
+  An ability granted under a custom name (for example `save` with type
+  `file.write`) can no longer bypass read-only mode, the review-phase write ban,
+  per-file locks or its member's write scope.
+
+- DRV-LM and NCM checkpoints now load through one shared
+  `mariana/checkpoint.py` helper with `weights_only=True`. A `.pt` file that
+  contains arbitrary Python objects is rejected with an actionable error instead
+  of executing pickle code. Missing files and ordinary I/O failures keep their
+  normal errors.
+- A non-loopback Studio bind now fails closed. `--allow-remote` (or
+  `MARIANA_ALLOW_REMOTE=1`) is required; the supported remote path remains an
+  authenticating reverse proxy in front of a loopback server.
+- Responses add `X-Frame-Options: DENY`, `Cross-Origin-Opener-Policy` and a
+  `Permissions-Policy` that keeps microphone access same-origin for dictation,
+  and every response carries a sanitised or generated `X-Request-ID`.
+- A 500 response no longer echoes the exception text. The browser receives a
+  stable message and the request id; the traceback stays on the operator's
+  stderr.
+
+### Agents
+
+- The swarm leader is now told to plan wide teams for broad work, appoint 2-5
+  team leads with subagents under them, and avoid serialising a hierarchical
+  team through unnecessary dependencies. A `lead` field groups a member under a
+  team lead; the mission graph records the team edge and the lead reviews its
+  own subagents first. AML/AMP are now 1.19 for the additive `lead` member
+  field and the new default concurrency.
+- IDE swarms default to 32 agents (up to 64), Chat to 16, and both size model
+  and tool concurrency, message, memory and review budgets to the team. Global
+  defaults rise to 32 concurrent model calls and 64 tool calls.
+- New `download.fetch` ability for large public files. The built-in path uses
+  parallel HTTP `Range` requests over a preallocated `.part` file, resumes
+  completed ranges from a manifest, verifies size and optional SHA-256, and
+  removes a checksum mismatch. With OS access it detects native Linux and
+  Windows tools: aria2c, axel and lftp for multi-connection transfers; Windows
+  BITS, PowerShell, bitsadmin and certutil; and curl or wget/wget2 for a
+  resumable single stream. Each candidate's own help output is parsed and a
+  no-shell argument list is assembled only from the options it documents;
+  sensitive headers stay on the built-in path. AML and AMP are now 1.18.
+- Project commands no longer inherit Studio's virtual environment. `env.run`,
+  `code.verify` and `shell.exec` detect the project venv, including lane-named
+  folders such as `.venv-gil`, and report the resolved `python` path. A check
+  whose linter or module is missing is marked `unavailable` with an install clue
+  instead of being counted as a code failure. `shell.exec` accepts `cwd` and
+  reports a failed `cd` even when a later shell command exits 0; the project
+  command timeout now reaches 600 s and reports a clamped request. AML and AMP
+  are now 1.18.
+- Long local commands (`shell.exec`, `env.run`, `env.create` and `code.verify`)
+  stream `tool_output` events while they run, and swarm members stream
+  `swarm_agent_reasoning` separately from their visible answer. The IDE renders
+  live output in the pending tool card and shows parallel agent thinking boxes.
+- Plan updates encoded as a JSON string are parsed into steps instead of one
+  raw checkbox, and a call wrapped as `{"input": {"tool": ...}}` is repaired
+  to the named tool.
+- The reverse DSML damage is repaired too: an `<invoke name="input">` (or
+  `arguments`/`args`) carrying a `tool` parameter runs the named ability with
+  the remaining parameters as its input, instead of failing with “Tool 'input'
+  is not enabled”. This shape appeared in an exported IDE run.
+- Robust coding additions: `code.outline` lists Python AST symbols or bounded
+  pattern matches in other languages; `code.verify` runs up to five test/lint/
+  build checks without a shell, uses the project venv, and returns structured
+  status, output tails and failure lines (empty checks are not a pass). File
+  reads now return a whole-file `sha256`; `file.write`/`file.edit` accept
+  `expected_sha256` and refuse a stale write. Swarm members carry the hash from
+  their last full read into their next write automatically, so a peer's
+  intervening change fails safely. A missed exact `file.edit` block returns the
+  closest block with line numbers and a similarity score, and an ambiguous block
+  reports its occurrence lines, without applying a fuzzy edit.
+- New coding abilities: `file.inspect` returns type-aware metadata and a bounded
+  preview for any file (MIME, language, encoding, structured text, image
+  dimensions and EXIF, archive entries, SQLite tables, PDF pages and a hex
+  head); `image.inspect` adds offline pixel analysis and optional OCR;
+  `env.inspect` surveys languages, manifests, commands, tests, packages, entry
+  points and virtual environments; `env.create` creates a Python venv or
+  installs Node dependencies; `env.run` runs a command with the venv on PATH.
+  `file.read` points a binary hit at `file.inspect` instead of dead-ending.
+  Chat exposes the read-only tools whenever files are enabled and the
+  environment tools with OS access; the IDE exposes them in Ask/Edit/Auto.
+- New browser and vision abilities: `browser.act` drives a page with up to
+  twenty bounded click/fill/press/wait/scroll/goto/upload actions and returns
+  text, links, form fields and an optional ARIA snapshot; `browser.screenshot`
+  saves a page image and returns its dimensions and local analysis;
+  `vision.analyze` asks an author-configured OpenAI-compatible multimodal
+  endpoint about an image without exposing the key. Playwright now installs a
+  request route that aborts private-address requests made by page JavaScript,
+  not only the URL the model supplied. All three require OS access.
+- Swarms understand coding projects: when a workspace is supplied, a bounded
+  `coding.scan_project` survey (languages, manifests, checks, tests, venvs,
+  packages and entry points) reaches the leader and every member; likely test
+  files for planned edits join the parallel read survey; and up to 64 planned
+  edits are split into one editor batch per available agent instead of dropping
+  the tail. After a write phase the coordinator runs up to three author-supplied
+  `checks` or project-detected verification commands, emits `swarm_verify`,
+  records every result, and turns a failure into a mission gap and an unmet
+  criterion. Two members writing the same file emit `swarm_conflict`; the
+  result adds `verification`, `verified`, `conflicts`, `file_owners` and a
+  bounded `coding` survey. AML and AMP are now 1.14.
+- The swarm leader can return an `edits` plan with one entry per file. Each file
+  gets one editor in the first wave; disjoint files are applied in parallel under
+  per-file write locks while the same file and shell commands stay serialized.
+  Duplicate writers for a planned file are removed, and the feedback round
+  reviews the edits before synthesis. Multi-file work is steered to the swarm in
+  the IDE operating rules.
+- The leader can also return a `reads` survey. The runtime reads the whole list
+  once in parallel before any member starts, adds it to every read-capable
+  member prompt and the shared blackboard, and raises the per-member parallel
+  read batch from 8 to 16. Independent reads and planned edits now start
+  together instead of a sequential first round of repeated file reads. AMP
+  discovery is now 1.13 and publishes `reads`/`edits` in the leader protocol.
+- Workspace memory is now a bounded three-tier store (`working`, `episodic`,
+  `semantic`) with deterministic hybrid recall: term overlap, CRAFT anchor
+  matches, importance, per-tier recency and access frequency. Finished runs add
+  their task, answer, errors and changed files; `ask_user` answers become durable
+  semantic preferences. Consolidation merges repeated episodes and promotes
+  durable facts. Swarm blackboards use the same relevance idea for member,
+  review and synthesis prompts instead of sending only the newest notes.
+- An `agent.swarm` call with one task and an explicit `strategy: "auto"` now
+  delegates like an omitted strategy. Member `tools`, `writes`, `deny_tools`
+  and `depends_on` accept one string as well as a list, so a string
+  `deny_tools: "*"` no longer silently grants every tool. A bare string
+  argument means `task`, and an empty `tasks` list falls back to `task`.
+- Flow swarm members keep a templated `fast` value so the coordinator can parse
+  `"true"`, and a one-member dry run reports `delegate` instead of `auto`.
+- Flow swarm member `tools`, `writes`, `depends_on` and `deny_tools` given as one
+  string are no longer split into characters, which previously stripped the
+  member's tools.
+- Agent tool calls accept the provider's own `{"tool_calls": [...]}` and
+  `{"function_call": ...}` JSON envelopes in prompted replies, decode
+  JSON-string arguments, and run sibling calls as one batch. Required
+  arguments are checked centrally before any ability executes, using the merged
+  ability config: omitting `file.write` content can no longer blank a file,
+  while an explicit empty `content` or `file.edit` replacement `new` is
+  allowed.
+- Native tool schemas mark each ability's real required keys, subtract values
+  fixed by the grant (a configured `http.fetch` URL is not demanded again), and
+  leave free-form JSON parameters unconstrained, so array inputs such as
+  `sqlite.query.params` are accepted by the provider.
+- AML and AMP are now 1.12 (additive; every 1.11 document runs unchanged). AML
+  validation reports malformed arrays, data and config blocks, string `enabled`,
+  bad `model_settings`, `max_output_chars`, numeric node fields and unhashable
+  ability ids, and treats `delegate` as tri-state. AMP discovery publishes each
+  ability's `required` keys, `foreach` input schemas, template routes, the swarm
+  `trace` action and the `delegate` field.
+- The action parser understands current DeepSeek DSML: V4
+  `<｜DSML｜tool_calls>`, V3.2 `<｜DSML｜function_calls>` and the V3.1
+  `<｜tool▁calls▁begin｜>` tokens. Structural tags require a DSML marker, so a
+  normal `<span title="calls">` is not markup; tags inside a parameter value
+  stay literal text, which closes a tool-call injection through file content.
+  `string="true"` values keep exact whitespace and entities, `<think>` blocks
+  are stripped before parsing, and a marked closer is preferred over a bare
+  `</parameter>` inside the value.
+- More tool-call shapes are accepted: zero-argument dotless ids run only when
+  the tool is granted, parameterised `answer`/`final` invokes become final text,
+  duplicate parameter names drop the call, provider objects with `index` batch
+  in order, and double-encoded `function.arguments` are decoded.
+
+- AML is now v1.11 (additive; every 1.10 document runs unchanged) and adds the
+  `ask_user` ability. It asks one decision question with two or more options, an
+  optional free-text answer and a timeout. The IDE renders the question and
+  returns the answer to the model; a non-interactive client fails with a clear
+  error instead of guessing. AMP discovery reports AML 1.11.
+- Tool permission policy is shared by the IDE, Solo chat, AML flows and swarm
+  members, so an imported flow cannot bypass a `deny` or `confirm` rule intended
+  for an interactive tool.
+- AML 1.10 adds the optional top-level `input_schema` and AMP 1.11 publishes it
+  in discovery. It declares the run-input
+  contract using the same bounded JSON Schema subset as a `validate` node.
+  Manual, scheduled and `subagent`/`foreach` inputs are checked before the first
+  node; a mismatch starts no run and AMP returns HTTP 400 with
+  `code: invalid_run_input` and `detail.issues` paths. The validate endpoint
+  accepts an optional `input` sample and reports `input_ok`/`input_issues`, and
+  discovery publishes the entry points, keywords, limits and error shape under
+  `input_schema`.
+- `kind` is now checked when a document declares it, so an AML document cannot
+  silently normalize a non-agent kind. Schema keys must be strings, preventing a
+  YAML-authored schema from passing an unenforceable definition.
+- The Agents inspector has a **Run input schema (JSON)** field in Advanced
+  settings; the run dialog and schedule status surface a rejected input before
+  any work starts.
+- Delegation is now part of the swarm system rather than a separate worker
+  path. A single-member swarm (one `agents` entry, or the IDE's `task` form)
+  returns the worker's answer directly with no leader plan, review loop or
+  synthesis; two or more members still form a leader-planned team. Member
+  objects accept `description`, `model`, `effort`, `fast` and `deny_tools`,
+  and the AMP metadata describes the same model. The AML `subagent` node is
+  relabelled **Delegated agent** and documented as a single-member delegation.
+
+- Swarms now carry a mission ledger. A bounded exploration graph
+  records `intent`, `fact`, `finding` and `hint` nodes with `spawns`,
+  `yields`, `derived_from` and `proves` lineage plus file/tool/member anchors
+  and coverage; the planner and synthesis prompts receive a compact digest.
+- Members can search each other's tool-step traces through a term-indexed,
+  bounded `trace` action (`search`, `get`, `list`). The caller's own steps are
+  excluded, traces are labelled as raw process rather than verified facts, and
+  search never scans the full log.
+- The leader writes a dependency-aware mission todolist that survives review
+  rounds; the review decision can advance it, and member completion marks the
+  owned steps done or blocked. The frontier exposes only steps whose
+  prerequisites are complete.
+- Swarm snapshots and results expose `todos`, `graph`, `trace` and `traces`;
+  a new `swarm_mission` event keeps Chat and IDE cards current without waiting
+  for a full snapshot. All ledger structures are per-run, in-memory and capped.
+- Members now control the mission through a bounded `mission` action: `status`,
+  `report`, `frontier`, `search`, `add`, `update`, `resolve`, `anchor`, `link`,
+  `todo_add`, `claim`, `done`, `block` and `reopen`. Members may add facts,
+  findings, hints and anchors, but the goal and the leader's criteria stay
+  read-only; every mutation has the same caps as the coordinator's writes.
+- Success criteria are seeded as `criterion` graph nodes and protected from
+  eviction. Review decisions and the final synthesis record `done` or `blocked`
+  verdicts with evidence, so criterion coverage is checkable instead of being a
+  free-text afterthought.
+- The shared todolist gains claims, blocker reasons, priorities, first-wins
+  evidence, append-only adds, step search, progress and per-owner counts, and it
+  breaks model-authored dependency cycles instead of stalling every step.
+- A bounded `SwarmTimeline` records each plan, claim, completion, blocker,
+  finding, review and criterion verdict with its actor. `swarm_mission`,
+  snapshots and results now carry `timeline`, `trace_agents`, `criteria` and
+  `progress`, the result adds a Markdown `mission.report`, and saved Chat cards
+  keep the new views through the bounded sanitiser.
+- A realistic long-run integration test drives an eight-member, two-round audit
+  with dependency waves, streaming reasoning/status events, failing and cached
+  tools, a provider failure and reviewer mission searches. It exposed and fixed
+  three ledger issues: a member's result is one `fact` node updated in place
+  across revisions, an identical member claim is idempotent, and a member's
+  explicit todo blocker survives its later successful phase. Review verification
+  findings are labelled with their round. The test also pins prompt,
+  concurrency, event-size and trace bounds.
+
+### Chat
+
+- Chat **Solo** can use the conversation's tools. With files, writes or web
+  enabled, a solo turn is a short agent loop: the model answers directly or asks
+  for a tool, Chat runs it in the conversation workspace and returns the
+  observation, and the next call writes the answer. The reply card lists every
+  call with its result and any changed files, and written files join the preview
+  panel exactly like a swarm run. The final answer streams as the model writes
+  it while the protocol JSON stays hidden; independent read-only calls run
+  together, repeated reads reuse a run-scoped cache that a successful write
+  clears, and a transient read failure is retried once. The loop is bounded to
+  eight rounds and 180 seconds by default (`max_steps` up to 24, `max_seconds`
+  up to 1800), reports unknown or malformed calls back to the model, and keeps
+  cancellation honest. `POST /api/chat` and `POST /api/chat/stream` select the
+  loop only when a `tools` object is present, so plain completions are
+  unchanged.
+
+### IDE
+
+- `skill.read` returns long skills in pages. A truncated page includes
+  `next_start`, and the tool accepts `start` and `max_chars` so the agent can
+  read the rest instead of following a silently cut instruction pack.
+- Focus mode is now a persisted toggle with a toolbar button, `aria-pressed`
+  state and On/Off entries in the More, layout and command menus. It hides both
+  panes without collapsing them, so their widths, scroll positions and content
+  return unchanged. While focused, the explorer, transcript, plan, composer,
+  change card and outline stop rebuilding their DOM; live output, diagnostics
+  and editor review decorations keep updating, and the hidden panes repaint
+  once when focus mode ends. `Ctrl+B`/`Ctrl+Shift+B` leave focus mode and reveal
+  that pane.
+- Auto-continue now keeps a run going across distinct work instead of only a
+  plan or a write. The ceiling is 4,096 steps in 40-step segments; a sequence of
+  different successful read-only calls qualifies, while replaying one identical
+  call still stops. The time budget remains the hard stop.
+- High-frequency rendering is cheaper. Multi-file agent writes coalesce their
+  change card, tree and review refresh into one animation frame; watcher batches
+  render the explorer once after the last folder; selection changes toggle row
+  attributes instead of rebuilding the virtualised window; unchanged session
+  lists are skipped; and live tool output paints its text immediately while
+  syntax colouring moves to an idle callback. The editor's line index now
+  updates in O(lines) for ordinary typing instead of rescanning the whole file.
+- CSS rendering is cheaper: input, result-card and agent-node shadows change
+  without a transition, the indeterminate progress bar slides with a transform,
+  and the IDE, Chat and Agents surfaces switch without the full-view fade. Chat
+  transcripts, the IDE transcript, change card, editor surface, agent canvas and
+  solo tool cards are layout- and paint-contained; the mobile menu locks
+  scrolling with a body class instead of `:has()`; and the dependency installer
+  stops its border and shimmer animations once it finishes.
+- Running tool calls show a live mm:ss timer in both the IDE agent panel and
+  Chat, and the final elapsed time is persisted with the tool step. The timer
+  shares one interval across visible rows and stops when the last call ends.
+- The explorer supports multi-selection: Ctrl/Cmd+click toggles rows,
+  Shift+click selects a range, Ctrl/Cmd+A selects all visible rows, Space
+  toggles the focused row and Escape clears. A compact selection bar and an
+  adapted right-click menu offer Open, Copy paths, Pin to agent context and
+  Delete; the menu adds Hide/Show, and folders cover their contents for bulk
+  actions. The project menu can select every changed file, expand changed
+  folders and collapse all folders.
+- The conversation's changed files now live in the agent panel, replacing the
+  separate Review modal and editor review bar. A compact card shows the count
+  and `+added / −removed`, then one row per file with its Added/Modified/Deleted
+  status, Open, Keep and Revert actions. Expanding a row fetches and shows its
+  hunks with per-hunk Keep/Revert and a jump to the hunk's line; **Revert all**,
+  collapse and keyboard access are preserved, and actions are disabled while a
+  run is active. The command palette can focus the card.
+- The explorer tints paths changed by the open conversation like an editor's
+  source-control view: green for created files, accent for modified files, red
+  for deleted files, and accent folders containing a change. The active row
+  keeps its selection colour, and the statuses come from the conversation's
+  change record rather than watcher timestamps, so agent writes still colour
+  correctly when the watcher suppresses them.
+- The IDE chrome is denser without hiding controls: the project picker and its
+  create/open buttons share one toolbar row, the coding model and agent mode
+  moved into the agent panel header, breadcrumbs and the file-view switcher
+  share one row, explorer rows are 24px, tool calls render as flat expandable
+  log lines, and the composer uses a compact single action row. The keyboard
+  hint stays in the empty composer, the idle agent status has a tooltip, and
+  every command, shortcut and the **More** menu is unchanged.
+- The agent panel renders code changes like a change view: hunk headers, old and
+  new line-number gutters, numbered context, full-row green backgrounds for
+  additions and full-row red backgrounds for deletions, and a file-named header
+  with `+added / −removed` counts. Disjoint writes in one tool batch now apply in
+  parallel; same-file writes and shell commands stay ordered.
+- Workspace memory is persisted under `agent-workspace/ide/memory/` and recalled
+  before every prompt as a bounded **Relevant memory** section marked as
+  background. The API can list, forget one item, or clear the store. Consolidation
+  and pruning keep it small across many conversations.
+- Typed context items join pinned files: a symbol definition, a line selection,
+  diagnostics, a working-tree or staged diff, another conversation, or a URL.
+  Items are read from their authoritative source at request time, rendered with
+  line numbers and a **do not re-read** note, bounded to 24 items and 20,000
+  characters, and stored with the conversation. The tab, explorer and context
+  menus add them; a URL is not fetched while the token estimate is computed.
+- The agent gains navigation and safe refactoring tools: `go_to_definition`,
+  `find_references` and `get_code_actions` in every mode, plus
+  `apply_code_action` in Edit and Auto. Python definitions and unused imports
+  use the AST; other languages use the outline patterns. Applying a quick fix
+  re-checks the target line first and goes through the normal snapshot, Review
+  and revert path.
+- `agent.delegate` runs one lightweight subagent with its own conversation and
+  tools, without the swarm mission ledger. It returns the answer, changed files
+  and a session id for follow-up, adopts its edits into the parent's snapshot
+  history, and removes nested delegation from the child. `isolate: true` runs it
+  in a detached Git worktree; worktrees are listed, created and removed through
+  `/api/ide/worktrees` and `/api/ide/workspaces/{id}/worktrees`.
+- Named agent profiles (`agent_profiles`) restrict tools and set model, effort,
+  fast mode and a session permission default; **More → Agent → Profile** picks
+  one. `compaction_percent` (50–95) configures automatic consolidation. Project
+  instructions now accept `.rules`, `.cursorrules`, `.windsurfrules`,
+  `.clinerules`, `.github/copilot-instructions.md`, `AGENT.md`, `CLAUDE.md` and
+  `GEMINI.md` as first-match alternatives, and a user-global
+  `$XDG_CONFIG_HOME/mariana/AGENTS.md` is read before them.
+- Hunk review now reads a removed line whose text starts with `--` (and an
+  added line starting with `++`) as diff body, not a file header. Such a hunk
+  previously parsed as empty, so **Revert hunk** silently left the file
+  unchanged and the line counts and inline colours were wrong. The change-line
+  locator and tool-output diff statistics use the same rule, including
+  multi-file diffs.
+- A diff larger than the review limit is refused for hunk keep/revert with a
+  clear conflict instead of matching a truncated prefix and leaving part of the
+  change behind; the review pane disables the hunk buttons for it.
+- Reverting a file or its last hunk now deletes the change's `.orig` snapshot,
+  and a re-edit after a revert reuses one snapshot instead of leaking one per
+  cycle. A rejected editor save no longer creates its parent folders.
+- **Duplicate thread** keeps the source's reasoning effort and fast mode, and
+  archiving or restoring a thread from the global switcher updates an
+  already-open project's conversation list.
+- `PATCH /api/ide/sessions/{id}` parses `pinned` and `archived` with the shared
+  flag parser, so `"false"` no longer archives or pins the conversation. An
+  unknown hunk `action` is rejected with 400 instead of being treated as keep.
+- The agent panel now classifies tool output before rendering it. Source and
+  logs are syntax-highlighted, unlabelled code fences and raw JSON are detected,
+  unified diffs keep distinct added/removed colours with `+`/`−` totals in both
+  tool results and Markdown, and offscreen transcript entries defer
+  highlighting to idle time. Thinking opens to the full reasoning while the
+  model is thinking, then collapses to its newest four lines with **Show more**
+  once the answer starts; a manual expand or collapse is preserved.
+- The IDE toolbar now keeps only the everyday controls: project picker, **New
+  project**, **Open folder**, quick open, model, agent mode and **Save**.
+  Refresh, layout, model providers, **Check project**, **Revert session edits**,
+  focus mode, shortcuts and **Close project** moved into one **More** menu; all
+  remain in the command palette.
+- The agent composer is one action row instead of two, the duplicate context
+  button is gone, the context summary truncates in place, and empty context no
+  longer reserves a blank line.
+- With no project open, the explorer and editor offer **Open folder** and **New
+  project** as the next step. A single open project no longer shows a redundant
+  project-tab row; the row appears with the second project.
+- The empty agent panel offers three starter prompts (**Explain this project**,
+  **Review my changes**, **Add a feature**) that fill the composer and focus it,
+  so the first task does not start from a blank box.
+- The IDE now watches the open project for external changes. A bounded mtime
+  scan reports created, changed and deleted paths (including empty folders)
+  through `GET /api/ide/workspaces/{id}/changes`; the view polls it every two
+  seconds, reloads clean tabs, marks dirty tabs stale, closes clean deleted tabs,
+  keeps dirty deleted buffers, and rebuilds the tree after a reset. Studio's own
+  agent writes are recorded in the snapshot so they do not reappear as external
+  edits.
+- **Follow agent edits** is a persisted eye toggle in the agent panel and a
+  palette command. While it is on, each `file_changed` event opens the file at
+  the first changed line, restores the task-box focus, and skips dirty or
+  deleted buffers. The event now carries `line` and `deleted`.
+- Python and JSON files now get automatic diagnostics when opened, saved, or
+  reloaded by the agent/watcher. A status-bar problems button shows error and
+  warning counts, marks results stale after an edit, and opens a clickable list
+  (`Ctrl+Shift+M`). Re-checking a dirty file asks for a save first.
+- Project navigation now goes beyond the active file: `Ctrl+T` searches project
+  declarations, `F12` goes to definition (active outline first, then project
+  declarations), and `Shift+F12` lists references. The picker reads the symbol
+  under the caret, searches saved files with the existing bounded search, and
+  filters declaration lines through the outline extractor. F12 now reaches the
+  IDE shortcut while the editor has focus.
+- The composer queues while a run is active: **Send** becomes **Queue**, each
+  queued message can be edited, removed or **Steer**ed into the live run, and
+  steering arrives at the next model iteration (marked in the transcript).
+  Every user message can be **edited and resent** with `rewind_to`, which drops
+  that turn and later ones from both the transcript and the model history.
+- Conversations now have a global **Threads** switcher (`Ctrl+Alt+J`) grouped by
+  project with search and an archive/history view. The first completed turn gets
+  a model-written title (with **Regenerate title**), and **New from summary**
+  starts a thread from a deterministic recap. Archived threads leave the active
+  list and can be restored.
+- Changed files get a summary above the composer and a multi-file review pane:
+  keep or revert a whole file, decide each hunk, or review inline with added/
+  removed decorations and a Previous/Next/Keep/Revert bar. Reverts refuse a file
+  changed after the agent (`409`) instead of overwriting it.
+- Images can be attached by picker, paste or drop (four PNG/JPEG/WebP/GIF files,
+  4 MB each). They reach OpenAI-compatible, Anthropic and Ollama as native image
+  parts; text-only local runtimes receive an attachment note. Reasoning effort
+  and fast mode are sent when the provider supports them.
+- `agent.swarm` replaces `agent.spawn` as the only team tool. A single `task` or
+  one-item `tasks` list delegates to one worker; several tasks start a swarm.
+  Per-member `model`, `effort`, `fast` and `deny_tools` are sent with each
+  model call, and the separate **Subagent model…** setting is gone.
+- **More → Notifications and focus** adds desktop notifications (background tab
+  or unfocused window), an optional done sound and a screen wake lock during
+  runs. The wake lock is released on completion, cancellation and tab hide.
+- The IDE agent panel streams long shell output into the pending tool card as it
+  arrives, coalescing updates at 4 KB or 120 ms and keeping the newest 24,000
+  characters, so `shell.exec`, `env.run`, `env.create` and `code.verify` show
+  progress before the command returns instead of a silent spinner. Completed
+  calls keep their final bounded output.
+- Very long agent transcripts now render a bounded window of the newest 160
+  entries with a **Showing the last N of M entries** row and **Show older**. New
+  events append their DOM in place, a finished run trims old nodes with the
+  scroll position preserved, and replaying a finished session only appends or
+  refreshes entries whose shape is unchanged, so a multi-thousand-entry session
+  no longer rebuilds the panel on every update.
+- Parallel swarm thinking is compact: one thinking agent keeps the full-width
+  thought row, while two or more show an animated box of per-agent tiles with
+  **Expand all**/**Collapse all**; tiles update from `swarm_agent_reasoning` as
+  each member thinks. See `docs/ide.md`.
+- The explorer gains drag-and-drop moves into folders (refusing a move into the
+  source itself or a descendant), **Enter**/F2/Delete/Backspace on the focused
+  row, and an **F5** or toolbar refresh. A move remaps open tabs and refreshes
+  the tree.
+- Voice commands work without leaving dictation: a “Mariana …” phrase sends,
+  stops, starts a conversation, saves, checks the project, reads the last reply,
+  stops reading or refreshes files. Transcription jobs show their progress in
+  the voice status, and the palette adds **Dictate a task**, **Read the last
+  reply aloud** and **Stop reading aloud**.
+
+- The swarm tool card shows a mission progress bar, the next ready step,
+  dependencies, evidence and blocker reasons, criterion coverage, the activity
+  timeline, graph anchors and the mission report. It handles the expanded
+  `swarm_mission` payload incrementally and shares the mission row and graph
+  helpers with Chat.
+- The IDE now owns the viewport: no page padding or raised card, editor-first
+  tab chrome, flatter One Dark surfaces and an editor-style status bar. `Ctrl+Alt+Z`
+  toggles focus mode, which folds both side panels and hides the global sidebar
+  and top bar; leaving the view restores them.
+- The swarm tool card shows the mission todolist, exploration-graph counts and
+  trace count, and handles `swarm_mission` events incrementally.
+- Removed the top-bar backdrop blur, added paint containment to the side panes
+  and switched to overlay scrollbar thumbs, reducing per-frame compositing work
+  in long sessions.
+
+### Performance
+
+- The agent hot cache gained a decoded-text layer with a compact `array('Q')`
+  line-offset table. Repeated `file.read`, `file.search`, `code.diagnostics` and
+  `csv.read` calls reuse the decode, line split and SHA-256 digest, and
+  concurrent readers share one decode. A successful read-only result can also be
+  reused by the next swarm run in the same workspace; the key includes the file's
+  `mtime_ns`/size, so an edited file is a miss. `MARIANA_SWARM_HOT_AGENTS=0`
+  disables cross-run reuse and `MARIANA_TEXT_CACHE_MB` sets its budget.
+- Swarm signal delivery uses one deque per recipient and a condition variable
+  instead of scanning the full message history on every `unread`; `swarm_end`
+  and the result report `signals: {sent, delivered, pending, history, quota}`.
+  Blackboard recall caches its token set per entry version.
+- A free-threaded CPython lane (`.venv-nogil`) now runs beside the GIL
+  environment and is used by default when installed and verified. The wrapper
+  re-executes into it before PyTorch is imported; `--gil` (or
+  `MARIANA_NOGIL=0`) forces the GIL lane, `--nogil` keeps a missing lane
+  explicit, and an unavailable lane falls back silently in the default mode.
+  `scripts/venv_matrix.py` creates/installs the lane, runs the two test suites in
+  parallel, and compares both interpreters; `scripts/parallel_bench.py` measures
+  a representative pure-Python agent workload. On an Intel i9-14900HX, 8 threads
+  delivered 7.60× on the nogil lane versus 0.65× on the GIL lane, a 10.9×
+  threaded-throughput advantage, at the cost of a slightly slower single-thread
+  run. Use `--gil` for GPU wheels or workloads that have no free-threaded build.
+- The runtime report (`python mariana.py runtime`) lists the GIL and nogil
+  interpreters, their versions, paths and actual GIL state, and the matrix
+  rejects a free-threaded build started with `PYTHON_GIL=1`.
+
+- The client token estimate now scans UTF-16 code units directly instead of
+  allocating an iterator per character; a 100,000-character draft estimate is
+  about twice as fast, and surrogate pairs still count once.
+- The outline extractor skips Python/Ruby body lines that cannot be declarations,
+  uses a character loop for indentation and brace depth, and reuses the family
+  pattern/comment tables. A 20,000-line Python file without symbols extracts
+  roughly 3–4× faster; JavaScript brace families improve more modestly.
+- Agents run-event rows serialize their JSON details on first open instead of
+  building a formatted string for every rendered event.
+- The IDE folder watcher pauses when the browser tab is hidden and reconnects the
+  active project when it becomes visible again.
+
 ## v2.3.3 — 2026-11-24
 
 ### Agents

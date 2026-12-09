@@ -1,146 +1,257 @@
 <p align="center">
-  <img src="github-assets/banner.png" alt="Mariana — Into The Depths of AI's Ocean" width="100%">
+  <a name="readme-top"></a>
+  <img src="github-assets/banner.png" alt="Mariana Studio: the Home workspace in its light and dark themes" width="100%">
 </p>
-
 <h1 align="center">Mariana Studio</h1>
-
-<p align="center"><em>Into The Depths of AI's Ocean</em></p>
-
+ 
 <p align="center">
-  <a href="VERSION.txt"><img src="https://img.shields.io/badge/version-2.3.3-0b7285" alt="Version 2.3.3"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="License: AGPL-3.0"></a>
-  <img src="https://img.shields.io/badge/python-3.10%2B-3776ab?logo=python&logoColor=white" alt="Python 3.10+">
-  <img src="https://img.shields.io/badge/devices-CUDA%20%7C%20XPU%20%7C%20MPS%20%7C%20CPU-555" alt="CUDA, XPU, MPS and CPU">
-  <a href="https://github.com/CYFARE/Mariana-Studio/stargazers"><img src="https://img.shields.io/github/stars/CYFARE/Mariana-Studio?style=flat" alt="GitHub stars"></a>
+  <em>Into The Depths of AI's Ocean</em>
 </p>
-
 <p align="center">
-  <a href="#quick-start">Quick start</a> ·
-  <a href="#backed-by-whitepapers">Whitepapers</a> ·
+  <strong>A one-stop research and development studio for language models.</strong>
+</p>
+<p align="center">
+  <a href="VERSION.txt"><img src="https://img.shields.io/badge/version-2.3.4-4c64c5?labelColor=2f343e" alt="Version 2.3.4"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-4c64c5?labelColor=2f343e" alt="License: AGPL-3.0"></a>
+  <img src="https://img.shields.io/badge/python-3.10%2B-4c64c5?labelColor=2f343e&logo=python&logoColor=white" alt="Python 3.10+">
+  <img src="https://img.shields.io/badge/devices-CUDA%20%7C%20XPU%20%7C%20MPS%20%7C%20CPU-4c64c5?labelColor=2f343e" alt="CUDA, XPU, MPS and CPU">
+  <a href="https://github.com/CYFARE/Mariana-Studio/stargazers"><img src="https://img.shields.io/github/stars/CYFARE/Mariana-Studio?style=flat&labelColor=2f343e&color=4c64c5" alt="GitHub stars"></a>
+</p>
+<p align="center">
+  <a href="#quick-start"><b>Quick start</b></a> ·
   <a href="#one-studio-the-whole-workflow">Workspaces</a> ·
+  <a href="#backed-by-whitepapers">Whitepapers</a> ·
   <a href="docs/README.md">Docs</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
   <a href="https://github.com/CYFARE/Mariana-Studio/issues">Issues</a>
 </p>
-
 ---
-
-Mariana is a **one-stop research and development studio for language models**.
+ 
 Train a compact byte-level hybrid diffusion–autoregressive model from scratch,
 fine-tune local or Hugging Face checkpoints, chat with anything you can run,
 build and schedule agents, code in an agentic IDE, evaluate, and export to GGUF,
-ONNX or safetensors — from one local workspace.
-
-Research you can run: every technique ships with a whitepaper, a runbook and
-the code that implements it.
-
+ONNX or safetensors — all from one local workspace.
+ 
+> **Research you can run.** Every technique ships with a whitepaper, a runbook
+> and the code that implements it.
+ 
 ## Why Mariana
-
-- **One workspace** — data, training, fine-tuning, chat, agents, IDE, evaluation
-  and deployment behind a single local UI.
-- **Research with receipts** — Sprint-DRV, SAINT, AXIOM, NCM and AML/AMP each
-  have a dedicated whitepaper and runbook.
-- **Small-GPU friendly** — automatic CUDA → Intel XPU → Apple MPS → CPU
-  selection; measured up to 5.57× training throughput at ~61% less peak memory
-  on an 8 GB consumer GPU.
-- **Portable models** — lossless AR export to GGUF, ONNX and safetensors, ready
-  for llama.cpp, Ollama or ONNX Runtime.
-- **Local-first agents** — AML/AMP agent flows, swarms, schedules and a coding
-  IDE with sandboxed abilities.
-
-## Backed by whitepapers
-
-| Paper | What it covers |
-| --- | --- |
-| [Sprint-DRV](docs/whitepapers/sprint-drv.md) | Single-pass hybrid training: one backbone forward for prefix-AR, diffusion, verifier and MTP, with the legacy two-pass baseline and measured throughput/memory. |
-| [SAINT](docs/whitepapers/saint.md) | Adaptive hierarchical discrete/continuous thought memory: curricula, policy learning, ablations and honest limits. |
-| [AXIOM](docs/whitepapers/axiom.md) | Connector algebra plus a domain-adaptive corpus codec: English operators, a lossless dictionary for any text and language, DNA/protein packing, an identity fallback, and the evaluation protocol. |
-| [NCM](docs/whitepapers/ncm.md) | Multiscale residual VQ and parallel next-concept generation. |
-| [AML and AMP](docs/whitepapers/aml-amp.md) | The portable agent document language and local HTTP/JSON runtime protocol. |
-
-Each paper is a technical report for code in this repository; every measurement
-states the hardware and protocol that produced it.
-
+ 
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <p><b>🧭 One workspace</b></p>
+      <p>Data, training, fine-tuning, chat, agents, IDE, evaluation and deployment behind a single local UI.</p>
+    </td>
+    <td width="50%" valign="top">
+      <p><b>🧾 Research with receipts</b></p>
+      <p>Sprint-DRV, SAINT, AXIOM, NCM and AML/AMP each have a dedicated <a href="#backed-by-whitepapers">whitepaper and runbook</a>.</p>
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <p><b>⚡ Small-GPU friendly</b></p>
+      <p>Measured up to <b>5.57×</b> training throughput at <b>~61%</b> less peak memory on an 8&nbsp;GB consumer GPU. <a href="#sprint-drv-on-an-8-gb-gpu">See the numbers</a>.</p>
+    </td>
+    <td valign="top">
+      <p><b>🖥️ Runs on what you have</b></p>
+      <p>Automatic CUDA → Intel XPU → Apple MPS → CPU selection, with per-device mixed precision.</p>
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <p><b>📦 Portable models</b></p>
+      <p>Lossless AR export to GGUF, ONNX and safetensors, ready for llama.cpp, Ollama or ONNX Runtime.</p>
+    </td>
+    <td valign="top">
+      <p><b>🤖 Local-first agents</b></p>
+      <p>AML/AMP agent flows, swarms, schedules and a coding IDE with sandboxed abilities.</p>
+    </td>
+  </tr>
+</table>
 ## One studio, the whole workflow
-
-| Workspace | What it does |
-| --- | --- |
-| **Home** | Live GPU, memory, disk and job telemetry, recent work and quick actions. |
-| **Models** | Discover and download checkpoints, GGUF/ONNX models, Hugging Face repos, Ollama and llama.cpp models, and OpenAI-compatible endpoints. |
-| **Train** | Corpus inspection, Smart Options, Sprint-DRV/Legacy/NCM training, the AXIOM corpus codec, live loss, pause/save and a direct handoff to Chat. |
-| **Fine-tune** | LoRA, final-layer or full fine-tuning for Mariana and Hugging Face models, with dataset discovery and a validated plan. |
-| **Chat** | Persistent streaming chats with local or remote models, images and file previews, dictation, a context meter, and a leader-planned agent swarm or Solo mode. |
-| **Agents** | Canvas-first AML/AMP agent designer with debugger, schedules, templates and live runs. |
-| **IDE** | Agentic coding in project workspaces with skills, diagnostics, snapshots, revert and Ask/Edit/Auto modes. |
-| **Deploy** | GGUF/ONNX/safetensors export, Ollama registration and an OpenAI-compatible local API. |
-
+ 
+Eight workspaces share one local UI: three ways to get a model, four ways to
+put it to work, and a Home dashboard with live telemetry.
+ 
+```mermaid
+flowchart LR
+    subgraph build["Build"]
+        models(["Models"])
+        train(["Train"])
+        finetune(["Fine-tune"])
+    end
+    subgraph use["Use"]
+        chat(["Chat"])
+        agents(["Agents"])
+        ide(["IDE"])
+        deploy(["Deploy"])
+    end
+    models & train & finetune --> model{{"your models"}}
+    model --> chat & agents & ide & deploy
+ 
+    classDef workspace fill:#4c64c5,stroke:#3f55b0,color:#ffffff
+    classDef core fill:#2f343e,stroke:#61afef,color:#ffffff
+    classDef group fill:none,stroke:#8b949e,stroke-dasharray:4 4
+    class models,train,finetune,chat,agents,ide,deploy workspace
+    class model core
+    class build,use group
+```
+ 
+| | Workspace | What it does |
+| :-: | --- | --- |
+| 🏠 | **Home** | Live GPU, memory, disk and job telemetry, recent work and quick actions. |
+| 🧠 | **Models** | Discover and download checkpoints, GGUF/ONNX models, Hugging Face repos, Ollama and llama.cpp models, and OpenAI-compatible endpoints. |
+| 📈 | **Train** | Corpus inspection, Smart Options, Sprint-DRV/Legacy/NCM training, the AXIOM corpus codec, live loss, pause/save and a direct handoff to Chat. |
+| 🎛️ | **Fine-tune** | LoRA, final-layer or full fine-tuning for Mariana and Hugging Face models, with dataset discovery and a validated plan. |
+| 💬 | **Chat** | Persistent streaming chats with local or remote models, images and file previews, dictation, a context meter, and a leader-planned agent swarm or Solo mode. |
+| 🤖 | **Agents** | Canvas-first AML/AMP agent designer with debugger, schedules, templates and live runs. |
+| 💻 | **IDE** | Agentic coding in project workspaces with skills, diagnostics, snapshots, revert and Ask/Edit/Auto modes. |
+| 🚀 | **Deploy** | GGUF/ONNX/safetensors export, Ollama registration and an OpenAI-compatible local API. |
+ 
 ## Quick start
-
+ 
+**1. Install**
+ 
 ```bash
 git clone https://github.com/CYFARE/Mariana-Studio.git && cd Mariana-Studio
-python mariana.py setup                    # pyenv + .venv + PyTorch/NumPy, on any OS
-# PERFORM SOURCE VENV ACTIVATE BEFORE RUNNING BELOW COMMANDS!
-python mariana.py studio                   # open the studio
-python mariana.py                          # smoke-test train on the built-in demo corpus
-python -m mariana train --data corpus.txt  # train on your own text
-python mariana.py update                   # update from the latest GitHub release
+python mariana.py setup    # pyenv + .venv + PyTorch/NumPy, on any OS
 ```
-
+ 
+**2. Activate the environment**
+ 
+> [!IMPORTANT]
+> Do this before running any of the commands below.
+ 
+| Shell | Command |
+| --- | --- |
+| Linux / macOS | `source .venv/bin/activate` |
+| Windows (cmd) | `.venv\Scripts\activate` |
+| Windows (PowerShell) | `.venv\Scripts\Activate.ps1` |
+ 
+**3. Open the studio**
+ 
+```bash
+python mariana.py studio
+```
+ 
+Other commands worth knowing:
+ 
+| Command | What it does |
+| --- | --- |
+| `python mariana.py` | Smoke-test train on the built-in demo corpus |
+| `python -m mariana train --data corpus.txt` | Train on your own text |
+| `python mariana.py update` | Update from the latest GitHub release |
+ 
 `setup` prefers [pyenv](https://github.com/pyenv/pyenv) (installing the
 requested CPython line when it is missing) and always installs inside a virtual
 environment, never into the system interpreter — so distributions that mark
-Python as externally managed keep working. The `mariana.py` wrapper selects
-`.venv` automatically, so activation is only needed for direct `pip`/`pytest`
-commands (or set `MARIANA_NO_VENV=1` to keep the current interpreter). Use
-`--device cpu|cuda|xpu` to pick a requirements profile and
-`--extras export,data,finetune` for optional tool groups; every flag is
-documented in [docs/setup.md](docs/setup.md).
-
-Device selection is automatic — **CUDA → Intel XPU → Apple MPS → CPU** — with
-per-device mixed precision; `--device cuda|xpu|mps|cpu` overrides. Smaller
-CPU-only and Intel Arc installs use `requirements-cpu.txt` and
-`requirements-xpu.txt`. **No checkpoints ship with the repository**;
-`trained-model/` is created on demand and is git-ignored.
-
+Python as externally managed keep working. The `mariana.py` wrapper also selects
+`.venv` on its own; direct `pip` and `pytest` commands, like the ones under
+[Export](#export) and [Tests](#tests), rely on the activated environment.
+ 
+<details>
+<summary><b>Setup options and device selection</b></summary>
+- **`setup --device cpu|cuda|xpu`** picks a requirements profile. Smaller
+  CPU-only and Intel Arc installs use `requirements-cpu.txt` and
+  `requirements-xpu.txt`.
+- **`setup --extras export,data,finetune`** adds optional tool groups.
+- **`--device cuda|xpu|mps|cpu`** overrides device selection, which is otherwise
+  automatic: **CUDA → Intel XPU → Apple MPS → CPU**, with per-device mixed
+  precision.
+- **`MARIANA_NO_VENV=1`** keeps the current interpreter instead of `.venv`.
+Every flag is documented in [docs/setup.md](docs/setup.md).
+ 
+</details>
+> [!NOTE]
+> **No checkpoints ship with the repository.** `trained-model/` is created on
+> demand and is git-ignored.
+ 
+## Backed by whitepapers
+ 
+Each paper is a technical report for code in this repository; every measurement
+states the hardware and protocol that produced it.
+ 
+| Paper | What it covers | Receipts |
+| --- | --- | --- |
+| [**Sprint-DRV**](docs/whitepapers/sprint-drv.md) | Single-pass hybrid training: one backbone forward for prefix-AR, diffusion, verifier and MTP, with the legacy two-pass baseline and measured throughput/memory. | [runbook](docs/fast-training.md)&nbsp;·&nbsp;[code](mariana/train.py) |
+| [**SAINT**](docs/whitepapers/saint.md) | Adaptive hierarchical discrete/continuous thought memory: curricula, policy learning, ablations and honest limits. | [runbook](docs/latent-language.md)&nbsp;·&nbsp;[code](mariana/saint.py) |
+| [**AXIOM**](docs/whitepapers/axiom.md) | Connector algebra plus a domain-adaptive corpus codec: English operators, a lossless dictionary for any text and language, DNA/protein packing, an identity fallback, and the evaluation protocol. | [runbook](docs/axiom.md)&nbsp;·&nbsp;[code](mariana/axiom.py) |
+| [**NCM**](docs/whitepapers/ncm.md) | Multiscale residual VQ and parallel next-concept generation. | [runbook](docs/ncm.md)&nbsp;·&nbsp;[code](mariana/ncm) |
+| [**AML&nbsp;and&nbsp;AMP**](docs/whitepapers/aml-amp.md) | The portable agent document language and local HTTP/JSON runtime protocol. | [runbook](docs/agentic.md)&nbsp;·&nbsp;[code](mariana/agents) |
+ 
+### Sprint-DRV on an 8 GB GPU
+ 
+One of those measurements, from the
+[Sprint-DRV paper](docs/whitepapers/sprint-drv.md#5-measurements):
+ 
+| Trainer | byte-tokens/s | vs. original trainer | Peak CUDA memory |
+| :-- | --: | :-- | --: |
+| Original trainer | 30,024 | `███`&nbsp;1.00× | 1,645 MiB |
+| Optimized legacy two-pass | 62,997 | `██████`&nbsp;2.10× | 1,482 MiB |
+| Sprint-DRV `--fast` | 134,835 | `█████████████`&nbsp;4.49× | 819 MiB |
+| **Sprint-DRV** `--fast` `--compile` | **167,132** | `████████████████`&nbsp;**5.57×** | **641 MiB** |
+ 
+Measured on an 8 GB consumer laptop GPU (BF16, PyTorch 2.13+cu130) with the
+default dense 9M-parameter model, batch 16, context 256 and synthetic batches.
+These are throughput measurements, not a claim of identical sample efficiency or
+final quality, and compilation has a startup cost that pays off over a long run.
+ 
 ## Export
-
+ 
 ```bash
 pip install -r requirements-export.txt
 python -m mariana export --checkpoint trained-model/mariana.pt --format all --out exports
 ```
-
-One command writes a LLaMA-architecture GGUF, an Ollama `Modelfile`, an ONNX
-model and LLaMA-format safetensors. The AR path is lossless by construction and
-verified by a numeric parity test. Runner commands and caveats are in
-[docs/export.md](docs/export.md).
-
+ 
+One command writes four files:
+ 
+```text
+exports/
+├── mariana-f16.gguf             LLaMA-architecture GGUF, for llama.cpp and Ollama
+├── Modelfile                    ready for Ollama
+├── mariana.onnx                 ONNX model, for ONNX Runtime
+└── mariana-llama.safetensors    LLaMA-format safetensors
+```
+ 
+The AR path is lossless by construction and verified by a numeric parity test.
+Runner commands and caveats are in [docs/export.md](docs/export.md).
+ 
 ## Go deeper
-
-| Topic | Read |
+ 
+| I want to… | Read |
 | --- | --- |
-| Set up a new machine | [docs/setup.md](docs/setup.md) |
-| Train, fine-tune or distill | [README_training.md](README_training.md) · [docs/distillation.md](docs/distillation.md) |
-| Fine-tune on a 6-8 GB GPU | [docs/low-vram-finetuning.md](docs/low-vram-finetuning.md) |
-| Sprint-DRV, SAINT, AXIOM and NCM runbooks | [docs/fast-training.md](docs/fast-training.md) · [docs/latent-language.md](docs/latent-language.md) · [docs/axiom.md](docs/axiom.md) · [docs/ncm.md](docs/ncm.md) |
-| Agents and the coding IDE | [docs/agentic.md](docs/agentic.md) · [docs/ide.md](docs/ide.md) |
-| Export and serve | [docs/export.md](docs/export.md) |
-| Update the checkout | [docs/update.md](docs/update.md) |
-| MoE + MTP + SAINT on a small GPU | [docs/low-vram.md](docs/low-vram.md) |
-| Architecture and engineering standard | [architecture.txt](architecture.txt) · [AGENTS.md](AGENTS.md) |
-
+| Set up a new machine | [Setup guide](docs/setup.md) |
+| Train, fine-tune or distill | [Training guide](README_training.md) · [Distillation](docs/distillation.md) |
+| Fine-tune on a 6-8 GB GPU | [Low-VRAM fine-tuning](docs/low-vram-finetuning.md) |
+| Run Sprint-DRV, SAINT, AXIOM or NCM | [Sprint-DRV](docs/fast-training.md) · [SAINT](docs/latent-language.md) · [AXIOM](docs/axiom.md) · [NCM](docs/ncm.md) |
+| Maximise CUDA training throughput | [CUDA training](docs/cuda-training.md) · [Sprint-DRV](docs/fast-training.md) |
+| Keep the Studio frontend fast | [Frontend performance](docs/frontend-performance.md) |
+| Build agents or use the coding IDE | [Agents](docs/agentic.md) · [IDE](docs/ide.md) |
+| Export and serve | [Export guide](docs/export.md) |
+| Update the checkout | [Update guide](docs/update.md) |
+| Run MoE + MTP + SAINT on a small GPU | [Low-VRAM training](docs/low-vram.md) |
+| Understand the architecture and engineering standard | [architecture.txt](architecture.txt) · [AGENTS.md](AGENTS.md) |
+ 
 The full index is [docs/README.md](docs/README.md).
-
+ 
 ## Tests
-
+ 
 ```bash
 python -m pytest -q                 # complete CPU suite
 python -m pyflakes mariana tests    # unused imports and undefined names
 ```
-
+ 
 Optional backends skip cleanly when their packages are not installed.
-
+ 
 ## License and citation
-
+ 
 Mariana is licensed under **AGPL-3.0**; see [LICENSE](LICENSE). If you use it in
 your work, cite [CITATION.cff](CITATION.cff). Contributions follow
 [CONTRIBUTING.md](CONTRIBUTING.md); security reports follow
 [SECURITY.md](SECURITY.md).
+ 
+<p align="center">
+  <sub>If Mariana is useful to you, a ⭐ helps others find it.</sub><br>
+  <a href="#readme-top">↑ Back to top</a>
+</p>

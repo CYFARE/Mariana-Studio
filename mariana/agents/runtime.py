@@ -10,22 +10,27 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 
-from .aml import ABILITY_TYPES, HUMAN_KINDS, render_data, render_template
+from .aml import (ABILITY_TYPES, HUMAN_KINDS, MAX_SWARM_AGENTS, render_data,
+                  render_template)
 from .schema import schema_errors, validate_value
 from .swarm import SwarmCoordinator, SwarmError, SwarmLimits, snapshot_due
 from .toolcalls import (
-    extract_action_span, has_tool_markup, json_action_outranks_markup,
-    parse_dsml_action, usable_text,
+    clean_tool_text, clean_tool_value, extract_action_span, extract_tool_call_batch,
+    has_tool_markup, json_action_outranks_markup, parse_dsml_action, usable_text,
 )
 from .tools import (
     TOOL_ATTEMPTS, WRITE_ABILITY_TYPES, execute_ability, json_safe,
-    missing_required_arguments, nearest_tool_id, normalise_tool_arguments,
-    required_arguments, resolve_tool_id, retryable_tool_failure, tool_failure_hint,
+    missing_required_arguments, missing_required_message, nearest_tool_id,
+    normalise_tool_arguments, resolve_tool_id, retryable_tool_failure, tool_failure_hint,
 )
+from ..workspace import ensure_workspace
 
 MAX_AGENT_ITERATIONS = 40
 MAX_ACTION_REPAIRS = 2
 OBSERVATION_CHARS = 6000
+# Keep one observation message below the gateway's 24,000-character cap, with
+# room for the per-result labels and the continuation instruction.
+OBSERVATION_MESSAGE_CHARS = 18_000
 # A flow agent may take up to 40 tool rounds.  Keeping every observation would
 # overflow a small model long before the loop ends, so older rounds are replaced
 # by a compact ledger.  The newest rounds and the goal always stay verbatim.
@@ -46,6 +51,14 @@ class RunPayloadError(ValueError):
     """A malformed run request, as opposed to a run-state conflict."""
 
 
+class RunInputError(RunPayloadError):
+    """A run input that violates the agent's declared input_schema."""
+
+    def __init__(self, message: str, issues: list[dict]):
+        super().__init__(message)
+        self.issues = [dict(issue) for issue in issues]
+
+
 class LiveRun:
     """Thread-safe live state for one agent execution."""
 
@@ -58,6 +71,8 @@ class LiveRun:
         self.input = json_safe(payload.get("input", {}))
         self.debug = bool(payload.get("debug", False))
         self.dry_run = bool(payload.get("dry_run", False))
+        permissions = payload.get("permissions")
+        self.permissions = permissions if isinstance(permissions, dict) else None
         self.breakpoints = set(str(item) for item in payload.get("breakpoints") or [])
         self.status = "queued"
         self.output = None
@@ -544,8 +559,14 @@ def execute_agent(run: LiveRun, agent: dict, gateway, root: Path,
                 except RunCancelled:
                     raise
                 except Exception as error:  # noqa: BLE001 - node failures are data
-                    run.check_limits(timeout)
                     if attempt < retries:
+                        try:
+                            run.check_limits(timeout)
+                        except Exception:
+                            # The deadline expired while the node was failing:
+                            # publish the failure before the limit aborts the run.
+                            run.event("node_failed", node=node["id"], error=str(error))
+                            raise
                         attempt += 1
                         run.event(
                             "log", node=node["id"], level="warning",
@@ -558,8 +579,10 @@ def execute_agent(run: LiveRun, agent: dict, gateway, root: Path,
                         output = {"error": str(error), "node": node["id"]}
                         run.event("node_failed", node=node["id"], error=str(error),
                                   message="Continuing after error")
+                        run.check_limits(timeout)
                         break
                     run.event("node_failed", node=node["id"], error=str(error))
+                    run.check_limits(timeout)
                     raise
             context["nodes"][node["id"]] = output
             context["last"] = output
@@ -656,8 +679,12 @@ def _run_node(node, data, context, run, agent, gateway, root,
         run.event("node_input", node=node["id"], input=json_safe(raw_input, 4000))
         run.check_limits(run.timeout)
         result = execute_ability(ability, raw_input, context, root, run.dry_run,
-                                 cancelled=run.stop, os_access=os_access)
+                                 cancelled=run.stop, os_access=os_access,
+                                 permissions=run.permissions)
         run.check_limits(run.timeout)
+        if (isinstance(result, dict) and result.get("ok") is False
+                and result.get("permission") in {"deny", "confirm"}):
+            raise ValueError(str(result.get("error") or "The tool call was denied"))
         return result
     if node_type == "transform":
         rendered = None
@@ -691,7 +718,8 @@ def _run_node(node, data, context, run, agent, gateway, root,
             "value": render_data(data.get("value", ""), context),
         }
         return execute_ability(ability, params, context, root, run.dry_run,
-                               cancelled=run.stop, os_access=os_access)
+                               cancelled=run.stop, os_access=os_access,
+                               permissions=run.permissions)
     if node_type == "subagent":
         if invoke_child is None:
             raise ValueError("Child agents are unavailable in this runtime")
@@ -944,7 +972,26 @@ def _tool_instructions(system: str, tools: list[dict]) -> str:
 def normalize_plan(value) -> list[dict]:
     """Normalise a model's plan into ``[{text, status}]`` for the run event log."""
     if isinstance(value, dict):
-        value = value.get("todos", value.get("steps", value.get("plan", [])))
+        if any(key in value for key in ("text", "title")):
+            value = [value]
+        else:
+            for key in ("todos", "steps", "plan", "items", "tasks"):
+                if key in value:
+                    value = value[key]
+                    break
+            else:
+                value = []
+    if isinstance(value, (str, bytes)):
+        text = str(value).strip()
+        parsed = None
+        if text[:1] in {"[", "{"}:
+            try:
+                parsed = json.loads(text)
+            except (TypeError, ValueError):
+                parsed = None
+        if isinstance(parsed, (list, dict)):
+            return normalize_plan(parsed)
+        value = [text] if text else []
     if not isinstance(value, (list, tuple)):
         return []
     items = []
@@ -952,7 +999,8 @@ def normalize_plan(value) -> list[dict]:
         if isinstance(entry, str):
             items.append({"text": entry[:300], "status": "pending"})
         elif isinstance(entry, dict):
-            text = str(entry.get("text") or entry.get("title") or "").strip()[:300]
+            text = str(entry.get("text") or entry.get("title")
+                       or entry.get("task") or entry.get("step") or "").strip()[:300]
             if not text:
                 continue
             status = str(entry.get("status") or "pending").lower()
@@ -961,43 +1009,279 @@ def normalize_plan(value) -> list[dict]:
     return items
 
 
+def _action_tool_id(action: dict) -> str:
+    """The tool a raw action names, in canonical or provider shape."""
+    if not isinstance(action, dict):
+        return ""
+    function = action.get("function") if isinstance(action.get("function"), dict) else {}
+    return clean_tool_text(function.get("name") or action.get("tool") or action.get("name")
+                           or "").strip()
+
+
+def _normalise_call(call: dict) -> dict | None:
+    """One call reduced to ``{"tool", "input"}``; ``None`` when it has no name."""
+    tool_id = _action_tool_id(call)
+    if not tool_id:
+        return None
+    function = call.get("function") if isinstance(call.get("function"), dict) else {}
+    arguments = function.get("arguments")
+    if arguments is None:
+        arguments = call.get("input", call.get("arguments", call.get("args")))
+    if arguments is None and tool_id.lower() in (_ENVELOPE_CALLS | _ENVELOPE_PLANS | {"final"}):
+        # Protocol envelopes occasionally put their payload beside the tool
+        # name instead of under ``input``; keep it so the repair can see it.
+        arguments = {key: value for key, value in call.items()
+                     if key not in {"tool", "name", "function", "id", "type"}}
+    if isinstance(arguments, str):
+        text = clean_tool_text(arguments).strip()
+        if text[:1] in {"{", "["}:
+            try:
+                arguments = json.loads(text)
+            except (TypeError, ValueError):
+                pass
+    return {"tool": tool_id, "input": clean_tool_value(arguments)}
+
+
+def _envelope_calls(action: dict, depth: int = 0) -> list[dict] | None:
+    """The calls inside ``{"tool": "calls", ...}``, or ``None`` for a real tool."""
+    if _action_tool_id(action).lower() not in _ENVELOPE_CALLS:
+        return None
+    payload = action.get("input", action.get("arguments", action.get("args")))
+    if isinstance(payload, str) and payload.strip()[:1] in {"{", "["}:
+        try:
+            payload = json.loads(payload)
+        except (TypeError, ValueError):
+            pass
+    if isinstance(payload, dict):
+        nested = payload.get("calls", payload.get("tools", payload.get("tool_calls")))
+        if nested is None:
+            nested = payload.get("input")
+        payload = nested if nested is not None else payload
+    if isinstance(payload, dict):
+        payload = [payload]
+    if not isinstance(payload, (list, tuple)):
+        return None
+    calls: list[dict] = []
+    for item in list(payload)[:8]:
+        if not isinstance(item, dict):
+            continue
+        nested_calls = _envelope_calls(item, depth + 1) if depth < 2 else None
+        if nested_calls is not None:
+            calls.extend(nested_calls)
+        else:
+            call = _normalise_call(item)
+            if call is not None:
+                calls.append(call)
+    return calls[:8] if calls else None
+
+
+def _envelope_plan(action: dict) -> list | None:
+    """A plan written as ``{"tool": "plan", "input": ...}``, or ``None``.
+
+    Models usually wrap the step list in ``steps``/``todos``, but a single
+    step written directly as ``{"text": ..., "status": ...}`` is the same
+    update.  A bare string is one pending step as well.
+    """
+    if _action_tool_id(action).lower() not in _ENVELOPE_PLANS:
+        return None
+    value = action.get("input", action.get("arguments", action.get("args")))
+    if value in (None, {}):
+        value = action
+    for _ in range(3):
+        if isinstance(value, (list, tuple)):
+            return list(value)[:40]
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return None
+            if text[:1] in {"[", "{"}:
+                try:
+                    value = json.loads(text)
+                    continue
+                except (TypeError, ValueError):
+                    pass
+            return [{"text": text, "status": "pending"}]
+        if not isinstance(value, dict):
+            return None
+        for key in ("plan", "steps", "todos", "items", "tasks", "input"):
+            if key in value:
+                value = value[key]
+                break
+        else:
+            text = (value.get("text") or value.get("title") or value.get("step")
+                    or value.get("task"))
+            if not str(text or "").strip():
+                return None
+            step = {"text": text}
+            if "status" in value:
+                step["status"] = value["status"]
+            return [step]
+    return None
+
+
+def _envelope_final(action: dict) -> str | None:
+    """A final answer written as ``{"tool": "final", "input": ...}``, or ``None``."""
+    if _action_tool_id(action).lower() != "final":
+        return None
+    value = action.get("input", action.get("arguments", action.get("args")))
+    for _ in range(2):
+        if not isinstance(value, dict):
+            break
+        for key in ("final", "text", "answer", "input"):
+            if key in value:
+                value = value[key]
+                break
+        else:
+            return None
+    return value if isinstance(value, str) and value.strip() else None
+
+
+_ENVELOPE_CALLS = frozenset({"calls", "tools", "tool_calls"})
+_ENVELOPE_PLANS = frozenset({"plan", "todos"})
+
+
 def normalize_tool_calls(action: dict) -> list[dict]:
-    """Accept the single-call and the parallel-call spelling."""
+    """Accept the canonical calls list and the provider's native JSON shapes."""
+    if _action_tool_id(action).lower() in _ENVELOPE_CALLS:
+        return _envelope_calls(action) or []
     raw = action.get("calls", action.get("tools"))
+    if raw is None:
+        raw = action.get("tool_calls")
+    if raw is None and isinstance(action.get("function_call"), dict):
+        raw = [action["function_call"]]
     if isinstance(raw, list):
         calls = [item for item in raw[:8] if isinstance(item, dict)]
-    elif "tool" in action:
+    elif isinstance(raw, dict):
+        calls = [raw]
+    elif "tool" in action or "function" in action:
         calls = [action]
     else:
         calls = []
     normalised = []
     for call in calls:
-        tool_id = str(call.get("tool") or call.get("name") or "").strip()
-        arguments = call.get("input", call.get("arguments", call.get("args", {})))
-        if tool_id:
-            normalised.append({"tool": tool_id, "input": arguments})
+        item = _normalise_call(call)
+        if item is not None:
+            normalised.append(item)
     return normalised
 
 
-def parse_model_action(text: str) -> tuple[dict | None, list[dict]]:
+def _input_wrapped_call(action: dict,
+                       known_tools: set[str] | None = None) -> dict | None:
+    """A call a model wrapped as ``{"input": {"tool": ...}}``.
+
+    Some endpoints use ``input`` as the envelope key and also copy it into the
+    tool slot.  The payload still names a real ability, so execute that ability
+    instead of failing the round on an ability literally called ``input``.  The
+    repair only applies when the named tool is granted (or is a dotted standard
+    ability when no tool list is supplied), so a custom ability called
+    ``input`` is not hijacked.
+    """
+    if _action_tool_id(action).lower() != "input":
+        return None
+    payload = action.get("input", action.get("arguments"))
+    if not isinstance(payload, dict):
+        return None
+    tool_id = _action_tool_id(payload)
+    if not tool_id:
+        return None
+    if known_tools is not None and tool_id not in known_tools:
+        return None
+    if known_tools is None and "." not in tool_id:
+        return None
+    arguments = {key: value for key, value in payload.items()
+                 if key not in {"tool", "name", "function"}}
+    arguments = {**{key: value for key, value in action.items()
+                    if key not in {"tool", "input", "arguments", "name"}},
+                 **arguments}
+    return {"tool": tool_id, "input": arguments}
+
+
+def _normalise_action(action: dict,
+                      known_tools: set[str] | None = None) -> tuple[dict, list[dict]]:
+    """Repair a protocol envelope that the model wrote as a tool call.
+
+    ``calls``, ``plan`` and ``final`` describe the reply shape in the prompt,
+    not abilities.  DeepSeek sometimes copies one of those keys into the tool
+    name while keeping the payload it wraps: ``{"tool": "calls", "input":
+    [...]}`` is the batch inside it and ``{"tool": "plan", "steps": [...]}``
+    is a plan update.  Treating either as an unknown ability failed the turn.
+    """
+    wrapped = _input_wrapped_call(action, known_tools)
+    if wrapped is not None:
+        action = wrapped
+    plan = _envelope_plan(action)
+    if plan is not None:
+        return {"plan": normalize_plan(plan)}, []
+    final = _envelope_final(action)
+    if final is not None:
+        return {"final": final}, []
+    calls = normalize_tool_calls(action)
+    if _action_tool_id(action).lower() in _ENVELOPE_CALLS:
+        action = {"calls": calls}
+    repaired: list[dict] = []
+    repaired_envelope = False
+    plan = None
+    for call in calls:
+        name = str(call.get("tool") or "").lower()
+        if name in _ENVELOPE_PLANS:
+            nested_plan = _envelope_plan(call)
+            if nested_plan is not None:
+                plan = nested_plan
+                repaired_envelope = True
+                continue
+        elif name == "final":
+            nested_final = _envelope_final(call)
+            if nested_final is not None:
+                action = {**action, "final": nested_final}
+                repaired_envelope = True
+                continue
+        elif name in _ENVELOPE_CALLS:
+            nested_calls = _envelope_calls(call)
+            if nested_calls:
+                repaired.extend(nested_calls)
+                repaired_envelope = True
+                continue
+        repaired.append(call)
+    if plan is not None:
+        action = {**action, "plan": normalize_plan(plan)}
+    # The repaired batch can come from any accepted spelling.  Write it back
+    # under the envelope key the model used when an envelope was unwrapped;
+    # otherwise the swarm's action normaliser re-reads the raw key and tries to
+    # execute a literal tool named "calls".  A provider's native ``tool_calls``
+    # with no envelope stays byte-for-byte as the provider wrote it.
+    if "calls" in action:
+        action = {**action, "calls": repaired}
+    if repaired_envelope:
+        for key in ("tools", "tool_calls"):
+            if key in action:
+                action = {**action, key: repaired}
+    return action, repaired[:8]
+
+
+def parse_model_action(text: str,
+                       known_tools: set[str] | None = None) -> tuple[dict | None, list[dict]]:
     """An action and its tool calls from JSON or a model's native tool markup.
 
     DSML is preferred: its parameters contain JSON objects, and a plain JSON
     scan would mistake one of them for the whole action.  A JSON action that
     *encloses* the markup is the exception — the model wrote its answer first
-    and quoted call syntax inside it, so the JSON is the contract.
+    and quoted call syntax inside it, so the JSON is the contract.  ``known_tools``
+    lets a zero-argument DSML invoke use a granted dotless custom ability id.
     """
     found = extract_action_span(text)
     if found and json_action_outranks_markup(text, found[1:]):
-        return found[0], normalize_tool_calls(found[0])
-    action, calls = parse_dsml_action(text)
+        return _normalise_action(found[0], known_tools)
+    action, calls = parse_dsml_action(text, known_tools)
     if action or calls:
         if calls:
-            action = {**action, "calls": calls}
-        return action, calls
+            action = {**(action or {}), "calls": calls}
+        return _normalise_action(action, known_tools)
+    batch = extract_tool_call_batch(text)
+    if batch:
+        return _normalise_action({"calls": batch}, known_tools)
     if found is None:
         return None, []
-    return found[0], normalize_tool_calls(found[0])
+    return _normalise_action(found[0], known_tools)
 
 
 def _looks_like_action(text: str) -> bool:
@@ -1010,6 +1294,40 @@ def _looks_like_action(text: str) -> bool:
     if not (stripped.startswith("{") or "```" in stripped):
         return False
     return any(f'"{key}"' in stripped for key in ("tool", "calls", "plan", "final"))
+
+
+def _observation_json(value, limit: int) -> str:
+    """A valid JSON observation that fits ``limit`` characters.
+
+    Slicing ``json.dumps`` output cuts strings mid-escape and produces invalid
+    JSON, which the next model turn cannot parse.  Fall back to a structured
+    wrapper with a bounded preview instead.
+    """
+    safe = json_safe(value, limit)
+    rendered = json.dumps(safe, ensure_ascii=False)
+    if len(rendered) <= limit:
+        return rendered
+    preview = rendered[:max(0, limit - 160)]
+    return json.dumps({"truncated": True, "original_json_chars": len(rendered),
+                       "preview": preview}, ensure_ascii=False)
+
+
+def _idempotent_call(tool_id: str, arguments: dict,
+                     ability: dict | None = None) -> bool:
+    """Whether retrying this call is safe when a temporary failure occurs."""
+    ability = ability if isinstance(ability, dict) else {}
+    ability_type = str(ability.get("type") or tool_id)
+    config = ability.get("config") if isinstance(ability.get("config"), dict) else {}
+    if ability_type == "http.fetch":
+        method = str((arguments or {}).get("method") or config.get("method") or "GET").upper()
+        return method in {"GET", "HEAD", "OPTIONS"}
+    if ability_type == "sqlite.query":
+        # execute_ability forces the configured write bit; model input cannot
+        # widen it.  A writing statement must not be retried after a timeout.
+        write = config.get("write")
+        return not (write is True or str(write or "").strip().lower()
+                    in {"1", "true", "yes", "on"})
+    return True
 
 
 def _compact_agent_messages(messages: list[dict], budget: int | None = None) -> None:
@@ -1031,12 +1349,21 @@ def _compact_agent_messages(messages: list[dict], budget: int | None = None) -> 
     body = 3 if ledger_at == 2 else 2
     dropped: list[dict] = []
     while total > budget and len(messages) - body > 4:
-        pair = messages[body:body + 2]
-        if not pair:
+        # Drop a whole turn (an assistant message and every observation it
+        # produced), never a fixed pair.  An empty-reply repair inserts a
+        # user-only message, so slicing [i, i + 1] can orphan a tool result
+        # from the call it answers.
+        if messages[body].get("role") == "assistant":
+            end = next((index for index in range(body + 1, len(messages))
+                        if messages[index].get("role") == "assistant"), len(messages))
+        else:
+            end = body + 1
+        if len(messages) - (end - body) < body + 4:
             break
-        del messages[body:body + 2]
-        dropped.extend(pair)
-        total -= sum(len(str(item.get("content") or "")) for item in pair)
+        removed = messages[body:end]
+        del messages[body:end]
+        dropped.extend(removed)
+        total -= sum(len(str(item.get("content") or "")) for item in removed)
     if not dropped:
         return
     called: list[str] = []
@@ -1097,9 +1424,10 @@ def _run_agent(node, data, context, run, agent, gateway, root, abilities,
         reply = str(result.get("reply") or "")
         for key in usage:
             usage[key] += int((result.get("usage") or {}).get(key) or 0)
-        action, calls = parse_model_action(reply)
+        action, calls = parse_model_action(reply, set(allowed))
         if action is None:
-            empty_reply = not str(reply).strip()
+            empty_reply = (not str(reply).strip()
+                           or str(reply).strip() in EMPTY_REPLIES)
             if format_repairs < MAX_ACTION_REPAIRS and (empty_reply or _looks_like_action(reply)):
                 format_repairs += 1
                 if reply.strip():
@@ -1120,6 +1448,10 @@ def _run_agent(node, data, context, run, agent, gateway, root, abilities,
             text = usable_text(reply)
             if str(reply).strip() in EMPTY_REPLIES:
                 text = ""
+            if _looks_like_action(reply):
+                text = ("The model kept returning a malformed action instead of a final "
+                        "answer. Try again with a smaller task or a model that follows "
+                        "the JSON action format.")
             return {"text": text, "iterations": iteration, "steps": steps, "model": model,
                     "usage": usage, "exhausted": False}
         plan = normalize_plan(action.get("plan")) if "plan" in action else None
@@ -1196,18 +1528,19 @@ def _run_agent(node, data, context, run, agent, gateway, root, abilities,
                             f"Unknown tool {tool_id!r}.{hint} Available tools: "
                             f"{', '.join(allowed) or 'none'}"
                         )
-                    missing = missing_required_arguments(tool_id, tool_input)
+                    missing = missing_required_arguments(
+                        tool_id, tool_input, allowed[tool_id].get("config"))
                     if missing:
-                        raise ValueError(
-                            f"{tool_id} is missing {', '.join(missing)}. Required input "
-                            f"keys: {', '.join(required_arguments(tool_id))}"
-                        )
+                        raise ValueError(missing_required_message(tool_id, missing))
                     tool = allowed[tool_id]
                     observation = execute_ability(tool, tool_input, context, root,
                                                   run.dry_run, cancelled=run.stop,
-                                                  os_access=os_access)
+                                                  os_access=os_access,
+                                                  permissions=run.permissions)
                     run.check_limits(run.timeout)
-                    succeeded = True
+                    succeeded = not (isinstance(observation, dict) and (
+                        observation.get("ok") is False
+                        or bool(observation.get("error"))))
                     break
                 except RunCancelled:
                     raise
@@ -1217,6 +1550,7 @@ def _run_agent(node, data, context, run, agent, gateway, root, abilities,
                     succeeded = False
                     retryable = (tool_id in allowed
                                  and allowed[tool_id].get("type") not in WRITE_ABILITY_TYPES
+                                 and _idempotent_call(tool_id, tool_input, allowed[tool_id])
                                  and attempts < TOOL_ATTEMPTS
                                  and retryable_tool_failure(error))
                     if not retryable:
@@ -1257,17 +1591,18 @@ def _run_agent(node, data, context, run, agent, gateway, root, abilities,
         messages.append({"role": "assistant", "content": reply})
         if len(observations) == 1:
             tool_id = observations[0]["tool"]
-            rendered = json.dumps(json_safe(observations[0]["result"], OBSERVATION_CHARS),
-                                  ensure_ascii=False)
-            content = (f"Tool result for {tool_id}:\n{rendered[:OBSERVATION_CHARS]}\n\n"
+            rendered = _observation_json(observations[0]["result"], OBSERVATION_CHARS)
+            content = (f"Tool result for {tool_id}:\n{rendered}\n\n"
                        "Use another tool, or reply with the final answer.")
         else:
+            per_result = max(600, (OBSERVATION_MESSAGE_CHARS - 300)
+                             // max(1, len(observations)))
             blocks = []
             for item in observations:
-                rendered = json.dumps(json_safe(item["result"], OBSERVATION_CHARS),
-                                      ensure_ascii=False)
+                rendered = _observation_json(item["result"],
+                                             min(OBSERVATION_CHARS, per_result))
                 status = "returned" if item["ok"] else "failed"
-                blocks.append(f"{item['tool']} {status}:\n{rendered[:OBSERVATION_CHARS]}")
+                blocks.append(f"{item['tool']} {status}:\n{rendered}")
             content = ("Tool results:\n\n" + "\n\n".join(blocks) +
                        "\n\nUse another tool, or reply with the final answer.")
         messages.append({"role": "user", "content": content})
@@ -1306,7 +1641,10 @@ def _run_swarm_node(node, data, context, run, agent, gateway, root, abilities,
     shared_memory = (data.get("memory") is not False
                      and policy.get("shared_memory", True) is not False)
     chosen = [str(item) for item in data.get("tools") or []]
-    if not chosen:
+    if "*" in chosen:
+        chosen = [ability_id for ability_id, ability in abilities.items()
+                  if ability.get("enabled", True)]
+    elif not chosen:
         chosen = [ability_id for ability_id, ability in abilities.items()
                   if ability.get("enabled", True)]
     tools = [abilities[ability_id] for ability_id in chosen
@@ -1315,6 +1653,14 @@ def _run_swarm_node(node, data, context, run, agent, gateway, root, abilities,
         tools = [tool for tool in tools
                  if tool.get("type") not in {"file.write", "file.edit", "file.delete", "shell.exec"}]
     specs = _render_swarm_agents(data.get("agents"), context)
+    requested_delegate = data.get("delegate")
+    if requested_delegate in (None, ""):
+        # One explicit member with the default strategy is a delegation, not a team.
+        delegate = (bool(specs) and len(specs) == 1
+                    and str(data.get("strategy") or "auto") == "auto")
+    else:
+        delegate = (requested_delegate is True
+                    or str(requested_delegate).strip().lower() == "true")
     model = _resolve_model(data, agent, gateway)
     leader_model = str(data.get("leader_model") or "").strip() or model
     limits = SwarmLimits.from_mapping({
@@ -1332,11 +1678,12 @@ def _run_swarm_node(node, data, context, run, agent, gateway, root, abilities,
     if run.dry_run:
         criteria_list = [line.strip(" -•*\t") for line in criteria.splitlines()
                          if line.strip(" -•*\t")][:8]
+        strategy_label = "delegate" if delegate else str(data.get("strategy") or "auto")
         output = {
             "text": f"[test mode] {goal_text[:240]}",
             "summary": "Test mode swarm", "agents": [], "completed": 0, "failed": 0,
             "messages": 0, "reviews": [], "blackboard": [], "changed_files": [],
-            "strategy": str(data.get("strategy") or "auto"), "usage": {},
+            "strategy": strategy_label, "usage": {},
             "elapsed": 0.0, "dry_run": True, "success_criteria": criteria_list,
         }
         run.set_swarm({
@@ -1357,6 +1704,9 @@ def _run_swarm_node(node, data, context, run, agent, gateway, root, abilities,
         limits=limits, allow_write=allow_write, allow_ipc=allow_ipc,
         allow_os_access=os_access, criteria=criteria, effort=effort, reflection=reflection,
         adaptive_effort=adaptive_effort, shared_memory=shared_memory, dry_run=run.dry_run,
+        member_model=model, member_effort=effort, delegate=delegate,
+        workspace=(ensure_workspace(root) / "files") if root is not None else None,
+        verify=data.get("checks") or [],
         on_event=lambda kind, **fields: _swarm_event(
             run, coordinator, kind, node=node["id"], **fields),
         cancelled=lambda: run.stop.is_set(), briefing="",
@@ -1378,6 +1728,12 @@ def _run_swarm_node(node, data, context, run, agent, gateway, root, abilities,
 
 def _render_swarm_agents(value, context: dict) -> list[dict]:
     """Render the optional member templates against the flow context."""
+    def member_list(raw, limit: int) -> list[str]:
+        values = [raw] if isinstance(raw, str) else raw
+        if not isinstance(values, (list, tuple)):
+            return []
+        return [str(item) for item in values if str(item).strip()][:limit]
+
     if isinstance(value, str):
         try:
             value = json.loads(value)
@@ -1395,26 +1751,37 @@ def _render_swarm_agents(value, context: dict) -> list[dict]:
     if not isinstance(value, list):
         return []
     result = []
-    for item in value[:12]:
+    for item in value[:MAX_SWARM_AGENTS]:
         if isinstance(item, str):
             result.append({"task": _string(render_data(item, context))})
         elif isinstance(item, dict):
             rendered = {}
-            for key in ("id", "label", "role", "read_only", "context_chars"):
+            for key in ("id", "label", "role", "lead", "team_lead", "parent",
+                        "read_only", "context_chars", "description", "model", "effort"):
                 if key in item:
                     rendered[key] = (render_data(item[key], context)
                                      if isinstance(item[key], str) else item[key])
+            if "fast" in item:
+                # Keep templates and strings intact: the coordinator parses a
+                # model/authored "true" string; coercing here would turn it off.
+                rendered["fast"] = (render_data(item["fast"], context)
+                                    if isinstance(item["fast"], str) else item["fast"])
+            if item.get("deny_tools") or item.get("denied_tools"):
+                rendered["deny_tools"] = member_list(
+                    item.get("deny_tools") or item.get("denied_tools"), 24)
             rendered["task"] = _string(render_data(item.get("task") or item.get("goal") or "",
                                                   context))
             if item.get("instruction"):
                 rendered["instruction"] = _string(render_data(item["instruction"], context))
             if item.get("tools"):
-                rendered["tools"] = list(item["tools"])[:24]
+                rendered["tools"] = member_list(item["tools"], 24)
             if item.get("writes"):
-                rendered["writes"] = list(item["writes"])[:40]
+                rendered["writes"] = member_list(item["writes"], 40)
             if item.get("depends_on"):
-                rendered["depends_on"] = list(item["depends_on"])[:12]
-            if item.get("plan"):
+                rendered["depends_on"] = member_list(item["depends_on"], 12)
+            if isinstance(item.get("plan"), dict):
+                rendered["plan"] = item["plan"]
+            elif item.get("plan"):
                 rendered["plan"] = list(item["plan"])[:12]
             result.append(rendered)
     return result
@@ -1430,9 +1797,12 @@ def _swarm_ability(abilities: dict, member: dict, tool_id: str, arguments: dict,
         raise ValueError(f"Ability {tool_id} is disabled")
     run.check_limits(run.timeout)
     observation = execute_ability(ability, arguments, context, root, run.dry_run,
-                                  cancelled=run.stop, os_access=os_access)
+                                  cancelled=run.stop, os_access=os_access,
+                                  permissions=run.permissions)
     run.check_limits(run.timeout)
-    return observation, True
+    failed = isinstance(observation, dict) and (
+        observation.get("ok") is False or bool(observation.get("error")))
+    return observation, not failed
 
 
 def _swarm_event(run: LiveRun, coordinator, kind: str, **fields) -> None:

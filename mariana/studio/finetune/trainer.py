@@ -28,6 +28,8 @@ import torch.nn.functional as F
 from torch import nn
 
 from . import memory
+from ...memory import (MemoryPressureError, check as check_host_memory,
+                       snapshot as host_memory)
 from .dataset import (
     IGNORE_INDEX, ExampleBuilder, collate, encode_chat, iter_batches, iter_chat_examples,
     iter_text_blocks, split_examples,
@@ -69,10 +71,18 @@ def load_config(path: str) -> dict:
         raise TrainerError(f"Cannot read the job file {path}: {error}") from error
     if not isinstance(raw, dict):
         raise TrainerError("The job file must contain a JSON object")
-    config = {**DEFAULTS, **raw}
-    config["lora"] = {**DEFAULTS["lora"], **(raw.get("lora") or {})}
+    lora = raw.get("lora") or {}
+    if not isinstance(lora, dict):
+        raise TrainerError("lora must be a JSON object")
     data = raw.get("data") or {}
-    config["data"] = {"corpus": data.get("corpus"), "chat_files": list(data.get("chat_files") or [])}
+    if not isinstance(data, dict):
+        raise TrainerError("data must be a JSON object")
+    chat_files = data.get("chat_files") or []
+    if not isinstance(chat_files, list):
+        raise TrainerError("data.chat_files must be a list")
+    config = {**DEFAULTS, **raw}
+    config["lora"] = {**DEFAULTS["lora"], **lora}
+    config["data"] = {"corpus": data.get("corpus"), "chat_files": list(chat_files)}
     if not config.get("base") or not config.get("output"):
         raise TrainerError("The job file needs both a base model and an output folder")
     if config["method"] not in METHODS:
@@ -99,6 +109,27 @@ def load_config(path: str) -> dict:
         raise TrainerError(f"A numeric setting in the job file is not a number: {error}") from error
     if config["steps"] < 1 or config["batch"] < 1 or config["grad_accum"] < 1:
         raise TrainerError("steps, batch and grad_accum must each be at least 1")
+    if config["eval_every"] < 1 or config["eval_batches"] < 1:
+        raise TrainerError("eval_every and eval_batches must each be at least 1")
+    if config["warmup"] < 0:
+        raise TrainerError("warmup must be zero or greater")
+    if config["log_every"] < 0:
+        raise TrainerError("log_every must be zero or greater")
+    if config["trainable_layers"] < 1:
+        raise TrainerError("trainable_layers must be at least 1")
+    if config["lora"]["r"] < 1:
+        raise TrainerError("LoRA rank must be at least 1")
+    if not math.isfinite(config["lora"]["alpha"]) or config["lora"]["alpha"] <= 0:
+        raise TrainerError("LoRA alpha must be greater than zero")
+    if (
+        not math.isfinite(config["lora"]["dropout"])
+        or not 0.0 <= config["lora"]["dropout"] <= 1.0
+    ):
+        raise TrainerError("LoRA dropout must be between 0 and 1")
+    if not math.isfinite(config["weight_decay"]) or config["weight_decay"] < 0:
+        raise TrainerError("weight_decay must be zero or greater")
+    if not math.isfinite(config["lr"]) or config["lr"] <= 0:
+        raise TrainerError("lr must be greater than zero")
     if config["block_size"] < 8:
         raise TrainerError("block_size must be at least 8 tokens")
     if config["max_tokens"] < 1_000 or config["max_examples"] < 1:
@@ -106,8 +137,6 @@ def load_config(path: str) -> dict:
     if config["loss_chunk"] < 16:
         raise TrainerError("loss_chunk must be at least 16 tokens")
     config["loss_chunk"] = max(16, min(config["loss_chunk"], config["block_size"]))
-    if config["lr"] <= 0:
-        raise TrainerError("lr must be greater than zero")
     return config
 
 
@@ -151,7 +180,7 @@ def base_parameter_count(base: str) -> int:
     if not path.is_dir():
         return 0
     try:
-        from ...models.catalog import safetensors_summary, transformers_weights
+        from ..models.catalog import safetensors_summary, transformers_weights
     except ImportError:
         return 0
     total = 0
@@ -166,7 +195,10 @@ def model_context_limit(base: str) -> int:
         config = json.loads((Path(base) / "config.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return 0
-    return int(config.get("max_position_embeddings") or config.get("n_positions") or 0)
+    try:
+        return int(config.get("max_position_embeddings") or config.get("n_positions") or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def load_pretrained(loader, base: str, local_only: bool, dtype,
@@ -328,17 +360,24 @@ def evaluate(model, examples, config: dict, pad_id: int, autocast: bool, device,
     model.eval()
     total = weight = 0.0
     size = max(1, config["batch"])
-    index = done = 0
+    start = done = 0
     try:
-        while index * size < len(examples) and done < config["eval_batches"]:
-            batch = collate(examples[index * size:(index + 1) * size], pad_id)
+        while start < len(examples) and done < config["eval_batches"]:
+            chunk = examples[start:start + size]
+            batch = collate(chunk, pad_id)
             try:
                 batch = {key: value.to(device) for key, value in batch.items()}
                 loss, supervised = compute_loss(
                     model, batch, autocast, device, autocast_dtype, config["loss_chunk"])
-            except torch.cuda.OutOfMemoryError:
+            except (torch.cuda.OutOfMemoryError, RuntimeError) as error:
+                if (not isinstance(error, torch.cuda.OutOfMemoryError)
+                        and "out of memory" not in str(error).lower()):
+                    raise
                 torch.cuda.empty_cache()
                 if size > 1:
+                    # Retry the same examples at a smaller size; advancing the
+                    # index here would evaluate the earlier rows twice and skip
+                    # the tail of the validation set.
                     size = max(1, size // 2)
                     say(f"Memory: validation batch reduced to {size}")
                     continue
@@ -346,7 +385,7 @@ def evaluate(model, examples, config: dict, pad_id: int, autocast: bool, device,
                 return None
             total += float(loss) * supervised
             weight += supervised
-            index += 1
+            start += len(chunk)
             done += 1
     finally:
         model.train()
@@ -361,6 +400,40 @@ def learning_rate(step: int, config: dict) -> float:
     return config["lr"] * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(progress, 1.0))))
 
 
+def microbatch_sum(loss, supervised: int):
+    """Token-sum for a microbatch whose ``loss`` is a token-mean."""
+    return loss * max(int(supervised), 0)
+
+
+def normalise_accumulated_grads(parameters, supervised: int, scale: float = 1.0) -> None:
+    """Turn scaled token sums into the token-weighted mean gradient.
+
+    ``scale`` is the divisor applied to each microbatch during backward.  It
+    keeps fp16 gradients near the old mean-loss magnitude and cancels exactly
+    in this normalisation.
+    """
+    factor = float(scale) / max(int(supervised), 1)
+    for parameter in parameters:
+        if parameter.grad is not None:
+            parameter.grad.mul_(factor)
+
+
+def rebuild_for_context_limit(config: dict, tokenizer, limit):
+    """Re-tokenize at the loaded model's limit when the pre-scan could not read it.
+
+    ``build_examples`` runs before the weights load so a huge model is not
+    downloaded just to fail on empty data.  A Hub model or a config without a
+    position-limit field returns ``0`` there, so the limit discovered after
+    loading must rebuild the examples instead of leaving over-long rows.
+    """
+    if not limit or config["block_size"] <= int(limit):
+        return None
+    config["block_size"] = int(limit)
+    examples, data_stats = build_examples(tokenizer, config)
+    training, validation = split_examples(examples, seed=config["seed"])
+    return data_stats, training, validation
+
+
 def prepare_output(output: Path) -> Path:
     """Return an empty staging folder next to ``output``; refuse to clobber foreign folders."""
     if output.exists():
@@ -370,6 +443,11 @@ def prepare_output(output: Path) -> Path:
             )
     output.parent.mkdir(parents=True, exist_ok=True)
     staging = output.parent / f".{output.name}.{os.getpid()}.tmp"
+    # A cancelled or killed run leaves its staging folder behind; it can never
+    # be published, so clear stale siblings before creating this run's folder.
+    for stale in output.parent.glob(f".{output.name}.*.tmp"):
+        if stale != staging:
+            shutil.rmtree(stale, ignore_errors=True)
     shutil.rmtree(staging, ignore_errors=True)
     staging.mkdir(parents=True)
     return staging
@@ -406,6 +484,22 @@ def run(config: dict) -> int:
 
     parameters = int(config.get("parameters") or 0) or base_parameter_count(base)
     vram = torch.cuda.get_device_properties(device).total_memory if device.type == "cuda" else 0
+    if parameters:
+        # Weights are loaded on the host before any ``.to(device)``, so even a
+        # GPU run needs one full host copy.  Refuse before swap turns a slow load
+        # into a frozen desktop.
+        host_bytes = parameters * (4 if method != "lora" else 2)
+        info = host_memory()
+        available = (int(info.get("available") or 0)
+                     if info.get("source") == "/proc/meminfo" else 0)
+        try:
+            check_host_memory(
+                host_bytes, what=f"Loading {Path(base).name}",
+                available=available,
+                suggestions=("Close large applications, choose a smaller or quantized base "
+                             "model, or enable 4-bit QLoRA."))
+        except MemoryPressureError as error:
+            raise TrainerError(str(error)) from error
     quantize_available = device.type == "cuda" and _has_module("bitsandbytes")
     quantization = config["quantization"]
     memory_plan = None
@@ -514,9 +608,12 @@ def run(config: dict) -> int:
                 "(pip install accelerate) or choose a smaller base model") from error
     limit = getattr(model.config, "max_position_embeddings", None) or getattr(
         model.config, "n_positions", None)
-    if limit and config["block_size"] > int(limit):
-        say(f"block_size reduced to the model's limit of {int(limit)} tokens")
-        config["block_size"] = int(limit)
+    rebuilt = rebuild_for_context_limit(config, tokenizer, limit)
+    if rebuilt is not None:
+        data_stats, training, validation = rebuilt
+        say(f"block_size reduced to the model's limit of {config['block_size']} tokens")
+        say(f"One epoch ≈ {max(1, math.ceil(len(training) / per_step)):,} steps "
+            f"({len(training):,} training / {len(validation):,} validation examples)")
     model.config.use_cache = False
 
     lora_names: list[str] = []
@@ -569,27 +666,36 @@ def run(config: dict) -> int:
         for group in optimizer.param_groups:
             group["lr"] = rate
         optimizer.zero_grad(set_to_none=True)
-        step_loss = 0.0
+        step_sum = 0.0
+        step_supervised = 0
         micro = 0
         accum = max(1, config["grad_accum"])
+        # Keep each backward near the old mean-loss magnitude while still
+        # accumulating token sums; the step normalisation cancels this scale.
+        grad_scale = max(1, int(config.get("block_size", 1))) * accum
         restart = False
         while micro < accum:
             indices = next(batches)
             try:
                 batch = collate([training[index] for index in indices], pad_id)
                 batch = {key: value.to(device) for key, value in batch.items()}
-                loss, _ = compute_loss(
+                loss, supervised = compute_loss(
                     model, batch, autocast, device, compute_dtype, config["loss_chunk"])
                 if not torch.isfinite(loss):
                     raise TrainerError(
                         "The loss became infinite or NaN. Lower the learning rate, or use fp32 precision")
-                scaled = loss / accum
+                # Accumulate token sums; dividing each microbatch mean by
+                # ``accum`` would weight short and long microbatches equally
+                # and make the objective depend on the accumulation setting.
+                micro_sum = microbatch_sum(loss, supervised)
+                scaled = micro_sum / grad_scale
                 if scaler.is_enabled():
                     scaler.scale(scaled).backward()
                 else:
                     scaled.backward()
                 window_tokens += int(batch["attention_mask"].sum())
-                step_loss += float(loss) / accum
+                step_sum += float(micro_sum.detach())
+                step_supervised += int(supervised)
             except (torch.cuda.OutOfMemoryError, RuntimeError) as error:
                 if (not isinstance(error, torch.cuda.OutOfMemoryError)
                         and "out of memory" not in str(error).lower()):
@@ -625,15 +731,17 @@ def run(config: dict) -> int:
             continue
         if scaler.is_enabled():
             scaler.unscale_(optimizer)
+            normalise_accumulated_grads(parameters, step_supervised, grad_scale)
             nn.utils.clip_grad_norm_(parameters, 1.0)
             scaler.step(optimizer)
             scaler.update()
         else:
+            normalise_accumulated_grads(parameters, step_supervised, grad_scale)
             nn.utils.clip_grad_norm_(parameters, 1.0)
             optimizer.step()
         completed += 1
-        train_loss = step_loss
-        window_loss += step_loss
+        train_loss = step_sum / max(step_supervised, 1)
+        window_loss += train_loss
         window_count += 1
         if completed % log_every == 0 or completed == steps:
             elapsed = max(time.time() - window_started, 1e-6)

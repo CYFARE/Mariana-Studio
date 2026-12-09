@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from mariana.studio.smart import recommend_training_options
 
 
@@ -69,6 +71,23 @@ def test_smart_options_account_for_moe_and_saint_memory():
     assert legacy["config"]["grad_accum"] == 16
     assert legacy["config"]["compile"] is False
     assert legacy["analysis"]["estimated_memory"] < 6 * 1024**3
+
+
+def test_smart_options_respect_the_requested_loop_depth():
+    result = recommend_training_options(
+        {"output_bytes": 100_000}, "fast", "cpu", {"loops": 3},
+    )
+    assert result["config"]["loops"] == 3
+    assert result["analysis"]["estimated_parameters"] > 0
+
+    with pytest.raises(ValueError, match="loops must be between"):
+        recommend_training_options(
+            {"output_bytes": 100_000}, "fast", "cpu", {"loops": 0},
+        )
+    with pytest.raises(ValueError, match="loops must be an integer"):
+        recommend_training_options(
+            {"output_bytes": 100_000}, "fast", "cpu", {"loops": "many"},
+        )
 
 
 def test_ncm_performance_options_follow_the_device():

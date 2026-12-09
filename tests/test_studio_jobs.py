@@ -123,6 +123,20 @@ def test_subprocess_output_is_streamed_and_a_cancel_terminates_it(registry):
     assert settled(registry, job.id)["status"] == "cancelled"
 
 
+def test_invalid_utf8_output_is_replaced_without_orphaning_the_process(registry):
+    def run(job):
+        code = registry.run_process(
+            job,
+            [sys.executable, "-c",
+             "import sys; sys.stdout.buffer.write(b'bad\\xff\\n'); sys.stdout.flush()"],
+        )
+        return {"code": code}
+
+    done = settled(registry, registry.start(registry.create("export", "Bad bytes"), run).id)
+    assert done["result"] == {"code": 0}
+    assert any("\ufffd" in line for line in done["logs"])
+
+
 def test_providers_are_merged_and_finished_jobs_are_trimmed(registry, monkeypatch):
     class Provider:
         def __init__(self):

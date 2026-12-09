@@ -18,7 +18,53 @@
 
   const IDENTIFIER = sticky("[A-Za-z_$\\u00c0-\\uffff][\\w$\\u00c0-\\uffff]*");
   const NUMBER = sticky("(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|\\d[\\d_]*(?:\\.[\\d_]+)?(?:[eE][+-]?\\d+)?)(?:[uUlLfFdDnN]|_?[A-Za-z]\\w*)?");
-  const OPERATOR = /[+\-*/%=<>!&|^~?:@]/;
+  const OPERATORS = "+-*/%=<>!&|^~?:@";
+  const FUNCTION_DECLARATIONS = new Set(["def", "function", "fn", "func", "fun", "proc", "sub", "method"]);
+
+  /* Character-class tables: the generic scanner runs once per character, so a
+     typed-array lookup beats a regex test or a string allocation on every step. */
+  const ASCII_SPACE = new Uint8Array(128);
+  const ASCII_OPERATOR = new Uint8Array(128);
+  const ASCII_WORD = new Uint8Array(128);
+  const ASCII_IDENTIFIER_START = new Uint8Array(128);
+  for (const code of [9, 10, 11, 12, 13, 32]) ASCII_SPACE[code] = 1;
+  for (let index = 0; index < OPERATORS.length; index += 1) ASCII_OPERATOR[OPERATORS.charCodeAt(index)] = 1;
+  for (const code of [36, 95]) ASCII_WORD[code] = 1;
+  for (let code = 48; code <= 57; code += 1) ASCII_WORD[code] = 1;
+  for (let code = 65; code <= 90; code += 1) { ASCII_WORD[code] = 1; ASCII_IDENTIFIER_START[code] = 1; }
+  for (let code = 97; code <= 122; code += 1) { ASCII_WORD[code] = 1; ASCII_IDENTIFIER_START[code] = 1; }
+  ASCII_IDENTIFIER_START[36] = 1;
+  ASCII_IDENTIFIER_START[95] = 1;
+  const NON_ASCII_SPACE = /\s/;
+
+  function isSpaceAt(text, index) {
+    const code = text.charCodeAt(index);
+    return code < 128 ? ASCII_SPACE[code] === 1 : NON_ASCII_SPACE.test(text[index]);
+  }
+
+  function isWordCode(code) {
+    return code < 128 && ASCII_WORD[code] === 1;
+  }
+
+  function isIdentifierStartCode(code) {
+    return code < 128 ? ASCII_IDENTIFIER_START[code] === 1 : code >= 0xC0 && code <= 0xFFFF;
+  }
+
+  function isNameStartCode(code) {
+    return code === 95 || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+  }
+
+  function isDigitCode(code) {
+    return code >= 48 && code <= 57;
+  }
+
+  function isUpperCode(code) {
+    return code >= 65 && code <= 90;
+  }
+
+  function isOperatorCode(code) {
+    return code < 128 && ASCII_OPERATOR[code] === 1;
+  }
 
   const STRINGS = [
     { open: '"', close: '"', escape: "\\", multiline: false },
@@ -33,13 +79,21 @@
     const lower = values => config.caseInsensitive
       ? new Set([...values].map(value => value.toLowerCase()))
       : values;
+    const stringSpecs = strings(config.strings);
+    const lineComments = config.lineComments || [];
+    const blockComments = config.blockComments || [];
     return {
       id: config.id,
       label: config.label || config.id,
-      lineComments: config.lineComments || [],
-      lineComment: config.lineComment === undefined ? (config.lineComments || [])[0] || null : config.lineComment,
-      blockComments: config.blockComments || [],
-      strings: strings(config.strings),
+      lineComments,
+      lineComment: config.lineComment === undefined ? lineComments[0] || null : config.lineComment,
+      blockComments,
+      strings: stringSpecs,
+      /* First code unit of every opener; most characters are rejected by one
+         table lookup instead of walking every string/comment marker. */
+      stringStarts: new Set(stringSpecs.map(spec => spec.open.charCodeAt(0))),
+      lineCommentStarts: new Set(lineComments.map(marker => marker.charCodeAt(0))),
+      blockCommentStarts: new Set(blockComments.map(pair => pair[0].charCodeAt(0))),
       keywords: lower(words(config.keywords)),
       types: lower(words(config.types)),
       constants: lower(words(config.constants)),
@@ -66,16 +120,26 @@
 
   function findStringEnd(text, from, spec) {
     let index = from;
+    const close = spec.close;
+    /* Single-character delimiters cover nearly every string: compare code units
+       instead of calling startsWith for every character. */
+    const closeCode = close.length === 1 ? close.charCodeAt(0) : -1;
+    const escapeCode = spec.escape && spec.escape.length === 1 ? spec.escape.charCodeAt(0) : -1;
     while (index < text.length) {
-      if (spec.doubleClose && text[index] === spec.close && text[index + 1] === spec.close) {
+      const code = text.charCodeAt(index);
+      if (spec.doubleClose && closeCode >= 0 && code === closeCode && text.charCodeAt(index + 1) === closeCode) {
         index += 2;
         continue;
       }
-      if (spec.escape && text[index] === spec.escape) {
+      if (escapeCode >= 0 && code === escapeCode) {
         index += 2;
         continue;
       }
-      if (text.startsWith(spec.close, index)) return index + spec.close.length;
+      if (closeCode >= 0) {
+        if (code === closeCode) return index + 1;
+      } else if (text.startsWith(close, index)) {
+        return index + close.length;
+      }
       index += 1;
     }
     return -1;
@@ -106,16 +170,20 @@
 
   function previousWord(text, index) {
     let cursor = index - 1;
-    while (cursor >= 0 && /\s/.test(text[cursor])) cursor -= 1;
+    while (cursor >= 0 && isSpaceAt(text, cursor)) cursor -= 1;
     const end = cursor + 1;
-    while (cursor >= 0 && /[\w$]/.test(text[cursor])) cursor -= 1;
+    while (cursor >= 0 && isWordCode(text.charCodeAt(cursor))) cursor -= 1;
     return text.slice(cursor + 1, end);
   }
 
+  const NEXT = { char: "", index: 0 };
+
   function nextSignificant(text, index) {
     let cursor = index;
-    while (cursor < text.length && /\s/.test(text[cursor])) cursor += 1;
-    return { char: text[cursor] || "", index: cursor };
+    while (cursor < text.length && isSpaceAt(text, cursor)) cursor += 1;
+    NEXT.char = text[cursor] || "";
+    NEXT.index = cursor;
+    return NEXT;
   }
 
   function pushToken(tokens, start, end, type) {
@@ -169,14 +237,14 @@
     }
 
     while (index < length) {
-      const char = text[index];
+      const code = text.charCodeAt(index);
 
-      if (/\s/.test(char)) {
+      if (code < 128 ? ASCII_SPACE[code] === 1 : isSpaceAt(text, index)) {
         index += 1;
         continue;
       }
 
-      if (grammar.attributes && char === "#" && (text[index + 1] === "[" || (text[index + 1] === "!" && text[index + 2] === "["))) {
+      if (grammar.attributes && code === 35 && (text[index + 1] === "[" || (text[index + 1] === "!" && text[index + 2] === "["))) {
         const end = text.indexOf("]", index);
         if (end < 0) {
           pushToken(tokens, index, length, "meta");
@@ -187,20 +255,21 @@
         continue;
       }
 
-      const block = blockAt(text, index, grammar);
-      if (block) {
-        const end = text.indexOf(block.close, index + block.open.length);
-        if (end < 0) {
-          pushToken(tokens, index, length, "comment");
-          return { tokens, state: { kind: "comment", close: block.close } };
+      if (grammar.blockCommentStarts.has(code)) {
+        const block = blockAt(text, index, grammar);
+        if (block) {
+          const end = text.indexOf(block.close, index + block.open.length);
+          if (end < 0) {
+            pushToken(tokens, index, length, "comment");
+            return { tokens, state: { kind: "comment", close: block.close } };
+          }
+          pushToken(tokens, index, end + block.close.length, "comment");
+          index = end + block.close.length;
+          continue;
         }
-        pushToken(tokens, index, end + block.close.length, "comment");
-        index = end + block.close.length;
-        continue;
       }
 
-      const line = lineCommentAt(text, index, grammar);
-      if (line) {
+      if (grammar.lineCommentStarts.has(code) && lineCommentAt(text, index, grammar)) {
         pushToken(tokens, index, length, "comment");
         break;
       }
@@ -225,7 +294,7 @@
         }
       }
 
-      if (grammar.lifetimes && char === "'" && /[A-Za-z_]/.test(text[index + 1] || "")) {
+      if (grammar.lifetimes && code === 39 && isNameStartCode(text.charCodeAt(index + 1))) {
         const match = /'[A-Za-z_]\w*/y;
         match.lastIndex = index;
         const lifetime = match.exec(text);
@@ -236,28 +305,31 @@
         }
       }
 
-      const spec = stringAt(text, index, grammar);
-      if (spec) {
-        const start = index;
-        const end = findStringEnd(text, index + spec.open.length, spec);
-        if (end < 0) {
-          pushToken(tokens, start, length, "string");
-          return {
-            tokens,
-            state: spec.multiline
-              ? { kind: "string", close: spec.close, escape: spec.escape, doubleClose: spec.doubleClose }
-              : null,
-          };
+      if (grammar.stringStarts.has(code)) {
+        const spec = stringAt(text, index, grammar);
+        if (spec) {
+          const start = index;
+          const end = findStringEnd(text, index + spec.open.length, spec);
+          if (end < 0) {
+            pushToken(tokens, start, length, "string");
+            return {
+              tokens,
+              state: spec.multiline
+                ? { kind: "string", close: spec.close, escape: spec.escape, doubleClose: spec.doubleClose }
+                : null,
+            };
+          }
+          const next = nextSignificant(text, end);
+          const key = (grammar.propertyKeys && next.char === ":")
+            || (grammar.assignmentKeys && next.char === "=" && text[next.index + 1] !== "=");
+          pushToken(tokens, start, end, key ? "property" : "string");
+          index = end;
+          continue;
         }
-        const next = nextSignificant(text, end);
-        const key = (grammar.propertyKeys && next.char === ":")
-          || (grammar.assignmentKeys && next.char === "=" && text[next.index + 1] !== "=");
-        pushToken(tokens, start, end, key ? "property" : "string");
-        index = end;
-        continue;
       }
 
-      if (grammar.symbols && char === ":" && /[A-Za-z_]/.test(text[index + 1] || "") && (index === 0 || !/[\w:]/.test(text[index - 1]))) {
+      if (grammar.symbols && code === 58 && isNameStartCode(text.charCodeAt(index + 1))
+          && (index === 0 || (!isWordCode(text.charCodeAt(index - 1)) && text[index - 1] !== ":"))) {
         const match = /:[A-Za-z_]\w*[?!=]?/y;
         match.lastIndex = index;
         const symbol = match.exec(text);
@@ -268,7 +340,7 @@
         }
       }
 
-      if (/\d/.test(char) || (char === "." && /\d/.test(text[index + 1] || ""))) {
+      if (isDigitCode(code) || (code === 46 && isDigitCode(text.charCodeAt(index + 1)))) {
         grammar.number.lastIndex = index;
         const number = grammar.number.exec(text);
         if (number) {
@@ -278,11 +350,16 @@
         }
       }
 
-      grammar.identifier.lastIndex = index;
-      const identifier = grammar.identifier.exec(text);
-      if (identifier) {
-        const word = identifier[0];
-        const end = index + word.length;
+      if (isIdentifierStartCode(code)) {
+        /* The built-in identifier grammar is ASCII plus U+00C0-U+FFFF, so scan
+           the tail directly instead of running a sticky regex per word. */
+        let end = index + 1;
+        while (end < length) {
+          const next = text.charCodeAt(end);
+          if (next < 128 ? ASCII_WORD[next] !== 1 : next < 0xC0) break;
+          end += 1;
+        }
+        const word = text.slice(index, end);
         const key = grammar.caseInsensitive ? word.toLowerCase() : word;
         let type = null;
         if (grammar.keywords.has(key)) type = "keyword";
@@ -291,26 +368,26 @@
         else if (grammar.builtins.has(key)) type = "builtin";
         if (!type) {
           const next = nextSignificant(text, end);
-          const previous = text[index - 1];
+          const previous = text.charCodeAt(index - 1);
           if (grammar.functionCalls && next.char === "(") type = "function";
-          else if (grammar.dottedProperties && previous === ".") type = "property";
+          else if (grammar.dottedProperties && previous === 46) type = "property";
           else if ((grammar.propertyKeys && next.char === ":")
             || (grammar.assignmentKeys && next.char === "=" && text[next.index + 1] !== "=")) type = "property";
-          else if (grammar.capitalized === "type" && /^[A-Z]/.test(word)) type = "type";
-          else if (grammar.capitalized === "variable" && /^[A-Z_]/.test(word)) type = "variable";
+          else if (grammar.capitalized === "type" && isUpperCode(word.charCodeAt(0))) type = "type";
+          else if (grammar.capitalized === "variable"
+            && (isUpperCode(word.charCodeAt(0)) || word.charCodeAt(0) === 95)) type = "variable";
         }
-        if (!type && grammar.functionCalls) {
-          const before = previousWord(text, index);
-          if (["def", "function", "fn", "func", "fun", "proc", "sub", "method"].includes(before)) type = "function";
+        if (!type && grammar.functionCalls && FUNCTION_DECLARATIONS.has(previousWord(text, index))) {
+          type = "function";
         }
         pushToken(tokens, index, end, type);
         index = end;
         continue;
       }
 
-      if (OPERATOR.test(char)) {
+      if (isOperatorCode(code)) {
         let end = index + 1;
-        while (end < length && OPERATOR.test(text[end])) end += 1;
+        while (end < length && isOperatorCode(text.charCodeAt(end))) end += 1;
         pushToken(tokens, index, end, "operator");
         index = end;
         continue;
@@ -703,6 +780,13 @@
         index += 2;
         continue;
       }
+      if (char === "<" && text.startsWith("<!--", index)) {
+        const close = text.indexOf("-->", index + 4);
+        const end = close >= 0 && close + 3 <= to ? close + 3 : to;
+        pushToken(tokens, index, end, "comment");
+        index = end;
+        continue;
+      }
       if (char === "`") {
         let run = 1;
         while (text[index + run] === "`") run += 1;
@@ -729,8 +813,26 @@
             continue;
           }
         }
+        if (labelEnd >= 0 && text[labelEnd + 1] === "[") {
+          const referenceEnd = text.indexOf("]", labelEnd + 2);
+          if (referenceEnd >= 0 && referenceEnd < to) {
+            pushToken(tokens, index, open + 1, "punctuation");
+            pushToken(tokens, open + 1, labelEnd, "link");
+            pushToken(tokens, labelEnd, referenceEnd + 1, "string");
+            index = referenceEnd + 1;
+            continue;
+          }
+        }
         index += 1;
         continue;
+      }
+      if ((char === "h" || char === "H") && /^https?:\/\//i.test(text.slice(index, index + 8))) {
+        const url = /^https?:\/\/[^\s<>"']+/i.exec(text.slice(index, to));
+        if (url) {
+          pushToken(tokens, index, index + url[0].length, "link");
+          index += url[0].length;
+          continue;
+        }
       }
       if (char === "<") {
         const end = text.indexOf(">", index + 1);
@@ -747,7 +849,7 @@
         const start = index + marker.length;
         const close = text.indexOf(marker, start);
         if (close >= 0 && close < to) {
-          const type = run === 2 ? (char === "~" ? "emphasis" : "strong") : "emphasis";
+          const type = run === 2 ? (char === "~" ? "strikethrough" : "strong") : "emphasis";
           pushToken(tokens, index, close + marker.length, type);
           index = close + marker.length;
           continue;
@@ -759,9 +861,18 @@
 
   function scanMarkdownLine(text, state) {
     const tokens = [];
+    if (state && state.kind === "comment") {
+      const close = text.indexOf("-->");
+      if (close < 0) {
+        pushToken(tokens, 0, text.length, "comment");
+        return { tokens, state };
+      }
+      pushToken(tokens, 0, close + 3, "comment");
+      return { tokens, state: null };
+    }
     if (state && state.kind === "fence") {
-      const trimmed = text.trim();
-      if (trimmed.startsWith(state.marker)) {
+      const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(text);
+      if (close && close[1][0] === state.marker[0] && close[1].length >= state.marker.length) {
         pushToken(tokens, 0, text.length, "meta");
         return { tokens, state: null };
       }
@@ -774,16 +885,28 @@
       pushToken(tokens, 0, text.length, "code");
       return { tokens, state };
     }
+    if (!text.trim()) return { tokens, state: null };
+    if (state && state.kind === "paragraph" && /^ {0,3}(?:=+|-+)[ \t]*$/.test(text)) {
+      pushToken(tokens, 0, text.length, "heading");
+      return { tokens, state: null };
+    }
 
-    const fence = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(text);
+    const fence = /^ {0,3}(`{3,}|~{3,})[ \t]*(.*)$/.exec(text);
     if (fence) {
       pushToken(tokens, 0, text.length, "meta");
-      const language = fence[2].trim().split(/\s+/)[0];
+      const token = fence[2].trim().split(/\s+/)[0];
+      const braced = /^\{\.?([A-Za-z0-9_+.#-]+)\}$/.exec(token);
+      const language = braced ? braced[1] : token;
       const id = language ? resolve(language) : "text";
       return {
         tokens,
         state: { kind: "fence", marker: fence[1][0].repeat(Math.max(3, fence[1].length)), language: id, lex: null },
       };
+    }
+    if (/^\s{0,3}<!--/.test(text)) {
+      const close = text.indexOf("-->");
+      pushToken(tokens, 0, text.length, "comment");
+      return { tokens, state: close < 0 ? { kind: "comment" } : null };
     }
     if (/^\s{0,3}#{1,6}\s/.test(text)) {
       pushToken(tokens, 0, text.length, "heading");
@@ -799,10 +922,38 @@
       scanInline(text, quote[1].length, text.length, tokens);
       return { tokens, state: null };
     }
+    const reference = /^( {0,3}\[)([^\]]+)(\]:\s*)(\S.*)$/.exec(text);
+    if (reference) {
+      pushToken(tokens, 0, reference[1].length, "punctuation");
+      pushToken(tokens, reference[1].length, reference[1].length + reference[2].length, "link");
+      pushToken(tokens, reference[1].length + reference[2].length,
+        reference[1].length + reference[2].length + reference[3].length, "punctuation");
+      scanInline(text, reference[1].length + reference[2].length + reference[3].length,
+        text.length, tokens);
+      return { tokens, state: null };
+    }
+    const task = /^(\s*)([-*+]|\d+[.)])(\s+)(\[[ xX]\])(\s+)/.exec(text);
+    if (task) {
+      const markerEnd = task[1].length + task[2].length + task[3].length;
+      pushToken(tokens, 0, markerEnd, "meta");
+      pushToken(tokens, markerEnd, markerEnd + task[4].length, "constant");
+      scanInline(text, markerEnd + task[4].length + task[5].length, text.length, tokens);
+      return { tokens, state: null };
+    }
     const list = /^(\s*)([-*+]|\d+[.)])\s+/.exec(text);
     if (list) {
       pushToken(tokens, 0, list[0].length, "meta");
       scanInline(text, list[0].length, text.length, tokens);
+      return { tokens, state: null };
+    }
+    const divider = /^\s*\|?\s*:?-{1,}:?\s*(?:\|\s*:?-{1,}:?\s*)*\|?\s*$/.test(text)
+      && text.includes("-");
+    if (divider) {
+      for (let index = 0; index < text.length; index += 1) {
+        const char = text[index];
+        if (char === "|" || char === ":") pushToken(tokens, index, index + 1, "punctuation");
+        else if (char === "-") pushToken(tokens, index, index + 1, "meta");
+      }
       return { tokens, state: null };
     }
     if (text.includes("|")) {
@@ -818,7 +969,7 @@
       return { tokens, state: null };
     }
     scanInline(text, 0, text.length, tokens);
-    return { tokens, state: null };
+    return { tokens, state: { kind: "paragraph" } };
   }
 
   /* -- YAML and data formats ------------------------------------------------ */
@@ -1732,7 +1883,12 @@
     const grammar = GRAMMARS[language];
     if (!grammar) return { tokens: [], state: null };
     const value = String(text === undefined || text === null ? "" : text);
-    if (!value) return { tokens: [], state: state || null };
+    if (!value) {
+      /* A blank Markdown line ends a paragraph, but a fence or an HTML comment
+         continues across it, so let the Markdown scanner decide. */
+      if (grammar.id === "markdown" && grammar.scan) return grammar.scan(value, state || null, grammar);
+      return { tokens: [], state: state || null };
+    }
     if (value.length > 20000) return { tokens: [], state: state || null };
     return grammar.scan ? grammar.scan(value, state || null, grammar) : scanGeneric(value, state || null, grammar);
   }

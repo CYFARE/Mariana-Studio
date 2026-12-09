@@ -20,16 +20,22 @@ def deploy(tmp_path):
     gateway.close()
 
 
-def test_only_dense_drv_checkpoints_are_exportable(tmp_path, deploy):
+def test_dense_and_sparse_drv_checkpoints_have_export_paths(tmp_path, deploy):
     tiny_drv_checkpoint(tmp_path / "trained-model" / "dense.pt")
     tiny_drv_checkpoint(tmp_path / "trained-model" / "sparse.pt", use_moe=True)
     tiny_ncm_checkpoints(tmp_path / "trained-model", "ncm")
     listed = {item["name"]: item for item in deploy.exportable()}
     assert set(listed) == {"dense.pt", "sparse.pt"}
     assert listed["dense.pt"]["exportable"] is True and listed["dense.pt"]["reason"] == ""
-    assert listed["sparse.pt"]["exportable"] is False and "dense model" in listed["sparse.pt"]["reason"]
+    assert listed["dense.pt"]["formats"] == ["gguf", "onnx", "safetensors", "all"]
+    assert listed["sparse.pt"]["exportable"] is True
+    assert listed["sparse.pt"]["formats"] == ["onnx", "safetensors"]
+    assert "ONNX" in listed["sparse.pt"]["reason"]
+    assert "safetensors" in listed["sparse.pt"]["reason"]
     for config, message in (
         ({"model": "trained-model/sparse.pt"}, "Sparse-MoE"),
+        ({"model": "trained-model/sparse.pt", "format": "gguf"}, "Sparse-MoE"),
+        ({"model": "trained-model/sparse.pt", "format": "all"}, "Sparse-MoE"),
         ({"model": "trained-model/ncm.pt"}, "Only Mariana DRV-LM"),
         ({"model": "trained-model/dense.pt", "format": "exe"}, "Format must be one of"),
         ({"model": "trained-model/dense.pt", "dtype": "f8"}, "Precision must be one of"),
@@ -38,6 +44,64 @@ def test_only_dense_drv_checkpoints_are_exportable(tmp_path, deploy):
         with pytest.raises(BadRequestError, match=message):
             deploy.start_export(config)
     assert deploy.exports() == []
+
+
+def test_moe_and_cf_checkpoint_offers_full_graph_formats(tmp_path, deploy):
+    tiny_drv_checkpoint(
+        tmp_path / "trained-model" / "moe-cf.pt", use_moe=True, cf_loopt=True,
+        max_loops=2,
+    )
+    (item,) = [entry for entry in deploy.exportable() if entry["name"] == "moe-cf.pt"]
+    assert item["exportable"] is True
+    assert item["formats"] == ["onnx", "safetensors"]
+    assert "Sparse-MoE + CF-LoopT" in item["reason"]
+    with pytest.raises(BadRequestError, match="Sparse-MoE \\+ CF-LoopT"):
+        deploy.start_export({"model": "trained-model/moe-cf.pt", "format": "gguf"})
+
+
+def test_cf_loopt_checkpoints_offer_only_supported_export_formats(tmp_path, deploy):
+    tiny_drv_checkpoint(
+        tmp_path / "trained-model" / "cf.pt", cf_loopt=True, max_loops=2,
+    )
+    (item,) = [entry for entry in deploy.exportable() if entry["name"] == "cf.pt"]
+    assert item["exportable"] is True
+    assert item["cf_loopt"] is True
+    assert item["formats"] == ["onnx", "safetensors"]
+    assert "CF-LoopT" in item["reason"] and "ONNX" in item["reason"]
+    for model_format in ("gguf", "all"):
+        with pytest.raises(BadRequestError, match="CF-LoopT"):
+            deploy.start_export({
+                "model": "trained-model/cf.pt", "format": model_format,
+            })
+    assert deploy.exports() == []
+
+
+@pytest.mark.slow
+def test_cf_loopt_checkpoint_exports_raw_safetensors_as_a_job(tmp_path, deploy):
+    pytest.importorskip("safetensors")
+    tiny_drv_checkpoint(
+        tmp_path / "trained-model" / "cf.pt", cf_loopt=True, max_loops=2,
+    )
+    job = deploy.start_export({
+        "model": "trained-model/cf.pt", "format": "safetensors", "name": "cf",
+    })
+    done = wait_for(lambda: (lambda state: state if not state["active"] else None)(
+        deploy.registry.get(job["id"])), timeout=120)
+    assert done["status"] == "completed", "\n".join(done["logs"][-15:])
+    assert done["result"]["files"] == ["cf-raw.safetensors", "cf-raw.config.json"]
+
+
+@pytest.mark.slow
+def test_moe_checkpoint_exports_raw_safetensors_as_a_job(tmp_path, deploy):
+    pytest.importorskip("safetensors")
+    tiny_drv_checkpoint(tmp_path / "trained-model" / "moe.pt", use_moe=True)
+    job = deploy.start_export({
+        "model": "trained-model/moe.pt", "format": "safetensors", "name": "moe",
+    })
+    done = wait_for(lambda: (lambda state: state if not state["active"] else None)(
+        deploy.registry.get(job["id"])), timeout=120)
+    assert done["status"] == "completed", "\n".join(done["logs"][-15:])
+    assert done["result"]["files"] == ["moe-raw.safetensors", "moe-raw.config.json"]
 
 
 @pytest.mark.slow

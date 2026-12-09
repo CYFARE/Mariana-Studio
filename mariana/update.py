@@ -199,7 +199,7 @@ def run_git(command: list[str], on_line: LineCallback | None = None,
     try:
         process = subprocess.Popen(
             command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, bufsize=1, env=environment,
+            text=True, encoding="utf-8", errors="replace", bufsize=1, env=environment,
         )
     except OSError as error:
         raise UpdateError(f"Could not run git: {error}") from None
@@ -229,6 +229,51 @@ def _step(command: list[str], runner: Runner, what: str,
         detail = _detail(output)
         raise UpdateError(f"{message}\n{detail}" if detail else message)
     return output
+
+
+def preflight_update(root: Path | str | None = None,
+                     runner: Runner | None = None) -> dict:
+    """Report what would block a fast-forward without changing the checkout.
+
+    The Studio panel uses this to explain a disabled update button before a job
+    starts: uncommitted tracked files and a detached HEAD are the two states
+    ``apply_update`` refuses.  The call is local and does not contact the network.
+    """
+    root = Path(root or repository_root()).resolve()
+    if not is_git_checkout(root):
+        return {"checkout": False, "ok": False, "branch": "", "detached": False,
+                "dirty": [], "dirty_count": 0,
+                "reasons": ["this copy is not a git checkout"]}
+    if runner is None:
+        if not git_available():
+            return {"checkout": True, "ok": False, "branch": "", "detached": False,
+                    "dirty": [], "dirty_count": 0, "reasons": ["git is not installed"]}
+
+        def _runner(command: list[str], line_callback: LineCallback | None = None
+                    ) -> tuple[int, str]:
+            return run_git(command, line_callback, cwd=root)
+
+        runner = _runner
+    try:
+        status = _step(["git", "status", "--porcelain", "--untracked-files=no"], runner,
+                       "Reading the checkout")
+        branch = _step(["git", "rev-parse", "--abbrev-ref", "HEAD"], runner,
+                       "Reading the current branch").strip()
+    except UpdateError as error:
+        return {"checkout": True, "ok": False, "branch": "", "detached": False,
+                "dirty": [], "dirty_count": 0, "reasons": [str(error)]}
+    dirty = [line[3:].strip() for line in status.splitlines()
+             if line.strip() and not line.startswith("??")]
+    detached = branch == "HEAD"
+    reasons = []
+    if dirty:
+        reasons.append(f"{len(dirty)} uncommitted tracked file"
+                       f"{'s' if len(dirty) != 1 else ''}")
+    if detached:
+        reasons.append("detached HEAD")
+    return {"checkout": True, "ok": not reasons, "branch": branch,
+            "detached": detached, "dirty": dirty[:20], "dirty_count": len(dirty),
+            "reasons": reasons}
 
 
 def apply_update(root: Path | str | None = None, runner: Runner | None = None,

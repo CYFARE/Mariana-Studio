@@ -8,6 +8,7 @@ from ...errors import UnavailableError, UpstreamError
 from ..context import model_context, positive_int
 from . import (
     canonical_calls,
+    content_text,
     delta,
     done,
     native_tools,
@@ -17,6 +18,28 @@ from . import (
 from .openai import open_json, read_json
 
 TIMEOUT = 600
+
+
+def _messages(messages: list[dict]) -> list[dict]:
+    """Ollama wants a text content string plus an ``images`` base64 list."""
+    converted = []
+    for message in messages:
+        content = message.get("content")
+        if not isinstance(content, list):
+            converted.append({"role": message["role"], "content": content})
+            continue
+        images = []
+        for part in content:
+            if not isinstance(part, dict) or part.get("type") != "image_url":
+                continue
+            url = str((part.get("image_url") or {}).get("url") or "")
+            if url.startswith("data:image/") and "," in url:
+                images.append(url.split(",", 1)[1])
+        entry = {"role": message["role"], "content": content_text(content)}
+        if images:
+            entry["images"] = images
+        converted.append(entry)
+    return converted
 
 
 def api_url(base_url: str, path: str) -> str:
@@ -54,7 +77,8 @@ def stream(gateway, entry, request):
             options["seed"] = int(request.options["seed"])
         except (TypeError, ValueError):
             pass
-    payload = {"model": model, "messages": request.messages, "stream": True, "options": options}
+    payload = {"model": model, "messages": _messages(request.messages),
+               "stream": True, "options": options}
     tools, aliases = native_tools(request.options.get("tools"))
     if tools:
         payload["tools"] = tools

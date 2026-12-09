@@ -1,10 +1,10 @@
 # AML and AMP: a portable language and protocol for local agent automation
 
-**Whitepaper · Mariana v2.3.2 · 2026-11-20**
+**Whitepaper · Mariana v2.3.4 · 2026-12-08**
 
 | | |
 | --- | --- |
-| Status | Implemented; AML 1.9 and AMP 1.10 |
+| Status | Implemented; AML 1.19 and AMP 1.19 |
 | Canonical specifications | [`mariana/agents/specs/AML.md`](../../mariana/agents/specs/AML.md), [`mariana/agents/specs/AMP.md`](../../mariana/agents/specs/AMP.md) |
 | Guide | [agentic.md](../agentic.md) |
 | Live specifications | `GET /api/agents/spec/aml`, `GET /api/agents/spec/amp` |
@@ -24,7 +24,25 @@ language model can author, validate, run, and inspect entirely through HTTP. AML
 is the document; AMP is the runtime contract. The design emphasizes explicit
 graphs, least-privilege abilities, deterministic validation, complete run
 snapshots, server-sent-event streaming, and a security model that assumes the
-server is local and the imported document is executable.
+server is local and the imported document is executable. AML 1.14 extends the
+ability set with type-aware file inspection, project and virtual-environment
+intelligence, bounded browser automation and screenshots, and optional
+vision-model analysis, all behind the same OS-access and permission boundary.
+AML 1.15 adds a structural code outline, shell-free project verification with
+structured failures, whole-file hashes for stale-write detection, and
+line-numbered recovery hints when an exact edit block is not found. AML 1.16
+turns project verification into a trustworthy environment report: it detects
+lane-named virtual environments, reports the resolved interpreter, separates a
+missing linter from a failing test, and extends project command timeouts to ten
+minutes with an explicit clamped-request marker. AML 1.17 adds live command
+progress through `tool_output` events and separates a swarm member's reasoning
+(`swarm_agent_reasoning`) from its visible answer. AML 1.18 adds
+`download.fetch`: parallel, resumable HTTP range transfers with checksum
+verification, plus optional aria2c/axel acceleration whose command is assembled
+only from flags the installed binary documents in its own `--help`. AML 1.19
+adds hierarchical swarm teams: a member may name a team lead, leads review
+their own subagents, and the default model/tool concurrency rises so a large
+first wave can call the provider together.
 
 This paper describes the design, the document and execution models, the
 security boundary, and the tradeoffs. The canonical specifications remain the
@@ -74,7 +92,7 @@ name, nodes, and edges:
 
 ```json
 {
-  "aml": "1.9",
+  "aml": "1.19",
   "kind": "agent",
   "id": "daily-digest",
   "name": "Daily digest",
@@ -103,6 +121,7 @@ Top-level fields include:
 | `aml`, `kind`, `id`, `name`, `description`, `version` | Identity and versioning. |
 | `model`, `model_settings` | Default model and sampling/device defaults. |
 | `vars` | Initial flow variables, available as `vars.<name>`. |
+| `input_schema` | Bounded JSON Schema for the run input; checked before the first node. |
 | `settings` | `max_steps`, `timeout`, `on_error`, `max_output_chars`. |
 | `swarm` | Defaults and caps for every swarm node in the document. |
 | `abilities` | Explicitly granted tools. |
@@ -130,7 +149,10 @@ The node set is intentionally small:
   it produces a final answer or reaches `max_iterations` (1–40).
 - A `swarm` node is a leader-led team: the leader plans, members work, exchange
   messages, share a run-scoped blackboard, review each other, and the leader
-  synthesizes.
+  synthesizes. One supplied member with the `auto` strategy is a delegation
+  instead: the worker's answer is the node output, with no leader pass.
+- A `subagent` node runs another agent once as a single-member delegation and
+  returns its output. It is the flow form of the same idea.
 - A `tool` node executes one granted ability.
 - A `condition` node evaluates the safe expression language.
 - A `transform` node renders or assigns variables.
@@ -150,8 +172,8 @@ same node again before the error policy applies.
 `when` is `always`, `true`, or `false`. Ordinary nodes follow their first
 outgoing edge. A `condition` node chooses the matching branch. Cycles are
 allowed and bounded by `settings.max_steps`. Exactly one edge is followed per
-visited node; parallel fan-out is not part of AML. Use a sequence, a
-`subagent`, or a `foreach` node instead.
+visited node; parallel fan-out is not part of AML. Use a sequence, a delegated
+agent (`subagent` node), or a `foreach` node instead.
 
 This is a deliberate restriction. A graph with implicit parallel fan-out is
 harder to validate, harder to debug, and harder to make deterministic. The
@@ -189,16 +211,25 @@ implemented set includes:
 | Area | Abilities |
 | --- | --- |
 | Web | `http.fetch`, `news.headlines`, `browser.fetch` |
+| Transfer | `download.fetch` (parallel ranges, resume, checksum; optional aria2c/axel) |
 | Files | `file.read`, `file.write`, `file.list`, `file.edit`, `file.search`, `file.tree`, `file.delete` |
 | Code and data | `code.diagnostics`, `sqlite.query`, `csv.read`, `git.inspect` |
-| Utility | `memory`, `math.eval`, `time.now` |
+| Utility | `memory`, `math.eval`, `time.now`, `ask_user` |
 | Opt-in OS | `shell.exec` |
 
 File abilities are sandboxed to `agent-workspace/files`. HTTP blocks
-localhost/private/link-local/reserved addresses by default. `sqlite.query` is
+localhost/private/link-local/reserved addresses by default. `download.fetch`
+writes only inside the same sandbox, verifies size and optional SHA-256, and
+uses a native Linux/Windows tool (aria2c, axel, lftp, BITS, PowerShell, curl,
+wget/wget2, bitsadmin or certutil) only after parsing its own help; a sensitive header
+keeps the transfer on the built-in path. `sqlite.query` is
 read-only unless the ability config sets `write: true`, and `ATTACH` is denied.
 `git.inspect` runs fixed read-only status, diff, and log commands. `shell.exec`
-requires server-wide OS access; a document cannot grant it to itself.
+requires server-wide OS access; a document cannot grant it to itself. Every call
+also passes the shared permission layer: a hardcoded recursive-delete denylist
+and optional server `tool_permissions` allow/confirm/deny patterns. `ask_user`
+returns the person's choice only in an interactive client; elsewhere it fails
+with an explanatory error.
 
 ### 3.6 Settings and the swarm policy
 
@@ -210,6 +241,13 @@ The document-level `settings` object bounds a run:
 | `timeout` | 120 | Wall-clock seconds, excluding debug pauses. |
 | `on_error` | `stop` | Stop, or continue and follow the first outgoing edge. |
 | `max_output_chars` | 60000 | Run-history output truncation limit. |
+
+An optional top-level `input_schema` declares the shape of the value a run must
+receive. It uses the same bounded subset as a `validate` node and is checked
+before the first node for manual, scheduled, and child runs. An absent or empty
+schema accepts any JSON value; a mismatch starts no run and is reported with a
+precise path. This makes the boundary between an external caller and an
+automation explicit, instead of burying the first input check in a flow node.
 
 The top-level `swarm` object is both the default and the security envelope for
 every swarm node. A node may narrow it, never widen it. It caps member count,
@@ -261,9 +299,11 @@ located errors, validates again, then saves.
 
 `GET /api/agents/protocol` returns the protocol version, AML version, node
 schemas, ability schemas, common fields, field types, swarm schema and policies,
-run statuses, event names, polling guidance, and the security model. The same
-document is the source of truth for a model that writes an agent; clients should
-not hardcode the appendix.
+run statuses, event names, polling guidance, and the security model. It also
+publishes the run-input contract (`input_schema`): the entry points it guards,
+the bounded keyword set and limits, and the `invalid_run_input` error shape. The
+same document is the source of truth for a model that writes an agent; clients
+should not hardcode the appendix.
 
 The full specifications are also served for display or download:
 
@@ -350,12 +390,17 @@ below.
 A swarm node is a bounded, leader-driven run. The leader plans the team, its
 success criteria, each member's short plan and any dependency edges. Members
 whose dependencies are unfinished wait; each ready wave runs concurrently, or
-all members run in order under the pipeline strategy. Members exchange
+all members run in dependency order under the pipeline strategy. Members exchange
 addressed messages, share a run-scoped blackboard, and review each other when
-feedback rounds are configured. The leader synthesizes the final answer and
-reports criteria it could not verify. Plans are persisted in the snapshot and
+feedback rounds are configured. Team leads are guaranteed a share of the review
+slots, and a large team's shared plan is compacted to fit swarm memory. The
+leader synthesizes the final answer and reports criteria it could not verify.
+Plans are persisted in the snapshot and
 result, and a member that finishes with open steps is asked once to complete or
-justify them.
+justify them. A leader may also return an `edits` plan with one entry per file;
+the runtime assigns one editor per file in the first wave, applies disjoint
+files in parallel under per-file locks, and keeps the configured review round
+before synthesis.
 
 The protocol exposes the swarm snapshot at
 `GET /api/agents/runs/{run_id}/swarm`, including the leader, members, message
@@ -366,9 +411,13 @@ Operator messages can be queued for the leader with
 tool call.
 
 The runtime also shares knowledge without waiting for a request: it seeds the
-blackboard with the goal, criteria, dependencies and plans, publishes completed
-member results, and adds a peer-results digest plus team tasks to every member
-prompt. Duplicate plan tasks are dropped with a warning.
+blackboard with the goal, criteria, dependencies and a compact plan, publishes
+completed member results, and adds a peer-results digest plus a bounded team
+directory to every member prompt. Duplicate plan tasks are dropped with a
+warning. Member, review and
+synthesis prompts recall the blackboard notes most relevant to that task using
+term overlap, decision markers and recency, rather than sending only the newest
+notes.
 
 Tool execution is defensive in agent, swarm and IDE coding loops. Read-only
 calls that fail with a temporary error are retried once; writes are never
@@ -506,9 +555,9 @@ behind them.
 
 ## References
 
-1. Mariana. *Agent Management Language (AML) v1.9.*
+1. Mariana. *Agent Management Language (AML) v1.19.*
    [`mariana/agents/specs/AML.md`](../../mariana/agents/specs/AML.md).
-2. Mariana. *Agent Management Protocol (AMP) v1.10.*
+2. Mariana. *Agent Management Protocol (AMP) v1.19.*
    [`mariana/agents/specs/AMP.md`](../../mariana/agents/specs/AMP.md).
 3. Mariana. *Agents in Mariana Studio: AML and AMP.*
    [`docs/agentic.md`](../agentic.md).
@@ -525,7 +574,7 @@ behind them.
   author      = {{Mariana contributors}},
   institution = {Mariana},
   year        = {2026},
-  version     = {2.3.2},
+  version     = {2.3.4},
   url         = {https://github.com/CYFARE/Mariana/blob/main/docs/whitepapers/aml-amp.md}
 }
 ```

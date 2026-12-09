@@ -84,6 +84,32 @@ def test_native_plans_for_drv_and_ncm_checkpoints(tmp_path, service, corpus):
     assert ncm_plan["config"]["technique"] == "ncm" and ncm_plan["config"]["base"].endswith("ncm-base.pt")
 
 
+def test_native_output_cannot_be_a_directory_or_wrap_the_base(tmp_path, service, corpus):
+    nested = tiny_drv_checkpoint(tmp_path / "trained-model" / "nested.pt" / "base.pt")
+    with pytest.raises(ModelError, match="new output name"):
+        service.plan({
+            "base": str(nested.relative_to(tmp_path)), "folder": str(corpus),
+            "name": "nested.pt",
+        })
+
+    keep = tiny_drv_checkpoint(tmp_path / "trained-model" / "keep.pt")
+    (tmp_path / "trained-model" / "folder.pt").mkdir()
+    with pytest.raises(ModelError, match="is a directory"):
+        service.plan({
+            "base": str(keep.relative_to(tmp_path)), "folder": str(corpus),
+            "name": "folder.pt",
+        })
+
+
+def test_native_output_cannot_overwrite_the_base_tokenizer(tmp_path, service, corpus):
+    tiny_ncm_checkpoints(tmp_path / "trained-model", "ncm")
+    with pytest.raises(ModelError, match="base tokenizer"):
+        service.plan({
+            "base": "trained-model/ncm.pt", "folder": str(corpus),
+            "name": "ncm-tokenizer",
+        })
+
+
 def test_every_model_is_listed_with_why_it_can_or_cannot_be_tuned(tmp_path, service):
     tiny_drv_checkpoint(tmp_path / "trained-model" / "base.pt")
     tiny_ncm_checkpoints(tmp_path / "trained-model", "ncm")
@@ -219,6 +245,25 @@ def test_hugging_face_plans_detect_chat_data_and_validate(tmp_path, service, cor
     assert any("moved to backups" in warning for warning in service.plan({**base, "name": "taken"})["warnings"])
 
 
+def test_hugging_face_output_cannot_wrap_the_base(tmp_path, service, corpus):
+    fake_transformer(tmp_path / "models" / "parent" / "base")
+    with pytest.raises(ModelError, match="new output name"):
+        service.plan({
+            "base": "models/parent/base", "folder": str(corpus), "name": "parent",
+        })
+
+
+def test_external_job_refuses_output_that_contains_the_base(tmp_path, service, corpus):
+    base = fake_transformer(tmp_path / "models" / "parent" / "base")
+    with pytest.raises(ValueError, match="outside the base"):
+        service.training.start_external({
+            "output": str(tmp_path / "models" / "parent"), "base": str(base),
+            "base_name": "base", "steps": 1, "trainer": {},
+            "folder": str(corpus), "backup": True,
+        })
+    assert base.exists()
+
+
 @pytest.mark.slow
 def test_one_step_drv_finetune_runs_from_base_weights(tmp_path, service, corpus):
     base = tiny_drv_checkpoint(tmp_path / "trained-model" / "base.pt", step=3)
@@ -235,6 +280,27 @@ def test_one_step_drv_finetune_runs_from_base_weights(tmp_path, service, corpus)
     assert torch.load(base, map_location="cpu", weights_only=True)["step"] == 3
     tuned = torch.load(tmp_path / "trained-model" / "tuned.pt", map_location="cpu", weights_only=True)
     assert tuned["step"] == 1
+
+
+@pytest.mark.slow
+def test_cf_loopt_base_finetunes_with_its_loop_layout(tmp_path, service, corpus):
+    base = tiny_drv_checkpoint(
+        tmp_path / "trained-model" / "cf.pt", step=3, cf_loopt=True, max_loops=2,
+    )
+    service.start({
+        "base": "trained-model/cf.pt", "folder": str(corpus), "preset": "quick",
+        "freeze": "last_block", "name": "cf-tuned.pt", "steps": 1, "batch": 1,
+        "grad_accum": 1, "warmup": 0, "eval_every": 1, "device": "cpu",
+    })
+    job = wait_for(lambda: (lambda state: state if not state["active"] else None)(
+        service.training.state()), timeout=120)
+    assert job["status"] == "completed", "\n".join(job["logs"][-20:])
+    assert torch.load(base, map_location="cpu", weights_only=True)["step"] == 3
+    tuned = torch.load(
+        tmp_path / "trained-model" / "cf-tuned.pt", map_location="cpu", weights_only=True,
+    )
+    assert tuned["cfg"]["cf_loopt"] is True and tuned["cfg"]["max_loops"] == 2
+    assert any(key.startswith("cf_loopt.") for key in tuned["model"])
 
 
 @pytest.mark.slow

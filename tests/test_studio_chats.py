@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+import threading
 
 import pytest
 
-from mariana.studio.chats import ChatStore
+from mariana.studio.chats import ChatStore, MAX_SWARM_CHARS, MAX_TOOL_ACTIVITY_CHARS
 from mariana.studio.errors import BadRequestError, NotFoundError, TooLargeError
 
 
@@ -121,15 +122,46 @@ def test_swarm_cards_are_stored_bounded_and_typed(tmp_path):
             "status": "done", "output": "x" * 9_000, "text": "y" * 5_000,
             "summary": "found it", "score": 4, "version": 2, "steps": 3,
             "elapsed": 1.25, "junk": "dropped",
-        }] * 20,
+        }] * 12,
         "meta": {"strategy": "peer_review", "round": 1, "rounds": 1,
-                 "finished": True, "messageCount": 3, "unknown": "dropped"},
+                 "finished": True, "messageCount": 3,
+                 "missionReport": "r" * 7_000, "criteria": ["cached"],
+                 "unmetCriteria": [], "gaps": ["one gap"], "unknown": "dropped"},
         "reviews": [{"reviewer": "a1", "target": "a1", "score": 5,
                       "issues": ["missing proof"], "suggestions": ["add a citation"],
                       "summary": "solid", "junk": "dropped"}] * 30,
         "messages": [{"from": "a1", "to": "all", "text": "done",
                        "message_kind": "status"}] * 30,
         "memory": [{"key": "finding.x", "value": {"answer": 42}}] * 30,
+        "todos": {"steps": [
+            {"id": "t1", "text": "Read", "status": "done", "owner": "a1",
+             "depends_on": [], "evidence": "parser.py:42", "priority": 9,
+             "junk": "dropped"},
+            {"id": "t2", "text": "Verify", "status": "blocked", "owner": "a1",
+             "depends_on": ["t1"], "blocked_reason": "needs credentials",
+             "priority": 7},
+        ], "total": 99, "done": 99, "junk": "dropped"},
+        "graph": {
+            "nodes": [{"id": "g1", "kind": "intent", "label": "Read",
+                       "text": "read the file", "status": "active", "author": "a1",
+                       "round": 1, "anchors": ["path:src/a.py"], "junk": "dropped"}],
+            "edges": [{"source": "g1", "target": "g2", "kind": "yields"},
+                      {"source": "g1", "target": "g1", "kind": "spawns"}],
+            "counts": {"nodes": 9, "edges": 8, "anchors": 2,
+                       "criteria": 1, "met_criteria": 1, "junk": 1},
+            "junk": "dropped",
+        },
+        "trace": {"entries": 4, "terms": 3, "members": 2, "capacity": 100,
+                  "failures": 1, "tools": 2, "rounds": 1, "junk": "dropped"},
+        "timeline": [{"id": "ev-1", "kind": "todo", "text": "claimed t1",
+                      "actor": "a1", "round": 1, "at": 1.5,
+                      "junk": "dropped"}] * 30,
+        "trace_agents": [{"member": "a1", "entries": 3, "failed": 1,
+                          "tools": 2, "rounds": 1, "last": 1.5,
+                          "junk": "dropped"}] * 20,
+        "criteria": [{"id": "g2", "label": "Evidence cited", "status": "done",
+                      "anchors": ["evidence:parser.py:42"],
+                      "junk": "dropped"}] * 10,
         "secret": "dropped",
     }
     saved = store.save({"messages": [
@@ -141,11 +173,36 @@ def test_swarm_cards_are_stored_bounded_and_typed(tmp_path):
     assert saved["agents"][0]["score"] == 4 and saved["agents"][0]["steps"] == 3
     assert "junk" not in saved["agents"][0]
     assert saved["meta"] == {"strategy": "peer_review", "round": 1, "rounds": 1,
-                             "finished": True, "messageCount": 3}
+                             "finished": True, "messageCount": 3,
+                             "missionReport": "r" * 6_000, "criteria": ["cached"],
+                             "unmetCriteria": [], "gaps": ["one gap"]}
     assert len(saved["reviews"]) == 20
     assert len(saved["messages"]) == 20 and saved["messages"][0]["kind"] == "status"
     assert len(saved["memory"]) == 20
     assert saved["memory"][0]["value"] == {"answer": 42}
+    assert saved["todos"]["total"] == 2 and saved["todos"]["done"] == 1
+    assert saved["todos"]["steps"][0]["evidence"] == "parser.py:42"
+    assert saved["todos"]["steps"][0]["priority"] == 9
+    assert saved["todos"]["steps"][1]["status"] == "blocked"
+    assert saved["todos"]["steps"][1]["blocked_reason"] == "needs credentials"
+    assert "junk" not in saved["todos"] and "junk" not in saved["todos"]["steps"][0]
+    assert saved["graph"]["counts"] == {"nodes": 9, "edges": 8, "anchors": 2,
+                                          "criteria": 1, "met_criteria": 1}
+    assert saved["graph"]["nodes"][0]["anchors"] == ["path:src/a.py"]
+    assert saved["graph"]["edges"] == []  # unknown target and self-edge are dropped
+    assert saved["trace"] == {"entries": 4, "terms": 3, "members": 2, "capacity": 100,
+                              "failures": 1, "tools": 2, "rounds": 1}
+    assert len(saved["timeline"]) == 20
+    assert saved["timeline"][0] == {"id": "ev-1", "kind": "todo", "text": "claimed t1",
+                                    "actor": "a1", "ref": "", "round": 1, "at": 1.5}
+    assert len(saved["trace_agents"]) == 16
+    assert saved["trace_agents"][0]["member"] == "a1"
+    assert saved["trace_agents"][0]["failed"] == 1
+    assert "junk" not in saved["trace_agents"][0]
+    assert len(saved["criteria"]) == 8
+    assert saved["criteria"][0]["anchors"] == ["evidence:parser.py:42"]
+    assert "junk" not in saved["criteria"][0]
+    assert "junk" not in saved["graph"] and "junk" not in saved["trace"]
     assert "secret" not in saved
     assert store.get(store.list()[0]["id"])["messages"][0]["swarm"] == saved
 
@@ -161,6 +218,76 @@ def test_swarm_cards_are_stored_bounded_and_typed(tmp_path):
     assert "text" not in huge["agents"][0]  # detail is dropped before the card is lost
     assert "swarm" not in store.save({"messages": [
         {"role": "assistant", "content": "x", "swarm": "not a card"},
+    ]})["messages"][0]
+
+
+def test_a_saved_swarm_card_keeps_its_terminal_outcome_flags(tmp_path):
+    store = ChatStore(tmp_path)
+    saved = store.save({"messages": [{"role": "assistant", "content": "Answer", "swarm": {
+        "agents": [{"agent": "a1", "label": "Reader", "status": "done"}],
+        "meta": {"status": "completed", "finished": True, "ok": True,
+                 "timedOut": True, "assembled": True,
+                 "error": "e" * 900, "junk": "dropped"},
+    }}]})["messages"][0]["swarm"]
+
+    meta = saved["meta"]
+    assert meta["status"] == "completed" and meta["finished"] is True
+    assert meta["ok"] is True and meta["timedOut"] is True and meta["assembled"] is True
+    assert len(meta["error"]) == 600 and "junk" not in meta
+
+
+def test_a_swarm_card_keeps_every_reported_member_and_changed_file(tmp_path):
+    store = ChatStore(tmp_path)
+    agents = [{"agent": f"a{index}", "label": f"Agent {index}", "status": "done",
+               "output": "small finding"} for index in range(20)]
+    changed = [f"out/{index}.md" for index in range(25)]
+    saved = store.save({"messages": [{
+        "role": "assistant", "content": "Answer",
+        "swarm": {"agents": agents, "meta": {"status": "completed",
+                                                "changedFiles": changed}},
+    }]})["messages"][0]["swarm"]
+
+    assert len(saved["agents"]) == 20
+    assert [agent["agent"] for agent in saved["agents"]] == [
+        f"a{index}" for index in range(20)]
+    assert saved["meta"]["changedFiles"] == changed[:20]
+    assert store.get(store.list()[0]["id"])["messages"][0]["swarm"] == saved
+
+
+def test_solo_tool_activity_is_stored_bounded_and_typed(tmp_path):
+    store = ChatStore(tmp_path)
+    activity = {
+        "calls": [{
+            "id": "1-0", "tool": "file.read", "label": "Read file",
+            "ok": True, "input": {"path": "notes.txt"},
+            "output": {"path": "notes.txt", "content": "x" * 12_000},
+            "error": "", "elapsed": 0.25, "attempts": 2, "cached": True,
+            "junk": "dropped",
+        }] * 40,
+        "changed_files": ["out.txt", "out.txt", "other.md"],
+        "rounds": 2, "limit": 8, "secret": "dropped",
+    }
+    saved = store.save({"messages": [
+        {"role": "assistant", "content": "Answer", "tools": activity},
+    ]})["messages"][0]["tools"]
+    assert len(saved["calls"]) == 32
+    assert saved["calls"][0]["tool"] == "file.read"
+    assert saved["calls"][0]["attempts"] == 2 and saved["calls"][0]["cached"] is True
+    assert saved["changed_files"] == ["out.txt", "other.md"]
+    assert saved["rounds"] == 2 and saved["limit"] == 8
+    assert "junk" not in saved["calls"][0] and "secret" not in saved
+    assert store.get(store.list()[0]["id"])["messages"][0]["tools"] == saved
+
+    huge = store.save({"messages": [{
+        "role": "assistant", "content": "x",
+        "tools": {"calls": [{"tool": "file.read", "output": "x" * 12_000}
+                            for _ in range(32)]},
+    }]})["messages"][0]
+    assert len(huge["tools"]["calls"]) == 32
+    assert huge["tools"]["calls"][0]["output"]["truncated"] is True
+    assert len(huge["tools"]["calls"][0]["output"]["preview"]) == 2_000
+    assert "tools" not in store.save({"messages": [
+        {"role": "assistant", "content": "x", "tools": "not an activity"},
     ]})["messages"][0]
 
 
@@ -329,3 +456,102 @@ def test_bad_input_and_unsafe_ids_are_rejected(tmp_path):
     assert store.list() == []
     long = store.save({"messages": [{"role": "user", "content": "x" * 500_000}]})
     assert len(long["messages"][0]["content"]) == 400_000
+
+
+def test_reading_a_legacy_conversation_keeps_the_newest_messages(tmp_path):
+    store = ChatStore(tmp_path)
+    folder = tmp_path / "agent-workspace" / "chats"
+    folder.mkdir(parents=True, exist_ok=True)
+    messages = [{"role": "user", "content": f"m{index}"} for index in range(2_005)]
+    (folder / "chat-overflow1.json").write_text(json.dumps({
+        "id": "chat-overflow1", "title": "Long", "messages": messages,
+    }), encoding="utf-8")
+
+    loaded = store.get("chat-overflow1")
+    assert len(loaded["messages"]) == 2_000
+    assert loaded["messages"][0]["content"] == "m5"
+    assert loaded["messages"][-1]["content"] == "m2004"
+
+    # A field-only save must not write the truncated oldest window back.
+    kept = store.save({"pinned": True}, "chat-overflow1")
+    assert kept["messages"][-1]["content"] == "m2004"
+
+
+def test_a_full_swarm_card_keeps_every_member_when_it_must_be_trimmed(tmp_path):
+    store = ChatStore(tmp_path)
+    agents = [{"agent": f"a{index}", "label": f"Agent {index}", "status": "done",
+               "task": "t" * 2_000, "output": "o" * 8_000, "text": "x" * 4_000}
+              for index in range(64)]
+    saved = store.save({"messages": [{
+        "role": "assistant", "content": "Answer",
+        "swarm": {"agents": agents, "meta": {"status": "completed"}},
+    }]})["messages"][0]["swarm"]
+
+    assert len(saved["agents"]) == 64
+    assert saved["agents"][0]["agent"] == "a0"
+    assert saved["agents"][-1]["agent"] == "a63"
+    assert "text" not in saved["agents"][0]
+    assert len(saved["agents"][0]["output"]) <= 500
+    assert len(json.dumps(saved, ensure_ascii=False)) <= MAX_SWARM_CHARS
+
+
+def test_large_tool_activity_is_trimmed_instead_of_discarded(tmp_path):
+    store = ChatStore(tmp_path)
+    activity = {
+        "calls": [{
+            "id": f"{index}-0", "tool": "file.read", "label": "Read file",
+            "input": {"path": "p" * 4_000},
+            "output": {"content": "x" * 8_000},
+        } for index in range(20)],
+        "changed_files": ["report.md"],
+    }
+    saved = store.save({"messages": [
+        {"role": "assistant", "content": "Answer", "tools": activity},
+    ]})["messages"][0]["tools"]
+
+    assert saved["changed_files"] == ["report.md"]
+    assert saved["calls"]
+    assert len(json.dumps(saved, ensure_ascii=False)) <= MAX_TOOL_ACTIVITY_CHARS
+
+
+def test_concurrent_saves_for_one_conversation_do_not_lose_a_message(tmp_path):
+    store = ChatStore(tmp_path)
+    chat = store.save({"messages": [{"role": "user", "content": "first"}]})
+    original_get = store.get
+    first_entered = threading.Event()
+    second_entered = threading.Event()
+    release = threading.Event()
+
+    def blocking_get(chat_id):
+        current = original_get(chat_id)
+        if not first_entered.is_set():
+            first_entered.set()
+            release.wait(5)
+        else:
+            second_entered.set()
+        return current
+
+    store.get = blocking_get
+    first = threading.Thread(target=store.save, args=(
+        {"messages": [{"role": "user", "content": "first"},
+                     {"role": "assistant", "content": "one"}]}, chat["id"]))
+    second = threading.Thread(target=store.save, args=(
+        {"messages": [{"role": "user", "content": "first"},
+                     {"role": "assistant", "content": "two"}]}, chat["id"]))
+    try:
+        first.start()
+        assert first_entered.wait(5)
+        second.start()
+        # The second save must wait for the per-conversation lock instead of
+        # reading the file before the first save has written it.
+        assert second_entered.wait(0.5) is False
+    finally:
+        release.set()
+        first.join(5)
+        second.join(5)
+        store.get = original_get
+
+    assert not first.is_alive() and not second.is_alive()
+    saved = store.get(chat["id"])
+    assert [message["content"] for message in saved["messages"]] == [
+        "first", "two"]

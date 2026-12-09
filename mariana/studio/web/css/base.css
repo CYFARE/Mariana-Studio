@@ -41,7 +41,7 @@ input, select, textarea {
   width: 100%; min-height: 36px; padding: 7px 10px;
   color: var(--text); background: var(--input);
   border: 1px solid var(--border); border-radius: var(--radius-sm);
-  outline: none; transition: border-color .12s, box-shadow .12s;
+  outline: none; transition: border-color .12s;
 }
 input::placeholder, textarea::placeholder { color: var(--subtle); }
 input:hover, select:hover, textarea:hover { border-color: var(--border-bright); }
@@ -85,8 +85,15 @@ select { appearance: auto; }
 .grid-auto { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: var(--space-3); }
 .span-all { grid-column: 1 / -1; }
 
-/* scrollbars */
-* { scrollbar-width: thin; scrollbar-color: var(--border-bright) transparent; }
+/* scrollbars: an editor-style overlay thumb, with a transparent track */
+* { scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }
+::-webkit-scrollbar { width: 11px; height: 11px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--scrollbar); border: 3px solid transparent;
+  background-clip: padding-box; border-radius: var(--radius-pill); }
+::-webkit-scrollbar-thumb:hover, ::-webkit-scrollbar-thumb:active {
+  background: var(--scrollbar-hover); background-clip: padding-box; }
+::-webkit-scrollbar-corner { background: transparent; }
 
 @media (max-width: 720px) {
   .grid-2, .grid-3 { grid-template-columns: 1fr; }

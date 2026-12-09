@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+import threading
+import shlex
+import shutil
+import subprocess
+import sys
+
 from tests.helpers import read_events, request, request_error, studio, wait_for
 
 
@@ -13,12 +19,29 @@ class ScriptedGateway:
         return [{"id": "fake-coder", "name": "Fake coder", "available": True,
                  "capabilities": {"chat": True}}]
 
+    def chat(self, config):
+        return {"reply": '"Route title"'}
+
     def stream(self, config, cancelled=None):
         reply = self.replies.pop(0) if self.replies else '{"final": "done"}'
         yield {"type": "start", "model_id": "fake-coder", "model": "fake"}
         yield {"type": "delta", "text": reply}
         yield {"type": "done", "reply": reply, "usage": {"completion_tokens": 2},
                "elapsed": 0.01}
+
+
+class BlockingGateway(ScriptedGateway):
+    """Hold the first model turn open so a route can steer the run."""
+
+    def __init__(self):
+        super().__init__([])
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def stream(self, config, cancelled=None):
+        self.started.set()
+        self.release.wait(5)
+        yield {"type": "done", "reply": '{"final": "done"}', "usage": {}}
 
 
 class NoModelGateway:
@@ -37,6 +60,24 @@ def wait_for_run(base, run_id, timeout=10.0):
         request(base + f"/api/ide/runs/{run_id}")), timeout=timeout)
 
 
+def test_terminal_route_streams_a_workspace_command(tmp_path, monkeypatch):
+    monkeypatch.setenv("MARIANA_AGENT_ALLOW_SHELL", "1")
+    with studio(tmp_path) as (_, base):
+        workspace = create(base)
+        code = "print('terminal-route-ok')"
+        command = f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}"
+        events = read_events(
+            base + f"/api/ide/workspaces/{workspace['id']}/terminal",
+            {"command": command}, limit=20,
+        )
+        text = "".join(event.get("text", "") for event in events
+                       if isinstance(event, dict) and event.get("type") == "output")
+        assert "terminal-route-ok" in text
+        done = [event for event in events if isinstance(event, dict)
+                and event.get("type") == "done"][-1]
+        assert done["ok"] is True and done["returncode"] == 0
+
+
 def test_ide_discovery_and_workspace_file_routes(tmp_path):
     with studio(tmp_path) as (_, base):
         overview = request(base + "/api/ide")
@@ -44,8 +85,21 @@ def test_ide_discovery_and_workspace_file_routes(tmp_path):
         assert {mode["id"] for mode in overview["modes"]} == {"ask", "edit", "auto"}
         assert "file.edit" in overview["tool_schemas"]
         assert "agent.swarm" in overview["tool_schemas"]
+        assert "agent.spawn" not in overview["tool_schemas"]
+        assert "task" in {param["key"]
+                           for param in overview["tool_schemas"]["agent.swarm"]["params"]}
         assert overview["features"]["context_consolidation"] is True
         assert overview["features"]["research_swarm"] is True
+        assert overview["features"]["live_workspace_changes"] is True
+        assert overview["features"]["follow_agent"] is True
+        assert overview["features"]["swarm_delegation"] is True
+        assert overview["features"]["subagents"] is True
+        assert overview["features"]["worktrees"] is True
+        assert "agent.delegate" in overview["tool_schemas"]
+        assert "go_to_definition" in overview["tool_schemas"]
+        assert "permission_request" in overview["event_types"]
+        assert "elicitation_request" in overview["event_types"]
+        assert overview["profiles"] == []
         assert "context_consolidated" in overview["event_types"]
         assert "The **IDE** workspace" in request(base + "/api/ide/spec")
         voice = request(base + "/api/ide/voice")
@@ -103,6 +157,16 @@ def test_ide_discovery_and_workspace_file_routes(tmp_path):
         assert found["matches"] and found["matches"][0]["path"] == "main.py"
         diagnostics = request(base + f"/api/ide/workspaces/{workspace['id']}/diagnostics", {})
         assert diagnostics["ok"] is True and diagnostics["files_checked"] >= 1
+        one_file = request(base + f"/api/ide/workspaces/{workspace['id']}/diagnostics",
+                          {"path": "main.py"})
+        assert one_file["files_checked"] == 1
+        request(base + f"/api/ide/workspaces/{workspace['id']}/file", {
+            "path": "broken.json", "content": "{", "version": "",
+        }, method="PUT")
+        broken = request(base + f"/api/ide/workspaces/{workspace['id']}/diagnostics",
+                         {"path": "broken.json"})
+        assert broken["ok"] is False
+        assert broken["issues"][0]["path"] == "broken.json"
 
         request(base + f"/api/ide/workspaces/{workspace['id']}/file?path=main.py",
                 method="DELETE")
@@ -111,6 +175,20 @@ def test_ide_discovery_and_workspace_file_routes(tmp_path):
         assert status == 404
         request(base + f"/api/ide/workspaces/{workspace['id']}", method="DELETE")
         status, error = request_error(base + f"/api/ide/workspaces/{workspace['id']}/tree")
+        assert status == 404
+
+
+def test_workspace_changes_route_reports_a_ready_reset(tmp_path):
+    with studio(tmp_path) as (server, base):
+        server.app.ide._watch_interval = 0.05
+        workspace = create(base)
+        ready = wait_for(
+            lambda: (lambda data: data if data["ready"] else None)(
+                request(base + f"/api/ide/workspaces/{workspace['id']}/changes")), timeout=5)
+        assert ready["revision"] >= 1
+        reset = request(base + f"/api/ide/workspaces/{workspace['id']}/changes?since=0")
+        assert reset["reset"] is True and reset["changes"] == []
+        status, _ = request_error(base + "/api/ide/workspaces/missing/changes")
         assert status == 404
 
 
@@ -129,12 +207,18 @@ def test_run_stream_session_and_revert_routes(tmp_path):
         session_id = started["session"]["id"]
         events = read_events(base + f"/api/ide/runs/{run_id}/events", limit=200)
         assert any(event["type"] == "tool_call" for event in events)
+        changed = next(event for event in events if event["type"] == "file_changed")
+        assert changed["path"] == "main.py"
+        assert changed["line"] >= 1
+        assert changed["deleted"] is False
+        assert changed["existed"] is True
         final = wait_for_run(base, run_id)
         assert final["status"] == "completed", final.get("error")
         assert "Renamed" in final["output"]
 
         session = request(base + f"/api/ide/sessions/{session_id}")["session"]
         assert session["transcript"] and session["changes"]["main.py"]["edits"] == 1
+        assert session["changes"]["main.py"]["existed"] is True
         listed = request(base + f"/api/ide/workspaces/{workspace['id']}/sessions")
         assert session_id in {item["id"] for item in listed["sessions"]}
         assert "Hey, {name}" in request(
@@ -213,3 +297,180 @@ def test_run_without_a_chat_model_fails_with_actionable_events(tmp_path):
         assert any(event["type"] == "run_failed" for event in streamed)
         status, _ = request_error(base + f"/api/ide/runs/{run['id']}/cancel", {})
         assert status == 409
+
+
+def test_steer_route_queues_a_message_for_a_live_run(tmp_path):
+    with studio(tmp_path) as (server, base):
+        workspace = create(base, "steer-route")
+        gateway = BlockingGateway()
+        server.app.ide.gateway = gateway
+        started = request(base + f"/api/ide/workspaces/{workspace['id']}/runs", {
+            "message": "Read the entry point", "mode": "ask",
+        })
+        assert gateway.started.wait(5)
+        queued = request(base + f"/api/ide/runs/{started['run']['id']}/steer", {
+            "message": "Also mention the greeting",
+        })
+        assert queued["queued"] is True
+        gateway.release.set()
+        assert wait_for_run(base, started["run"]["id"])["status"] == "completed"
+
+        status, error = request_error(base + f"/api/ide/runs/{started['run']['id']}/steer", {
+            "message": "Too late",
+        })
+        assert status == 409 and "already finished" in error["error"]
+        status, _ = request_error(base + f"/api/ide/runs/{started['run']['id']}/steer", {
+            "message": "  ",
+        })
+        assert status == 400
+
+
+def test_thread_routes_list_titles_continue_and_archive(tmp_path):
+    with studio(tmp_path) as (server, base):
+        workspace = create(base, "threads-route")
+        server.app.ide.gateway = ScriptedGateway(['{"final": "Done."}'])
+        started = request(base + f"/api/ide/workspaces/{workspace['id']}/runs", {
+            "message": "First route thread", "mode": "ask",
+        })
+        session_id = started["session"]["id"]
+        assert wait_for_run(base, started["run"]["id"])["status"] == "completed"
+
+        threads = request(base + "/api/ide/threads")
+        row = next(item for item in threads["threads"] if item["id"] == session_id)
+        assert row["workspace_name"] == "threads-route"
+
+        titled = request(base + f"/api/ide/sessions/{session_id}/title", {})
+        assert titled["session"]["title"] == "Route title"
+        assert titled["session"]["titled"] is True
+
+        continued = request(base + f"/api/ide/sessions/{session_id}/continue", {})
+        new_id = continued["session"]["id"]
+        assert new_id != session_id
+        assert continued["session"]["title"].startswith("Continued:")
+
+        request(base + f"/api/ide/sessions/{session_id}", {"archived": True}, method="PATCH")
+        active = request(base + f"/api/ide/workspaces/{workspace['id']}/sessions")
+        assert session_id not in {item["id"] for item in active["sessions"]}
+        history = request(base + f"/api/ide/workspaces/{workspace['id']}/sessions?archived=1")
+        assert session_id in {item["id"] for item in history["sessions"]}
+        archived = request(base + "/api/ide/threads?archived=1")
+        assert {item["id"] for item in archived["threads"]} == {session_id}
+        assert {item["id"] for item in request(base + "/api/ide/threads?archived=0")["threads"]} \
+            == {new_id}
+        assert request(base + "/api/ide/threads?query=First")["threads"][0]["id"] == session_id
+
+
+def test_review_routes_keep_and_revert_files_and_hunks(tmp_path):
+    with studio(tmp_path) as (server, base):
+        workspace = create(base, "review-route")
+        original = "\n".join(f"value-{index:02d}" for index in range(1, 41)) + "\n"
+        request(base + f"/api/ide/workspaces/{workspace['id']}/file", {
+            "path": "big.py", "content": original, "version": "",
+        }, method="PUT")
+        server.app.ide.gateway = ScriptedGateway([
+            '{"tool": "file.edit", "input": {"path": "big.py", '
+            '"old": "value-03", "new": "value-three"}}',
+            '{"tool": "file.edit", "input": {"path": "big.py", '
+            '"old": "value-35", "new": "value-thirty-five"}}',
+            '{"final": "Edited two places."}',
+        ])
+        started = request(base + f"/api/ide/workspaces/{workspace['id']}/runs", {
+            "message": "Edit two lines", "mode": "edit",
+        })
+        session_id = started["session"]["id"]
+        assert wait_for_run(base, started["run"]["id"])["status"] == "completed"
+
+        review = request(base + f"/api/ide/sessions/{session_id}/review")
+        assert review["changed"] == 1 and len(review["files"][0]["hunks"]) == 2
+        assert review["files"][0]["existed"] is True
+        status, error = request_error(
+            base + f"/api/ide/sessions/{session_id}/changes/hunks",
+            {"path": "big.py", "action": "delete", "hunks": [0]})
+        assert status == 400 and "keep or revert" in error["error"]
+        kept = request(base + f"/api/ide/sessions/{session_id}/changes/hunks", {
+            "path": "big.py", "action": "keep", "hunks": [0],
+        })
+        assert kept["files"][0]["accepted_hunks"] == [0]
+        reverted = request(base + f"/api/ide/sessions/{session_id}/changes/hunks", {
+            "path": "big.py", "action": "revert", "hunks": [1],
+        })
+        assert len(reverted["files"][0]["hunks"]) == 1
+        content = request(base + f"/api/ide/workspaces/{workspace['id']}/file?path=big.py")["content"]
+        assert "value-three" in content and "value-03" not in content
+        assert "value-35" in content and "value-thirty-five" not in content
+
+        accepted = request(base + f"/api/ide/sessions/{session_id}/changes/keep", {
+            "path": "big.py",
+        })
+        assert accepted["files"][0]["accepted"] is True
+        restored = request(base + f"/api/ide/sessions/{session_id}/changes/revert", {
+            "path": "big.py",
+        })
+        assert restored["reverted"] is True and restored["review"]["files"] == []
+        content = request(base + f"/api/ide/workspaces/{workspace['id']}/file?path=big.py")["content"]
+        assert content == original
+
+        status, error = request_error(
+            base + f"/api/ide/sessions/{session_id}/changes/keep", {"path": "missing.py"})
+        assert status == 404 and "no pending change" in error["error"]
+
+
+def _git_repo(root):
+    git = shutil.which("git")
+    if not git:
+        import pytest
+        pytest.skip("git is not installed")
+
+    def run(*arguments):
+        completed = subprocess.run([git, *arguments], cwd=root, capture_output=True,
+                                   text=True, timeout=30)
+        assert completed.returncode == 0, completed.stderr or completed.stdout
+
+    run("init", "-q")
+    run("config", "user.email", "test@example.invalid")
+    run("config", "user.name", "Mariana Test")
+    (root / "README.md").write_text("# API demo\n", encoding="utf-8")
+    run("add", "README.md")
+    run("commit", "-q", "-m", "Initial commit")
+
+
+def test_worktree_routes_create_list_and_remove(tmp_path):
+    with studio(tmp_path) as (server, base):
+        workspace = create(base)
+        root = server.app.ide.workspace_path(workspace["id"])
+        _git_repo(root)
+        created_worktree = request(
+            base + f"/api/ide/workspaces/{workspace['id']}/worktrees", {"label": "review"})
+        worktree_id = created_worktree["worktree"]["id"]
+        assert worktree_id.startswith("wt-")
+        assert created_worktree["workspace"]["worktree"]["parent_workspace_id"] == workspace["id"]
+        listing = request(base + f"/api/ide/worktrees?workspace={workspace['id']}")
+        assert [item["id"] for item in listing["worktrees"]] == [worktree_id]
+        assert request(base + "/api/ide")["worktrees"][0]["id"] == worktree_id
+        removed = request(base + f"/api/ide/worktrees/{worktree_id}?force=1", method="DELETE")
+        assert removed["removed"] is True
+        assert request(base + f"/api/ide/worktrees?workspace={workspace['id']}")["worktrees"] == []
+
+
+def test_memory_routes_read_forget_and_clear(tmp_path):
+    with studio(tmp_path) as (server, base):
+        workspace = create(base)
+        server.app.ide._remember(
+            workspace["id"], "Use the repository virtualenv for every command.",
+            layer="semantic", key="workspace.virtualenv", importance=0.9)
+        memory = request(base + f"/api/ide/workspaces/{workspace['id']}/memory")
+        assert memory["count"] == 1
+        item = memory["items"][0]
+        assert item["key"] == "workspace.virtualenv"
+        removed = request(
+            base + f"/api/ide/workspaces/{workspace['id']}/memory/{item['id']}",
+            method="DELETE")
+        assert removed["removed"] is True
+        assert request(
+            base + f"/api/ide/workspaces/{workspace['id']}/memory")["count"] == 0
+        server.app.ide._remember(workspace["id"], "another fact", importance=0.5)
+        cleared = request(
+            base + f"/api/ide/workspaces/{workspace['id']}/memory", method="DELETE")
+        assert cleared["cleared"] is True
+        assert request(
+            base + f"/api/ide/workspaces/{workspace['id']}/memory")["count"] == 0

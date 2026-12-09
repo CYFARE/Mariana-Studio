@@ -161,7 +161,12 @@ def plan(root: Path, entry: dict, config: dict) -> dict:
     if not _NAME.fullmatch(name):
         raise ModelError("Model name may contain only letters, numbers, dots, dashes, and underscores")
     output = root / "models" / name
-    if output.resolve() == base or base in output.resolve().parents:
+    resolved_output = output.resolve()
+    if (
+        resolved_output == base
+        or base in resolved_output.parents
+        or resolved_output in base.parents
+    ):
         raise ModelError("Choose a new output name so the base model is preserved")
     backup = flag(config, "backup", True)
     if output.exists() and not backup:

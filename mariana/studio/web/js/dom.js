@@ -31,15 +31,18 @@
   /* Build an element: h("button", { class: "button", onclick: handler }, "Label"). */
   function h(tag, attributes, ...children) {
     const element = document.createElement(tag);
-    for (const [key, value] of Object.entries(attributes || {})) {
-      if (value === null || value === undefined || value === false) continue;
-      if (key === "class") element.className = value;
-      else if (key === "text") element.textContent = value;
-      else if (key === "dataset") Object.assign(element.dataset, value);
-      else if (key === "style") setStyle(element, value);
-      else if (key.startsWith("on") && typeof value === "function") element.addEventListener(key.slice(2), value);
-      else if (PROPERTIES.has(key)) element[key] = value;
-      else element.setAttribute(key, value === true ? "" : String(value));
+    if (attributes) {
+      for (const key of Object.keys(attributes)) {
+        const value = attributes[key];
+        if (value === null || value === undefined || value === false) continue;
+        if (key === "class") element.className = value;
+        else if (key === "text") element.textContent = value;
+        else if (key === "dataset") Object.assign(element.dataset, value);
+        else if (key === "style") setStyle(element, value);
+        else if (key.startsWith("on") && typeof value === "function") element.addEventListener(key.slice(2), value);
+        else if (PROPERTIES.has(key)) element[key] = value;
+        else element.setAttribute(key, value === true ? "" : String(value));
+      }
     }
     return append(element, children);
   }

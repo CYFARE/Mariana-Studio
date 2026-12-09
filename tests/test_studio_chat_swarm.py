@@ -9,17 +9,19 @@ import threading
 import pytest
 
 from mariana.studio.chat_swarm import (
-    READ_TOOLS,
-    WEB_TOOLS,
-    WRITE_TOOLS,
     ChatSwarm,
     _digest,
     _done,
-    _event_value,
-    _executor,
     _reply_text,
     _summary,
-    _tool_definitions,
+)
+from mariana.studio.chat_tools import (
+    READ_TOOLS,
+    WEB_TOOLS,
+    WRITE_TOOLS,
+    event_value,
+    tool_definitions,
+    tool_executor,
 )
 from mariana.studio.errors import BadRequestError, ConflictError, NotFoundError
 from mariana.workspace import chat_files_path
@@ -129,6 +131,7 @@ def test_conversation_workspace_files_can_be_previewed(tmp_path):
     (workspace / "photo.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 16)
     (workspace / "data.bin").write_bytes(b"\x00\x01\x02")
     (workspace / "long.txt").write_text("x" * 250_000, encoding="utf-8")
+    (workspace / "huge.txt").write_text("y" * 1_200_000, encoding="utf-8")
 
     page = service.read_file("chat-abcdef", "index.html")
     assert page["name"] == "index.html" and page["kind"] == "text"
@@ -142,6 +145,10 @@ def test_conversation_workspace_files_can_be_previewed(tmp_path):
 
     long_file = service.read_file("chat-abcdef", "long.txt")
     assert len(long_file["content"]) == 200_000 and long_file["truncated"] is True
+
+    huge_file = service.read_file("chat-abcdef", "huge.txt")
+    assert len(huge_file["content"]) == 200_000 and huge_file["truncated"] is True
+    assert huge_file["bytes"] == 1_200_000
 
     with pytest.raises(BadRequestError, match="binary"):
         service.read_file("chat-abcdef", "data.bin")
@@ -167,11 +174,30 @@ def test_a_synthesised_run_keeps_one_short_note(tmp_path):
     assert "notice" not in assembled
 
 
+def test_summary_keeps_mission_views_and_bounds_the_report():
+    summary = _summary({
+        "ok": True, "swarm": "s1",
+        "todos": {"steps": [{"id": "t1", "text": "X"}]},
+        "graph": {"nodes": []}, "trace": {"entries": 1},
+        "timeline": {"entries": [{"kind": "todo", "text": "claimed"}]},
+        "trace_agents": [{"member": "a1", "entries": 1}],
+        "criteria": [{"id": "g2", "label": "criterion", "status": "done"}],
+        "progress": {"total": 1, "done": 1, "percent": 100},
+        "mission": {"report": "r" * 7_000},
+    })
+    assert summary["timeline"]["entries"][0]["text"] == "claimed"
+    assert summary["trace_agents"][0]["member"] == "a1"
+    assert summary["criteria"][0]["status"] == "done"
+    assert summary["progress"]["percent"] == 100
+    assert len(summary["mission"]["report"]) == 6_000
+    assert _summary({"ok": True, "mission": "not a dict"})["mission"]["report"] == ""
+
+
 def test_sse_payloads_are_finite_and_bounded():
     nested = 1
     for _ in range(20):
         nested = [nested]
-    event = _event_value({
+    event = event_value({
         "type": "done", "nan": float("nan"), "inf": [float("inf"), 1.5],
         "text": "x" * 100_000, "deep": nested, "items": list(range(300)),
     })
@@ -190,12 +216,24 @@ def test_prepare_refuses_when_too_many_swarms_are_running(tmp_path):
         service.prepare(chat_config())
 
 
+def test_stream_enforces_the_cap_even_if_prepare_raced(tmp_path):
+    service = ChatSwarm(tmp_path, ChatGateway())
+    request = service.prepare(chat_config())
+    service._jobs.update(object() for _ in range(3))
+    with pytest.raises(ConflictError, match="At most 3"):
+        next(service.stream(request))
+
+
 def test_prepare_validates_and_bounds_a_chat_swarm(tmp_path):
     service = ChatSwarm(tmp_path, ChatGateway())
     request = service.prepare(chat_config())
     assert request.model == "fake" and request.model_name == "Fake"
     assert request.strategy == "auto" and request.rounds == 1
-    assert request.limits.max_agents == 8 and request.limits.max_steps == 10
+    assert request.limits.max_rounds == request.rounds == 1
+    assert request.limits.max_agents == 16 and request.limits.max_steps == 12
+    assert request.limits.max_model_concurrency == 16
+    assert request.limits.max_tool_concurrency == 32
+    assert request.limits.max_reviews == 32
     assert request.limits.max_seconds == 300.0
     assert request.goal == "What is my name?"
     assert "Conversation system prompt:\nBe concise." in request.briefing
@@ -225,6 +263,10 @@ def test_prepare_validates_and_bounds_a_chat_swarm(tmp_path):
 
     extended = service.prepare(chat_config(max_seconds=1800, max_steps=24))
     assert extended.limits.max_seconds == 1800.0 and extended.limits.max_steps == 24
+    zero = service.prepare(chat_config(rounds=0))
+    assert zero.rounds == 0 and zero.limits.max_rounds == 0
+    two = service.prepare(chat_config(rounds=2))
+    assert two.rounds == 2 and two.limits.max_rounds == 2
     for patch, message in (
         ({"max_seconds": 1801}, "max_seconds must be between"),
         ({"max_steps": 25}, "max_steps must be between"),
@@ -340,6 +382,14 @@ def test_prepare_enables_read_tools_with_a_conversation_workspace(tmp_path):
     assert "no project workspace" not in request.briefing
 
 
+def test_prepare_carries_the_server_tool_policy(tmp_path):
+    service = ChatSwarm(tmp_path, ChatGateway(), settings={
+        "tool_permissions": {"default": "deny", "tools": {}},
+    })
+    request = service.prepare(chat_config(chat_id="chat-policy01", tools={"files": True}))
+    assert request.permissions == {"default": "deny", "tools": {}}
+
+
 def test_write_and_web_flags_extend_the_tool_set(tmp_path):
     service = ChatSwarm(tmp_path, ChatGateway())
     request = service.prepare(chat_config(
@@ -373,14 +423,20 @@ def test_the_executor_reads_the_workspace_and_blocks_escapes(tmp_path):
     workspace = tmp_path / "agent-workspace" / "files" / "chats" / "chat-tool04"
     workspace.mkdir(parents=True)
     (workspace / "notes.txt").write_text("hello from the workspace", encoding="utf-8")
-    execute = _executor(tmp_path, workspace, _tool_definitions(True, False, False),
-                        threading.Event())
+    execute = tool_executor(tmp_path, workspace, tool_definitions(True, False, False),
+                            threading.Event())
 
     observation, ok = execute({"id": "a1"}, "file.read", {"path": "notes.txt"})
     assert ok is True and observation["content"] == "hello from the workspace"
 
     observation, ok = execute({"id": "a1"}, "file.read", {"path": "../outside.txt"})
     assert ok is False and "inside the file sandbox" in observation["error"]
+
+    denied = tool_executor(
+        tmp_path, workspace, tool_definitions(True, False, False), threading.Event(),
+        permissions={"default": "deny", "tools": {}})
+    observation, ok = denied({"id": "a1"}, "file.read", {"path": "notes.txt"})
+    assert ok is False and observation["permission"] == "deny"
 
     observation, ok = execute({"id": "a1"}, "shell.exec", {"command": "id"})
     assert ok is False and "not available" in observation["error"]
@@ -389,19 +445,21 @@ def test_the_executor_reads_the_workspace_and_blocks_escapes(tmp_path):
 def test_web_fetch_stays_public_only(tmp_path):
     workspace = tmp_path / "agent-workspace" / "files" / "chats" / "chat-tool05"
     workspace.mkdir(parents=True)
-    execute = _executor(tmp_path, workspace, _tool_definitions(False, False, True),
-                        threading.Event())
+    execute = tool_executor(tmp_path, workspace, tool_definitions(False, False, True),
+                            threading.Event())
     observation, ok = execute({"id": "a1"}, "http.fetch", {"url": "http://127.0.0.1:1/"})
     assert ok is False and "Private addresses are blocked" in observation["error"]
 
 
 def test_web_tools_include_news_and_os_access_adds_shell(tmp_path):
-    tools = {tool["id"]: tool for tool in _tool_definitions(True, False, True)}
+    tools = {tool["id"]: tool for tool in tool_definitions(True, False, True)}
     assert {"http.fetch", "news.headlines"} <= set(tools)
     assert "shell.exec" not in tools
 
-    os_tools = {tool["id"]: tool for tool in _tool_definitions(True, False, True, True)}
-    assert {"shell.exec", "browser.fetch"} <= set(os_tools)
+    os_tools = {tool["id"]: tool for tool in tool_definitions(True, False, True, True)}
+    assert {"shell.exec", "browser.fetch", "browser.act", "browser.screenshot",
+            "vision.analyze", "env.create", "env.run", "code.verify"} <= set(os_tools)
+    assert {"file.inspect", "image.inspect", "env.inspect", "code.outline"} <= set(os_tools)
     assert "file.write" in os_tools  # OS access includes workspace writes
     assert os_tools["http.fetch"]["config"]["allow_private"] is True
     assert os_tools["news.headlines"]["config"]["region"] == "IN"
@@ -420,15 +478,15 @@ def test_os_access_is_a_server_setting(tmp_path):
 def test_writes_require_the_write_flag(tmp_path):
     workspace = tmp_path / "agent-workspace" / "files" / "chats" / "chat-tool07"
     workspace.mkdir(parents=True)
-    read_only = _executor(tmp_path, workspace, _tool_definitions(True, False, False),
-                          threading.Event())
+    read_only = tool_executor(tmp_path, workspace, tool_definitions(True, False, False),
+                              threading.Event())
     observation, ok = read_only({"id": "a1"}, "file.write",
                                 {"path": "out.txt", "content": "hi"})
     assert ok is False and "not available" in observation["error"]
     assert not (workspace / "out.txt").exists()
 
-    writable = _executor(tmp_path, workspace, _tool_definitions(True, True, False),
-                         threading.Event())
+    writable = tool_executor(tmp_path, workspace, tool_definitions(True, True, False),
+                             threading.Event())
     observation, ok = writable({"id": "a1"}, "file.write",
                                {"path": "out.txt", "content": "hi"})
     assert ok is True and (workspace / "out.txt").read_text(encoding="utf-8") == "hi"

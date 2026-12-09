@@ -16,7 +16,7 @@ from mariana.cli import (
     parse_args as mariana_parse_args,
 )
 from mariana.device import Amp
-from mariana.ncm import MultiscaleTokenizer, NCMConfig, NCMGenerator
+from mariana.ncm import MultiscaleTokenizer, NCMConfig, NCMGenerator, cli
 from mariana.ncm.cli import build_parser, cfg_from_args, load_generator, prepare_prompt
 from mariana.ncm.generator import CodebookHead
 from mariana.ncm.layers import mbr_select
@@ -727,20 +727,22 @@ def test_optimizer_migration_preserves_state_and_separates_scalar_decay():
     tokenizer = MultiscaleTokenizer(cfg)
     parameters = [p for p in tokenizer.parameters() if p.requires_grad]
     legacy = torch.optim.AdamW(parameters, lr=1e-3, betas=(0.9, 0.95), weight_decay=0.05)
-    for parameter in parameters:
-        parameter.grad = torch.ones_like(parameter)
+    for index, parameter in enumerate(parameters):
+        parameter.grad = torch.full_like(parameter, float(index + 1))
     legacy.step()
     expected = legacy.state_dict()
 
     optimizer = make_optimizer(tokenizer, 3e-4, torch.device("cpu"))
-    load_optimizer_state(optimizer, expected)
+    load_optimizer_state(optimizer, expected, tokenizer)
     assert [group["weight_decay"] for group in optimizer.param_groups] == [0.05, 0.0]
     assert all(p.ndim < 2 for p in optimizer.param_groups[1]["params"])
     assert len(optimizer.state) == len(legacy.state)
-    torch.testing.assert_close(
-        optimizer.state[parameters[0]]["exp_avg"],
-        expected["state"][0]["exp_avg"],
-    )
+    for index, parameter in enumerate(parameters):
+        old = expected["state"][index]
+        migrated = optimizer.state[parameter]
+        torch.testing.assert_close(migrated["exp_avg"], old["exp_avg"])
+        torch.testing.assert_close(migrated["exp_avg_sq"], old["exp_avg_sq"])
+        assert int(migrated["step"]) == int(old["step"])
 
 
 def test_sampling_rejects_invalid_constraints():
@@ -916,3 +918,26 @@ def test_flex_rejects_unsupported_head_dimensions_early():
     _, _, generator = make_models()
     with pytest.raises(ValueError, match="head dimension >= 16"):
         generator.enable_flex(torch.device("cpu"))
+
+
+def test_flex_rejects_devices_without_a_backward_kernel():
+    _, _, generator = make_models(tiny_cfg(dim=32, n_heads=2))
+    with pytest.raises(ValueError, match="CUDA or XPU"):
+        generator.enable_flex(torch.device("cpu"))
+
+
+def test_integrated_resume_preserves_saved_objective_settings(monkeypatch):
+    args = build_parser().parse_args([
+        "train", "--resume", "--checkpoint", "saved.pt", "--no-gen",
+    ])
+    captured = {}
+    monkeypatch.setattr(cli, "cmd_generator", lambda values: captured.update(vars(values)))
+    monkeypatch.setattr(cli.os.path, "exists", lambda _path: True)
+    cli.cmd_train_all(args)
+    assert captured["resume"] is True
+    for name in (
+        "prefix_noise", "prefix_dropout", "byte_weight", "free_byte_weight",
+    ):
+        assert captured[name] is None, (
+            f"integrated resume must leave {name} to the checkpoint config"
+        )

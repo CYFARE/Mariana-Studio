@@ -10,18 +10,21 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from mariana.agents import aml, runtime
+from mariana.agents import aml, runtime, schema as aml_schema
 from mariana.agents.aml import (
     ExpressionError,
     evaluate_expression,
     next_cron,
+    next_run_at,
     parse_cron,
     render_template,
     validate_agent,
 )
 from mariana.agents.authoring import generate_agent
 from mariana.agents.manager import AgentManager
-from mariana.agents.runtime import LiveRun, extract_json_object, extract_json_value
+from mariana.agents.runtime import (LiveRun, RunInputError, _swarm_ability,
+                                    extract_json_object, extract_json_value,
+                                    parse_model_action)
 from mariana.agents.store import AgentStore
 from mariana.agents.templates import list_templates
 from mariana.agents.tools import ToolError, execute_ability, html_to_text
@@ -165,7 +168,7 @@ def test_templates_and_validation():
     assert "missing ability" in " ".join(validate_agent(bad_ability)["errors"])
     legacy = minimal_agent()
     legacy["aml"] = "1.0"
-    assert validate_agent(legacy)["ok"] and validate_agent(legacy)["agent"]["aml"] == "1.9"
+    assert validate_agent(legacy)["ok"] and validate_agent(legacy)["agent"]["aml"] == "1.19"
 
 
 def test_validation_issues_name_the_node_and_field():
@@ -374,6 +377,44 @@ def test_ai_agent_node_uses_abilities_until_it_has_an_answer(tmp_path):
     assert '"value": 42' in gateway.calls[1]["messages"][-1]["content"]
 
 
+def test_aml_runs_apply_the_server_tool_policy(tmp_path):
+    gateway = ScriptedGateway([
+        '{"tool": "calc", "input": {"expression": "6 * 7"}}',
+        '{"final": "The tool was blocked."}',
+    ])
+    manager = AgentManager(tmp_path, gateway, settings={
+        "tool_permissions": {"default": "deny", "tools": {}},
+    })
+    try:
+        nodes, edges = chain({"id": "solve", "type": "agent", "data": {
+            "goal": "Compute", "abilities": ["calc"], "max_iterations": 4,
+        }}, output="{{ nodes.solve.text }}")
+        manager.save_agent(minimal_agent("denied", nodes=nodes, edges=edges, abilities=[
+            {"id": "calc", "type": "math.eval"},
+        ]))
+        final = finished(manager, manager.create_run("denied", {"input": {}})["id"])
+    finally:
+        manager.close()
+    assert final["status"] == "completed", final["error"]
+    finish = next(event for event in final["events"]
+                  if event["type"] == "node_finished" and event["node"] == "solve")["output"]
+    assert finish["steps"][0]["output"]["permission"] == "deny"
+    assert "denied" in finish["steps"][0]["error"].lower()
+
+
+def test_aml_swarm_abilities_report_a_denied_tool_as_failure(tmp_path):
+    run = LiveRun("run-swarm-deny", {"id": "a", "name": "A", "settings": {}},
+                  {"permissions": {"default": "deny", "tools": {}}})
+    observation, ok = _swarm_ability(
+        {"reader": {"id": "reader", "type": "file.read", "config": {},
+                    "enabled": True}},
+        {}, "reader", {"path": "notes.txt"}, {}, tmp_path, run,
+    )
+    assert ok is False
+    assert observation["permission"] == "deny"
+    assert "denied" in observation["error"].lower()
+
+
 def test_ai_agent_node_accepts_deepseek_dsml_tool_calls(tmp_path):
     gateway = ScriptedGateway([
         '<｜｜DSML｜｜ calls>\n'
@@ -576,6 +617,70 @@ def test_ai_agent_node_recovers_from_an_empty_reply(tmp_path):
     assert final["output"] == "Recovered."
     assert any(event["type"] == "log" and "empty reply" in event.get("message", "")
                for event in final["events"])
+
+
+def test_ai_agent_node_recovers_from_the_gateway_empty_sentinel(tmp_path):
+    gateway = ScriptedGateway(["(No readable text generated)", '{"final": "Recovered."}'])
+    manager = AgentManager(tmp_path, gateway)
+    try:
+        nodes, edges = chain({"id": "answer", "type": "agent",
+                              "data": {"max_iterations": 4}},
+                             output="{{ nodes.answer.text }}")
+        manager.save_agent(minimal_agent("sentinel-reply", nodes=nodes, edges=edges))
+        final = finished(manager, manager.create_run(
+            "sentinel-reply", {"input": {"message": "go"}}) ["id"])
+    finally:
+        manager.close()
+    assert final["status"] == "completed", final.get("error")
+    assert final["output"] == "Recovered."
+
+
+def test_ai_agent_node_does_not_return_a_truncated_protocol_reply(tmp_path):
+    broken = '{"tool": "file.read", "input": {"path": "a.py"'
+    gateway = ScriptedGateway([broken, broken, broken])
+    manager = AgentManager(tmp_path, gateway)
+    try:
+        nodes, edges = chain({"id": "answer", "type": "agent",
+                              "data": {"max_iterations": 4}},
+                             output="{{ nodes.answer.text }}")
+        manager.save_agent(minimal_agent("broken-protocol", nodes=nodes, edges=edges))
+        final = finished(manager, manager.create_run(
+            "broken-protocol", {"input": {"message": "go"}}) ["id"])
+    finally:
+        manager.close()
+    assert final["status"] == "completed", final.get("error")
+    assert "malformed action" in final["output"]
+    assert final["output"] != broken
+
+
+def test_flow_tool_node_fails_when_the_policy_denies_it(tmp_path):
+    gateway = ScriptedGateway()
+    manager = AgentManager(tmp_path, gateway, settings={
+        "tool_permissions": {"default": "deny", "tools": {}},
+    })
+    try:
+        nodes, edges = chain({"id": "read", "type": "tool", "data": {
+            "ability": "reader", "input": {"path": "notes.txt"}}})
+        manager.save_agent(minimal_agent("denied-tool", nodes=nodes, edges=edges, abilities=[
+            {"id": "reader", "type": "file.read"},
+        ]))
+        final = finished(manager, manager.create_run("denied-tool", {"input": {}}) ["id"])
+    finally:
+        manager.close()
+    assert final["status"] == "failed"
+    assert "denied" in str(final.get("error") or "").lower()
+
+
+def test_observation_json_and_retry_helpers_keep_the_protocol_safe():
+    from mariana.agents.runtime import _idempotent_call, _observation_json
+
+    rendered = _observation_json("x" * 20_000, 6_000)
+    assert len(rendered) <= 6_200
+    payload = json.loads(rendered)
+    assert payload["truncated"] is True and len(payload["preview"]) <= 6_000
+    assert _idempotent_call("http.fetch", {"method": "GET"}) is True
+    assert _idempotent_call("http.fetch", {"method": "POST"}) is False
+    assert _idempotent_call("file.read", {}) is True
 
 
 def test_ai_agent_node_recovers_from_an_empty_final(tmp_path):
@@ -862,6 +967,89 @@ def test_initial_variables_are_available_before_the_first_node(manager):
     assert any(issue["field"] == "vars" for issue in result["issues"])
 
 
+def test_input_schema_rejects_a_bad_run_before_it_starts(manager):
+    agent = minimal_agent("contract")
+    agent["input_schema"] = {
+        "type": "object", "required": ["message"],
+        "properties": {"message": {"type": "string", "minLength": 2}},
+        "additionalProperties": False,
+    }
+    manager.save_agent(agent)
+
+    with pytest.raises(RunInputError) as failure:
+        manager.create_run("contract", {"input": {"message": ""}})
+    assert "input_schema" in str(failure.value)
+    assert failure.value.issues[0]["path"] == "$.message"
+    assert manager._runs == {}
+
+    snapshot = manager.create_run("contract", {"input": {"message": "ok"}, "dry_run": True})
+    final = finished(manager, snapshot["id"])
+    assert final["status"] == "completed" and final["output"] == "ok"
+
+
+def test_input_schema_definition_is_validated_and_normalized():
+    agent = minimal_agent("bad-contract")
+    agent["input_schema"] = {"type": "object", "$ref": "#/x"}
+    result = validate_agent(agent)
+    assert result["ok"] is False
+    assert any(issue["field"] == "input_schema" and "unsupported keyword" in issue["message"]
+               for issue in result["issues"])
+
+    agent["input_schema"] = ["not", "a", "schema"]
+    result = validate_agent(agent)
+    assert result["ok"] is False
+    assert any("input_schema must be a JSON schema object" in issue["message"]
+               for issue in result["issues"])
+
+    normalized = validate_agent(minimal_agent("no-contract"))
+    assert normalized["agent"]["input_schema"] == {}
+
+    wrong_kind = minimal_agent("wrong-kind")
+    wrong_kind["kind"] = "workflow"
+    result = validate_agent(wrong_kind)
+    assert result["ok"] is False
+    assert any(issue["field"] == "kind" and "must be agent" in issue["message"]
+               for issue in result["issues"])
+
+
+def test_input_schema_guards_scheduled_and_child_runs(manager):
+    child = minimal_agent("child-contract")
+    child["input_schema"] = {"type": "object", "required": ["value"]}
+    manager.save_agent(child)
+
+    parent = minimal_agent("parent-contract", nodes=[
+        {"id": "start", "type": "start"},
+        {"id": "call", "type": "subagent", "data": {
+            "agent": "child-contract", "input": "{{ input.text }}"}},
+        {"id": "end", "type": "end", "data": {"output": "{{ last }}"}},
+    ], edges=[{"from": "start", "to": "call"}, {"from": "call", "to": "end"}])
+    manager.save_agent(parent)
+    child_run = manager.create_run("parent-contract", {"input": {"text": "hello"}})
+    failed = finished(manager, child_run["id"])
+    assert failed["status"] == "failed"
+    assert "Child agent child-contract input" in failed["error"]
+
+    scheduled = minimal_agent("scheduled-contract", schedule={
+        "enabled": True, "type": "once",
+        "once_at": (datetime.now() - timedelta(minutes=1)).isoformat(timespec="seconds"),
+        "input": {"message": ""},
+    })
+    scheduled["input_schema"] = {
+        "type": "object", "required": ["message"],
+        "properties": {"message": {"type": "string", "minLength": 2}},
+    }
+    assert any("schedule.input" in warning for warning in validate_agent(scheduled)["warnings"])
+    manager.save_agent(scheduled)
+    manager.store.set_schedule_state("scheduled-contract", {
+        "last_run": None,
+        "next_run": (datetime.now() - timedelta(seconds=1)).isoformat(timespec="seconds"),
+    })
+    manager._scheduler_tick()
+    state = manager.store.schedule_state("scheduled-contract")
+    assert "input_schema" in (state.get("last_error") or "")
+    assert manager.list_runs("scheduled-contract") == []
+
+
 def test_clone_creates_a_new_agent_and_disables_its_schedule(manager):
     source = minimal_agent("source", schedule={
         "enabled": True, "type": "interval", "interval_minutes": 15, "input": {"message": "go"},
@@ -879,7 +1067,7 @@ def test_clone_creates_a_new_agent_and_disables_its_schedule(manager):
 def test_run_stream_emits_snapshots_and_replays_history(manager):
     manager.save_agent(minimal_agent("streamed"))
     created = manager.create_run("streamed", {"input": {"message": "hi"}, "dry_run": True})
-    frames = list(manager.stream_run(created["id"], 0))
+    frames = [frame for frame in manager.stream_run(created["id"], 0) if frame is not None]
     assert frames and frames[-1]["status"] == "completed"
     assert all(frame["type"] == "snapshot" for frame in frames)
     assert frames[-1]["output"] == "hi"
@@ -948,6 +1136,9 @@ def test_a_run_deadline_is_enforced_inside_an_llm_call(tmp_path):
     finally:
         manager.close()
     assert final["status"] == "failed" and "exceeded timeout" in final["error"]
+    assert final["nodes"]["think"] == "error"
+    assert any(event["type"] == "node_failed" and event.get("node") == "think"
+               for event in final["events"])
 
 
 def test_manager_close_cancels_active_runs_and_rejects_new_ones(manager):
@@ -1163,6 +1354,28 @@ def test_scheduler_tick_runs_due_once_agent(manager):
     assert manager.store.schedule_state("scheduled")["next_run"] is None
 
 
+def test_swarm_node_rejects_non_finite_numbers():
+    document = {
+        "aml": "1.15", "kind": "agent", "id": "swarm-inf", "name": "Swarm inf",
+        "model": "fake",
+        "swarm": {"allow_write": False, "max_rounds": 1, "max_agents": 3},
+        "abilities": [{"id": "read", "type": "file.read"}],
+        "nodes": [
+            {"id": "start", "type": "start"},
+            {"id": "team", "type": "swarm", "data": {
+                "goal": "read", "rounds": float("inf"),
+                "max_agents": float("inf"), "max_steps": float("inf"),
+                "max_seconds": float("inf"),
+            }},
+            {"id": "end", "type": "end", "data": {"output": "done"}},
+        ],
+        "edges": [{"from": "start", "to": "team"}, {"from": "team", "to": "end"}],
+    }
+    result = validate_agent(document)
+    assert result["ok"] is False
+    assert any("must be" in error for error in result["errors"])
+
+
 def test_swarm_node_validates_and_runs_in_test_mode(manager):
     document = {
         "aml": "1.4", "kind": "agent", "id": "swarm-probe", "name": "Swarm probe",
@@ -1250,14 +1463,193 @@ def test_swarm_node_forwards_adaptive_effort_to_the_coordinator(monkeypatch):
     assert captured["adaptive_effort"] is False
 
 
+def test_a_swarm_node_tools_star_expands_to_enabled_abilities(monkeypatch):
+    captured = {}
+
+    class FakeCoordinator:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        def run(self, agents=None, strategy="auto", rounds=0):
+            return {"ok": True, "final": "done"}
+
+    class FakeRun:
+        dry_run = False
+        timeout = 60.0
+
+        def __init__(self):
+            self.stop = threading.Event()
+            self.swarm_coordinator = None
+
+        def event(self, *args, **kwargs):
+            pass
+
+        def active_elapsed(self):
+            return 0.0
+
+        def check_limits(self, timeout):
+            pass
+
+        def set_swarm(self, snapshot):
+            self.swarm = snapshot
+
+    abilities = {
+        "file.read": {"id": "file.read", "type": "file.read", "enabled": True},
+        "file.write": {"id": "file.write", "type": "file.write", "enabled": True},
+        "disabled": {"id": "disabled", "type": "file.read", "enabled": False},
+    }
+    monkeypatch.setattr(runtime, "SwarmCoordinator", FakeCoordinator)
+    runtime._run_swarm_node(
+        {"id": "team", "type": "swarm"},
+        {"goal": "answer", "tools": ["*"], "write": True},
+        {"last": ""}, FakeRun(),
+        {"id": "probe", "model": "fake", "swarm": {"allow_write": True}},
+        None, None, abilities)
+    assert {tool["id"] for tool in captured["tools"]} == {"file.read", "file.write"}
+
+
+def test_a_one_member_swarm_node_delegates_without_a_leader(monkeypatch):
+    captured = []
+
+    class FakeCoordinator:
+        def __init__(self, **kwargs):
+            captured.append(kwargs)
+
+        def run(self, agents=None, strategy="auto", rounds=0):
+            return {"ok": True, "final": "done"}
+
+    class FakeRun:
+        dry_run = False
+        timeout = 60.0
+
+        def __init__(self):
+            self.stop = threading.Event()
+            self.swarm_coordinator = None
+
+        def event(self, *args, **kwargs):
+            pass
+
+        def active_elapsed(self):
+            return 0.0
+
+        def check_limits(self, timeout):
+            pass
+
+        def set_swarm(self, snapshot):
+            self.swarm = snapshot
+
+    monkeypatch.setattr(runtime, "SwarmCoordinator", FakeCoordinator)
+    one = [{"id": "worker", "task": "answer", "model": "worker-model",
+            "effort": "low", "fast": True}]
+    runtime._run_swarm_node(
+        {"id": "team", "type": "swarm"},
+        {"goal": "answer", "agents": one},
+        {"last": ""}, FakeRun(), {"id": "probe", "model": "fake", "swarm": {}},
+        None, None, {})
+    assert captured[0]["delegate"] is True
+    assert captured[0]["member_model"] == "fake"
+
+    runtime._run_swarm_node(
+        {"id": "team", "type": "swarm"},
+        {"goal": "answer", "agents": one, "strategy": "map_reduce"},
+        {"last": ""}, FakeRun(), {"id": "probe", "model": "fake", "swarm": {}},
+        None, None, {})
+    assert captured[1]["delegate"] is False
+
+    two = one + [{"id": "checker", "task": "check it"}]
+    runtime._run_swarm_node(
+        {"id": "team", "type": "swarm"},
+        {"goal": "answer", "agents": two},
+        {"last": ""}, FakeRun(), {"id": "probe", "model": "fake", "swarm": {}},
+        None, None, {})
+    assert captured[2]["delegate"] is False
+
+
+def test_swarm_member_fast_templates_reach_the_coordinator():
+    from mariana.agents.swarm import SwarmCoordinator, SwarmLimits
+
+    specs = runtime._render_swarm_agents(
+        [{"id": "worker", "task": "answer", "fast": "{{ vars.fast }}",
+          "read_only": "false", "deny_tools": ["file.write"]}],
+        {"vars": {"fast": True}})
+    assert specs[0]["deny_tools"] == ["file.write"]
+    coordinator = SwarmCoordinator(
+        gateway=None, swarm_id="swarm-render-fast", goal="answer", model="fake",
+        limits=SwarmLimits())
+    normalised = coordinator._normalise_agents(specs)
+    assert normalised[0]["fast"] is True
+
+
+def test_swarm_member_leads_survive_rendering_and_explicit_teams_can_be_large():
+    specs = runtime._render_swarm_agents([
+        {"id": "lead", "task": "coordinate"},
+        {"id": "a", "task": "read", "lead": "lead"},
+    ], {})
+    assert specs[1]["lead"] == "lead"
+    many = runtime._render_swarm_agents(
+        [{"id": f"a{index}", "task": f"task {index}"} for index in range(20)], {})
+    assert len(many) == 20
+
+
+def test_swarm_member_string_lists_are_not_split_into_characters():
+    specs = runtime._render_swarm_agents([{
+        "id": "worker", "task": "read it", "tools": "file.read",
+        "writes": "main.py", "deny_tools": "file.write",
+        "depends_on": "planner",
+    }], {})
+    assert specs[0]["tools"] == ["file.read"]
+    assert specs[0]["writes"] == ["main.py"]
+    assert specs[0]["deny_tools"] == ["file.write"]
+    assert specs[0]["depends_on"] == ["planner"]
+
+
+def test_a_one_member_swarm_dry_run_reports_delegation():
+    class FakeRun:
+        dry_run = True
+        timeout = 60.0
+
+        def __init__(self):
+            self.stop = threading.Event()
+            self.swarm = None
+
+        def event(self, *args, **kwargs):
+            pass
+
+        def active_elapsed(self):
+            return 0.0
+
+        def check_limits(self, timeout):
+            pass
+
+        def set_swarm(self, snapshot):
+            self.swarm = snapshot
+
+    run = FakeRun()
+    output = runtime._run_swarm_node(
+        {"id": "team", "type": "swarm"},
+        {"goal": "answer", "agents": [{"id": "worker", "task": "answer"}]},
+        {"last": ""}, run, {"id": "probe", "model": "fake", "swarm": {}},
+        None, None, {})
+    assert output["dry_run"] is True and output["strategy"] == "delegate"
+    assert run.swarm["strategy"] == "delegate"
+
+
 def test_protocol_metadata_is_complete_for_the_designer(manager):
     protocol = manager.protocol_metadata()
-    assert protocol["protocol"] == "AMP" and protocol["version"] == "1.10"
-    assert protocol["aml_version"] == "1.9"
+    assert protocol["protocol"] == "AMP" and protocol["version"] == "1.19"
+    assert protocol["aml_version"] == "1.19"
     assert protocol["tool_calling"]["formats"] == ["json", "dsml", "native"]
     assert "openai-compatible" in protocol["tool_calling"]["native_backends"]
     assert "validation" in protocol["event_types"]
     assert "model_fallback" in protocol["guardrails"]
+    assert "input_schema" in protocol["guardrails"]
+    contract = protocol["input_schema"]
+    assert contract["field"] == "input_schema"
+    assert contract["applies_to"] == ["manual", "schedule", "subagent", "foreach"]
+    assert contract["on_mismatch"] == {"status": 400, "code": "invalid_run_input",
+                                       "detail": "issues"}
+    assert "required" in contract["keywords"] and "anyOf" in contract["keywords"]
+    assert contract["limits"]["depth"] == aml_schema.MAX_SCHEMA_DEPTH
     assert set(protocol["node_types"]) == set(aml.NODE_TYPES) >= {"agent", "human", "foreach", "swarm"}
     allowed = set(protocol["field_types"])
     for name, node in protocol["node_types"].items():
@@ -1269,7 +1661,7 @@ def test_protocol_metadata_is_complete_for_the_designer(manager):
             assert field["type"] in allowed and field["label"], (name, field)
             if field["type"] == "select":
                 assert field["options"] and node["defaults"][field["key"]] in dict(field["options"])
-    assert protocol["node_types"]["subagent"]["label"] == "Sub-agent"
+    assert protocol["node_types"]["subagent"]["label"] == "Delegated agent"
     assert [field["key"] for field in protocol["common_fields"]] == ["retry", "retry_delay"]
     for name, ability in protocol["abilities"].items():
         assert isinstance(ability["params"], list) and ability["label"], name
@@ -1295,6 +1687,67 @@ def test_protocol_metadata_is_complete_for_the_designer(manager):
     assert defaults["effort"] == "" and defaults["adaptive_effort"] is True
     assert {"/api/agents/runs/{run_id}/swarm",
             "/api/agents/runs/{run_id}/swarm/messages"} <= paths
+
+
+def test_aml_validation_reports_malformed_structures_and_boolean_coercion():
+    document = minimal_agent("bad-structure")
+    document["abilities"] = ["not-an-object"]
+    document["nodes"].append("not-a-node")
+    document["schedule"] = {"enabled": "false", "type": "interval", "interval_minutes": 5}
+    document["model_settings"] = {"top_p": "high"}
+    result = validate_agent(document)
+    assert result["ok"] is False
+    messages = " ".join(result["errors"])
+    assert "abilities[0] must be an object" in messages
+    assert "nodes[2] must be an object" in messages
+    assert "schedule.enabled must be true or false" in messages
+    assert "model_settings.top_p" in messages
+    assert result["agent"]["schedule"]["enabled"] is False
+
+
+def test_aml_rejects_unhashable_ability_entries_without_crashing():
+    document = minimal_agent("bad-ability", nodes=[
+        {"id": "start", "type": "start"},
+        {"id": "think", "type": "agent", "data": {"abilities": [{"id": "calc"}]}},
+        {"id": "end", "type": "end"},
+    ], edges=[{"from": "start", "to": "think"}, {"from": "think", "to": "end"}],
+        abilities=[{"id": "calc", "type": "math.eval", "enabled": "false"}])
+    result = validate_agent(document)
+    assert result["ok"] is False
+    assert any("ability ids must be strings" in message for message in result["errors"])
+    assert any("enabled must be true or false" in message for message in result["errors"])
+    assert result["agent"]["abilities"][0]["enabled"] is False
+
+
+def test_aml_rejects_non_numeric_sampling_settings_before_the_run():
+    nodes, edges = chain({"id": "ask", "type": "llm", "data": {
+        "prompt": "hi", "temperature": "hot", "max_tokens": "many", "retry": "soon",
+    }})
+    result = validate_agent(minimal_agent("bad-numbers", nodes=nodes, edges=edges))
+    assert result["ok"] is False
+    messages = " ".join(result["errors"])
+    assert "temperature must be between" in messages
+    assert "max_tokens must be between" in messages
+    assert "retry must be between" in messages
+
+
+def test_amp_discovery_publishes_current_tool_and_template_metadata(tmp_path):
+    manager = AgentManager(tmp_path, ScriptedGateway())
+    try:
+        protocol = manager.protocol_metadata()
+    finally:
+        manager.close()
+    assert protocol["version"] == "1.19" and protocol["aml_version"] == "1.19"
+    assert "foreach" in protocol["input_schema"]["applies_to"]
+    assert "trace" in protocol["swarm"]["member_protocol"]
+    assert protocol["swarm"]["node_type"] == "swarm"
+    paths = {item["path"] for item in protocol["operations"]}
+    assert {"/api/agents/templates", "/api/agents/templates/{template_id}"} <= paths
+    assert protocol["abilities"]["file.read"]["required"] == ["path"]
+    assert "file.write" in protocol["abilities"]
+    swarm_fields = {field["key"] for field in protocol["node_types"]["swarm"]["fields"]}
+    assert "delegate" in swarm_fields
+    assert protocol["node_types"]["swarm"]["defaults"]["delegate"] == ""
 
 
 def test_agents_can_be_drafted_from_a_description():
@@ -1327,3 +1780,159 @@ def test_agents_can_be_drafted_from_a_description():
         generate_agent(ScriptedGateway(models=("a", "b")), "Fetch a URL and summarise it.", None, set())
     with pytest.raises(ValueError, match="No chat model is available"):
         generate_agent(ScriptedGateway(models=()), "Fetch a URL and summarise it.", None, set())
+
+
+def test_a_configured_post_ability_is_not_retried(tmp_path, monkeypatch):
+    gateway = ScriptedGateway([
+        '{"tool": "submit", "input": {"body": {"charge": 1}}}',
+        '{"final": "Done."}',
+    ])
+    calls = []
+
+    def timeout(*args, **kwargs):
+        calls.append(1)
+        raise TimeoutError("connection timed out")
+
+    monkeypatch.setattr(runtime, "execute_ability", timeout)
+    manager = AgentManager(tmp_path, gateway)
+    try:
+        nodes, edges = chain({"id": "think", "type": "agent", "data": {
+            "abilities": ["submit"], "max_iterations": 3,
+        }}, output="{{ nodes.think.text }}")
+        manager.save_agent(minimal_agent(
+            "post-only", nodes=nodes, edges=edges,
+            abilities=[{"id": "submit", "type": "http.fetch",
+                        "config": {"url": "https://example.test/charge",
+                                   "method": "POST"}}]))
+        final = finished(manager, manager.create_run(
+            "post-only", {"input": {"message": "go"}}) ["id"])
+    finally:
+        manager.close()
+
+    assert final["status"] == "completed", final.get("error")
+    assert len(calls) == 1
+    results = [event for event in final["events"] if event["type"] == "tool_result"]
+    assert results and results[0]["attempts"] == 1
+
+
+def test_compaction_does_not_orphan_a_tool_observation():
+    messages = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "goal"},
+        {"role": "user", "content": "Your reply was empty. Reply with a final answer."},
+        {"role": "assistant", "content": '{"tool": "file.read", "input": {"path": "a"}}'},
+        {"role": "user", "content": "Tool result for file.read:\n" + "a" * 900},
+        {"role": "assistant", "content": '{"tool": "file.read", "input": {"path": "b"}}'},
+        {"role": "user", "content": "Tool result for file.read:\n" + "b" * 900},
+        {"role": "assistant", "content": '{"tool": "file.read", "input": {"path": "c"}}'},
+        {"role": "user", "content": "Tool result for file.read:\n" + "c" * 900},
+    ]
+
+    runtime._compact_agent_messages(messages, budget=500)
+
+    assert messages[2]["content"].startswith(runtime.COMPACTED_AGENT_PREFIX)
+    for index, message in enumerate(messages):
+        if "Tool result for" in str(message.get("content") or ""):
+            assert messages[index - 1]["role"] == "assistant"
+
+
+def test_a_nested_calls_envelope_under_tools_is_normalised():
+    payload = {"tools": [{"tool": "calls", "input": [
+        {"tool": "file.read", "input": {"path": "a.py"}},
+    ]}]}
+    action, calls = parse_model_action(json.dumps(payload))
+
+    assert calls == [{"tool": "file.read", "input": {"path": "a.py"}}]
+    assert all(item.get("tool") != "calls" for item in action["tools"])
+
+
+def test_a_nested_plan_envelope_under_tools_is_not_a_tool():
+    payload = {"tools": [
+        {"tool": "plan", "input": [{"text": "inspect the parser"}]},
+        {"tool": "file.read", "input": {"path": "a.py"}},
+    ]}
+    action, calls = parse_model_action(json.dumps(payload))
+
+    assert calls == [{"tool": "file.read", "input": {"path": "a.py"}}]
+    assert action["plan"][0]["text"] == "inspect the parser"
+    assert all(item.get("tool") != "plan" for item in action["tools"])
+
+
+def test_a_json_encoded_plan_string_is_parsed_into_steps():
+    encoded = json.dumps([
+        {"text": "Survey the project", "status": "done"},
+        {"text": "Implement the change", "status": "active"},
+    ])
+
+    assert runtime.normalize_plan(encoded) == [
+        {"text": "Survey the project", "status": "done"},
+        {"text": "Implement the change", "status": "active"},
+    ]
+    assert runtime.normalize_plan({"steps": encoded}) == runtime.normalize_plan(encoded)
+    assert runtime.normalize_plan("[not json") == [
+        {"text": "[not json", "status": "pending"},
+    ]
+
+
+def test_an_input_wrapped_call_is_repaired_to_the_named_tool():
+    payload = {"tool": "input", "input": {
+        "tool": "code.outline", "path": "src/app.py",
+    }}
+    action, calls = parse_model_action(json.dumps(payload))
+
+    assert calls == [{"tool": "code.outline", "input": {"path": "src/app.py"}}]
+    assert action["tool"] == "code.outline"
+    assert action["input"] == {"path": "src/app.py"}
+
+
+def test_swarm_validation_rejects_unhashable_tool_entries_without_crashing():
+    document = minimal_agent(
+        "bad-swarm-tools",
+        nodes=[
+            {"id": "start", "type": "start"},
+            {"id": "team", "type": "swarm", "data": {
+                "strategy": "map_reduce", "rounds": 0, "write": True,
+                "tools": [{"id": "write"}],
+            }},
+            {"id": "end", "type": "end"},
+        ],
+        edges=[{"from": "start", "to": "team"}, {"from": "team", "to": "end"}],
+        abilities=[{"id": "write", "type": "file.write"}],
+    )
+    document["swarm"] = {"allow_write": True}
+
+    result = validate_agent(document)
+
+    assert result["ok"] is False
+    assert any("ability ids must be strings" in message for message in result["errors"])
+
+
+def test_once_schedule_accepts_a_timezone_aware_datetime():
+    document = minimal_agent("tz-once", schedule={
+        "enabled": True, "type": "once",
+        "once_at": "2026-12-31T09:00:00+05:30",
+    })
+    result = validate_agent(document)
+    assert result["ok"] is True, result["errors"]
+    moment = next_run_at(result["agent"], datetime(2026, 12, 1))
+    assert moment is not None and moment.tzinfo is None
+
+    document["schedule"]["once_at"] = "2026-12-31T09:00:00Z"
+    zulu = validate_agent(document)
+    assert zulu["ok"] is True
+    assert next_run_at(zulu["agent"], datetime(2026, 12, 1)) is not None
+
+
+def test_cron_accepts_sunday_as_seven_in_a_range():
+    assert parse_cron("0 0 * * 5-7")["weekday"] == {0, 5, 6}
+
+
+def test_leap_day_cron_schedule_has_a_next_run():
+    assert next_cron("0 0 29 2 *", datetime(2028, 3, 1)) == datetime(2032, 2, 29)
+
+
+def test_expression_results_are_size_bounded():
+    with pytest.raises(ExpressionError, match="too large"):
+        evaluate_expression("'x' * 1000000", {})
+    with pytest.raises(ExpressionError, match="too large"):
+        evaluate_expression("[0] * 1000000", {})

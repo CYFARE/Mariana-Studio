@@ -12,8 +12,12 @@ import importlib.util
 import json
 import os
 import uuid
+from functools import partial
 from html.parser import HTMLParser
+from itertools import islice
 from pathlib import Path
+
+from ..parallel import map_ordered, parallel_mode
 
 SKIPPED_DIRECTORIES = {
     ".git", ".hg", ".svn", "__pycache__", ".pytest_cache", "node_modules",
@@ -23,6 +27,17 @@ MARKUP_EXTENSIONS = {".html", ".htm", ".xhtml", ".xml", ".svg", ".rss", ".atom"}
 JSON_EXTENSIONS = {".json", ".jsonl", ".ndjson"}
 PARQUET_EXTENSIONS = {".parquet", ".pq"}
 CORPUS_PREFIX = "gui-corpus-"
+# Bound one extraction batch by files and bytes: large files stay serial so a
+# worker never has to hold a whole folder in memory or copy it over a pipe.
+CORPUS_BATCH_FILES = 64
+CORPUS_BATCH_BYTES = 32 * 1024 * 1024
+# The probe is CPU-bound but cheap per file; the process pool only pays off on
+# a very large folder, while threads are useful much earlier on the nogil lane.
+CORPUS_INSPECT_THREAD_FILES = 128
+CORPUS_INSPECT_PROCESS_FILES = 2000
+CORPUS_INSPECT_CHUNK_FILES = 10_000
+CORPUS_EXTRACT_THREAD_FILES = 8
+CORPUS_EXTRACT_PROCESS_FILES = 512
 
 
 def _parquet_available():
@@ -80,6 +95,27 @@ def _is_generated(name: str) -> bool:
     return name.startswith(CORPUS_PREFIX) and name.endswith((".txt", ".tmp"))
 
 
+def _extract_corpus_file(path_text: str, mode: str) -> tuple[str, str]:
+    """Read and extract one ordinary file in a worker.
+
+    Returns ``("text", value)`` or ``("skip", reason)``.  Streaming JSONL and
+    Parquet never reach this function because their output is written as rows
+    are parsed, which keeps the corpus file bounded.
+    """
+    path = Path(path_text)
+    try:
+        data = path.read_bytes()
+    except OSError:
+        data = None
+    text = _decode(data) if data is not None else None
+    if text is None:
+        return "skip", "Binary or undecodable content"
+    text = extract_text(path, text, mode).strip()
+    if not text:
+        return "skip", "No extractable text"
+    return "text", text
+
+
 def iter_corpus_files(folder: Path):
     """Yield the readable candidates under ``folder`` (or ``folder`` itself if it is a file)."""
     if folder.is_file():
@@ -103,6 +139,21 @@ def _display_root(source: Path) -> Path:
     return source.parent if source.is_file() else source
 
 
+def _probe_corpus_file(path_text: str, parquet_ok: bool) -> tuple[str, str, int, int]:
+    """Classify one candidate without touching shared state (thread/process safe)."""
+    path = Path(path_text)
+    extension = path.suffix.lower()
+    if extension in PARQUET_EXTENSIONS:
+        if not _is_parquet(path):
+            return "skip", "Invalid Parquet header or footer", 0, 0
+        if not parquet_ok:
+            return "skip", "Parquet support requires pyarrow", 0, 0
+    elif not _looks_text(path):
+        return "skip", "Binary or undecodable content", 0, 0
+    stat = path.stat()
+    return "ok", extension or "(no extension)", stat.st_size, stat.st_mtime_ns
+
+
 def inspect_folder(folder):
     """Summarise the readable text under a folder, or in a single file."""
     source = Path(folder).expanduser().resolve()
@@ -112,6 +163,15 @@ def inspect_folder(folder):
     files, skipped, total_bytes, formats = 0, 0, 0, {}
     skipped_files, skipped_reasons = [], {}
     fingerprint = hashlib.sha256()
+    # One probe for the whole scan instead of one per Parquet file.
+    parquet_ok = _parquet_available()
+    # Workers decode an 8 KB prefix in Python, so this is CPU-bound: threads
+    # win on the nogil lane, while the GIL lane only pays for a process pool on
+    # a folder large enough to amortise its start-up.  Chunks bound memory and
+    # keep one pool alive long enough to pay for itself.
+    lane = parallel_mode(cpu_bound=True)
+    min_items = (CORPUS_INSPECT_PROCESS_FILES if lane == "processes"
+                 else CORPUS_INSPECT_THREAD_FILES)
 
     def skip(path, reason):
         nonlocal skipped
@@ -120,23 +180,24 @@ def inspect_folder(folder):
         if len(skipped_files) < 100:
             skipped_files.append({"path": str(path.relative_to(folder)), "reason": reason})
 
-    for path in iter_corpus_files(source):
-        if path.suffix.lower() in PARQUET_EXTENSIONS:
-            if not _is_parquet(path):
-                skip(path, "Invalid Parquet header or footer")
+    remaining = iter(iter_corpus_files(source))
+    while True:
+        paths = list(islice(remaining, CORPUS_INSPECT_CHUNK_FILES))
+        if not paths:
+            break
+        outcomes = map_ordered(
+            partial(_probe_corpus_file, parquet_ok=parquet_ok), paths,
+            cpu_bound=True, min_items=min_items,
+        )
+        for path, outcome in zip(paths, outcomes):
+            if outcome[0] == "skip":
+                skip(path, outcome[1])
                 continue
-            if not _parquet_available():
-                skip(path, "Parquet support requires pyarrow")
-                continue
-        elif not _looks_text(path):
-            skip(path, "Binary or undecodable content")
-            continue
-        files += 1
-        stat = path.stat()
-        total_bytes += stat.st_size
-        fingerprint.update(f"{path.relative_to(folder)}:{stat.st_size}:{stat.st_mtime_ns}".encode())
-        extension = path.suffix.lower() or "(no extension)"
-        formats[extension] = formats.get(extension, 0) + 1
+            _, extension, size, modified = outcome
+            files += 1
+            total_bytes += size
+            fingerprint.update(f"{path.relative_to(folder)}:{size}:{modified}".encode())
+            formats[extension] = formats.get(extension, 0) + 1
     return {
         "path": str(source), "source": "file" if source.is_file() else "folder",
         "files": files, "skipped": skipped,
@@ -271,14 +332,48 @@ def prepare_corpus(folder, trained_model_dir: Path, mode="smart"):
         if len(skipped_files) < 100:
             skipped_files.append({"path": str(path.relative_to(folder)), "reason": reason})
 
+    def write_result(text):
+        nonlocal files, output_bytes
+        output.write(text)
+        output.write("\n\n")
+        files += 1
+        size = len(text.encode("utf-8")) + 2
+        output_bytes += size
+        lengths.append(size)
+
+    batch: list[Path] = []
+    batch_bytes = 0
+    extraction_min_items = (CORPUS_EXTRACT_PROCESS_FILES
+                            if parallel_mode(cpu_bound=True) == "processes"
+                            else CORPUS_EXTRACT_THREAD_FILES)
+
+    def flush_batch():
+        """Extract the collected files in parallel, then write in input order."""
+        nonlocal batch, batch_bytes
+        if not batch:
+            return
+        outcomes = map_ordered(
+            partial(_extract_corpus_file, mode=mode),
+            [str(path) for path in batch],
+            min_items=extraction_min_items,
+        )
+        for path, outcome in zip(batch, outcomes):
+            if outcome[0] == "skip":
+                skip(path, outcome[1])
+            else:
+                write_result(outcome[1])
+        batch, batch_bytes = [], 0
+
+    parquet_ok = _parquet_available()
     with temporary.open("w", encoding="utf-8", newline="\n") as output:
         for path in iter_corpus_files(source):
             extension = path.suffix.lower()
             if extension in PARQUET_EXTENSIONS:
+                flush_batch()
                 if not _is_parquet(path):
                     skip(path, "Invalid Parquet header or footer")
                     continue
-                if not _parquet_available():
+                if not parquet_ok:
                     skip(path, "Parquet support requires pyarrow")
                     continue
                 try:
@@ -296,6 +391,7 @@ def prepare_corpus(folder, trained_model_dir: Path, mode="smart"):
                 lengths.extend(row_lengths)
                 continue
             if mode == "smart" and extension in {".jsonl", ".ndjson"} and _looks_text(path):
+                flush_batch()
                 try:
                     written, row_lengths = _stream_jsonl(path, output)
                 except (OSError, UnicodeError):
@@ -306,22 +402,24 @@ def prepare_corpus(folder, trained_model_dir: Path, mode="smart"):
                     lengths.extend(row_lengths)
                     continue
             try:
-                text = _decode(path.read_bytes())
+                size = path.stat().st_size
             except OSError:
-                text = None
-            if text is None:
-                skip(path, "Binary or undecodable content")
+                size = 0
+            if batch and (len(batch) >= CORPUS_BATCH_FILES
+                          or batch_bytes + size > CORPUS_BATCH_BYTES):
+                flush_batch()
+            if size > CORPUS_BATCH_BYTES:
+                # A single huge document stays serial so the batch never has to
+                # hold several copies of it in memory or across a process pipe.
+                outcome = _extract_corpus_file(str(path), mode)
+                if outcome[0] == "skip":
+                    skip(path, outcome[1])
+                else:
+                    write_result(outcome[1])
                 continue
-            text = extract_text(path, text, mode).strip()
-            if not text:
-                skip(path, "No extractable text")
-                continue
-            output.write(text)
-            output.write("\n\n")
-            files += 1
-            size = len(text.encode("utf-8")) + 2
-            output_bytes += size
-            lengths.append(size)
+            batch.append(path)
+            batch_bytes += size
+        flush_batch()
     if not files:
         temporary.unlink(missing_ok=True)
         raise ValueError("No readable text files were found in this folder")

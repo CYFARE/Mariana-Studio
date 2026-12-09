@@ -9,6 +9,7 @@ only object the HTTP layer and the agent runtime talk to about models.
 from __future__ import annotations
 
 import gc
+import json
 import threading
 import time
 from collections import OrderedDict
@@ -16,6 +17,7 @@ from pathlib import Path
 
 from ...device import describe as describe_device
 from ...device import empty_cache, pick_device
+from ...memory import is_oom_error, oom_hint
 from ...workspace import ensure_workspace
 from ..errors import ConflictError
 from ..validation import number
@@ -398,20 +400,37 @@ class ModelGateway:
         messages: list[dict] = []
         if isinstance(raw, list):
             for item in raw[-MAX_CONTEXT_MESSAGES:]:
-                if isinstance(item, dict) and item.get("role") in {"user", "assistant", "system"}:
-                    content = _content_text(item.get("content"))[:MAX_MESSAGE_CHARS]
+                if not isinstance(item, dict):
+                    continue
+                role = item.get("role")
+                if role == "tool":
+                    content = _bounded_content(item.get("content"))
+                    tool_call_id = str(item.get("tool_call_id") or "").strip()
+                    if content or tool_call_id:
+                        messages.append({"role": "tool", "tool_call_id": tool_call_id,
+                                         "content": content})
+                    continue
+                if role == "assistant" and isinstance(item.get("tool_calls"), list):
+                    content = _bounded_content(item.get("content"))
+                    calls = _bounded_tool_calls(item["tool_calls"])
+                    if content or calls:
+                        messages.append({"role": "assistant", "content": content,
+                                         "tool_calls": calls})
+                    continue
+                if role in {"user", "assistant", "system"}:
+                    content = _bounded_content(item.get("content"))
                     if content:
-                        messages.append({"role": item["role"], "content": content})
+                        messages.append({"role": role, "content": content})
         else:
             for item in (config.get("history") or [])[-MAX_CONTEXT_MESSAGES:]:
                 if isinstance(item, dict) and item.get("role") in {"user", "assistant"}:
-                    content = _content_text(item.get("content"))[:MAX_MESSAGE_CHARS]
+                    content = _bounded_content(item.get("content"))
                     if content:
                         messages.append({"role": item["role"], "content": content})
             message = str(config.get("message", "")).strip()
             if message:
                 messages.append({"role": "user", "content": message[:MAX_MESSAGE_CHARS]})
-        if not messages or messages[-1]["role"] != "user":
+        if not messages or messages[-1]["role"] not in {"user", "tool"}:
             raise ModelError("Enter a message first")
         system = str(config.get("system_prompt", "") or "").strip()
         if system and messages[0]["role"] != "system":
@@ -422,11 +441,18 @@ class ModelGateway:
         """Validate a chat request; returns ``(entry, request)`` or raises."""
         messages = self._messages(config)
         entry = self.get(config.get("model"), config.get("checkpoint"))
+        runtime = entry.get("runtime") or entry["kind"]
+        if runtime in {"mariana", "transformers"}:
+            # In-process tokenizers take text only; keep the user's task and
+            # note an attachment rather than sending a content-part list to a
+            # template that expects a string.
+            messages = [{"role": item["role"],
+                         "content": _flatten_content(item.get("content"))}
+                        for item in messages]
         if not entry["available"]:
             raise ModelError(entry.get("reason") or "This model backend is unavailable")
         if not entry["capabilities"].get("chat"):
             raise ModelError(entry.get("reason") or "This checkpoint cannot chat")
-        runtime = entry.get("runtime") or entry["kind"]
         if runtime not in BACKENDS:
             raise ModelError(f"Unsupported model kind: {entry['kind']}")
         if runtime in LOCAL_RUNTIMES and self.training_active():
@@ -465,18 +491,24 @@ class ModelGateway:
                "name": entry["name"], "kind": entry["kind_label"]}
         events = BACKENDS[runtime](self, entry, request)
         try:
-            for event in events:
-                kind = event.get("type")
-                if kind in {"delta", "reasoning"}:
-                    if first_token is None:
-                        first_token = time.time()
-                    produced += 1
-                    (parts if kind == "delta" else thoughts).append(event["text"])
-                    yield event
-                elif kind == "status":
-                    yield event
-                elif kind == "done":
-                    final = event
+            try:
+                for event in events:
+                    kind = event.get("type")
+                    if kind in {"delta", "reasoning"}:
+                        if first_token is None:
+                            first_token = time.time()
+                        produced += 1
+                        (parts if kind == "delta" else thoughts).append(event["text"])
+                        yield event
+                    elif kind == "status":
+                        yield event
+                    elif kind == "done":
+                        final = event
+            except Exception as error:
+                if is_oom_error(error):
+                    self._empty_device_cache()
+                    raise ModelError(oom_hint(error, f"The model {entry['name']}")) from error
+                raise
         finally:
             request.cancelled.set()  # stop any worker thread a backend still runs
             close = getattr(events, "close", None)
@@ -549,6 +581,64 @@ class ModelGateway:
             self._runtime_cache.clear()
         gc.collect()
         self._empty_device_cache()
+
+
+def _content_has_image(content) -> bool:
+    return isinstance(content, list) and any(
+        isinstance(part, dict) and part.get("type") == "image_url" for part in content
+    )
+
+
+def _bounded_tool_calls(value) -> list[dict]:
+    """Provider-native tool calls, bounded but with their IDs and arguments intact."""
+    calls: list[dict] = []
+    for item in value[:32]:
+        if not isinstance(item, dict):
+            continue
+        function = item.get("function") if isinstance(item.get("function"), dict) else {}
+        name = str(function.get("name") or item.get("name") or "").strip()
+        if not name:
+            continue
+        arguments = function.get("arguments", item.get("arguments", "{}"))
+        if isinstance(arguments, str):
+            arguments = arguments[:MAX_MESSAGE_CHARS]
+        elif not isinstance(arguments, dict):
+            arguments = json.dumps(arguments, ensure_ascii=False, default=str)[:MAX_MESSAGE_CHARS]
+        call = {"type": "function", "function": {"name": name, "arguments": arguments}}
+        if item.get("id"):
+            call["id"] = str(item["id"])
+        calls.append(call)
+    return calls
+
+
+def _bounded_content(content):
+    """Keep image parts and bound the text of one chat message."""
+    if not _content_has_image(content):
+        return _content_text(content)[:MAX_MESSAGE_CHARS]
+    parts = []
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") == "image_url" and isinstance(part.get("image_url"), dict):
+            parts.append(part)
+        elif part.get("type", "text") == "text":
+            parts.append({"type": "text", "text": str(part.get("text") or "")[:MAX_MESSAGE_CHARS]})
+    return parts or ""
+
+
+def _flatten_content(content) -> str:
+    """Text for a backend that cannot receive image parts."""
+    if not isinstance(content, list):
+        return _content_text(content)
+    text = "".join(
+        str(part.get("text", "")) for part in content
+        if isinstance(part, dict) and part.get("type", "text") == "text"
+    )
+    images = sum(1 for part in content
+                 if isinstance(part, dict) and part.get("type") == "image_url")
+    if images:
+        text += f"\n[{images} attached image{'s' if images != 1 else ''}; this model cannot view them]"
+    return text.strip()
 
 
 def _content_text(content) -> str:

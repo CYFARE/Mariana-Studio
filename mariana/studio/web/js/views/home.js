@@ -9,6 +9,7 @@
   let again = false;
   let loaded = false;
   let signature = null;
+  let gpuAvailable = null;
   let feed = null;
   let live = null;
   let jobsDigest = "";
@@ -34,7 +35,13 @@
   /* Live hardware readings only touch the meters, never the rest of the page. */
   function accept(stats) {
     if (!active || !live || !stats || stats.type !== "stats") return;
-    if (live.gpu && stats.gpu) {
+    const available = stats.device && typeof stats.device.gpu_available === "boolean"
+      ? stats.device.gpu_available : null;
+    if (available !== null) {
+      if (gpuAvailable !== null && gpuAvailable !== available) refresh();
+      gpuAvailable = available;
+    }
+    if (live.gpu && live.gpu.update && stats.gpu && Number.isFinite(stats.gpu.used)) {
       live.gpu.update({ value: stats.gpu.used, total: stats.gpu.total,
         text: `${format.bytes(stats.gpu.used)} / ${format.bytes(stats.gpu.total)}` });
     }
@@ -66,7 +73,9 @@
     return JSON.stringify({
       version: system.version,
       counts: system.counts,
-      device: [system.device.type, system.device.label, system.device.gpu ? system.device.gpu.name : ""],
+      device: [system.device.type, system.device.label, system.device.lane,
+        system.device.gpu_available, system.device.gpu ? system.device.gpu.name : "",
+        system.device.gpu_reason],
       software: system.software,
       runtimes: Object.entries(system.runtimes).map(([id, runtime]) => [id, runtimeReady(runtime)]),
       chats: chats.chats.slice(0, 5).map(chat => [chat.id, chat.updated, chat.title]),
@@ -85,6 +94,7 @@
       const [system, chats] = await Promise.all([api("/api/system"), api("/api/chats")]);
       const jobs = Studio.jobs.list();
       if (!active) return;
+      gpuAvailable = Boolean(system.device.gpu_available);
       const next = snapshot(system, chats, jobs);
       jobsDigest = jobDigest(jobs);
       if (background && next === signature) return;
@@ -92,10 +102,13 @@
       loaded = true;
       const counts = system.counts;
       const runtimes = Object.entries(system.runtimes).filter(([id]) => id !== "loaded");
-      const gpuMeter = system.device.gpu ? Studio.ui.meter({
-        label: system.device.gpu.name, value: system.device.gpu.used, total: system.device.gpu.total,
-        text: `${format.bytes(system.device.gpu.used)} / ${format.bytes(system.device.gpu.total)}`,
-      }) : null;
+      const gpu = system.device.gpu && system.device.gpu_available !== false
+        ? system.device.gpu : null;
+      const gpuMeter = gpu ? Studio.ui.meter({
+        label: gpu.name, value: gpu.used, total: gpu.total,
+        text: `${format.bytes(gpu.used)} / ${format.bytes(gpu.total)}`,
+      }) : (system.device.gpu_reason
+        ? h("p", { class: "muted tiny", text: system.device.gpu_reason }) : null);
       const memoryMeter = system.memory.total ? Studio.ui.meter({
         label: "System memory", value: system.memory.total - system.memory.available,
         total: system.memory.total,
@@ -185,6 +198,8 @@
                 h("div", { class: "disclosure-body stack tight" },
                   Studio.ui.kv([
                     ["Python", system.software.python], ["PyTorch", system.software.torch],
+                    ["Lane", system.device.lane || "unknown"],
+                    ["GPU", system.device.gpu ? system.device.gpu.name : "Unavailable"],
                     ["CPU threads", system.device.threads], ["Uptime", uptime],
                   ]),
                   runtimes.length ? runtimes.map(([id, runtime]) => listRow({

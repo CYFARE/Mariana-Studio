@@ -15,6 +15,11 @@
   const nodesById = { doc: null, list: null, length: 0, map: new Map() };
   const ACTIVE_RUNS = new Set(["queued", "running", "paused"]);
   const DELTA_EVENTS = new Set(["assistant_delta", "reasoning_delta", "swarm_agent_delta"]);
+
+  function cleanReasoning(value) {
+    return Studio.agentOutput && Studio.agentOutput.reasoningText
+      ? Studio.agentOutput.reasoningText(value) : String(value || "");
+  }
   const SWARM_DEFAULTS = {
     max_agents: 16, max_steps: 8, max_rounds: 2, max_seconds: 300,
     max_messages: 200, max_message_chars: 4000, max_memory_entries: 120,
@@ -139,7 +144,7 @@
   function blankAgent() {
     return {
       aml: "1.4", kind: "agent", id: "untitled-agent", name: "Untitled agent", description: "", version: "1.0.0", icon: "◈",
-      model: "", model_settings: {}, vars: {}, swarm: copy(SWARM_DEFAULTS),
+      model: "", model_settings: {}, vars: {}, input_schema: {}, swarm: copy(SWARM_DEFAULTS),
       settings: { max_steps: 100, timeout: 120, on_error: "stop", max_output_chars: 60000 },
       abilities: [], nodes: [
         { id: "start", type: "start", label: "Start", x: 80, y: 160, data: {} },
@@ -218,6 +223,8 @@
     state.doc.model_settings = state.doc.model_settings || {};
     state.doc.vars = state.doc.vars && typeof state.doc.vars === "object" && !Array.isArray(state.doc.vars)
       ? state.doc.vars : {};
+    state.doc.input_schema = state.doc.input_schema && typeof state.doc.input_schema === "object"
+      && !Array.isArray(state.doc.input_schema) ? state.doc.input_schema : {};
     state.doc.settings = { max_steps: 100, timeout: 120, on_error: "stop", max_output_chars: 60000, ...(state.doc.settings || {}) };
     state.doc.swarm = { ...SWARM_DEFAULTS, ...(state.doc.swarm || {}) };
     state.doc.schedule = { enabled: false, type: "manual", interval_minutes: 60, cron: "", once_at: "", input: {}, ...(state.doc.schedule || {}) };
@@ -2123,6 +2130,9 @@
       fieldControl({ label: "Initial variables (JSON)", type: "json", rows: 4,
         help: "Available as vars.<name> in every template before the flow assigns anything." },
         state.doc.vars || {}, value => mutate(() => { state.doc.vars = value; }, false, "Edit variables")),
+      fieldControl({ label: "Run input schema (JSON)", type: "json", rows: 6,
+        help: "Optional. A manual, scheduled or subagent run is rejected before it starts when its input does not match this schema. Empty accepts any input." },
+        state.doc.input_schema || {}, value => mutate(() => { state.doc.input_schema = value; }, false, "Edit run input schema")),
       fieldControl({ label: "Maximum steps", type: "number", min: 1, max: 10000 }, state.doc.settings.max_steps, value => mutate(() => { state.doc.settings.max_steps = value; }, false, "Edit run limits")),
       fieldControl({ label: "Timeout seconds", type: "number", min: 1, max: 86400 }, state.doc.settings.timeout, value => mutate(() => { state.doc.settings.timeout = value; }, false, "Edit run limits")),
       fieldControl({ label: "On node error", type: "select", options: [["stop", "Stop run"], ["continue", "Continue with error output"]] }, state.doc.settings.on_error, value => mutate(() => { state.doc.settings.on_error = value; }, false, "Edit run limits")),
@@ -2383,23 +2393,36 @@
       case "swarm_agent_end": return `${event.label || node} ${event.ok === false ? "failed" : "finished"}`;
       case "swarm_agent_tool": return `${event.label || node} used ${event.tool || "a tool"}`;
       case "swarm_review": return `${event.reviewer} reviewed ${event.target} · ${event.score}/5`;
+      case "swarm_verify": return `${event.ok === false ? "Check failed" : "Check passed"}: ${event.command || "verification"}`;
+      case "swarm_conflict": return `Two members wrote ${event.path || "the same file"}`;
       case "swarm_round": return `${format.title(String(event.phase || "round"))}${event.round ? ` ${event.round}` : ""}`;
+      case "swarm_mission": return `Mission updated${event.todos && event.todos.total ? ` · ${event.todos.done || 0}/${event.todos.total}` : ""}${event.progress && event.progress.percent !== undefined ? ` · ${event.progress.percent}%` : ""}`;
       case "swarm_end": return `Swarm ${event.ok === false ? "failed" : "finished"}`;
       default: return event.message || type;
     }
   }
 
   function runEventRow(event, currentNode) {
-    const details = { ...event }; delete details.seq; delete details.at; delete details.type;
+    /* Serializing every event here made a 140-row run panel pay the full JSON
+       cost even when nobody opened Details.  Fill the body on first toggle. */
+    let detailsText = "";
+    const detailsBody = h("pre", { class: "muted" });
+    const disclosure = h("details", { class: "run-event-details", onclick: click => click.stopPropagation(),
+      ontoggle: () => {
+        if (!disclosure.open || detailsText) return;
+        const details = { ...event };
+        delete details.seq; delete details.at; delete details.type;
+        detailsText = JSON.stringify(details, null, 1);
+        detailsBody.textContent = detailsText;
+      } },
+      h("summary", { text: "Details" }), detailsBody);
     return h("div", { class: `run-event${event.node ? " clickable" : ""}${event.node === currentNode ? " current" : ""}${event.level === "error" ? " error" : ""}`, title: event.node ? "Select and focus this node" : null, onclick: event.node ? () => { selectNode(event.node); focusNode(event.node); } : null },
       h("span", { class: "event-time", text: String(event.at || "").split("T").pop() }),
       h("div", { class: "grow" },
         h("div", { class: "row between" }, h("strong", { text: `${event.type}${event.node ? ` · ${event.node}` : ""}` }),
           Studio.ui.iconButton("copy", "Copy event JSON", copyEvent => { copyEvent.stopPropagation(); Studio.copy(JSON.stringify(event, null, 2), "Event copied"); }, { small: true })),
         h("p", { class: "run-event-summary", text: eventSummary(event) }),
-        h("details", { class: "run-event-details", onclick: click => click.stopPropagation() },
-          h("summary", { text: "Details" }),
-          h("pre", { class: "muted", text: JSON.stringify(details, null, 1) }))));
+        disclosure));
   }
 
   /* Event rows are the expensive part of the run panel.  New events arrive in
@@ -2707,10 +2730,11 @@
     const previousTop = view.liveBody.scrollTop;
     Studio.ui.render(view.liveBody);
     for (const block of blocks) {
-      const reasoning = block.reasoning
+      const reasoningText = block.reasoning ? cleanReasoning(block.reasoning) : "";
+      const reasoning = reasoningText
         ? h("details", { class: "run-live-reasoning", open: block.live && !block.text },
-          h("summary", { text: `Thinking · ${(block.reasoningChars || block.reasoning.length).toLocaleString()} chars` }),
-          h("div", { class: "reasoning-live", text: block.reasoning.slice(-3000) }))
+          h("summary", { text: `Thinking · ${reasoningText.length.toLocaleString()} chars` }),
+          h("div", { class: "reasoning-live", text: reasoningText.slice(-3000) }))
         : null;
       const metrics = [];
       if (block.chars) metrics.push(`${block.chars.toLocaleString()} chars`);

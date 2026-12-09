@@ -6,7 +6,10 @@ import os
 import time
 from pathlib import Path
 
-from mariana.agents.hotcache import HotCache, read_cached
+from mariana.agents import hotcache
+from mariana.agents.hotcache import (
+    HotCache, TextCache, ToolHotCache, read_cached, read_text_cached,
+)
 
 
 def test_hot_cache_is_an_lru_with_signature_checks():
@@ -52,4 +55,58 @@ def test_read_cached_does_not_store_rejected_bytes(tmp_path: Path):
     path.write_bytes(b"a\x00b")
     data, _ = read_cached(path, 1_000, cache=cache, accept=lambda value: b"\x00" not in value)
     assert data is None
+    assert cache.stats()["entries"] == 0
+
+
+def test_text_cache_reuses_decode_and_exposes_line_slices(tmp_path: Path):
+    cache = TextCache(budget=10_000, ttl=60)
+    path = tmp_path / "lines.txt"
+    path.write_text("one\ntwo\nthree", encoding="utf-8")
+
+    first, _ = read_text_cached(path, 1_000, cache=cache)
+    second, _ = read_text_cached(path, 1_000, cache=cache)
+    assert first is second
+    assert first.total_lines == 3
+    assert first.line(1) == "one\n"
+    assert first.slice_lines(2, 3) == "two\nthree"
+    assert list(first.iter_lines()) == ["one\n", "two\n", "three"]
+    assert len(first.sha256) == 64
+    assert cache.stats()["hits"] == 1
+
+    path.write_text("changed", encoding="utf-8")
+    now = time.time() + 2
+    os.utime(path, (now, now))
+    changed, _ = read_text_cached(path, 1_000, cache=cache)
+    assert changed.text == "changed"
+    assert changed.total_lines == 1
+
+
+def test_text_cache_does_not_store_rejected_bytes(tmp_path: Path):
+    cache = TextCache(budget=10_000, ttl=60)
+    path = tmp_path / "binary.bin"
+    path.write_bytes(b"a\x00b")
+    decoded, _ = read_text_cached(
+        path, 1_000, cache=cache, accept=lambda value: b"\x00" not in value)
+    assert decoded is None
+    assert cache.stats()["entries"] == 0
+
+
+def test_tool_hot_cache_reuses_a_signed_result_and_expires(monkeypatch):
+    clock = {"now": 1_000.0}
+    monkeypatch.setattr(hotcache.time, "monotonic", lambda: clock["now"])
+    cache = ToolHotCache(max_entries=64, ttl=10)
+    key = cache.key("/workspace", "file.read", "mtime:size", {"path": "a.txt"})
+    assert cache.get(key) is None
+    assert cache.put(key, '{"content":"hello"}', elapsed=1.5) is True
+    assert cache.get(key) == ('{"content":"hello"}', 1.5)
+    assert cache.stats()["saved_seconds"] == 1.5
+
+    clock["now"] += 11
+    assert cache.get(key) is None
+    assert cache.stats()["evictions"] == 1
+
+
+def test_tool_hot_cache_rejects_an_oversize_result():
+    cache = ToolHotCache()
+    assert cache.put("k", "x" * (hotcache.MAX_TOOL_CACHE_RESULT + 1)) is False
     assert cache.stats()["entries"] == 0

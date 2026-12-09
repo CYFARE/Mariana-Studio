@@ -17,10 +17,15 @@ from pathlib import Path
 
 import torch
 
-from ..device import pick_device
+from ..device import lane_label, pick_device
+from ..runtime import free_threaded
 
 DEFAULT_INTERVAL = 1.0
 CACHE_SECONDS = 0.5
+# A GPU can appear after the first probe (a training job loads CUDA libraries)
+# and a lane can be swapped between launches.  Re-resolve the device rather
+# than caching a CPU fallback for the life of the Studio process.
+DEVICE_RECHECK_SECONDS = 30.0
 
 
 def _memory_usage() -> dict:
@@ -60,6 +65,26 @@ def _gpu_usage(device: torch.device, name: str) -> dict | None:
         return None
 
 
+def _gpu_reason(device: torch.device) -> str:
+    """Why no GPU reading is available, with the lane and install command."""
+    if device.type == "mps":
+        return ("Apple MPS is selected; PyTorch does not expose per-process memory "
+                "usage for MPS, so the GPU meter stays unavailable.")
+    if device.type in {"cuda", "xpu"}:
+        return (f"The {device.type.upper()} device is selected, but its memory usage "
+                f"could not be read; the dashboard retries periodically.")
+    if device.type != "cpu":
+        return f"The selected {device.type} device does not expose memory usage."
+    if free_threaded():
+        hint = ("`python scripts/venv_matrix.py create --install --profile auto "
+                "--reinstall`")
+    else:
+        hint = "`python mariana.py setup --device auto`"
+    return (f"No accelerator in the {lane_label()} lane: PyTorch {torch.__version__} "
+            f"reports no CUDA, XPU or MPS device. Install a GPU-enabled build with "
+            f"{hint}; training falls back to the CPU until then.")
+
+
 def _disk_usage(root: Path) -> dict:
     try:
         usage = shutil.disk_usage(root)
@@ -83,18 +108,23 @@ class SystemMonitor:
         self._sampled_at = 0.0
         self._device: torch.device | None = None
         self._device_name = ""
+        self._device_at = 0.0
 
-    def snapshot(self, max_age: float | None = None) -> dict:
+    def snapshot(self, max_age: float | None = None,
+                 refresh_device: bool = False) -> dict:
         """The newest hardware snapshot, probing only when the cache is stale."""
         age = CACHE_SECONDS if max_age is None else max(0.0, float(max_age))
         with self._lock:
-            if self._snapshot is not None and time.monotonic() - self._sampled_at < age:
+            if (not refresh_device and self._snapshot is not None
+                    and time.monotonic() - self._sampled_at < age):
                 return self._snapshot
         with self._probe_lock:
             with self._lock:
-                if self._snapshot is not None and time.monotonic() - self._sampled_at < age:
+                if (not refresh_device and self._snapshot is not None
+                        and time.monotonic() - self._sampled_at < age):
                     return self._snapshot
-            value = self._probe()
+            value = (self._probe(refresh_device=True) if refresh_device
+                     else self._probe())
             with self._lock:
                 self._snapshot = value
                 self._sampled_at = time.monotonic()
@@ -111,15 +141,32 @@ class SystemMonitor:
         self._closed.set()
 
     # -- internals -------------------------------------------------------
-    def _probe(self) -> dict:
-        now = time.time()
-        if self._device is None:
+    def _device_state(self, refresh: bool = False) -> torch.device:
+        """Resolve the accelerator again when it may have changed."""
+        now = time.monotonic()
+        if (refresh or self._device is None
+                or now - self._device_at >= DEVICE_RECHECK_SECONDS):
             self._device = pick_device("auto")
             self._device_name = _gpu_name(self._device)
+            self._device_at = now
+        return self._device
+
+    def _probe(self, refresh_device: bool = False) -> dict:
+        now = time.time()
+        device = self._device_state(refresh_device)
+        usage = _gpu_usage(device, self._device_name)
         return {
             "sampled_at": now,
             "uptime": max(0.0, now - self.started),
             "memory": _memory_usage(),
-            "gpu": _gpu_usage(self._device, self._device_name),
+            "gpu": usage,
+            "device": {
+                "type": device.type,
+                "name": self._device_name,
+                "lane": lane_label(),
+                "free_threaded": free_threaded(),
+                "gpu_available": device.type != "cpu",
+                "gpu_reason": "" if usage is not None else _gpu_reason(device),
+            },
             "disk": _disk_usage(self.root),
         }

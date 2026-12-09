@@ -51,6 +51,9 @@ def _bytes_to_unicode() -> dict[int, str]:
 def export_gguf(state_dict: dict, cfg: Config, out_path: str,
                 dtype: str = "f16", name: str = "mariana",
                 write_modelfile: bool = True) -> str:
+    # Validate the architecture before requiring the optional writer so a
+    # CF-LoopT/MoE checkpoint reports its real export limitation.
+    tensors = to_llama_state(state_dict, cfg)
     gguf = _require_gguf()
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
 
@@ -60,7 +63,6 @@ def export_gguf(state_dict: dict, cfg: Config, out_path: str,
         "bf16": gguf.GGMLQuantizationType.BF16,
     }[dtype.lower()]
 
-    tensors = to_llama_state(state_dict, cfg)
     meta = llama_metadata(cfg)
 
     writer = gguf.GGUFWriter(out_path, arch="llama")

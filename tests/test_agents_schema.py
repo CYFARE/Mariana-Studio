@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from mariana.agents.schema import schema_errors, validate_value
+from mariana.agents.schema import (
+    MAX_SCHEMA_DEPTH, SCHEMA_KEYWORDS, SCHEMA_LIMITS, schema_errors, validate_value,
+)
 
 
 def test_schema_accepts_nested_values_and_reports_precise_paths():
@@ -83,3 +85,10 @@ def test_schema_depth_is_bounded():
 
     errors = schema_errors(schema)
     assert any("nesting exceeds" in error for error in errors)
+
+
+def test_schema_keywords_limits_and_key_types_are_explicit():
+    assert {"type", "required", "properties", "anyOf", "pattern"} <= set(SCHEMA_KEYWORDS)
+    assert SCHEMA_LIMITS["depth"] == MAX_SCHEMA_DEPTH
+    assert SCHEMA_LIMITS["errors"] == 50
+    assert "keys must be strings" in " ".join(schema_errors({1: {"type": "string"}}))

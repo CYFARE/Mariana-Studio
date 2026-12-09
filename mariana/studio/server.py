@@ -9,11 +9,16 @@ services reached through ``api/``.
 from __future__ import annotations
 
 import atexit
+import ipaddress
 import json
+import os
+import re
 import signal
 import sys
 import threading
+import time
 import traceback
+import uuid
 import webbrowser
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,6 +28,7 @@ from urllib.parse import urlparse
 from .api import router
 from .app import NAME, Studio
 from .assets import CONTENT_SECURITY_POLICY, read_asset_entry
+from ..device import pick_device
 from .errors import (
     STATUS_CODES,
     BadRequestError,
@@ -30,17 +36,61 @@ from .errors import (
     NotFoundError,
     StudioError,
     TooLargeError,
+    UnavailableError,
 )
 from .http import HARD_BODY_LIMIT, JSON_TYPE, EventStream, Request, Response
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 WILDCARD_HOSTS = frozenset({"", "0.0.0.0", "::"})
 WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+MAX_ACTIVE_STREAMS = 64
+# StreamRequestHandler leaves the socket unbuffered by default, so every header
+# line and the body become separate writes.  Buffering coalesces them and
+# TCP_NODELAY removes the ~40 ms Nagle/delayed-ACK stall measured on loopback
+# keep-alive connections for small JSON responses.
+WRITE_BUFFER_BYTES = 64 * 1024
+_REQUEST_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
 BASE_HEADERS = {
     "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
     "Referrer-Policy": "no-referrer",
+    "Cross-Origin-Opener-Policy": "same-origin",
     "Cross-Origin-Resource-Policy": "same-origin",
+    "Permissions-Policy": "camera=(), geolocation=(), microphone=(self)",
 }
+
+
+def _is_loopback_host(host: str) -> bool:
+    """True for ``localhost`` and every address in the IPv4/IPv6 loopback range."""
+    value = str(host or "").strip().lower().strip("[]")
+    if value == "localhost":
+        return True
+    if not value:
+        return False  # an empty bind address means every interface, not loopback
+    try:
+        return ipaddress.ip_address(value).is_loopback
+    except ValueError:
+        return False
+
+
+def _require_bind_permission(host: str, allow_remote: bool) -> None:
+    """Fail closed when a non-loopback bind was not explicitly requested.
+
+    Studio has no authentication.  Binding a wildcard or LAN address used to be
+    possible with only a warning; that turns any local automation server into an
+    unauthenticated remote execution surface.  A reverse proxy on loopback keeps
+    the supported remote deployment path working.
+    """
+    if _is_loopback_host(host) or allow_remote:
+        return
+    if os.environ.get("MARIANA_ALLOW_REMOTE", "").strip().lower() in {"1", "true", "yes"}:
+        return
+    raise SystemExit(
+        f"Refusing to listen on {host!r}: Studio has no authentication. "
+        "Keep the default loopback bind and put an authenticating reverse proxy in "
+        "front, or pass --allow-remote (or MARIANA_ALLOW_REMOTE=1) if you accept "
+        "that every device which can reach this port can run jobs and agents."
+    )
 
 
 def _hostname(authority: str) -> str:
@@ -49,6 +99,13 @@ def _hostname(authority: str) -> str:
     if authority.startswith("["):
         return authority[1:authority.find("]")] if "]" in authority else authority
     return authority.rsplit(":", 1)[0] if authority.count(":") == 1 else authority
+
+
+def _route_label(handler) -> str:
+    """A low-cardinality telemetry label for one API handler."""
+    module = getattr(handler, "__module__", "api").rsplit(".", 1)[-1]
+    name = getattr(handler, "__name__", "handler")
+    return f"{module}.{name}"[:80]
 
 
 def make_handler(app: Studio, bind_host: str):
@@ -61,6 +118,10 @@ def make_handler(app: Studio, bind_host: str):
         # Keep-alive amortises the connection setup across the many small
         # scripts and stylesheets the page loads.
         protocol_version = "HTTP/1.1"
+        # Coalesce status line, headers and body, and send small responses at
+        # once instead of waiting for a delayed ACK (see WRITE_BUFFER_BYTES).
+        wbufsize = WRITE_BUFFER_BYTES
+        disable_nagle_algorithm = True
 
         # -- security ----------------------------------------------------
         def _check_origin(self, method: str) -> None:
@@ -105,27 +166,47 @@ def make_handler(app: Studio, bind_host: str):
             return self.rfile.read(length) if length else b""
 
         # -- writing -----------------------------------------------------
+        def _base_headers(self) -> dict:
+            """Security and correlation headers shared by every response."""
+            request_id = getattr(self, "_request_id", "") or uuid.uuid4().hex[:16]
+            return {**BASE_HEADERS, "X-Request-ID": request_id}
+
         def _send(self, status: int, body: bytes, content_type: str, headers: dict | None = None):
+            self._response_status = status
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
-            for name, value in {**BASE_HEADERS, **(headers or {})}.items():
+            for name, value in {**self._base_headers(), **(headers or {})}.items():
                 self.send_header(name, value)
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(body)
 
         def _send_error(self, error: StudioError) -> None:
-            payload = json.dumps(error.payload(), ensure_ascii=False).encode("utf-8")
+            if error.status == 500:
+                # Exception text can contain paths, prompts or credentials. The
+                # operator gets the traceback on stderr; the browser gets a
+                # stable message plus the correlation id needed to find it.
+                payload_value = {
+                    "error": ("Studio hit an internal error. Retry the request; if it keeps "
+                              "happening, check the server log with the request id in this "
+                              "response."),
+                    "code": error.code,
+                    "detail": {"request_id": getattr(self, "_request_id", "")},
+                }
+            else:
+                payload_value = error.payload()
+            payload = json.dumps(payload_value, ensure_ascii=False).encode("utf-8")
             self.close_connection = True
             self._send(error.status, payload, JSON_TYPE,
                        {"Cache-Control": "no-store", "Connection": "close"})
 
         def _send_not_modified(self, content_type: str, headers: dict) -> None:
             """A bodyless 304 that still carries the validators a client needs."""
+            self._response_status = 304
             self.send_response(304)
             self.send_header("Content-Type", content_type)
-            for name, value in {**BASE_HEADERS, **headers}.items():
+            for name, value in {**self._base_headers(), **headers}.items():
                 self.send_header(name, value)
             self.end_headers()
 
@@ -140,16 +221,22 @@ def make_handler(app: Studio, bind_host: str):
             return any(value.removeprefix("W/") == wanted for value in values)
 
         def _send_stream(self, stream: EventStream) -> None:
+            if app.telemetry.active_streams() >= MAX_ACTIVE_STREAMS:
+                raise UnavailableError(
+                    "Too many live Studio streams are open; close another tab and retry.")
+            self._response_status = 200
+            self._streamed = True
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache, no-transform")
             self.send_header("X-Accel-Buffering", "no")
             self.send_header("Connection", "close")
             self.close_connection = True
-            for name, value in BASE_HEADERS.items():
+            for name, value in self._base_headers().items():
                 self.send_header(name, value)
             self.end_headers()
             events = iter(stream.events)
+            app.telemetry.stream_started()
             try:
                 for event in events:
                     if event is None:
@@ -158,21 +245,33 @@ def make_handler(app: Studio, bind_host: str):
                         chunk = f"data: {event}\n\n"
                     else:
                         chunk = f"data: {json.dumps(event, ensure_ascii=False, default=str)}\n\n"
-                    self.wfile.write(chunk.encode("utf-8"))
+                    self.wfile.write(chunk.encode("utf-8", "replace"))
                     self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                 pass  # the client went away; stop producing
             finally:
-                close = getattr(events, "close", None)
-                if close:
-                    close()
+                try:
+                    close = getattr(events, "close", None)
+                    if close:
+                        close()
+                finally:
+                    app.telemetry.stream_finished()
 
         # -- dispatch ----------------------------------------------------
         def _handle(self, method: str) -> None:
+            started = time.monotonic()
+            self._response_status: int | None = None
+            self._streamed = False
+            incoming = self.headers.get("X-Request-ID") or ""
+            self._request_id = (incoming if _REQUEST_ID.fullmatch(incoming)
+                                else uuid.uuid4().hex[:16])
+            app.telemetry.request_started()
+            route = "unmatched"
             try:
                 self._check_origin(method)
                 path = urlparse(self.path).path
                 if method in {"GET", "HEAD"} and not path.startswith(("/api/", "/v1/")):
+                    route = "static"
                     asset = read_asset_entry(path)
                     if asset is None:
                         raise NotFoundError("Not found")
@@ -193,6 +292,7 @@ def make_handler(app: Studio, bind_host: str):
                     return self._send(200, asset.gzip if compressed else asset.body,
                                       asset.content_type, headers)
                 handler, params = router.resolve("GET" if method == "HEAD" else method, path)
+                route = _route_label(handler)
                 request = Request(method, self.path, self.headers, self._read_body(), params)
                 result = handler(app, request)
                 if isinstance(result, EventStream):
@@ -211,11 +311,44 @@ def make_handler(app: Studio, bind_host: str):
                 # Services signal bad input with ValueError; unreadable paths raise OSError.
                 self._send_error(BadRequestError(str(error) or type(error).__name__))
             except Exception as error:  # noqa: BLE001 - last resort; never leak a traceback
+                print(f"[{self._request_id}] {method} {route} failed", file=sys.stderr)
                 traceback.print_exc(file=sys.stderr)
                 self._send_error(StudioError(
                     f"Internal error: {type(error).__name__}: {error}",
                     status=500, code=STATUS_CODES[500],
                 ))
+            finally:
+                app.telemetry.request_finished(
+                    route, method, self._response_status or 200,
+                    time.monotonic() - started, streamed=self._streamed,
+                )
+
+        # -- connection lifecycle ----------------------------------------
+        def handle_one_request(self):  # noqa: N802 - http.server naming
+            """Contain a client that disconnects while buffered bytes flush.
+
+            ``_handle`` catches broken pipes raised during dispatch, but with a
+            buffered ``wfile`` the final flush happens in this base method,
+            outside that try block.  Treat it as a closed connection instead of
+            letting socketserver print a traceback for every closed tab.
+            """
+            try:
+                super().handle_one_request()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
+
+        def finish(self) -> None:
+            try:
+                super().finish()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
+            finally:
+                # A failed buffered close may leave the read side open.
+                for stream in (self.wfile, self.rfile):
+                    try:
+                        stream.close()
+                    except (OSError, ValueError):
+                        pass
 
         def do_GET(self):  # noqa: N802 - http.server naming
             self._handle("GET")
@@ -250,6 +383,9 @@ class StudioServer(ThreadingHTTPServer):
 
     daemon_threads = True
     allow_reuse_address = True
+    # The browser opens several parallel connections for one page load; the
+    # socketserver default of 5 is too shallow to accept them without retries.
+    request_queue_size = 128
 
     def __init__(self, address, app: Studio):
         self.app = app
@@ -267,24 +403,55 @@ class StudioServer(ThreadingHTTPServer):
             super().server_close()
 
 
-def make_server(host: str = "127.0.0.1", port: int = 8765, root=None) -> StudioServer:
-    """Create (but do not start) a Studio server rooted at ``root``."""
+def make_server(host: str = "127.0.0.1", port: int = 8765, root=None,
+               allow_remote: bool = False) -> StudioServer:
+    """Create (but do not start) a Studio server rooted at ``root``.
+
+    A non-loopback bind requires ``allow_remote`` or ``MARIANA_ALLOW_REMOTE=1``;
+    the default fails closed because Studio has no authentication.
+    """
+    _require_bind_permission(host, allow_remote)
     root = Path(root or Path(__file__).resolve().parents[2]).resolve()
     return StudioServer((host, port), Studio(root))
 
 
-def run(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True) -> None:
+def _warm_start(app: Studio) -> None:
+    """Resolve CUDA and scan model sources before the browser asks for them.
+
+    The first ``/api/state`` would otherwise initialise CUDA, and the first
+    ``/api/models`` would probe local servers and model folders.  Both are
+    read-only and safe to run beside the accept loop; a failure only leaves the
+    first request to do the work itself.
+    """
+    try:
+        pick_device("auto")
+        app.monitor.snapshot()
+    except Exception:  # noqa: BLE001 - warmup is best effort
+        pass
+    try:
+        app.gateway.catalog()
+    except Exception:  # noqa: BLE001 - a broken source must not affect boot
+        pass
+
+
+def run(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True,
+        allow_remote: bool = False) -> None:
     """Serve Studio until interrupted, releasing models and runtimes on every exit path."""
-    server = make_server(host, port)
+    server = make_server(host, port, allow_remote=allow_remote)
     server.app.updates.start()  # automatic release check after boot; never blocks
+    threading.Thread(target=_warm_start, args=(server.app,),
+                     name="studio-warmup", daemon=True).start()
     url = f"http://{host if host not in WILDCARD_HOSTS else '127.0.0.1'}:{server.server_address[1]}"
     print(f"{NAME}: {url}")
-    if host in WILDCARD_HOSTS:
-        print("Warning: listening on every network interface. Studio has no authentication; "
-              "anyone who can reach this port can run training jobs and agents.")
+    if not _is_loopback_host(host):
+        print("Warning: listening on a non-loopback interface. Studio has no authentication; "
+              "anyone who can reach this port can run training jobs, agents and optional shell "
+              "commands. Put it behind an authenticating reverse proxy or a trusted network.")
     print("Press Ctrl+C to stop.")
     if open_browser:
-        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+        opener = threading.Timer(0.5, lambda: webbrowser.open(url))
+        opener.daemon = True
+        opener.start()
 
     stopping = threading.Event()
 

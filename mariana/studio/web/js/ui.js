@@ -102,15 +102,22 @@
       const tone = state.tone || (ratio >= 0.92 ? "danger" : ratio >= 0.8 ? "warning" : "");
       const percent = Math.round(ratio * 100);
       const text = state.text || `${percent}%`;
-      element.className = `meter${tone ? ` ${tone}` : ""}`;
-      label.textContent = state.label;
-      value.textContent = text;
-      track.setAttribute("aria-label", state.label);
-      track.setAttribute("aria-valuemin", "0");
-      track.setAttribute("aria-valuemax", "100");
-      track.setAttribute("aria-valuenow", String(percent));
-      track.setAttribute("aria-valuetext", text);
-      fill.style.width = `${percent}%`;
+      const className = `meter${tone ? ` ${tone}` : ""}`;
+      /* Live statistics call this on a timer: skip identical writes so the
+         browser does no style or accessibility work between real changes. */
+      if (element.className !== className) element.className = className;
+      if (label.textContent !== state.label) label.textContent = state.label;
+      if (value.textContent !== text) value.textContent = text;
+      const shown = `${percent}\u0000${state.label}\u0000${text}`;
+      if (shown !== element.__meter) {
+        element.__meter = shown;
+        track.setAttribute("aria-label", state.label);
+        track.setAttribute("aria-valuemin", "0");
+        track.setAttribute("aria-valuemax", "100");
+        track.setAttribute("aria-valuenow", String(percent));
+        track.setAttribute("aria-valuetext", text);
+        fill.style.width = `${percent}%`;
+      }
       return element;
     };
     return element.update(options);
@@ -123,8 +130,12 @@
       class: "progress", role: "progressbar", "aria-label": label || "Progress",
       "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": "0",
     }, fill);
+    let shownBar = null;
     bar.update = (percent, state = "active") => {
       const value = Math.max(0, Math.min(100, Number(percent) || 0));
+      const key = `${value}\u0000${state}`;
+      if (key === shownBar) return bar;
+      shownBar = key;
       bar.classList.toggle("indeterminate", state === "indeterminate");
       bar.classList.toggle("done", state === "done");
       bar.classList.toggle("failed", state === "failed");
@@ -241,6 +252,39 @@
     return select.value;
   }
 
+  /* -- live elapsed clock ---------------------------------------------------- */
+  let clockTimer = null;
+
+  function paintClocks() {
+    const clocks = document.querySelectorAll("[data-live-clock]");
+    if (!clocks.length) {
+      clearInterval(clockTimer);
+      clockTimer = null;
+      return;
+    }
+    const now = Date.now();
+    for (const element of clocks) {
+      const started = Number(element.dataset.liveClock);
+      if (!Number.isFinite(started) || started <= 0) continue;
+      element.textContent = format.duration((now - started) / 1000);
+    }
+  }
+
+  /* A visible mm:ss timer for a running tool or command.  All clocks share one
+     interval, which stops as soon as the last pending row is replaced. */
+  function liveClock(started = Date.now()) {
+    const start = Number(started);
+    const elapsed = Number.isFinite(start) && start > 0
+      ? Math.max(0, (Date.now() - start) / 1000) : 0;
+    const value = h("span", {
+      class: "live-clock-value", text: format.duration(elapsed),
+      dataset: { liveClock: String(started) },
+    });
+    if (clockTimer === null) clockTimer = setInterval(paintClocks, 1000);
+    return h("span", { class: "live-clock muted tiny", role: "timer",
+      title: "Elapsed time" }, h("span", { class: "sr-only", text: "Elapsed time " }), value);
+  }
+
   /* One line describing a catalog entry: kind, size, parameters, context. */
   function describeModel(entry) {
     const detail = entry.detail || {};
@@ -256,5 +300,6 @@
   Studio.ui = {
     tabs, segmented, badge, status, stat, meter, progress, empty, loading, render,
     selectOptions, callout, kv, code, field, button, iconButton, fillModels, describeModel,
+    liveClock,
   };
 })();

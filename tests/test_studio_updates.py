@@ -96,6 +96,41 @@ def test_apply_runs_a_job_and_requests_a_restart(tmp_path):
     assert service.status()["restart_required"] is True
 
 
+def test_a_failed_check_backs_off_and_a_forced_check_still_runs(tmp_path):
+    service, _ = make_service(tmp_path)
+    calls = []
+
+    def offline(timeout=10):
+        calls.append(1)
+        raise RuntimeError("offline")
+
+    service.fetch = offline
+    service.start_check(force=True)
+    status = wait_for(lambda: (lambda value: value if not value["checking"] else None)(
+        service.status()))
+    assert status["error"] and status["retry_in"] > 0
+    assert service.start_check() is False
+    assert service.start_check(force=True) is True
+    wait_for(lambda: (lambda value: value if not value["checking"] else None)(
+        service.status()))
+    assert len(calls) == 2
+
+
+def test_apply_refuses_a_dirty_checkout_before_starting_a_job(tmp_path):
+    service, registry = make_service(tmp_path)
+    checked(service)
+
+    def dirty(command, on_line=None):
+        if "--porcelain" in command:
+            return 0, " M mariana/cli.py\n"
+        return 0, "main\n"
+
+    service.run_git = dirty
+    with pytest.raises(ConflictError, match="cannot be updated"):
+        service.apply()
+    assert not [job for job in registry.list() if job.get("kind") == "update"]
+
+
 def test_apply_requires_a_finished_check_and_an_available_release(tmp_path):
     service, _ = make_service(tmp_path)
     with pytest.raises(ConflictError, match="has not checked"):

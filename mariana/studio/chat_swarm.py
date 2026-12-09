@@ -14,23 +14,36 @@ stored with the reply so the agent card survives a reload.
 from __future__ import annotations
 
 import base64
-import math
 import mimetypes
-import os
 import queue
 import re
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..agents.aml import ABILITY_TYPES, MAX_SWARM_AGENTS, SWARM_STRATEGIES
+from ..agents.aml import MAX_SWARM_AGENTS, SWARM_STRATEGIES
+from ..agents.permissions import normalize_policy
 from ..agents.swarm import SwarmCoordinator, SwarmLimits, snapshot_due
-from ..agents.tools import execute_ability
-from ..workspace import chat_files_path, ensure_workspace
+from ..workspace import chat_files_path
+from .chat_tools import (
+    CHAT_ID_PATTERN,
+    MAX_SYSTEM_CHARS,
+    event_value as _event_value,
+    chat_messages as _messages,
+    os_access_enabled,
+    resolve_tool_access,
+    tool_definitions,
+    tool_executor as _executor,
+    tool_guidance as _guidance,
+    workspace_map as _workspace_map,
+)
 from .errors import BadRequestError, ConflictError, NotFoundError
 from .validation import choice, flag, number, text
+
+# Kept for callers that imported the helper before it moved to ``chat_tools``.
+_tool_definitions = tool_definitions
 
 DEFAULTS = SwarmLimits()
 MAX_CONCURRENT_SWARMS = 3
@@ -38,37 +51,19 @@ MAX_CONCURRENT_SWARMS = 3
 # the hard bounds; the UI exposes them as Standard, Deep research and Extended.
 MAX_RESEARCH_SECONDS = 1_800.0
 MAX_RESEARCH_STEPS = 24
-MAX_MESSAGES = 40
-MAX_MESSAGE_CHARS = 24_000
 MAX_GOAL_CHARS = 12_000
 MAX_BRIEFING_CHARS = 12_000
 MAX_BRIEFING_TURN_CHARS = 4_000
-MAX_SYSTEM_CHARS = 4_000
 MAX_WARNINGS = 8
-MAX_EVENT_DEPTH = 12
-MAX_EVENT_ITEMS = 200
-MAX_EVENT_STRING = 20_000
 # The preview panel holds one file source at a time; keep the read bounded.
 MAX_PREVIEW_BYTES = 1_000_000
 MAX_PREVIEW_CHARS = 200_000
 MAX_PREVIEW_IMAGE_BYTES = 2_000_000
 _END = object()
-_CHAT_ID = re.compile(r"chat-[a-z0-9]{6,32}")
 _TOP_HEADING = re.compile(
     r"^(?:top|key|main|lead|headlines?|findings|results?)\b", re.IGNORECASE)
 _DIGEST_PREFIX = re.compile(r"^[#>*_•\s-]+")
 _DIGEST_MARKER = re.compile(r"^(?:[-*•]|\d+[.)])\s+")
-READ_TOOLS = (
-    "file.list", "file.tree", "file.read", "file.search", "code.diagnostics",
-    "csv.read", "time.now",
-)
-WRITE_TOOLS = ("file.write", "file.edit", "file.delete")
-WEB_TOOLS = ("http.fetch", "news.headlines")
-OS_TOOLS = ("shell.exec", "browser.fetch")
-TOOL_META = {tool_id: ABILITY_TYPES[tool_id]
-            for tool_id in (*READ_TOOLS, *WRITE_TOOLS, *WEB_TOOLS, *OS_TOOLS)
-            if tool_id in ABILITY_TYPES}
-
 
 @dataclass
 class ChatSwarmRequest:
@@ -90,6 +85,7 @@ class ChatSwarmRequest:
     allow_write: bool
     web: bool
     os_access: bool
+    permissions: dict = field(default_factory=dict)
 
 
 class _SwarmJob:
@@ -114,20 +110,16 @@ class ChatSwarm:
     @property
     def os_access(self) -> bool:
         """Server-wide opt-in for shell commands and local-network fetches."""
-        if (os.environ.get("MARIANA_AGENT_ALLOW_OS") == "1"
-                or os.environ.get("MARIANA_AGENT_ALLOW_SHELL") == "1"):
-            return True
-        try:
-            return bool(self._settings().get("allow_os_access"))
-        except Exception:  # noqa: BLE001 - a settings failure keeps the safe default
-            return False
+        return os_access_enabled(self._settings)
 
     # -- validation ------------------------------------------------------
     def prepare(self, config: dict) -> ChatSwarmRequest:
         """Return a normalised request or raise a boundary error."""
         if not isinstance(config, dict):
             raise BadRequestError("A swarm request must be a JSON object")
-        messages = _messages(config)
+        messages = _messages(
+            config, purpose="a swarm",
+            last_error="The last message must be from you before a swarm can run")
         model = text(config, "model", "", 200)
         if not model:
             raise BadRequestError("Choose a model before starting a swarm")
@@ -138,56 +130,39 @@ class ChatSwarm:
                 {"model": leader_model, "messages": messages})
             leader_model = str(leader_entry.get("id") or leader_model)
         system_prompt = text(config, "system_prompt", "", MAX_SYSTEM_CHARS)
-        chat_id = text(config, "chat_id", "", 64).strip()
-        if chat_id and not _CHAT_ID.fullmatch(chat_id):
-            raise BadRequestError(
-                "The conversation id is not valid; refresh the conversation list and try again"
-            )
-        raw_tools = config.get("tools")
-        if raw_tools is None:
-            tools_config, tools_given = {}, False
-        elif isinstance(raw_tools, dict):
-            tools_config, tools_given = raw_tools, True
-        else:
-            raise BadRequestError("tools must be an object with files, write and web flags")
-        wants_files = flag(tools_config, "files", True) if tools_given else False
-        wants_write = flag(tools_config, "write", False) if tools_given else False
-        wants_web = flag(tools_config, "web", True) if tools_given else False
         os_access = self.os_access
-        if os_access:
-            wants_web = True  # OS access includes the public web and local network
-            wants_files = True
-            wants_write = True
-        if wants_write:
-            wants_files = True  # editing files without reading them is not offered
-        if (wants_files or wants_write or wants_web or os_access) and not chat_id:
-            raise BadRequestError(
-                "Save the conversation before using tools; the first message creates it"
-            )
-        tools = _tool_definitions(wants_files, wants_write, wants_web, os_access)
-        workspace = (chat_files_path(self.root, chat_id)
-                     if chat_id and tools else None)
+        access = resolve_tool_access(config, self.root, os_access=os_access)
+        try:
+            settings = self._settings()
+        except Exception:  # noqa: BLE001 - a settings failure keeps the safe default
+            settings = {}
+        permissions = normalize_policy(
+            settings.get("tool_permissions") if isinstance(settings, dict) else None)
+        tools = access.tools
+        workspace = access.workspace
         strategy = choice(config, "strategy", "auto", SWARM_STRATEGIES)
-        max_agents = number(config, "max_agents", 8, 1, MAX_SWARM_AGENTS)
-        max_steps = number(config, "max_steps", 10, 1, MAX_RESEARCH_STEPS)
+        max_agents = number(config, "max_agents", 16, 1, MAX_SWARM_AGENTS)
+        max_steps = number(config, "max_steps", 12, 1, MAX_RESEARCH_STEPS)
         rounds = number(config, "rounds", 1, 0, DEFAULTS.max_rounds)
         max_seconds = number(config, "max_seconds", 300.0, 20.0, MAX_RESEARCH_SECONDS, float)
         limits = SwarmLimits(
             max_agents=max_agents,
             max_steps=max_steps,
-            max_rounds=DEFAULTS.max_rounds,
+            max_rounds=rounds,
             max_seconds=float(max_seconds),
-            max_messages=160,
+            max_messages=min(1_000, max(160, max_agents * 8)),
             max_message_chars=2_000,
-            max_memory_entries=60,
-            max_memory_chars=6_000,
+            max_memory_entries=min(1_000, max(60, max_agents * 6)),
+            max_memory_chars=min(100_000, max(6_000, max_agents * 1_500)),
             max_observation_chars=8_000,
             max_prompt_chars=32_000,
             max_output_chars=6_000,
             max_context_chars=400_000,
             max_agent_context_chars=96_000,
             max_context_item_chars=32_000,
-            max_reviews=min(8, max(2, max_agents * 2)),
+            max_model_concurrency=max(8, min(64, max_agents)),
+            max_tool_concurrency=max(16, min(128, max_agents * 2)),
+            max_reviews=min(40, max(4, max_agents * 2)),
         )
         with self._lock:
             if len(self._jobs) >= MAX_CONCURRENT_SWARMS:
@@ -201,7 +176,7 @@ class ChatSwarm:
             leader_model=leader_model,
             goal=_goal(messages),
             briefing=_briefing(messages[:-1], system_prompt, workspace, tools),
-            system=_guidance(system_prompt, tools, wants_web, os_access),
+            system=_guidance(system_prompt, tools, access.web, os_access),
             strategy=strategy,
             rounds=rounds,
             limits=limits,
@@ -209,9 +184,10 @@ class ChatSwarm:
             memory=flag(config, "memory", True),
             tools=tools,
             workspace=workspace,
-            allow_write=wants_write or os_access,
-            web=wants_web,
+            allow_write=access.allow_write,
+            web=access.web,
             os_access=os_access,
+            permissions=permissions,
         )
 
     def read_file(self, chat_id: str, relative: str) -> dict:
@@ -222,7 +198,7 @@ class ChatSwarm:
         conversation workspace, so a request cannot escape it.
         """
         chat_id = str(chat_id or "")
-        if not _CHAT_ID.fullmatch(chat_id):
+        if not CHAT_ID_PATTERN.fullmatch(chat_id):
             raise BadRequestError("Invalid conversation id; open the conversation again")
         root = chat_files_path(self.root, chat_id, create=False).resolve()
         if not root.is_dir():
@@ -272,7 +248,8 @@ class ChatSwarm:
                                   + base64.b64encode(payload).decode("ascii"))
             return record
         try:
-            payload = path.read_bytes()[:MAX_PREVIEW_BYTES]
+            with path.open("rb") as handle:
+                payload = handle.read(MAX_PREVIEW_BYTES)
         except OSError:
             raise BadRequestError(f"{name} could not be read; try again") from None
         if b"\x00" in payload[:4096]:
@@ -300,6 +277,11 @@ class ChatSwarm:
             name=f"chat-swarm-{uuid.uuid4().hex[:8]}", daemon=True,
         )
         with self._lock:
+            if len(self._jobs) >= MAX_CONCURRENT_SWARMS:
+                raise ConflictError(
+                    f"At most {MAX_CONCURRENT_SWARMS} Chat swarms can run at once; "
+                    "wait for one to finish or stop it before starting another"
+                )
             self._jobs.add(job)
         try:
             worker.start()
@@ -354,7 +336,9 @@ class ChatSwarm:
                 system=request.system,
                 tools=request.tools,
                 executor=(_executor(self.root, request.workspace, request.tools,
-                                    job.cancelled, request.os_access)
+                                    job.cancelled, request.os_access,
+                                    run_id="chat-swarm",
+                                    permissions=request.permissions)
                           if request.tools and request.workspace is not None else None),
                 limits=request.limits,
                 allow_write=request.allow_write,
@@ -365,6 +349,7 @@ class ChatSwarm:
                 on_event=on_event,
                 cancelled=job.cancelled.is_set,
                 briefing=request.briefing,
+                workspace=request.workspace,
             )
             state["coordinator"] = coordinator
             result = coordinator.run(
@@ -391,204 +376,8 @@ class ChatSwarm:
             job.finished.set()
 
 
-def _event_value(value, depth: int = 0):
-    """Make an SSE payload browser-parseable: finite numbers, bounded nesting."""
-    if depth > MAX_EVENT_DEPTH:
-        return None
-    if value is None or isinstance(value, bool):
-        return value
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if isinstance(value, str):
-        return value[:MAX_EVENT_STRING]
-    if isinstance(value, (list, tuple)):
-        return [_event_value(item, depth + 1) for item in value[:MAX_EVENT_ITEMS]]
-    if isinstance(value, dict):
-        return {str(key)[:80]: _event_value(item, depth + 1)
-                for key, item in list(value.items())[:MAX_EVENT_ITEMS]}
-    return str(value)[:500]
-
-
-def _messages(config: dict) -> list[dict]:
-    """Read the transcript Chat sends, keeping the newest bounded turns."""
-    raw = config.get("messages")
-    if not isinstance(raw, list):
-        raise BadRequestError("messages must be a list of role and content objects")
-    messages = []
-    for item in raw[-MAX_MESSAGES:]:
-        if not isinstance(item, dict) or item.get("role") not in {"user", "assistant", "system"}:
-            continue
-        content = item.get("content")
-        if not isinstance(content, str) or not content.strip():
-            continue
-        messages.append({"role": item["role"], "content": content[:MAX_MESSAGE_CHARS]})
-    if not messages:
-        raise BadRequestError("Enter a message first")
-    if messages[-1]["role"] != "user":
-        raise BadRequestError("The last message must be from you before a swarm can run")
-    return messages
-
-
 def _goal(messages: list[dict]) -> str:
     return messages[-1]["content"].strip()[:MAX_GOAL_CHARS]
-
-
-def _tool_definitions(files: bool, write: bool, web: bool,
-                      os_access: bool = False) -> list[dict]:
-    """The Chat tool catalogue: read-only by default, writes/web/OS opt-in."""
-    ids = []
-    if files:
-        ids.extend(READ_TOOLS)
-    if write or os_access:
-        ids.extend(WRITE_TOOLS)
-    if web:
-        ids.extend(WEB_TOOLS)
-    if os_access:
-        ids.extend(OS_TOOLS)
-    tools = []
-    for tool_id in ids:
-        meta = TOOL_META.get(tool_id)
-        if not meta:
-            continue
-        config = dict(meta.get("config") or {})
-        description = meta.get("description") or ""
-        if tool_id == "http.fetch":
-            # Network reach is an author decision: Chat can fetch public pages only
-            # unless the server explicitly enabled OS access.
-            config.update({"allow_private": bool(os_access), "timeout": 15})
-            description = ("Fetch a public http(s) URL. Private and local addresses "
-                           "are blocked unless OS access is enabled; use extract=text "
-                           "for readable output.")
-        elif tool_id == "news.headlines":
-            config.update({"allow_private": bool(os_access), "region": "IN",
-                           "language": "en", "limit": 10, "include_summary": False,
-                           "timeout": 15})
-            description = ("Read a public RSS/Atom news feed and return dated headlines with "
-                           "sources and links. Defaults to Google News for India; set region "
-                           "and query as needed.")
-        elif tool_id == "shell.exec":
-            description = ("Run any command on this machine. OS access is enabled by the "
-                           "server owner; use it only for the user's task.")
-        elif tool_id == "browser.fetch":
-            config["allow_private"] = bool(os_access)
-            description = ("Render a page in a headless browser and return its visible text. "
-                           "Useful for pages that need JavaScript; requires Playwright or "
-                           "Chromium plus OS access.")
-        elif tool_id == "file.delete":
-            description = ("Delete a file from the conversation workspace. This cannot be "
-                           "undone.")
-        tools.append({
-            "id": tool_id, "type": tool_id, "label": meta.get("label") or tool_id,
-            "description": description,
-            "params": meta.get("params") or [], "config": config, "enabled": True,
-        })
-    return tools
-
-
-def _executor(root: Path, workspace: Path | None, tools: list[dict], cancelled,
-              os_access: bool = False):
-    """Run one member tool call through the AML sandbox for this conversation."""
-    allowed = {tool["id"]: tool for tool in tools}
-    files_root = workspace or (ensure_workspace(root) / "files")
-
-    def execute(member, tool_id, arguments):
-        name = str(tool_id or "")
-        definition = allowed.get(name)
-        if definition is None:
-            return {
-                "error": (f"Tool {name!r} is not available to this swarm. Use one of: "
-                          + ", ".join(sorted(allowed))),
-            }, False
-        values = arguments if isinstance(arguments, dict) else {"input": arguments}
-        try:
-            observation = execute_ability(
-                definition, values, {"agent": member, "run": {"id": "chat-swarm"}},
-                root, files_root=files_root, cancelled=cancelled, os_access=os_access,
-            )
-        except Exception as failure:  # noqa: BLE001 - the member reads the failure and retries
-            return {"error": str(failure) or type(failure).__name__}, False
-        failed = isinstance(observation, dict) and (
-            observation.get("ok") is False or bool(observation.get("error")))
-        if not failed and isinstance(observation, dict) and name in WRITE_TOOLS:
-            # The coordinator records changed files from a `written` flag; file.edit
-            # reports `changed` instead, so normalise both here.
-            if observation.get("changed") is not False:
-                observation = {**observation, "written": True}
-        return observation, not failed
-
-    return execute
-
-
-def _workspace_map(workspace: Path | None, limit: int = 40) -> str:
-    """A short, bounded file listing so members know what exists before reading."""
-    if workspace is None:
-        return ""
-    rows = []
-    visited = 0
-    try:
-        for base, folders, names in os.walk(workspace, followlinks=False):
-            visited += 1
-            if visited > 200:
-                break
-            folders[:] = sorted(name for name in folders
-                                if not (Path(base) / name).is_symlink())
-            for name in sorted(names):
-                item = Path(base) / name
-                if item.is_symlink() or not item.is_file():
-                    continue
-                try:
-                    relative = item.relative_to(workspace).as_posix()
-                    size = item.stat().st_size
-                except OSError:
-                    continue
-                rows.append(f"- {relative} ({size} bytes)")
-                if len(rows) >= limit:
-                    return "\n".join(rows)
-    except OSError:
-        return "(the workspace could not be read)"
-    return "\n".join(rows) or "(the workspace is empty)"
-
-
-def _guidance(system_prompt: str, tools: list[dict], web: bool,
-              os_access: bool = False) -> str:
-    """The conversation's instructions plus Chat's tool rules."""
-    if not tools:
-        note = ("Chat swarm: members have no tools and no workspace. Never emit a tool call; "
-                "answer from the conversation text and say when it does not contain the answer.")
-    else:
-        names = ", ".join(tool["id"] for tool in tools)
-        note = (f"Chat swarm tools: {names}. File paths are relative to the conversation "
-                "workspace. Call a tool only when its result is needed, read the observation, "
-                "and never claim a result you did not receive. ")
-        if web:
-            note += ("Public web access is enabled. For current headlines or a news list, call "
-                     "news.headlines (set region=IN and language=en for India, and use query "
-                     "for a topic); for a specific page use http.fetch with extract=text, and "
-                     "cite the URL. News results include title, source, date and link; set "
-                     "include_summary only when you need article summaries. If a requested "
-                     "date has no items, use the newest items and state the date mismatch "
-                     "instead of searching again. news.headlines uses Google News then Bing "
-                     "News automatically; set source=bing or a feed URL if you need an "
-                     "alternate source. If a page needs JavaScript, use browser.fetch when "
-                     "it is available. A fetch is not a search unless it returned results. ")
-        else:
-            note += "Web access is disabled; do not claim to browse or know live data. "
-        note += ("Stop calling tools as soon as the observations are enough to answer; do "
-                 "not repeat the same call with the same input. Batch independent calls in one "
-                 "round (the calls form) so one step covers several searches or fetches. If the "
-                 "tool budget is reached, answer from the results already collected. ")
-        if os_access:
-            note += ("OS access is enabled: shell.exec can run any command on this machine, "
-                     "browser.fetch and private addresses are also reachable. Use the smallest "
-                     "tool that answers the request, never run destructive commands without "
-                     "explicit instruction, and report failures honestly. ")
-    if not system_prompt:
-        return note[:MAX_SYSTEM_CHARS]
-    # Keep the tool rules intact even when the conversation's system prompt is long.
-    room = max(0, MAX_SYSTEM_CHARS - len(note) - 2)
-    return f"{system_prompt[:room]}\n\n{note}"
 
 
 def _briefing(history: list[dict], system_prompt: str,
@@ -736,7 +525,7 @@ def _done(request: ChatSwarmRequest, result: dict, summary: dict) -> dict:
 def _summary(result: dict) -> dict:
     """Keep the parts of a swarm result that the Chat card can render later."""
     agents = []
-    for item in (result.get("agents") or [])[:12]:
+    for item in (result.get("agents") or [])[:MAX_SWARM_AGENTS]:
         if not isinstance(item, dict):
             continue
         started, ended = item.get("started"), item.get("ended")
@@ -744,6 +533,7 @@ def _summary(result: dict) -> dict:
             "agent": item.get("id") or item.get("agent"),
             "label": str(item.get("label") or item.get("id") or "Agent")[:80],
             "role": str(item.get("role") or "")[:40],
+            "lead": str(item.get("lead") or "")[:48],
             "task": str(item.get("task") or "")[:2_000],
             "status": str(item.get("status") or "queued")[:20],
             "ok": item.get("status") == "done",
@@ -753,6 +543,10 @@ def _summary(result: dict) -> dict:
             "score": item.get("score"),
             "version": item.get("version"),
             "steps": item.get("steps"),
+            "plan": item.get("plan") if isinstance(item.get("plan"), list) else [],
+            "depends_on": [str(value)[:48] for value in (item.get("depends_on") or [])[:12]
+                           if value],
+            "tool_retries": int(item.get("tool_retries") or 0),
             "elapsed": (round(ended - started, 2)
                         if isinstance(started, (int, float)) and isinstance(ended, (int, float))
                         else None),
@@ -784,6 +578,8 @@ def _summary(result: dict) -> dict:
             "version": item.get("version"),
             "author": item.get("author"),
         })
+    mission_value = result.get("mission")
+    mission = mission_value if isinstance(mission_value, dict) else {}
     return {
         "id": result.get("swarm"),
         "status": "completed" if result.get("ok") else "failed",
@@ -797,8 +593,8 @@ def _summary(result: dict) -> dict:
         "assembled": bool(result.get("assembled")),
         "agents": agents,
         "reviews": reviews,
+        "review_count": int(result.get("review_count") or len(result.get("reviews") or [])),
         "messages": int(result.get("messages") or 0),
-        "review_count": len(result.get("reviews") or []),
         "memory": memory,
         "memory_count": int(result.get("blackboard_count") or len(memory)),
         "context": result.get("context") if isinstance(result.get("context"), dict) else {},
@@ -810,6 +606,36 @@ def _summary(result: dict) -> dict:
         "warnings": [str(item)[:400] for item in (result.get("warnings") or [])[:MAX_WARNINGS]],
         "changed_files": [str(item)[:400]
                           for item in (result.get("changed_files") or [])[:20]],
+        "verification": [
+            {"command": str(item.get("command") or "")[:300],
+             "kind": str(item.get("kind") or "test")[:40],
+             "ok": item.get("ok") is not False,
+             "output": str(item.get("output") or "")[:600]}
+            for item in (result.get("verification") or [])[:6]
+            if isinstance(item, dict)
+        ],
+        "verified": bool(result.get("verified")),
+        "conflicts": [item for item in (result.get("conflicts") or [])[:6]
+                      if isinstance(item, dict)],
+        "coding": result.get("coding") if isinstance(result.get("coding"), dict) else {},
+        "todos": result.get("todos") if isinstance(result.get("todos"), dict) else {},
+        "graph": result.get("graph") if isinstance(result.get("graph"), dict) else {},
+        "trace": result.get("trace") if isinstance(result.get("trace"), dict) else {},
+        "timeline": result.get("timeline") if isinstance(result.get("timeline"), dict) else {},
+        "trace_agents": result.get("trace_agents")
+        if isinstance(result.get("trace_agents"), list) else [],
+        "criteria": result.get("criteria") if isinstance(result.get("criteria"), list) else [],
+        "progress": result.get("progress") if isinstance(result.get("progress"), dict) else {},
+        "success_criteria": [str(item)[:400]
+                             for item in (result.get("success_criteria") or [])[:8]],
+        "unmet_criteria": [str(item)[:400]
+                           for item in (result.get("unmet_criteria") or [])[:8]],
+        "gaps": [str(item)[:400] for item in (result.get("gaps") or [])[:8]],
+        "mission": {
+            "progress": result.get("progress")
+            if isinstance(result.get("progress"), dict) else {},
+            "report": str(mission.get("report") or "")[:6_000],
+        },
     }
 
 

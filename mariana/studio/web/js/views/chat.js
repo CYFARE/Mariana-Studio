@@ -40,10 +40,16 @@
   ];
 
   const SWARM_DEFAULTS = {
-    strategy: "auto", max_agents: 8, rounds: 0, ipc: true, memory: true,
+    strategy: "auto", max_agents: 16, rounds: 0, ipc: true, memory: true,
     depth: "deep", max_steps: 16, max_seconds: 900,
   };
   const TOOL_DEFAULTS = { files: true, write: false, web: true };
+  const CHAT_SETTING_KEYS = new Set([
+    "checkpoint", "temperature", "top_p", "top_k", "max_tokens", "device",
+    "prompt_format", "n_ctx", "seed", "stop", "effort", "show_reasoning",
+    "guidance", "guidance_mode", "early_exit", "refine_steps",
+    "refine_threshold", "candidates",
+  ]);
   const SWARM_STRATEGIES = [
     ["auto", "Automatic"], ["map_reduce", "Map & reduce"], ["peer_review", "Peer review"],
     ["debate", "Debate"], ["pipeline", "Pipeline"],
@@ -61,6 +67,11 @@
     extended: { max_steps: 24, max_seconds: 1800 },
   };
 
+  function cleanReasoning(value) {
+    return Studio.agentOutput && Studio.agentOutput.reasoningText
+      ? Studio.agentOutput.reasoningText(value) : String(value || "");
+  }
+
   let layout = null;
 
   const state = {
@@ -76,6 +87,7 @@
     search: "",
     pinned: true,
     attachments: [],
+    composerEpoch: 0,
     // Swarm is the default; only an explicit Solo choice is remembered.
     mode: Studio.store.get("chat-mode", "swarm") === "solo" ? "solo" : "swarm",
     swarmOptions: readSwarmOptions(),
@@ -145,6 +157,17 @@
     };
   }
 
+  function toolPayload(target = state.doc) {
+    return {
+      chat_id: target && target.id ? target.id : "",
+      tools: { ...state.tools },
+    };
+  }
+
+  function toolsEnabled() {
+    return Boolean(state.tools.files || state.tools.write || state.tools.web);
+  }
+
   function updateModeControls() {
     const swarm = state.mode === "swarm";
     const disabled = state.streaming || state.loading;
@@ -153,7 +176,9 @@
     $("chat-mode-solo").setAttribute("aria-pressed", String(!swarm));
     $("chat-mode-swarm").setAttribute("aria-pressed", String(swarm));
     const options = state.swarmOptions;
-    $("chat-mode-solo").title = "One model answers directly · faster and cheaper";
+    $("chat-mode-solo").title = "One model answers directly"
+      + (state.tools.files || state.tools.web ? " · tools on" : " · no tools")
+      + " · set the tools in conversation settings";
     $("chat-mode-swarm").title = `${swarm ? "Swarm mode is on (default)" : "Use a team of agents (default)"}`
       + ` · up to ${options.max_agents} agents · ${Math.round(options.max_seconds / 60)} min · `
       + (options.rounds === 0
@@ -386,8 +411,11 @@
       if (entry) entry.reasoningOpen = true;
     });
     if (message.reasoning) {
-      reasoning.classList.remove("hidden");
-      reasoningText.textContent = message.reasoning.slice(-4000);
+      const clean = cleanReasoning(message.reasoning);
+      if (clean) {
+        reasoning.classList.remove("hidden");
+        reasoningText.textContent = clean.slice(-4000);
+      }
     }
     const row = h("div", { class: "stream-live", "aria-live": "off" },
       h("span", { class: "spinner", "aria-hidden": "true" }),
@@ -403,7 +431,12 @@
   function beginLive(message) {
     if (!message) return;
     if (liveStream && liveStream.message === message) return;
-    liveStream = { message, started: performance.now(), firstToken: 0, chars: 0 };
+    const parts = Studio.tokens && Studio.tokens.measure
+      ? Studio.tokens.measure(message.content) : { ascii: 0, wide: 0 };
+    liveStream = {
+      message, started: performance.now(), firstToken: 0,
+      chars: message.content.length, ascii: parts.ascii, wide: parts.wide,
+    };
     const entry = liveEntry(message);
     if (entry) entry.phase.textContent = "Waiting for the model…";
     if (!liveClock) liveClock = setInterval(paintLiveClock, 250);
@@ -428,8 +461,10 @@
     if (stream.firstToken) {
       parts.push(`${((stream.firstToken - stream.started) / 1000).toFixed(1)}s first token`);
       if (elapsed > 0.5 && stream.chars) {
-        const tokens = Studio.tokens && Studio.tokens.estimate
-          ? Studio.tokens.estimate(message.content, "tokens") : 0;
+        /* The event handler keeps character counts current, so the 250 ms clock
+           never rescans a growing reply just to update the meter. */
+        const tokens = Studio.tokens && Studio.tokens.combine
+          ? Studio.tokens.combine(stream.ascii, stream.wide) : 0;
         if (tokens) parts.push(`~${tokens.toLocaleString()} tok`);
         if (tokens && elapsed > 1) parts.push(`~${Math.round(tokens / elapsed)} tok/s`);
       }
@@ -480,14 +515,19 @@
     if (!message || message !== reasoningMessage) return;
     const entry = liveEntry(message);
     if (!entry) return;
-    entry.reasoning.classList.remove("hidden");
-    if (!entry.reasoningOpen) {
-      entry.reasoning.open = true;
-      entry.reasoningOpen = true;
+    const clean = cleanReasoning(message.reasoning);
+    if (clean) {
+      entry.reasoning.classList.remove("hidden");
+      if (!entry.reasoningOpen) {
+        entry.reasoning.open = true;
+        entry.reasoningOpen = true;
+      }
+      entry.reasoningText.textContent = clean.slice(-4000);
+      entry.reasoningText.scrollTop = entry.reasoningText.scrollHeight;
+      entry.summary.textContent = `Thinking · ${clean.length.toLocaleString()} chars`;
+    } else {
+      entry.reasoning.classList.add("hidden");
     }
-    entry.reasoningText.textContent = message.reasoning.slice(-4000);
-    entry.reasoningText.scrollTop = entry.reasoningText.scrollHeight;
-    entry.summary.textContent = `Thinking · ${message.reasoning.length.toLocaleString()} chars`;
     entry.phase.textContent = message.content ? "Writing" : "Thinking…";
     scrollMessages();
   }
@@ -641,8 +681,11 @@
   async function addFiles(fileList) {
     const files = Array.from(fileList || []);
     if (!files.length) return;
+    const target = state.doc;
+    const epoch = state.composerEpoch;
     let added = 0;
     for (const file of files) {
+      if (state.doc !== target || state.composerEpoch !== epoch) return;
       if (state.attachments.length >= MAX_ATTACHMENTS) {
         Studio.toast(`A message can carry at most ${MAX_ATTACHMENTS} attachments.`, "info");
         break;
@@ -659,6 +702,11 @@
       }
       try {
         const attachment = await readAttachment(file);
+        if (state.doc !== target || state.composerEpoch !== epoch) return;
+        if (attachment && state.attachments.length >= MAX_ATTACHMENTS) {
+          Studio.toast(`A message can carry at most ${MAX_ATTACHMENTS} attachments.`, "info");
+          break;
+        }
         if (attachment
             && conversationAttachmentLength() + attachmentPayloadLength(attachment) > MAX_CONVERSATION_ATTACHMENT_CHARS) {
           Studio.toast("This conversation has reached its attachment limit. Start a new chat to add more images or files.", "info");
@@ -802,12 +850,12 @@
   }
 
   function removeMessage(index) {
-    if (state.streaming || !state.doc || !state.doc.messages[index]) return;
+    if (state.streaming || state.loading || !state.doc || !state.doc.messages[index]) return;
     const target = state.doc;
     const message = target.messages[index];
     Studio.confirm({ title: "Delete message?", message: "Remove this message from the conversation?", confirmLabel: "Delete", danger: true })
       .then(async confirmed => {
-        if (!confirmed || state.streaming) return;
+        if (!confirmed || state.streaming || state.loading) return;
         const position = target.messages.indexOf(message);
         if (position < 0) return;
         if (state.spokenMessage === message && Studio.voice) {
@@ -828,10 +876,11 @@
   }
 
   function editMessage(index) {
-    const message = state.doc.messages[index];
+    const target = state.doc;
+    const message = target.messages[index];
     const area = h("textarea", { class: "message-edit", value: message.content, "aria-label": "Edit message" });
     const save = Studio.ui.button("Save & regenerate", { kind: "primary", small: true, onclick: async () => {
-      if (state.streaming || state.loading) return;
+      if (state.streaming || state.loading || state.doc !== target) return;
       const content = area.value.trim();
       if (!content && !(message.attachments || []).length) return;
       const entry = currentModel();
@@ -839,26 +888,27 @@
         Studio.toast(entry ? entry.reason : "Choose an available model first.", "error");
         return;
       }
-      if (index < state.doc.messages.length - 1) {
+      if (index < target.messages.length - 1) {
         const confirmed = await Studio.confirm({
           title: "Regenerate from this message?",
           message: "Every message after this one, including the reply, will be removed.",
           confirmLabel: "Save & regenerate", danger: true,
         });
-        if (!confirmed) return;
+        if (!confirmed || state.doc !== target || state.loading) return;
       }
+      if (!target.messages.includes(message)) return;
       const replacement = { role: "user", content };
       if ((message.attachments || []).length) replacement.attachments = message.attachments;
-      state.doc.messages = state.doc.messages.slice(0, index).concat(replacement);
-      const saved = await Studio.run(saveChat);
-      if (!saved) return;
+      target.messages = target.messages.slice(0, target.messages.indexOf(message)).concat(replacement);
+      const saved = await Studio.run(() => saveChat(target));
+      if (!saved || state.doc !== target) return;
       renderMessages();
       refreshPreviewSelection();
       generate();
     } });
     const cancel = Studio.ui.button("Cancel", { small: true, onclick: () => {
       messageCache.delete(message);
-      renderMessages();
+      if (state.doc === target) renderMessages({ keepScroll: true });
     } });
     const holder = h("div", { class: "message-content stack" }, area, h("div", { class: "row" }, save, cancel));
     const article = $("chat-messages").children[index];
@@ -890,9 +940,12 @@
       actions.append(Studio.ui.iconButton("volume", "Read this reply aloud", () => readMessage(message), { small: true }));
     }
     if (!state.streaming) {
-      if (message.role === "user") actions.append(Studio.ui.iconButton("edit", "Edit and regenerate", () => editMessage(index), { small: true }));
+      if (message.role === "user") actions.append(Studio.ui.iconButton("edit", "Edit and regenerate", () => {
+        if (!state.loading) editMessage(index);
+      }, { small: true }));
       if (message.role === "assistant" && index === state.doc.messages.length - 1) {
         actions.append(Studio.ui.iconButton("refresh", "Regenerate response", () => {
+          if (state.loading || state.streaming) return;
           const entry = currentModel();
           if (!entry || !entry.available) {
             Studio.toast(entry ? entry.reason : "Choose an available model first.", "error");
@@ -939,21 +992,27 @@
     article.append(head);
     const live = streamLive(message);
     if (live) article.append(live);
-    if (message.reasoning && !message.pending) {
+    const reasoning = message.reasoning && !message.pending
+      ? cleanReasoning(message.reasoning) : "";
+    if (reasoning) {
       article.append(h("details", { class: "message-reasoning", open: Boolean(message.reasoning_open) },
-        h("summary", { text: "Reasoning" }), h("div", { text: message.reasoning })));
+        h("summary", { text: "Reasoning" }), h("div", { text: reasoning })));
     }
     if ((message.attachments || []).length) article.append(messageAttachments(message.attachments, index));
     const content = h("div", { class: `message-content${message.pending ? " streaming" : ""}` });
     if (message.pending) content.setAttribute("aria-live", "off");
     if (message.role === "assistant") {
       const placeholder = state.streaming && index === state.doc.messages.length - 1
-        && !(message.swarm && message.pending) ? "…" : "";
+        && !((message.swarm || message.tools) && message.pending) ? "…" : "";
       Studio.markdown.into(content, message.content || placeholder, options.lazy ? { lazy: true } : undefined);
       if (!message.pending && message.content) decorateCodeBlocks(content, message, index);
     } else content.textContent = message.content || "";
     article.append(content);
     if (message.notice) article.append(h("div", { class: "help", text: message.notice }));
+    if (message.tools) {
+      const card = toolCard(normaliseToolActivity(message.tools), { live: Boolean(message.pending) });
+      if (card) article.append(card);
+    }
     if (message.swarm) {
       const swarmHolder = h("div", { class: "message-swarm" });
       Studio.swarm.render(swarmHolder, message.swarm, { live: Boolean(message.pending) });
@@ -962,6 +1021,7 @@
     if (message.served_by) article.append(h("div", { class: "help", text: `Served by ${message.served_by}` }));
     if (message.error && !state.streaming && index === state.doc.messages.length - 1) {
       const retry = solo => () => {
+        if (state.loading || state.streaming) return;
         const entry = currentModel();
         if (!entry || !entry.available) {
           Studio.toast(entry ? entry.reason : "Choose an available model first.", "error");
@@ -1007,6 +1067,25 @@
     return `${meta.status || ""}:${meta.finished ? 1 : 0}:${meta.ok ? 1 : 0}:${(message.swarm.agents || []).length}`;
   }
 
+  function toolOutputKey(output) {
+    if (output === undefined) return 0;
+    if (typeof output === "string") return output.length;
+    if (Array.isArray(output)) return `a${output.length}`;
+    if (output && typeof output === "object") {
+      const content = typeof output.content === "string" ? output.content.length : 0;
+      return `o${Object.keys(output).length}:${content}:${output.truncated ? 1 : 0}`;
+    }
+    return String(output).length;
+  }
+
+  function toolsKey(message) {
+    if (!message.tools) return "";
+    const activity = normaliseToolActivity(message.tools);
+    const calls = activity.calls.map(call =>
+      `${call.id || ""}:${call.tool || ""}:${call.pending ? 1 : call.ok === false ? 2 : 3}:${call.error || ""}:${toolOutputKey(call.output)}:${call.attempts || 0}:${call.cached ? 1 : 0}`).join("|");
+    return `${calls}#${activity.changed_files.join(",")}#${activity.rounds || 0}/${activity.limit || 0}`;
+  }
+
   function actionsKey(message, index) {
     const last = state.doc && index === state.doc.messages.length - 1;
     return `${state.streaming ? 1 : 0}|${message.role}|${message.content ? 1 : 0}|${last ? 1 : 0}`;
@@ -1030,6 +1109,7 @@
       && entry.metrics === messageMetrics(message)
       && entry.attachments === attachmentsKey(message)
       && entry.swarm === swarmKey(message)
+      && entry.tools === toolsKey(message)
       && entry.tail === messageTail(message, index);
   }
 
@@ -1046,6 +1126,7 @@
       metrics: messageMetrics(message),
       attachments: attachmentsKey(message),
       swarm: swarmKey(message),
+      tools: toolsKey(message),
       tail: messageTail(message, index),
     });
     element.__actionsKey = actionsKey(message, index);
@@ -1766,6 +1847,7 @@
   }
 
   const saveQueues = new WeakMap();
+  const savesById = new Map();
 
   async function persistChat(target) {
     const messages = target.messages.filter(message => !message.pending);
@@ -1809,10 +1891,18 @@
     const prior = saveQueues.get(target) || Promise.resolve();
     const task = prior.catch(() => null).then(() => persistChat(target));
     saveQueues.set(target, task);
+    if (target.id) {
+      savesById.set(target.id, task);
+      const clear = () => {
+        if (savesById.get(target.id) === task) savesById.delete(target.id);
+      };
+      task.then(clear, clear);
+    }
     return task;
   }
 
   function resetComposer() {
+    state.composerEpoch += 1;
     state.attachments = [];
     $("chat-input").value = "";
     renderAttachments();
@@ -1894,6 +1984,9 @@
     state.preview.closedIds = new Set();
     state.preview.view = "preview";
     state.preview.rendered = "";
+    const pendingSave = savesById.get(id);
+    if (pendingSave) await pendingSave.catch(() => null);
+    if (token !== state.loadToken) return;
     let data;
     try {
       data = await api(`/api/chats/${encodeURIComponent(id)}`);
@@ -1902,6 +1995,9 @@
       throw error;
     }
     if (token !== state.loadToken) return;
+    // A retry or regenerate started while this fetch was in flight belongs to
+    // the conversation being replaced; stop it before installing the new one.
+    abandonGeneration();
     state.pinned = true;
     const document = data && data.chat && typeof data.chat === "object" ? data.chat : {};
     if (!Array.isArray(document.messages)) document.messages = [];
@@ -1933,6 +2029,8 @@
     for (const message of state.doc.messages) {
       const files = message.swarm && message.swarm.meta && message.swarm.meta.changedFiles;
       if (Array.isArray(files)) written.push(...files);
+      const toolFiles = message.tools && message.tools.changed_files;
+      if (Array.isArray(toolFiles)) written.push(...toolFiles);
     }
     if (written.length) {
       loadWorkspaceFiles(written).then(() => {
@@ -1951,6 +2049,150 @@
     $("chat-mode-solo").disabled = value || state.loading;
     $("chat-mode-swarm").disabled = value || state.loading;
     updateHeader();
+  }
+
+  /* -- solo tool activity ---------------------------------------------------- */
+  function normaliseToolActivity(value) {
+    const activity = value && typeof value === "object" ? value : {};
+    if (!Array.isArray(activity.calls)) activity.calls = [];
+    if (!Array.isArray(activity.changed_files)) activity.changed_files = [];
+    return activity;
+  }
+
+  function applyToolEvent(message, event) {
+    if (!event || typeof event !== "object") return;
+    if (!message.tools) message.tools = { calls: [], changed_files: [] };
+    const activity = normaliseToolActivity(message.tools);
+    if (event.type === "tool_start" || event.type === "tool_end") {
+      const id = String(event.id || event.tool || "");
+      let call = activity.calls.find(item => String(item.id || "") === id);
+      if (!call) {
+        call = { id };
+        activity.calls.push(call);
+      }
+      Object.assign(call, {
+        tool: event.tool || call.tool || "tool",
+        label: event.label || call.label || "",
+        input: event.input === undefined ? call.input : event.input,
+      });
+      if (event.type === "tool_start") {
+        call.pending = true;
+        if (!call.started) call.started = Date.now();
+      } else {
+        const computed = call.started ? (Date.now() - call.started) / 1000 : 0;
+        delete call.pending;
+        Object.assign(call, {
+          ok: event.ok !== false, output: event.output,
+          error: event.error || "",
+          elapsed: event.elapsed !== undefined ? Number(event.elapsed) || 0 : computed,
+        });
+        delete call.started;
+        if (event.attempts !== undefined) call.attempts = event.attempts;
+        if (event.cached) call.cached = true;
+      }
+    }
+    if (event.tools && typeof event.tools === "object") {
+      message.tools = normaliseToolActivity(event.tools);
+    } else if (Array.isArray(event.changed_files)) {
+      activity.changed_files = event.changed_files.slice();
+    }
+  }
+
+  function toolDetail(call) {
+    const input = call && call.input && typeof call.input === "object" ? call.input : {};
+    for (const key of ["path", "url", "query", "command", "sql", "name"]) {
+      if (input[key]) return String(input[key]);
+    }
+    return "";
+  }
+
+  function toolResultText(call, limit = 0) {
+    if (!call || call.pending) return "";
+    if (call.error) return call.error;
+    if (call.output === undefined || call.output === null) return "";
+    let text;
+    try {
+      text = typeof call.output === "string" ? call.output : JSON.stringify(call.output, null, 2);
+    } catch (error) {
+      text = String(call.output);
+    }
+    return limit > 0 && text.length > limit ? `${text.slice(0, limit)}…` : text;
+  }
+
+  function toolResult(call) {
+    return toolResultText(call, 900);
+  }
+
+  function toolCard(activity, options = {}) {
+    const calls = Array.isArray(activity.calls) ? activity.calls : [];
+    const changed = Array.isArray(activity.changed_files) ? activity.changed_files : [];
+    if (!calls.length && !changed.length) return null;
+    const pending = calls.filter(call => call.pending).length;
+    const failed = calls.filter(call => call.ok === false).length;
+    const status = pending ? Studio.ui.badge("Running", "running")
+      : failed ? Studio.ui.badge(`${failed} failed`, "failed")
+        : Studio.ui.badge("Done", "completed");
+    const count = `${calls.length} call${calls.length === 1 ? "" : "s"}`;
+    const rounds = Number(activity.rounds) > 0
+      ? Studio.ui.badge(`${activity.rounds}/${activity.limit || "?"} rounds`, "muted")
+      : null;
+    const card = h("details", { class: "tool-card", open: Boolean(options.live) });
+    card.append(h("summary", { class: "tool-head" },
+      Studio.icon("terminal", "small"),
+      h("strong", { text: "Tools" }),
+      h("span", { class: "muted small", text: count }), rounds, status));
+    const rows = h("div", { class: "tool-calls" });
+    for (const call of calls) {
+      const detail = toolDetail(call);
+      const result = toolResult(call);
+      const row = h("div", { class: "tool-call" });
+      row.append(
+        Studio.ui.badge(call.pending ? "Running" : call.ok === false ? "Failed" : "Done",
+          call.pending ? "running" : call.ok === false ? "failed" : "completed"),
+        h("code", { class: "tool-name", text: call.tool || "tool" }),
+        detail ? h("span", { class: "tool-detail muted small", text: detail }) : null,
+        call.cached ? Studio.ui.badge("cached", "muted",
+          { title: "Reused from an earlier identical read in this turn." }) : null,
+        Number(call.attempts) > 1 ? Studio.ui.badge(`${call.attempts} attempts`, "warning",
+          { title: "The read-only call recovered after a temporary failure." }) : null,
+        call.pending ? Studio.ui.liveClock(Number(call.started) || Date.now()) : null,
+        !call.pending && call.elapsed !== undefined && Number(call.elapsed) > 0
+          ? h("span", { class: "muted tiny", text: format.duration(Number(call.elapsed)) }) : null);
+      if (result) {
+        row.append(h("details", { class: "tool-output" },
+          h("summary", { text: call.ok === false ? "Error" : "Result" }),
+          h("div", { class: "row" }, Studio.ui.button("Copy result", {
+            small: true,
+            onclick: () => Studio.copy(toolResultText(call), "Tool result copied"),
+          })),
+          h("pre", { class: "tool-output-text", text: result })));
+      }
+      rows.append(row);
+    }
+    card.append(rows);
+    if (changed.length) {
+      card.append(h("div", { class: "row wrap" },
+        h("span", { class: "muted small", text: "Changed" }),
+        changed.slice(0, 8).map(path => Studio.ui.badge(path, "muted"))));
+    }
+    return card;
+  }
+
+  let toolFrame = 0;
+  let toolMessage = null;
+  let toolPhase = "";
+
+  function scheduleToolRender(message, phase) {
+    toolMessage = message;
+    if (phase) toolPhase = phase;
+    if (toolFrame) return;
+    toolFrame = requestAnimationFrame(() => {
+      toolFrame = 0;
+      if (!state.doc || state.loading) return;
+      renderMessages({ keepScroll: true });
+      const entry = liveEntry(toolMessage);
+      if (entry && toolPhase) entry.phase.textContent = toolPhase;
+    });
   }
 
   /* -- swarm replies --------------------------------------------------------- */
@@ -2037,7 +2279,7 @@
   }
 
   async function generateSwarm() {
-    if (state.streaming || !state.doc || !state.doc.model) return;
+    if (state.streaming || state.loading || !state.doc || !state.doc.model) return;
     if (state.voice || state.voiceState === "starting") stopDictation(true);
     if (Studio.voice && Studio.voice.speaking()) Studio.voice.stopSpeaking();
     state.spokenMessage = null;
@@ -2059,8 +2301,8 @@
       swarm: Studio.swarm.create({ model: entry.id, model_name: entry.name }),
     };
     target.messages.push(assistant);
-    renderMessages();
     setStreaming(true);
+    renderMessages();
     const token = ++state.runToken;
     const controller = new AbortController();
     state.abort = controller;
@@ -2070,9 +2312,23 @@
       if (index >= 0) target.messages.splice(index, 1);
     };
     let completed = false;
+    let cancelled = false;
+    const cancelAssistant = () => {
+      if (cancelled) return;
+      cancelled = true;
+      if (assistant.swarm && assistant.swarm.agents.length) {
+        assistant.notice = assistant.notice
+          || "The swarm was stopped before the leader synthesised a result. Agent findings are kept below.";
+        assistant.swarm.meta.finished = true;
+        assistant.swarm.meta.status = "cancelled";
+      } else {
+        dropAssistant();
+      }
+      if (ownsUi()) Studio.toast("Swarm stopped.", "info");
+    };
     try {
       await saveChat(target);
-      await Studio.stream("/api/chat/swarm/stream", {
+      const outcome = await Studio.stream("/api/chat/swarm/stream", {
         model: entry.id, messages, system_prompt: target.system_prompt || "", ...swarmPayload(target),
       }, {
         signal: controller.signal,
@@ -2103,19 +2359,21 @@
           scheduleSwarmCard(assistant, event.type === "done" || event.type === "error");
         },
       });
-      if (!completed && !assistant.error && controller.signal.aborted) {
-        if (assistant.swarm && assistant.swarm.agents.length) {
-          assistant.notice = "The swarm was stopped before the leader synthesised a result. Agent findings are kept below.";
+      if (!completed && !assistant.error && !controller.signal.aborted
+          && !(outcome && outcome.terminal)) {
+        assistant.error = "The reply stream ended before it finished. Retry, or check the Studio log.";
+        assistant.content = assistant.content || assistant.error;
+        if (assistant.swarm) {
           assistant.swarm.meta.finished = true;
-          assistant.swarm.meta.status = "cancelled";
-        } else {
-          dropAssistant();
+          assistant.swarm.meta.ok = false;
+          assistant.swarm.meta.status = "failed";
+          assistant.swarm.meta.error = assistant.error;
         }
-        if (ownsUi()) Studio.toast("Swarm stopped.", "info");
       }
+      if (!completed && !assistant.error && controller.signal.aborted) cancelAssistant();
     } catch (error) {
       if (error.name === "AbortError") {
-        if (!completed && !(assistant.swarm && assistant.swarm.agents.length)) dropAssistant();
+        cancelAssistant();
       } else {
         assistant.error = error.message;
         assistant.content = assistant.content || error.message;
@@ -2178,7 +2436,7 @@
   }
 
   async function generateReply() {
-    if (state.streaming || !state.doc || !state.doc.model) return;
+    if (state.streaming || state.loading || !state.doc || !state.doc.model) return;
     if (state.voice || state.voiceState === "starting") stopDictation(true);
     if (Studio.voice && Studio.voice.speaking()) Studio.voice.stopSpeaking();
     state.spokenMessage = null;
@@ -2192,9 +2450,10 @@
     if (!entry || !entry.available) { Studio.toast(entry ? entry.reason : "Choose an available model first.", "error"); return; }
     const assistantIndex = target.messages.length;
     const assistant = { role: "assistant", content: "", reasoning: "", model: entry.id, model_name: entry.name, pending: true };
+    if (toolsEnabled()) assistant.tools = { calls: [], changed_files: [] };
     target.messages.push(assistant);
-    renderMessages();
     setStreaming(true);
+    renderMessages();
     beginLive(assistant);
     const token = ++state.runToken;
     const controller = new AbortController();
@@ -2205,15 +2464,44 @@
       if (index >= 0) target.messages.splice(index, 1);
     };
     let completed = false;
+    let cancelled = false;
+    const cancelAssistant = () => {
+      if (cancelled) return;
+      cancelled = true;
+      const keptTools = assistant.tools && assistant.tools.calls.length;
+      if (keptTools) {
+        assistant.notice = assistant.notice
+          || "Generation stopped before the model wrote an answer. Tool activity is kept below.";
+      } else {
+        dropAssistant();
+      }
+      if (ownsUi()) {
+        Studio.toast(keptTools ? "Generation stopped."
+          : "Generation stopped. The partial response was discarded.", "info");
+      }
+    };
     try {
       await saveChat(target);
-      await Studio.stream("/api/chat/stream", {
-        model: entry.id, messages, system_prompt: target.system_prompt || "", ...target.settings,
+      const outcome = await Studio.stream("/api/chat/stream", {
+        ...requestSettings(target.settings),
+        model: entry.id, messages, system_prompt: target.system_prompt || "",
+        ...(toolsEnabled() ? toolPayload(target) : {}),
       }, {
         signal: controller.signal,
         onEvent(event) {
           if (!event || typeof event !== "object") return;
           if (event.type === "status" && ownsUi()) $("chat-stream-status").textContent = event.message || "Preparing model…";
+          if (event.type === "tool_start" || event.type === "tool_end") {
+            applyToolEvent(assistant, event);
+            if (ownsUi()) {
+              beginLive(assistant);
+              const live = liveEntry(assistant);
+              if (live) live.phase.textContent = event.type === "tool_start" ? "Using a tool" : "Thinking";
+              if (event.message) $("chat-stream-status").textContent = event.message;
+              scheduleToolRender(assistant,
+                event.type === "tool_start" ? "Using a tool" : "Thinking");
+            }
+          }
           if (event.type === "delta") {
             assistant.content += event.text || "";
             if (ownsUi()) {
@@ -2221,6 +2509,11 @@
               if (liveStream && liveStream.message === assistant) {
                 if (!liveStream.firstToken) liveStream.firstToken = performance.now();
                 liveStream.chars = assistant.content.length;
+                if (Studio.tokens && Studio.tokens.measure) {
+                  const parts = Studio.tokens.measure(event.text || "");
+                  liveStream.ascii += parts.ascii;
+                  liveStream.wide += parts.wide;
+                }
               }
               if ($("chat-stream-status").textContent) $("chat-stream-status").textContent = "";
               scheduleLiveReply(assistant);
@@ -2235,32 +2528,45 @@
             }
           }
           if (event.type === "error") {
+            if (event.tools) applyToolEvent(assistant, event);
             assistant.error = event.error || "Generation failed";
             assistant.content = assistant.content || assistant.error;
           }
           if (event.type === "done") {
             completed = true;
             assistant.content = event.reply || assistant.content;
-            assistant.reasoning = event.reasoning || assistant.reasoning;
+            assistant.reasoning = cleanReasoning(
+              event.reasoning !== undefined ? event.reasoning : assistant.reasoning);
+            if (event.tools) assistant.tools = normaliseToolActivity(event.tools);
             for (const key of ["kind", "usage", "elapsed", "tokens_per_second", "first_token_seconds", "notice", "finish_reason", "served_by"]) {
               if (event[key] !== undefined) assistant[key] = event[key];
             }
           }
         },
       });
-      if (!completed && !assistant.error && controller.signal.aborted) {
-        dropAssistant();
-        if (ownsUi()) Studio.toast("Generation stopped. The partial response was discarded.", "info");
+      if (!completed && !assistant.error && !controller.signal.aborted
+          && !(outcome && outcome.terminal)) {
+        assistant.error = "The reply stream ended before it finished. Retry, or check the Studio log.";
+        assistant.content = assistant.content || assistant.error;
       }
+      if (!completed && !assistant.error && controller.signal.aborted) cancelAssistant();
     } catch (error) {
       if (error.name === "AbortError") {
-        if (!completed) dropAssistant();
+        cancelAssistant();
       } else {
         assistant.error = error.message;
         assistant.content = assistant.content || error.message;
       }
     } finally {
       delete assistant.pending;
+      if (assistant.tools && Array.isArray(assistant.tools.calls)) {
+        for (const call of assistant.tools.calls) {
+          if (!call.pending) continue;
+          delete call.pending;
+          call.ok = false;
+          call.error = call.error || "Stopped before this call finished.";
+        }
+      }
       endLive(assistant);
       cancelLiveReply();
       const current = ownsUi();
@@ -2288,14 +2594,27 @@
         return;
       }
       refreshPreviewSelection();
-      if (completed) {
-        if (state.voiceAuto && Studio.voice && Studio.voice.synthesisSupported()) {
+      const changed = (assistant.tools && Array.isArray(assistant.tools.changed_files)
+        ? assistant.tools.changed_files : [])
+        .concat(assistant.swarm && Array.isArray(assistant.swarm.meta.changedFiles)
+          ? assistant.swarm.meta.changedFiles : []);
+      if (completed || changed.length) {
+        if (completed && state.voiceAuto && Studio.voice && Studio.voice.synthesisSupported()) {
           state.spokenMessage = Studio.voice.speak(assistant.content || "") ? assistant : null;
         }
-        const candidates = Studio.artifacts.messageArtifacts(assistant, assistantIndex)
-          .filter(item => !item.attachment);
-        const artifact = candidates.filter(item => item.previewable).pop() || candidates.pop();
-        autoPreviewArtifact(artifact);
+        const messageArtifact = () => {
+          const candidates = Studio.artifacts.messageArtifacts(assistant, assistantIndex)
+            .filter(item => !item.attachment);
+          autoPreviewArtifact(candidates.filter(item => item.previewable).pop() || candidates.pop());
+        };
+        const workspace = changed.length
+          ? await loadWorkspaceFiles(changed, { refresh: true }) : [];
+        if (!ownsUi()) return;
+        const written = workspace.filter(item => item.previewable).pop() || workspace.pop();
+        if (written) autoPreviewArtifact(written);
+        else if (completed) messageArtifact();
+        if (state.preview.open) renderPreview();
+        else refreshPreviewSelection();
       }
     }
   }
@@ -2331,6 +2650,7 @@
       state.doc.titled = true;
     }
     state.attachments = [];
+    state.composerEpoch += 1;
     $("chat-input").value = "";
     renderAttachments();
     resizeComposer();
@@ -2339,6 +2659,18 @@
     renderMessages();
     refreshPreviewSelection();
     generate();
+  }
+
+  /* Only known sampling options may reach the request.  Imported documents
+     keep their settings so nothing is lost, but they cannot override the
+     selected model, messages or tool loop. */
+  function requestSettings(settings) {
+    const source = settings && typeof settings === "object" ? settings : {};
+    const result = {};
+    for (const key of CHAT_SETTING_KEYS) {
+      if (source[key] !== undefined) result[key] = source[key];
+    }
+    return result;
   }
 
   function normaliseSettings(settings) {
@@ -2380,6 +2712,7 @@
 
   function openSettings() {
     if (!state.doc || state.loading || $("chat-settings-dialog").open) return;
+    const target = state.doc;
     const entry = currentModel();
     const body = Studio.ui.render($("chat-settings-body"));
     const system = h("textarea", { rows: 4, value: state.doc.system_prompt || "", "aria-label": "System prompt", placeholder: "Optional instructions for every message" });
@@ -2461,8 +2794,8 @@
       type: "checkbox", value: state.tools.web, ariaLabel: "Fetch public web pages and news headlines",
     });
     body.append(Studio.components.sectionHeading({
-      title: "Swarm tools",
-      description: "Members work in a workspace that belongs to this conversation. Read-only file tools are on by default; editing files and fetching public web pages are opt-in. Tools apply to Swarm mode.",
+      title: "Chat tools",
+      description: "Tools work in both Solo and Swarm. The conversation owns a workspace; read-only file tools and public web retrieval are on by default, while editing files is opt-in.",
     }));
     body.append(h("div", { class: "row wrap" },
       h("label", { class: "check" }, toolFiles, "Read files"),
@@ -2488,14 +2821,14 @@
     $("chat-settings-save").onclick = async event => {
       for (const input of Array.from(body.querySelectorAll("[data-key]"))) {
         const key = input.dataset.key;
-        if (input.type === "checkbox") state.doc.settings[key] = input.checked;
-        else if (key === "stop") state.doc.settings[key] = input.value.split("\n").map(value => value.trim()).filter(Boolean);
-        else if (["temperature", "top_p", "guidance", "refine_threshold"].includes(key)) state.doc.settings[key] = Number(input.value);
-        else if (["top_k", "max_tokens", "n_ctx", "refine_steps", "candidates"].includes(key)) state.doc.settings[key] = Number(input.value) || 0;
-        else state.doc.settings[key] = input.value;
+        if (input.type === "checkbox") target.settings[key] = input.checked;
+        else if (key === "stop") target.settings[key] = input.value.split("\n").map(value => value.trim()).filter(Boolean);
+        else if (["temperature", "top_p", "guidance", "refine_threshold"].includes(key)) target.settings[key] = Number(input.value);
+        else if (["top_k", "max_tokens", "n_ctx", "refine_steps", "candidates"].includes(key)) target.settings[key] = Number(input.value) || 0;
+        else target.settings[key] = input.value;
       }
-      state.doc.system_prompt = system.value;
-      state.doc.settings = normaliseSettings(state.doc.settings);
+      target.system_prompt = system.value;
+      target.settings = normaliseSettings(target.settings);
       state.autoPreview = autoPreview.checked;
       Studio.store.set("chat-auto-preview", state.autoPreview);
       state.swarmOptions = normaliseSwarmOptions({
@@ -2515,15 +2848,17 @@
       });
       Studio.store.set("chat-tools", state.tools);
       updateModeControls();
-      const saved = await Studio.run(saveChat, event.currentTarget);
+      const saved = await Studio.run(() => saveChat(target));
       if (!saved) return;
       const all = Studio.store.get("chat-settings", {});
       const settings = all && typeof all === "object" && !Array.isArray(all) ? all : {};
-      if (entry) { settings[entry.id] = state.doc.settings; Studio.store.set("chat-settings", settings); }
+      if (entry && target.model) { settings[target.model] = target.settings; Studio.store.set("chat-settings", settings); }
       $("chat-settings-dialog").close();
-      if (state.streaming) updateHeader();
-      else renderMessages({ keepScroll: true });
-      updateBudgetMeter();
+      if (state.doc === target) {
+        if (state.streaming) updateHeader();
+        else renderMessages({ keepScroll: true });
+        updateBudgetMeter();
+      }
     };
     $("chat-settings-dialog").showModal();
     system.focus();
@@ -2553,7 +2888,21 @@
         }
         lines.push("</details>", "");
       }
-      if (message.reasoning) lines.push(`<details><summary>Reasoning</summary>`, "", message.reasoning, "", "</details>", "");
+      const tools = message.tools;
+      if (tools && Array.isArray(tools.calls) && tools.calls.length) {
+        lines.push("<details><summary>Tool activity</summary>", "");
+        for (const call of tools.calls) {
+          const detail = toolDetail(call);
+          const status = call.ok === false ? "failed" : "done";
+          lines.push(`- **${status}** \`${call.tool || "tool"}\`${detail ? ` — ${detail}` : ""}`);
+        }
+        if (Array.isArray(tools.changed_files) && tools.changed_files.length) {
+          lines.push("", `Files changed: ${tools.changed_files.join(", ")}`);
+        }
+        lines.push("", "</details>", "");
+      }
+      const reasoning = message.reasoning ? cleanReasoning(message.reasoning) : "";
+      if (reasoning) lines.push(`<details><summary>Reasoning</summary>`, "", reasoning, "", "</details>", "");
     }
     return lines.join("\n");
   }
@@ -2628,10 +2977,10 @@
         } catch (error) { Studio.toast(error.message, "error"); }
       } },
       { label: "Duplicate conversation", icon: "copy", disabled: !doc || !doc.id || state.streaming, onSelect: duplicateChat },
-      { label: doc && doc.pinned ? "Unpin conversation" : "Pin conversation", icon: "pin", disabled: !doc || !doc.id, onSelect: async () => { doc.pinned = !doc.pinned; await Studio.run(saveChat); updateHeader(); } },
+      { label: doc && doc.pinned ? "Unpin conversation" : "Pin conversation", icon: "pin", disabled: !doc || !doc.id, onSelect: async () => { doc.pinned = !doc.pinned; await Studio.run(() => saveChat(doc)); if (state.doc === doc) updateHeader(); } },
       { label: "Rename", icon: "edit", disabled: !doc || !doc.id, onSelect: async () => {
         const title = await Studio.prompt({ title: "Rename conversation", label: "Title", value: doc.title });
-        if (title) { doc.title = title; doc.titled = true; await Studio.run(saveChat); }
+        if (title) { doc.title = title; doc.titled = true; await Studio.run(() => saveChat(doc)); if (state.doc === doc) updateHeader(); }
       } },
       { label: "Export JSON", icon: "download", disabled: !doc, onSelect: () => Studio.download(`${(doc.title || "mariana-chat").replace(/[^a-z0-9._-]+/gi, "-")}.json`, JSON.stringify(doc, null, 2)) },
       { label: "Import JSON", icon: "upload", onSelect: () => {
@@ -2903,6 +3252,7 @@
     },
     async activate(parameters) {
       const activation = ++state.activateToken;
+      const navigation = state.loadToken;
       state.loading = true;
       updateComposerState();
       updateModeControls();
@@ -2914,12 +3264,18 @@
         await Studio.models.ensure();
         if (activation !== state.activateToken) return;
         await refreshChats();
-        if (activation !== state.activateToken) return;
+        if (activation !== state.activateToken || state.loadToken !== navigation) return;
         if (parameters.id) await loadChat(parameters.id);
         else if (!state.doc
           || (parameters.new === "1" && state.doc.id)
           || (parameters.model && parameters.model !== state.doc.model)) newChat(parameters.model);
         else {
+          if (state.doc && state.doc.id) {
+            // Clicking the Chat navigation link drops the query; keep the open
+            // conversation addressable for a reload or bookmark.
+            const address = `#/chat${Studio.query({ id: state.doc.id })}`;
+            if (window.location.hash !== address) history.replaceState(null, "", address);
+          }
           Studio.ui.fillModels($("chat-model"), { filter: entry => entry.capabilities.chat, value: state.doc.model, includeUnavailable: true });
           if (!state.streaming && state.needsRender) renderMessages();
           updateHeader();

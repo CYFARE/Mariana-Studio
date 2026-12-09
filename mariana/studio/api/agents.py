@@ -10,7 +10,7 @@ from pathlib import Path
 
 from ...agents import aml
 from ...agents.aml import AMLValidationError
-from ...agents.runtime import RunPayloadError
+from ...agents.runtime import RunInputError, RunPayloadError
 from ...agents.templates import get_template, list_templates
 from ..errors import BadRequestError, ConflictError, NotFoundError
 from ..http import EventStream, Response, Router, accepted, created
@@ -31,6 +31,9 @@ def _conflict(action, *arguments):
     """Run a manager call whose ``ValueError`` means "not in this state"."""
     try:
         return action(*arguments)
+    except RunInputError as error:
+        raise BadRequestError(str(error), code="invalid_run_input",
+                              detail={"issues": error.issues}) from error
     except RunPayloadError as error:
         raise BadRequestError(str(error)) from error
     except AMLValidationError as error:
@@ -97,10 +100,10 @@ def read_amp_spec(app, request):
 
 @router.post("/api/agents/validate")
 def validate_agent(app, request):
-    """Validate AML without saving; always answers 200 with ``ok``."""
+    """Validate AML without saving; an ``input`` field also checks the run contract."""
     body = request.json
     try:
-        return app.agents.validate(body)
+        return app.agents.validate(body, body.get("input"), check_input="input" in body)
     except Exception as error:  # noqa: BLE001 - validation reports, it never fails
         return {"ok": False, "errors": [str(error)], "warnings": [], "issues": [
             {"level": "error", "message": str(error), "node": None, "edge": None, "field": None},

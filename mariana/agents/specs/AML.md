@@ -1,4 +1,4 @@
-# Agent Management Language (AML) v1.9
+# Agent Management Language (AML) v1.19
 
 AML is a portable, human-readable format for describing an agent as a directed
 flowchart with abilities, model settings, schedules and run controls. The
@@ -6,7 +6,7 @@ canonical encoding is JSON; YAML is accepted on import when PyYAML is
 installed. Studio stores the normalized JSON form.
 
 - Media type: `application/vnd.mariana.aml+json`
-- Current version: `1.9` (a superset of `1.8`, `1.7`, `1.6`, `1.5`, `1.4`, `1.3`, `1.2`, `1.1` and `1.0`; see [Changelog](#9-changelog))
+- Current version: `1.19` (a superset of `1.18`, `1.17`, `1.16`, `1.15`, `1.14`, `1.13`, `1.12`, `1.11`, `1.10`, `1.9`, `1.8`, `1.7`, `1.6`, `1.5`, `1.4`, `1.3`, `1.2`, `1.1` and `1.0`; see [Changelog](#9-changelog))
 - Transport for execution: [Agent Management Protocol (AMP)](./AMP.md)
 - Studio location: **Agents** workspace → **Spec** panel
 
@@ -19,7 +19,7 @@ debug an automation entirely through HTTP.
 
 ```json
 {
-  "aml": "1.9",
+  "aml": "1.19",
   "kind": "agent",
   "id": "daily-digest",
   "name": "Daily digest",
@@ -28,6 +28,12 @@ debug an automation entirely through HTTP.
   "icon": "⇗",
   "model": "trained-model/mariana.pt",
   "vars": {"team": "support", "dry_run": false},
+  "input_schema": {
+    "type": "object",
+    "required": ["message"],
+    "properties": {"message": {"type": "string", "minLength": 1}},
+    "additionalProperties": false
+  },
   "swarm": {
     "max_agents": 16, "max_steps": 8, "max_rounds": 2, "max_seconds": 300,
     "max_messages": 200, "allow_write": false, "allow_ipc": true,
@@ -73,7 +79,7 @@ debug an automation entirely through HTTP.
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
-| `aml` | string | yes | `"1.9"`, `"1.8"`, `"1.7"`, `"1.6"`, `"1.5"`, `"1.4"`, `"1.3"`, `"1.2"`, `"1.1"` or `"1.0"`. Documents are normalized to `1.9`; any other value validates with a warning. |
+| `aml` | string | recommended | `"1.19"`, `"1.18"`, `"1.17"`, `"1.16"`, `"1.15"`, `"1.14"`, `"1.13"`, `"1.12"`, `"1.11"`, `"1.10"`, `"1.9"`, `"1.8"`, `"1.7"`, `"1.6"`, `"1.5"`, `"1.4"`, `"1.3"`, `"1.2"`, `"1.1"` or `"1.0"`. An omitted value defaults to the current version; documents are normalized to `1.19`, and an unknown value validates with a warning. |
 | `kind` | string | yes | Must be `"agent"`. |
 | `id` | slug | recommended | Lowercase letters, digits and dashes. Derived from `name` when omitted. |
 | `name` | string | yes | Display name, max 120 chars. |
@@ -82,6 +88,7 @@ debug an automation entirely through HTTP.
 | `icon` | string | no | One or two display characters. |
 | `model` | string | no | Default model id from `GET /api/models`. Empty = first available chat model. |
 | `vars` | object | no | Initial flow variables, available as `vars.<name>` before any node runs. At most 100 keys; values are plain JSON. |
+| `input_schema` | object | no | Bounded JSON Schema for the run input. An absent or empty schema accepts any JSON value. See **Run input contract** below. |
 | `swarm` | object | no | Defaults and caps for every `swarm` node in the document. See **Swarm policy** below. |
 | `model_settings` | object | no | `device`, `top_p` defaults for LLM nodes. |
 | `settings` | object | no | Runtime limits, see below. |
@@ -100,6 +107,40 @@ debug an automation entirely through HTTP.
 | `on_error` | `stop` | `stop`, `continue` | `continue` stores `{error, node}` and follows the first outgoing edge. |
 | `max_output_chars` | 60000 | ≥ 1000 | Run history output truncation limit. |
 
+### Run input contract
+
+`input_schema` declares the shape of the value a run must receive. It uses the
+same bounded JSON Schema subset as a `validate` node (see
+[`validate`](#validate-structured-output-guardrail)), including its nesting and
+size limits. When the field is absent or `{}`, every JSON value is accepted.
+
+The schema is checked **before** the first node runs, for every entry point:
+a manual run, a scheduled run (`schedule.input`), and a `subagent` or `foreach`
+child call. Inputs are checked as received: a scalar run input is only wrapped
+as `{"value": ...}` for templates after the contract passes. On a mismatch the
+run does not start. When a schedule is enabled, its `input` is also checked
+during document validation, so an unsatisfiable schedule is reported as a
+warning (`field: "schedule"`) before it fires.
+
+```json
+"input_schema": {
+  "type": "object",
+  "required": ["message"],
+  "properties": {
+    "message": {"type": "string", "minLength": 1},
+    "priority": {"enum": ["normal", "urgent"]}
+  },
+  "additionalProperties": false
+}
+```
+
+In AMP, an input that fails the contract is rejected with HTTP 400,
+`code: invalid_run_input`, and a `detail.issues` list using the same
+`{path, rule, message}` shape as `validate`. An author can test a sample input
+without starting a run by sending it as `input` to
+`POST /api/agents/validate`. Invalid schemas are rejected when the document is
+validated or saved, with `field: "input_schema"` on every issue.
+
 ### Swarm policy
 
 The top-level `swarm` object is both the default and the security envelope for
@@ -116,8 +157,8 @@ every `swarm` node. A node may narrow it, never widen it.
 | `max_memory_entries` | 120 | 0–1000 | Shared-blackboard keys. |
 | `max_memory_chars` | 8000 | 200–100000 | Serialized size of one memory value. |
 | `max_context_chars` | 400000 | 0–2000000 | Run-wide extra prompt characters members may borrow; `0` disables dynamic context. |
-| `max_model_concurrency` | 16 | 1–64 | Concurrent provider calls across the whole swarm. Agents beyond this run in parallel but queue their model turns. |
-| `max_tool_concurrency` | 32 | 1–128 | Concurrent tool executions across the whole swarm. |
+| `max_model_concurrency` | 32 | 1–64 | Concurrent provider calls across the whole swarm. Agents beyond this run in parallel but queue their model turns. |
+| `max_tool_concurrency` | 64 | 1–128 | Concurrent tool executions across the whole swarm. |
 | `max_agent_context_chars` | 96000 | 0–500000 | Most extra context one member may hold at once. |
 | `max_context_item_chars` | 32000 | 500–200000 | Largest slice one context request may return. |
 | `allow_write` | `false` | bool | Members may use write-like tools. |
@@ -147,7 +188,7 @@ type-specific. Unknown top-level node keys are ignored.
 | `end` | output | Finishes the run. | `{"output": "<template>"}` |
 | `llm` | intelligence | Calls a model once. | `model`, `system`, `prompt`, `format` (`text`/`json`), `temperature`, `max_tokens`, `fallback_model` |
 | `agent` | intelligence | **AI agent** (1.1): a model that chooses abilities itself until it has an answer. | `model`, `system`, `goal`, `abilities` (ids; empty = all granted), `max_iterations` (1–40), `temperature`, `max_tokens`, `fallback_model` |
-| `swarm` | intelligence | **Agent swarm** (1.4): a leader model plans a team, members work, talk, remember and review, then the leader synthesises. | `model`, `leader_model`, `system`, `goal`, `agents`, `tools`, `strategy`, `rounds`, `max_agents`, `max_steps`, `max_seconds`, `write`, `memory`, `ipc` |
+| `swarm` | intelligence | **Agent swarm** (1.4): a leader model plans a team, members work, talk, remember and review, then the leader synthesises. | `model`, `leader_model`, `system`, `goal`, `agents`, `tools`, `strategy`, `rounds`, `max_agents`, `max_steps`, `max_seconds`, `checks`, `write`, `memory`, `ipc` |
 | `tool` | action | Executes a granted ability. | `ability` (ability id), `input` (template/JSON) |
 | `condition` | logic | Boolean branch. | `{"expression": "<safe expression>"}` |
 | `assert` | logic | **Assert** (1.7): fail the run when a safe expression is false; a guardrail for a contract. | `expression`, `message` (template; `{{ expression }}` and `{{ value }}` are available) |
@@ -185,13 +226,18 @@ model in the library:
 
 The runtime also accepts DeepSeek's DSML `<invoke>` markup and provider-native
 function calls. Native definitions are derived from the ability's `params`;
-provider-safe aliases (`file_read`) are translated back to the ability id.
+provider-safe aliases (`file_read`) are translated back to the ability id. A
+prompted reply may also use the provider's own `{"tool_calls": [...]}` or
+`{"function_call": ...}` envelope; JSON-string arguments are decoded.
 Every spelling produces the same `tool_call` and `tool_result` events and obeys
 the same allow-list, write scope and sandbox. An endpoint that rejects native
 tools falls back to the prompted JSON form.
 
 A `calls` array runs several tools in order and returns all observations in one
-message. A `plan` updates `events` (type `plan`) without ending the loop. A reply
+message. A reply that contains only two or more tool-call objects as siblings is
+also treated as a batch, so a model that omits the `calls` envelope does not lose
+the earlier call; prose or quoted JSON still keeps the last-action rule. A `plan`
+updates `events` (type `plan`) without ending the loop. A reply
 that is not such an object is taken as the final answer. An unknown, disabled or
 failing tool is reported back to the model, which may recover. All sandbox rules
 of §5 apply to every call.
@@ -253,7 +299,8 @@ the final answer. The leader may be a different model (`leader_model`).
 | `goal` | `last` | Task for the whole swarm. |
 | `criteria` | – | Optional acceptance checks, one per line. The leader must verify them in the final answer; empty lets it derive testable criteria from the goal. |
 | `system` | – | Extra instructions shared by every member. |
-| `agents` | `[]` | Optional `[{id, label, role, task, instruction, tools, writes, read_only, context_chars, depends_on, plan}]`. Empty lets the leader choose the team, its plans and dependencies. A writing member needs a `writes` scope; omit it to keep that member read-only. |
+| `agents` | `[]` | Optional `[{id, label, role, lead, task, instruction, description, model, effort, fast, deny_tools, tools, writes, read_only, context_chars, depends_on, plan}]`. `lead` groups a subagent under a team lead without changing dependency order. `deny_tools` removes granted abilities per member (`["*"]` removes all); `model`, `effort` and `fast` override the model call for that member. Empty lets the leader choose the team, its plans and dependencies. A writing member needs a `writes` scope; omit it to keep that member read-only. |
+| `delegate` | inferred | Optional boolean or empty string. `true` runs the first supplied member as a delegation with no leader plan, review loop or synthesis; `false` keeps leader planning; `""` (or omitted) infers: one supplied member with the `auto` strategy delegates, several members form a team. Discovery exposes this as a tri-state select. |
 | `tools` | all granted | Ability ids members may use. `[]` means every granted ability. |
 | `strategy` | `auto` | `auto`, `map_reduce`, `peer_review`, `debate` or `pipeline`. |
 | `rounds` | `1` | Peer-review/revision rounds, 0–4. The leader may choose fewer, never more. Each round reviews then revises. |
@@ -263,25 +310,38 @@ the final answer. The leader may be a different model (`leader_model`).
 | `max_agents` | `16` | Team size, 1–64. |
 | `max_steps` | `6` | Model rounds per member per phase, 1–12. |
 | `max_seconds` | `240` | Active time budget, 10–1800. |
+| `checks` | `[]` | Up to 6 verification commands (for example `python -m pytest -q`). After a write phase the coordinator runs up to 3 of them, records each result, emits `swarm_verify`, turns a failure into a mission gap and an unmet criterion, and puts the failure in the synthesis. Empty lets the runtime detect test/lint/build commands from the project when a `shell.exec` or `env.run` tool is granted. |
 | `write` | `false` | Members may use write-like tools. Requires top-level `swarm.allow_write`. |
 | `memory` | `true` | Shared blackboard. |
 | `ipc` | `true` | Agent-to-agent messages. |
 
 The team shape is the leader's decision, using the goal and any `agents` the
-caller supplied. Explicit member tasks win; the leader can add roles, tools,
-write scopes, plans and extra members up to `max_agents`. `depends_on` turns the
-team into a small DAG: members whose dependencies are still running wait, and
-each dependency wave runs concurrently. Unknown ids, self-dependencies and
+caller supplied. A single supplied member with the `auto` strategy is a
+delegation: the worker runs directly and its answer is the node output, with no
+leader planning, review loop or synthesis. Two or more members start a team.
+Explicit member tasks win; the leader can add roles, tools, write scopes, plans
+and extra members up to `max_agents`. An explicit `agents` list may hold up to
+64 entries. A `lead` field groups a subagent under a
+coordinator for prompts, review assignment and the UI; it is not a dependency
+edge, so a lead and its subagents run in the same wave unless `depends_on`
+requests a hand-off. A team lead reviews its own subagents first in a feedback
+round, and up to half of the review slots are reserved for team leads so a
+leader's cross-team picks cannot crowd them out. The mission graph records the
+team `spawns` edge. `depends_on` turns
+the team into a small DAG: members whose dependencies are still running wait,
+and each dependency wave runs concurrently. Unknown ids, self-dependencies and
 cycles are removed by the coordinator with a warning. `strategy: "pipeline"`
-runs members in order and gives each one the previous outputs; every other
-strategy uses dependency waves (members without dependencies start together).
+runs members in dependency order and gives each one the previous outputs; every
+other strategy uses dependency waves (members without dependencies start
+together).
 
 **Leader protocol.** The leader answers with one JSON object per phase:
 
 ```json
 {"strategy": "map_reduce|peer_review|debate|pipeline", "rounds": 0,
  "success_criteria": ["testable check"],
- "agents": [{"id": "...", "label": "...", "role": "...", "task": "...",
+ "agents": [{"id": "...", "label": "...", "role": "...", "lead": "<team lead id>",
+              "task": "...",
               "instruction": "...", "tools": ["ability-id"], "writes": ["src/"],
               "read_only": true, "context_chars": 16000,
               "depends_on": ["<member-id>"],
@@ -352,14 +412,18 @@ the third attempt. Every member reports `tool_calls`, `tool_failures` and
 `tool_retries`, and the same retry/hint rules apply to an `agent` node.
 
 **Shared knowledge.** Before the work phase the runtime seeds the blackboard with
-`swarm.goal` and `swarm.plan` (strategy, rounds, success criteria and each
-member's id, label, role, task, instruction, dependencies and plan), authored by
-`leader`. When a member finishes a work or
+`swarm.goal` and `swarm.plan` (strategy, rounds, success criteria and a compact
+team snapshot: id, label, lead and, while it fits, role, dependencies and task),
+authored by `leader`. A large team is progressively compacted to stay inside
+`max_memory_chars`; if the entry had to shrink, the run records a warning.
+When a member finishes a work or
 revision phase its result is written to `result.<member-id>` (label, role, score,
 version, summary and output) as that member, so peers never need to ask for it.
 Member and reviewer prompts include a short peer-results digest
-(`label (id, role, vN, score S): output`) and the team list with every member's
-task; long values remain on the blackboard and are read with `memory get`. These
+(`label (id, role, vN, score S): output`) and a bounded team directory: the
+member's own lead and subagents first, then a sample of peers, with the rest
+summarised by count. Long values remain on the blackboard and are read with
+`memory get`. These
 writes count against `max_memory_entries`; when the board is full, automatic
 writes are skipped and the run continues. Duplicate plan tasks (case- and
 whitespace-insensitive) are dropped with a warning so two members never do the
@@ -418,8 +482,9 @@ kinds, sizes, per-sender quotas, `reply_to` links and memory keys are checked.
 Messages are data and never become tool calls. Members can use only their
 assigned abilities; when writes are enabled, write calls are serialized and a
 member's `writes` prefixes are enforced before the sandbox runs. A member with
-no `writes` scope is read-only unless it explicitly sets `read_only: false`;
-`writes: ["*"]` grants unrestricted sandbox writes. A member with
+no `writes` scope is read-only unless it explicitly sets `read_only: false` or
+the server grants OS access to that writing run; `writes: ["*"]` grants
+unrestricted sandbox writes. A member with
 a write scope cannot use `shell.exec`, because a command cannot be constrained
 to that scope. The time budget is checked before every model and tool call, and
 the run stops waiting at the deadline even when a backend ignores cancellation;
@@ -606,6 +671,13 @@ len(nodes.list.files) > 3 and not vars.paused
 Abilities are **granted** on the agent document and referenced by node `data.ability`.
 A node cannot use an ability that is not listed. `enabled: false` disables it.
 
+Before an ability runs, its required input keys are checked against the merged
+grant configuration and call input. A `file.write` therefore cannot blank a file
+because `content` was omitted; an explicit empty `content`, or an empty
+`file.edit` replacement `new`, is accepted as intentional. Native tool schemas
+use each ability's real required keys and leave free-form `json` parameters
+unconstrained, so an array input such as `sqlite.query.params` is valid.
+
 ```json
 {"id": "fetch", "type": "http.fetch", "label": "Fetch", "enabled": true,
  "config": {"method": "GET", "timeout": 15, "allow_private": false}}
@@ -614,23 +686,35 @@ A node cannot use an ability that is not listed. `enabled: false` disables it.
 | Type | Config | Output |
 |---|---|---|
 | `http.fetch` | `url` or node input, `method`, `headers`, `body`, `timeout`, `allow_private`, `extract` (`raw`/`text`), `max_chars` | `status`, `headers`, `body`, `json` when parseable; with `extract: "text"`, `text` (readable text, HTML stripped) replaces `body` |
+| `download.fetch` | `url`, `path` (file or folder), `connections` (1–16), `tool` (`auto`/`builtin`/`aria2c`/`axel`/`lftp`/`bits`/`powershell`/`curl`/`wget`/`wget2`/`bitsadmin`/`certutil`), `sha256`, `expected_bytes`, `resume`, `overwrite`, `timeout`, `probe` | `path`, `bytes`, `sha256`, `tool`, `parallel`, `native`, `platform`, `connections`, `ranges`, `resumed`, `verified`, `seconds`, `url`, `content_type`, and the help-derived `command` when a native tool ran; a checksum mismatch removes the file |
 | `news.headlines` | `url` (empty = Google News), `query`, `source` (`auto`/`google`/`bing`), `region`, `language`, `date`, `limit` (1–50), `include_summary`, `timeout` | `url`, `source_used`, `feed_title`, `items[{title, link, source, published, date}]`, `count`, `total`, `date_matched`, `latest_date`, `dates`, `note`; `auto` tries Google News then Bing News |
 | `browser.fetch` | `url`, `timeout`, `max_chars` | `title`, `text`, `chars`, `truncated`, `engine`; renders JavaScript in Playwright or a Chromium binary and requires OS access |
-| `file.read` | `path`, `start_line`, `end_line` (default 200 lines) | `path`, `content`, `start_line`, `end_line`, `total_lines` (null while streaming a large file), `truncated`; a directory returns `entries`, a binary file returns `binary: true`, and a large file returns `large_file: true` |
-| `file.write` | `path`, `content` | `path`, `bytes`, `written` |
+| `browser.act` | `url`, `actions` (up to 20 objects: `click`, `fill`, `press`, `select`, `check`, `uncheck`, `hover`, `wait`, `wait_for`, `scroll`, `goto`, `reload`, `back`, `forward`, `upload`, `focus`, `blur`), `timeout`, `max_chars`, `include_links`, `include_forms`, `include_aria`, `screenshot`, `screenshot_path`, `full_page` | `url`, `title`, `text`, `links`, `forms`, `aria?`, `actions[{index, type, ok, error?}]`, optional `screenshot`; requires Playwright and OS access, and a route guard aborts private-address requests made by page JavaScript |
+| `browser.screenshot` | `url`, `path`, `actions`, `width`, `height`, `full_page`, `ocr`, `timeout` | `path`, `bytes`, `mime`, `width`, `height`, `analysis` (brightness, contrast, dominant colours), `ocr?`; saves under the sandbox and requires OS access |
+| `image.inspect` | `path`, `ocr` | `format`, `width`, `height`, `mime`, `exif?`, `analysis`, `ocr?`; local image analysis with Pillow and Tesseract as optional extras |
+| `vision.analyze` | `path`, `question`; author config `endpoint`, `model`, `api_key_env`, `detail`, `max_tokens`, `timeout` | `answer`, `model`, `host`, `has_api_key`, `usage`; sends one image to an author-configured OpenAI-compatible multimodal endpoint and requires OS access |
+| `code.outline` | `path`, `max_symbols` | `language`, `engine` (`ast`/`regex`), `total_lines`, `symbols[{name, kind, line, end_line?, signature?, decorators?, doc?, depth}]`, `imports`, `truncated`, `parse_error?` |
+| `code.verify` | `commands` (list of strings or argv lists), `path`, `venv`, `timeout` (total), `max_commands`, `fail_fast` | `ok`, `verified`, `passed`, `failed`, `unavailable`, `skipped`, `checks[{command, ok, returncode, timed_out, seconds, output, failures, unavailable?, reason?, install?}]`, `project`, `venv`, `python`, `python_version`, `timeout`, `hint`; commands run without a shell and use the project venv (including lane-named folders) |
+| `file.inspect` | `path`, `preview_chars`, `max_entries`, `ocr` | `mime`, `kind`, `language`, `binary`, `encoding?`, `line_count?`, `preview?`, `structured?`, `entries?`, `tables?`, `width`/`height`, `exif?`, `analysis?`, `hex?`, `hint`; type-aware metadata for any file |
+| `file.read` | `path`, `start_line`, `end_line` (default 200 lines) | `path`, `content`, `start_line`, `end_line`, `total_lines` (null while streaming a large file), `truncated`, `bytes`, `sha256` (null while streaming); a directory returns `entries`, a binary file returns `binary: true`, and a large file returns `large_file: true` |
+| `file.write` | `path`, `content`, `expected_sha256` | `path`, `bytes`, `written`, `sha256`; a mismatched expected hash refuses the write |
 | `file.list` | `path`, `pattern`, `recursive`, `max_entries` | `path`, `pattern`, `entries[{path, type, bytes?, modified?}]`, `files[{name, bytes, modified, path}]`, `truncated` |
-| `file.edit` | `path`, `old`, `new`, `replace_all` | `path`, `replacements`, `bytes`, `changed`; the old text must be unique unless `replace_all` |
+| `file.edit` | `path`, `old`, `new`, `replace_all`, `expected_sha256` | `path`, `replacements`, `bytes`, `changed`, `sha256`; the old text must be unique unless `replace_all`, a miss suggests the closest block, and a mismatched expected hash refuses the edit |
 | `file.search` | `query`, `regex` (default true; an invalid pattern is searched literally), `case_sensitive`, `include` (comma-separated globs), `max_results` | `query`, `matches[{path, line, text}]`, `files_scanned` (null when Git grep ran), `truncated`, `engine`, `regex_fallback?` |
 | `file.tree` | `max_entries` (up to 20,000), `depth` | `entries[{path, type, bytes?}]`, `truncated`, `depth`; dependency folders are skipped |
 | `file.delete` | `path` | `path`, `deleted` |
-| `code.diagnostics` | `path` (file, folder or empty) | `files_checked`, `issues[{path, line, column, message, rule, severity}]`, `ok`; checks Python syntax, JSON and optional pyflakes rules |
+| `code.diagnostics` | `path` (file, folder or empty) | `files_checked`, `files_skipped`, `files_unsupported`, `unsupported_extensions`, `supported_extensions`, `issues[{path, line, column, message, rule, severity}]`, `ok`, `note` (when nothing was checked); checks Python syntax (`.py`, `.pyw`) and JSON, plus optional pyflakes rules. `ok` is true only when at least one supported file was checked and no issues were found. |
 | `sqlite.query` | `path`, `sql`, `params` (list or object), `max_rows`, `timeout`; ability config `write` (default false) | `columns`, `rows`, `row_count`, `truncated`, `changes`; one parameterized SQLite statement in the sandbox |
 | `csv.read` | `path`, `delimiter`, `header` (default true), `max_rows` | `columns`, `rows` (objects), `row_count`, `truncated`; CSV/TSV in the sandbox |
-| `git.inspect` | `action` (`status`/`diff`/`log`), `path`, `staged`, `limit`, `max_chars` | Read-only `branch`, `files`, `diff` or `commits` for a Git repository inside the sandbox (git must be installed) |
+| `git.inspect` | `action` (`status`/`diff`/`log`), `path`, `staged`, `limit`, `max_chars` | Read-only `branch`, `files`, `diff` or `commits` for a Git repository inside the sandbox (git must be installed); every result carries `repository: true`, and an empty repository's log returns `commits: []` with a hint |
 | `memory` | `action`, `key`, `value` | memory result |
 | `math.eval` | `expression` | `expression`, `value` |
 | `time.now` | – | `local`, `utc`, `epoch` |
-| `shell.exec` | `command`, `timeout` (1–120 s) | `returncode`, `stdout`, `stderr`, `ok` |
+| `env.inspect` | `path`, `max_files` | `languages`, `kinds`, `manifests` (parsed name, dependencies and scripts), `commands` (install/test/lint/build/run), `test_frameworks`, `tests`, `files`, `entry_points`, `packages`, `venvs`, `toolchains`, `summary`; a bounded project survey |
+| `env.create` | `kind` (`auto`/`python`/`node`), `path`, `python`, `install`, `upgrade_pip`, `timeout` | `venv` (`path`, `python`, `version`), `commands[{command, ok, returncode, output?}]`, `installed`; creates a venv with `python -m venv` or installs Node dependencies from the lockfile; requires OS access and only uses fixed argument lists |
+| `env.run` | `command`, `venv`, `timeout` (1–600 s), `shell` | `command`, `venv`, `python`, `python_version`, `returncode`, `stdout`, `stderr`, `ok`, `timeout`, optional `timeout_requested`/`timeout_clamped`; detects a project venv at the workspace root, including lane-named folders such as `.venv-gil`, and runs with `VIRTUAL_ENV` and its scripts folder on PATH; a string is split with `shlex` unless `shell` is true; requires OS access |
+| `shell.exec` | `command`, `cwd` (relative to the sandbox), `timeout` (1–600 s) | `command`, `cwd`, `venv`, `returncode`, `stdout`, `stderr`, `ok`, `timeout`, optional `timeout_requested`/`timeout_clamped`, `warning` when a `cd` failed; the project venv is put on PATH; the hardcoded denylist blocks catastrophic recursive deletes before the command runs |
+| `ask_user` | `question`, `options` (a list of two or more labels), `allow_free_text`, `timeout` | `question`, `selected` (the chosen label or free-text answer); an interactive client renders the question, a non-interactive run returns a clear error instead of guessing |
 
 ### Security model
 
@@ -646,21 +730,31 @@ A node cannot use an ability that is not listed. `enabled: false` disables it.
   retries the query on Bing News when Google returns nothing, and `source: bing`
   selects Bing directly. Both news and HTTP can reach private addresses when the
   server owner enables **OS access**.
-- `browser.fetch` renders a page with Playwright or a Chromium binary and returns
-  its visible text. It requires **OS access** and reports an actionable install
-  hint when no browser is available.
+- `browser.fetch`, `browser.act` and `browser.screenshot` require **OS access**.
+  The Playwright path installs a request route that aborts private-address
+  requests made by page JavaScript; the URL check applies to redirects and
+  every `goto` action. `browser.screenshot` writes only inside the sandbox. The
+  Chromium binary fallback can enforce only the initial URL, not subrequests;
+  use Playwright when loading an untrusted page.
+- `vision.analyze` sends an image off the machine and therefore requires **OS
+  access**. The endpoint, model and API-key environment variable are author
+  configuration; model input cannot redirect the image. The key is read from the
+  environment and never returned.
+- `env.create` and `env.run` require **OS access**. They use fixed argument
+  lists, restrict the interpreter name, install only from a project manifest or
+  lockfile, and enforce a timeout.
 - `sqlite.query` opens a sandbox database read-only unless the ability config sets
   `write: true`; a model or node input cannot widen that permission. `ATTACH` is
   denied, and every query runs with a deadline.
 - `git.inspect` runs fixed, read-only `git status`, `git diff` or `git log`
   arguments with external diffs, text conversion, pager and fsmonitor disabled.
   It never accepts a shell command.
-- `shell.exec` requires the server owner to opt in, either with
-  `allow_os_access` in Studio settings, `MARIANA_AGENT_ALLOW_OS=1`, or
-  `MARIANA_AGENT_ALLOW_SHELL=1`; otherwise the node fails with an actionable
-  error. OS access also lets HTTP tools reach private addresses and enables
-  `browser.fetch`. A model cannot widen this permission from a node input or an
-  imported AML document.
+- `shell.exec`, `env.create` and `env.run` require the server owner to opt in,
+  either with `allow_os_access` in Studio settings, `MARIANA_AGENT_ALLOW_OS=1`,
+  or `MARIANA_AGENT_ALLOW_SHELL=1`; otherwise the node fails with an actionable
+  error. OS access also lets HTTP tools reach private addresses and enables the
+  browser and vision abilities. A model cannot widen this permission from a node
+  input or an imported AML document.
 - A `swarm` shares no channels or memory with another swarm or run. Member
   messages, blackboard entries and write scopes are validated by the runtime;
   write-like member calls are serialized and require both `swarm.allow_write`
@@ -731,6 +825,8 @@ input. Overlapping runs for the same agent are skipped.
     and give each writing member a disjoint `writes` scope. A member without a
     scope stays read-only; use `writes: ["*"]` only when unrestricted sandbox
     writes are intended.
+15. Declare `input_schema` when the flow expects a fixed input shape, and test a
+    representative input through `POST /api/agents/validate` before scheduling.
 
 ---
 
@@ -738,7 +834,7 @@ input. Overlapping runs for the same agent are skipped.
 
 ```json
 {
-  "aml": "1.9",
+  "aml": "1.17",
   "kind": "agent",
   "id": "support-triage",
   "name": "Support triage",
@@ -774,6 +870,162 @@ input. Overlapping runs for the same agent are skipped.
 ---
 
 ## 9. Changelog
+
+### 1.19
+
+- Swarm plans may group members into two-level teams with an optional `lead`
+  field on a member. A lead is a grouping for prompts, review assignment and
+  the UI, not a dependency edge: leads and their subagents run in the same wave
+  unless `depends_on` requests a hand-off. A team lead reviews its own subagents
+  first in a feedback round, and the mission graph records the team relation.
+- Large teams keep a bounded prompt: the team list names the member's own lead
+  and subagents plus a peer sample, and team-lead reviews keep a reserved share
+  of `max_reviews`. The shared `swarm.plan` seed is compacted to fit
+  `max_memory_chars`, and a pipeline runs members in dependency order. An
+  explicit `agents` list may contain up to 64 entries.
+- The default swarm model/tool concurrency rises to 32/64. The IDE and Chat set
+  the model semaphore to the team ceiling, so a full first wave can call the
+  provider together.
+
+### 1.18
+
+- New `download.fetch` ability for large public downloads. It writes inside the
+  sandbox, uses parallel HTTP `Range` requests with a resumable `.part` manifest
+  by default (standard library only), verifies size and optional SHA-256, and
+  removes a file that fails its checksum. With OS access it detects native tools
+  on the current platform: aria2c, axel and lftp for multi-connection transfers;
+  Windows BITS, PowerShell, bitsadmin and certutil; and curl or wget/wget2 for a
+  resumable single stream. Each candidate's own help output is parsed and a
+  no-shell command is assembled only from the options it documents. A transfer
+  with `Authorization`, `Cookie` or another sensitive header stays on the
+  built-in path so the value never appears in a process list. The result reports
+  the chosen tool, platform, parallel/native flags, connection count, resumed
+  state and command.
+
+### 1.17
+
+- Local commands stream progress while they run. `shell.exec`, `env.run`,
+  `env.create` and `code.verify` emit `tool_output` events (`call`, `iteration`,
+  `tool`, `text`) before the final `tool_result`; long commands therefore show
+  live output instead of appearing silent until completion.
+- Swarm members stream reasoning separately from their visible answer:
+  `swarm_agent_reasoning` (`swarm`, `agent`, `iteration`, `phase`, `round`,
+  `text`). A UI can show parallel thinking without mixing it into the final
+  member text.
+
+### 1.16
+
+- Project commands no longer inherit the runtime's own virtual environment.
+  `env.run`, `code.verify` and `shell.exec` detect a venv at the workspace root,
+  including lane-named folders such as `.venv-gil`, put it on PATH and report the
+  resolved `python` path. Without one, the server venv is removed from PATH.
+- `code.verify` distinguishes a missing linter or module from a code failure:
+  the check carries `unavailable: true`, a `reason` and an `install` clue, and
+  the result counts `unavailable` and `skipped` separately from `failed`.
+- `env.run` and `shell.exec` accept a timeout up to 600 seconds and report a
+  clamped request with `timeout_requested` and `timeout_clamped`.
+- `shell.exec` accepts `cwd` (relative to the sandbox) so a command does not need
+  an absolute `cd`; a failed `cd` sets `ok: false` and adds `warning` even when
+  a later command exits 0.
+
+### 1.15
+
+- New `code.outline` ability returns classes, functions, methods, types and
+  imports with line numbers. Python uses the AST; other languages use bounded
+  line patterns, and binary files are refused.
+- New `code.verify` ability runs up to five test/lint/build commands without a
+  shell, uses the project virtual environment automatically, returns each
+  status, return code, output tail and parsed failure lines, and reports
+  `ok: false` when no check ran. Commands are author-supplied or detected from
+  the project; OS access is required.
+- `file.read` returns a whole-file `sha256` (and byte size) when the file is
+  fully read. `file.write` and `file.edit` accept `expected_sha256` and refuse a
+  stale write instead of overwriting a concurrent change. `file.inspect`
+  includes the hash when the file is within the version-check limit.
+- `file.edit` on a missing exact block now returns the closest block with line
+  numbers and a similarity score; an ambiguous block lists its first occurrence
+  lines. The edit is never applied automatically.
+
+### 1.14
+
+- New coding abilities: `file.inspect` (MIME, kind, language, image dimensions,
+  archive entries, SQLite tables and a bounded preview), `image.inspect` (local
+  pixel analysis and optional OCR), `env.inspect` (project survey), `env.create`
+  (Python virtual environment or Node dependency install) and `env.run` (run a
+  command with the project virtual environment on PATH).
+- New browser and vision abilities: `browser.act` (bounded click/fill/press/wait
+  /scroll/goto/upload actions), `browser.screenshot` (save and analyse a page
+  image) and `vision.analyze` (ask an author-configured OpenAI-compatible
+  multimodal endpoint about an image).
+- `browser.fetch` now installs a Playwright route guard that aborts requests to
+  private addresses made by page JavaScript, not only the top-level URL.
+- A `swarm` node accepts `checks`; the coordinator verifies a write phase,
+  reports `swarm_verify`, and turns a failed check into a gap and an unmet
+  criterion. Two members writing the same file emit `swarm_conflict` and a gap.
+- A swarm plan may name up to 64 edited files; a plan larger than the agent
+  budget is split into one editor batch per slot instead of dropping entries.
+
+### 1.13
+
+AML 1.13 is additive. Every 1.12, 1.11, 1.10, 1.9, 1.8, 1.7, 1.6, 1.5, 1.4,
+1.3, 1.2, 1.1 and 1.0 document is valid and runs unchanged.
+
+- The `code.diagnostics` result distinguishes a clean pass from an unchecked
+  target. It now returns `files_skipped`, `files_unsupported`,
+  `unsupported_extensions`, `supported_extensions` and a `note` when no file
+  was checked; `ok` is true only after at least one supported file passes.
+  Python `.pyw` files are checked, while unsupported languages are reported
+  instead of being silently skipped.
+- The `git.inspect` status, diff and log results carry `repository: true`. A
+  repository without commits returns an empty `commits` list with a hint
+  instead of a tool error.
+
+### 1.12
+
+AML 1.12 is additive. Every 1.11, 1.10, 1.9, 1.8, 1.7, 1.6, 1.5, 1.4,
+1.3, 1.2, 1.1 and 1.0 document is valid and runs unchanged.
+
+- Discovery now exposes the `swarm` node `delegate` field as a tri-state choice
+  (`""` infer, `"true"` always delegate, `"false"` never delegate), matching
+  the runtime. Numeric node fields and `model_settings` are validated at save
+  time instead of failing during a run.
+- Malformed array entries, nested `data`/`config`, string `enabled` flags and
+  non-JSON YAML scalars are reported as field-scoped issues instead of being
+  silently dropped or crashing the validator.
+- DSML parsing now accepts V4 `tool_calls`, V3.2 `function_calls` and V3.1
+  special-token calls; string parameters preserve their exact bytes, and bare
+  markup inside a string value is never executed as another tool call.
+- AMP discovery publishes each ability's required input keys and the template
+  routes, and `input_schema.applies_to` includes `foreach`.
+
+### 1.11
+
+AML 1.11 is additive. Every 1.10, 1.9, 1.8, 1.7, 1.6, 1.5, 1.4, 1.3, 1.2, 1.1 and
+1.0 document is valid and runs unchanged.
+
+- New `ask_user` ability: a decision question with at least two options or an
+  optional free-text answer. The IDE shows the question and returns the chosen
+  answer to the model, so a run stops and asks instead of guessing or spending
+  steps on the wrong interpretation. A client with no interactive channel
+  receives an explanatory error; the ability never invents an answer.
+
+### 1.10
+
+AML 1.10 is additive. Every 1.9, 1.8, 1.7, 1.6, 1.5, 1.4, 1.3, 1.2, 1.1 and 1.0
+document is valid and runs unchanged.
+
+- New optional top-level `input_schema`: a bounded JSON Schema for the run
+  input. It is checked before the first node for manual, scheduled and
+  subagent runs, so a malformed request fails with a precise path instead of
+  producing a confusing flow error. An absent or empty schema accepts any
+  JSON input.
+- Swarm member objects accept `description`, `model`, `effort`, `fast` and
+  `deny_tools`, and a `swarm` node accepts `delegate`. One supplied member with
+  the `auto` strategy is a delegation with no leader plan, review loop or
+  synthesis; several members keep the leader-driven team. Together with the
+  unchanged `subagent` node, this is the single delegation surface for flows.
+- `kind` is checked when present; a document that declares another kind is
+  rejected instead of being silently normalized.
 
 ### 1.9
 

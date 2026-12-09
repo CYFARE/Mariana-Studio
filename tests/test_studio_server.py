@@ -9,7 +9,13 @@ import urllib.request
 
 import pytest
 
-from mariana.studio.server import _hostname
+from mariana.studio.server import (
+    _hostname,
+    _is_loopback_host,
+    _require_bind_permission,
+    make_server,
+    run,
+)
 from tests.helpers import read_events, request, request_error, studio
 
 
@@ -27,6 +33,31 @@ def raw(base, method, path, body=None, headers=None):
         connection.request(method, path, body=body, headers=headers or {})
         response = connection.getresponse()
         return response.status, dict(response.getheaders()), response.read()
+    finally:
+        connection.close()
+
+
+def test_the_transport_disables_nagle_and_buffers_writes(server):
+    instance, _ = server
+    handler = instance.RequestHandlerClass
+    assert handler.disable_nagle_algorithm is True
+    assert handler.wbufsize >= 8192
+    assert instance.request_queue_size >= 64
+
+
+def test_keep_alive_serialises_buffered_responses(server):
+    _, base = server
+    host, port = base.rsplit("//", 1)[1].split(":")
+    connection = http.client.HTTPConnection(host, int(port), timeout=15)
+    try:
+        for _ in range(4):
+            connection.request("GET", "/api/state")
+            response = connection.getresponse()
+            assert response.status == 200
+            assert json.loads(response.read())["name"] == "Mariana Studio"
+        connection.request("HEAD", "/api/state")
+        response = connection.getresponse()
+        assert response.status == 200 and response.read() == b""
     finally:
         connection.close()
 
@@ -86,7 +117,9 @@ def test_errors_share_one_shape_and_never_leak_tracebacks(server, monkeypatch, c
     monkeypatch.setattr(instance.app.training, "state", explode)
     status, body = request_error(base + "/api/job")
     assert status == 500 and body["code"] == "server_error"
-    assert body["error"] == "Internal error: RuntimeError: secret internal detail"
+    assert "secret internal detail" not in json.dumps(body)
+    assert "Retry the request" in body["error"]
+    assert len(body["detail"]["request_id"]) == 16
     assert "Traceback" not in json.dumps(body)
     assert "Traceback" in capsys.readouterr().err  # the operator still gets it on stderr
 
@@ -96,6 +129,10 @@ def test_responses_carry_security_headers(server):
     status, headers, body = raw(base, "GET", "/api/state")
     assert status == 200 and headers["X-Content-Type-Options"] == "nosniff"
     assert headers["Cache-Control"] == "no-store" and headers["Referrer-Policy"] == "no-referrer"
+    assert headers["X-Frame-Options"] == "DENY"
+    assert headers["Cross-Origin-Opener-Policy"] == "same-origin"
+    assert "microphone=(self)" in headers["Permissions-Policy"]
+    assert len(headers["X-Request-ID"]) == 16
     assert headers["Content-Type"] == "application/json; charset=utf-8"
     status, headers, body = raw(base, "HEAD", "/api/state")
     assert status == 200 and body == b"" and int(headers["Content-Length"]) > 0
@@ -103,6 +140,50 @@ def test_responses_carry_security_headers(server):
     assert headers["Content-Type"].startswith("text/markdown")
     assert headers["Content-Security-Policy"] == "default-src 'none'"
     assert "Server" not in headers or "Python" not in headers["Server"]
+
+
+def test_health_and_metrics_expose_runtime_state_without_input_data(server):
+    _, base = server
+    request(base + "/api/state")
+    health = request(base + "/api/health")
+    assert health["status"] == "ok" and health["version"]
+    assert health["requests"] >= 1 and health["active_streams"] >= 0
+    metrics = request(base + "/api/metrics")
+    assert metrics["requests"] >= 2
+    assert metrics["statuses"]["200"] >= 2
+    assert any(item["route"] == "system.read_state" for item in metrics["routes"])
+    encoded = json.dumps(metrics)
+    assert "/api/" not in encoded and "Authorization" not in encoded
+
+    _, headers, _ = raw(base, "GET", "/api/health",
+                        headers={"X-Request-ID": "operator-check-1"})
+    assert headers["X-Request-ID"] == "operator-check-1"
+
+
+def test_a_non_loopback_bind_requires_an_explicit_opt_in(tmp_path, monkeypatch):
+    monkeypatch.delenv("MARIANA_ALLOW_REMOTE", raising=False)
+    for host in ("", "0.0.0.0", "::", "192.168.1.5"):
+        with pytest.raises(SystemExit, match="allow-remote"):
+            _require_bind_permission(host, False)
+        with pytest.raises(SystemExit, match="allow-remote"):
+            make_server(host, 0, tmp_path)
+    with pytest.raises(SystemExit, match="allow-remote"):
+        run("0.0.0.0", 0, open_browser=False)
+    _require_bind_permission("0.0.0.0", True)
+    _require_bind_permission("127.0.0.42", False)
+    _require_bind_permission("::1", False)
+    assert _is_loopback_host("127.0.0.42") and _is_loopback_host("::1")
+    assert _is_loopback_host("localhost") and not _is_loopback_host("192.168.1.5")
+    assert not _is_loopback_host("") and not _is_loopback_host("0.0.0.0")
+    monkeypatch.setenv("MARIANA_ALLOW_REMOTE", "1")
+    _require_bind_permission("0.0.0.0", False)
+
+
+def test_studio_cli_exposes_the_remote_bind_opt_in():
+    from mariana.cli import parse_args
+
+    assert parse_args(["studio", "--allow-remote"]).allow_remote is True
+    assert parse_args(["studio"]).allow_remote is False
 
 
 def test_event_streams_send_the_current_state_first(server):

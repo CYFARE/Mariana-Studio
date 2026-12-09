@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 import urllib.parse
 from pathlib import Path
 
@@ -123,13 +124,31 @@ class EndpointStore:
     def __init__(self, root: Path):
         self.root = Path(root)
         self.path = endpoints_path(self.root)
+        self._lock = threading.Lock()
+        self._cache: tuple[tuple[int, int], list[dict]] | None = None
 
     def load(self) -> list[dict]:
+        try:
+            stat = self.path.stat()
+            signature = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            signature = None
+        with self._lock:
+            cached = self._cache
+        if signature is not None and cached is not None and cached[0] == signature:
+            return [dict(entry) for entry in cached[1]]
         data = read_json(self.path, [])
-        return [entry for entry in data if isinstance(entry, dict)] if isinstance(data, list) else []
+        entries = ([entry for entry in data if isinstance(entry, dict)]
+                   if isinstance(data, list) else [])
+        if signature is not None:
+            with self._lock:
+                self._cache = (signature, entries)
+        return [dict(entry) for entry in entries]
 
     def save(self, entries: list[dict]) -> None:
         write_json(self.path, entries)
+        with self._lock:
+            self._cache = None
         try:
             os.chmod(self.path, 0o600)  # the file may hold API keys
         except OSError:

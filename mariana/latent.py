@@ -41,6 +41,7 @@ import torch
 import torch.nn.functional as F
 
 from .config import Config
+from .device import configure_inference
 
 
 _BASE36 = "0123456789abcdefghijklmnopqrstuvwxyz"
@@ -79,12 +80,21 @@ def _check_cfg(cfg: Config) -> None:
         raise ValueError("n_latent_symbols must be >= 2")
     if cfg.latent_local_window < 1:
         raise ValueError("latent_local_window must be >= 1")
-
-
-def _causal_mask(length: int, device) -> torch.Tensor:
-    return torch.tril(
-        torch.ones(length, length, dtype=torch.bool, device=device)
-    ).unsqueeze(0).unsqueeze(0)
+    recall = float(cfg.latent_recall_prob)
+    grammar = float(cfg.latent_grammar_prob)
+    if not 0.0 <= recall <= 1.0 or not 0.0 <= grammar <= 1.0:
+        raise ValueError(
+            "latent_recall_prob and latent_grammar_prob must be between 0 and 1; "
+            f"got {recall:g} and {grammar:g}"
+        )
+    if cfg.latent_saint and recall + grammar > 1.0:
+        # The SAINT curricula share one uniform draw, so probabilities that add
+        # up to more than one would silently starve the grammar task.  The
+        # legacy latent path only reads the recall fraction.
+        raise ValueError(
+            "latent_recall_prob + latent_grammar_prob must be at most 1 "
+            f"(got {recall + grammar:g}); reduce one curriculum probability"
+        )
 
 
 def _normalised_entropy(probabilities: torch.Tensor) -> torch.Tensor:
@@ -177,9 +187,9 @@ def summarize(model, context, cfg: Config, device,
     context = context[:, -C:]
 
     zeros = torch.zeros(B, C, dtype=torch.long, device=device)
-    causal = _causal_mask(C, device)
     _, _, extras = model(
-        context, zeros, zeros, causal, return_kv=True,
+        context, zeros, zeros, None, return_kv=True, causal_attn=True,
+        grow_cache=not training,
     )
     kv = extras["kv"]
     moe_losses = []
@@ -197,12 +207,13 @@ def summarize(model, context, cfg: Config, device,
     embeds: list[torch.Tensor] = []
     all_logits: list[torch.Tensor] = []
     all_probs: list[torch.Tensor] = []
+    z = torch.zeros(B, 1, dtype=torch.long, device=device)
 
     for i in range(n_thoughts):
-        z = torch.zeros(B, 1, dtype=torch.long, device=device)
-        mask = torch.ones(B, 1, 1, C + i + 1, dtype=torch.bool, device=device)
+        # Every cached key is a valid context/thought byte, so an all-true
+        # mask is the same as no mask; omitting it selects the fused SDPA path.
         _, _, ex = model(
-            input_embeds=emb, times=z, region=z, mask=mask,
+            input_embeds=emb, times=z, region=z, mask=None,
             kv_cache=kv, return_kv=True, need_hidden=True,
         )
         if "moe_lb" in ex:
@@ -334,10 +345,9 @@ def _decode_loss(model, symbol_embeds, local, targets, cfg: Config, device,
     seq_len = emb.shape[1]
 
     zeros = torch.zeros(1, seq_len, dtype=torch.long, device=device)
-    causal = _causal_mask(seq_len, device)
     logits, _, extras = model(
-        input_embeds=emb, times=zeros, region=zeros, mask=causal,
-        n_loops=cfg.max_loops,
+        input_embeds=emb, times=zeros, region=zeros, mask=None,
+        n_loops=cfg.max_loops, causal_attn=True,
     )
     byte_logits = logits[:, n_thoughts:]                 # (B, W+T-1, V)
     cont_logits = byte_logits[:, window - 1:]            # (B, T, V)
@@ -356,19 +366,22 @@ def _decode_loss(model, symbol_embeds, local, targets, cfg: Config, device,
 
 
 def latent_batch_loss(model, x, cfg: Config, device, cutoff: int | None = None,
-                      training: bool = True):
+                      training: bool = True, diffusion_floor: int | None = None):
     """Compressed-context loss + alphabet-usage regulariser.
 
     ``x`` is a batch of raw byte rows (at least ``cfg.ctx_len`` long).  A shared
     cutoff splits each row into a context and a continuation.  The continuation
     is predicted from the emitted symbols plus only the last
-    ``cfg.latent_local_window`` bytes of the context.
+    ``cfg.latent_local_window`` bytes of the context.  ``diffusion_floor`` is the
+    first byte position that the companion diffusion draft may corrupt; the
+    SAINT memory is only safe when its context ends at or before that position.
     """
     if cfg.latent_saint:
         from .saint import latent_batch_loss_saint
 
         return latent_batch_loss_saint(
-            model, x, cfg, device, cutoff=cutoff, training=training
+            model, x, cfg, device, cutoff=cutoff, training=training,
+            diffusion_floor=diffusion_floor,
         )
     _check_cfg(cfg)
     device = torch.device(device)
@@ -539,14 +552,14 @@ def latent_prefill(model, symbols, local, cfg: Config, device):
     seq_len = emb.shape[1]
     device = torch.device(device)
     zeros = torch.zeros(1, seq_len, dtype=torch.long, device=device)
-    causal = _causal_mask(seq_len, device)
     logits, _, extras = model(
-        input_embeds=emb, times=zeros, region=zeros, mask=causal, return_kv=True,
+        input_embeds=emb, times=zeros, region=zeros, mask=None,
+        return_kv=True, causal_attn=True, grow_cache=True,
     )
     return logits[:, -1, :], extras["kv"], seq_len
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def generate_latent(model, prompt_bytes, cfg: Config, device,
                     max_new_tokens: int = 200, temperature: float = 0.9,
                     top_p: float = 0.95, code_temperature: float = 0.0):
@@ -568,6 +581,7 @@ def generate_latent(model, prompt_bytes, cfg: Config, device,
 
     model.eval()
     device = torch.device(device)
+    configure_inference(device)
     ctx = cfg.ctx_len
     n_thoughts = cfg.n_thoughts
     window = cfg.latent_local_window
@@ -603,6 +617,8 @@ def generate_latent(model, prompt_bytes, cfg: Config, device,
 
     output: list[int] = []
     banned = [cfg.bos_token, cfg.mask_token]
+    token_single = torch.zeros(1, 1, dtype=torch.long, device=device)
+    z_single = torch.zeros(1, 1, dtype=torch.long, device=device)
     for _ in range(max_new_tokens):
         if seq_len + len(output) >= ctx:
             break
@@ -613,15 +629,10 @@ def generate_latent(model, prompt_bytes, cfg: Config, device,
         tok = int(tok.item())
         output.append(tok)
 
-        z = torch.zeros(1, 1, dtype=torch.long, device=device)
-        mask = torch.ones(
-            1, 1, 1, seq_len + len(output), dtype=torch.bool, device=device
+        token_single[0, 0] = tok
+        logits, _, extras = model(
+            token_single, z_single, z_single, None, kv_cache=kv, return_kv=True,
         )
-        with _autocast(device):
-            logits, _, extras = model(
-                torch.tensor([[tok]], dtype=torch.long, device=device),
-                z, z, mask, kv_cache=kv, return_kv=True,
-            )
         kv = extras["kv"]
         last_logits = logits[:, -1, :]
 

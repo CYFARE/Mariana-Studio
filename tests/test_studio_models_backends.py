@@ -8,12 +8,15 @@ import threading
 import pytest
 
 from mariana.studio.errors import UnavailableError, UpstreamError
-from mariana.studio.models import ModelGateway
+from mariana.studio.models import ModelError, ModelGateway
+from mariana.studio.models import gateway as gateway_module
 from mariana.studio.models.backends import (
     ChatRequest,
     StopFilter,
     anthropic_tools,
     canonical_calls,
+    claude,
+    content_text,
     native_tools,
     ollama,
     openai,
@@ -38,6 +41,24 @@ def sse(*chunks) -> list[str]:
 def add(gateway, name, kind, base, model="test-model", **extra):
     gateway.add_endpoint({"name": name, "kind": kind, "base_url": base, "model": model, **extra})
     return next(entry for entry in gateway.catalog(force=True) if entry["name"] == name)
+
+
+def test_a_backend_oom_becomes_an_actionable_model_error(gateway, monkeypatch):
+    entry = {"id": "fake", "path": "", "name": "Fake local model", "kind": "mariana",
+             "kind_label": "Mariana", "runtime": "mariana", "available": True}
+
+    def prepare(config, cancelled=None):
+        return entry, ChatRequest(messages=[{"role": "user", "content": "hi"}])
+
+    def out_of_memory(*arguments):
+        raise RuntimeError("CUDA out of memory. Tried to allocate 2 GiB")
+        yield  # pragma: no cover - keeps this a generator like a real backend
+
+    monkeypatch.setattr(gateway, "prepare", prepare)
+    monkeypatch.setitem(gateway_module.BACKENDS, "mariana", out_of_memory)
+    with pytest.raises(ModelError, match="GPU memory"):
+        list(gateway.stream({"model": "fake",
+                             "messages": [{"role": "user", "content": "hi"}]}))
 
 
 def test_openai_prompt_cache_payload_and_usage_normalisation():
@@ -164,6 +185,35 @@ def test_native_tools_use_safe_aliases_and_json_schema():
     assert function["parameters"]["required"] == ["path"]
 
 
+def test_native_tool_schemas_follow_per_tool_required_fields_and_free_json():
+    tools = [
+        {"id": "news", "type": "news.headlines", "params": [
+            {"key": "query", "type": "text"},
+            {"key": "limit", "type": "number"},
+        ]},
+        {"id": "db", "type": "sqlite.query", "params": [
+            {"key": "sql", "type": "template"},
+            {"key": "params", "type": "json"},
+        ]},
+        {"id": "write", "type": "file.write", "params": [
+            {"key": "path", "type": "template"},
+            {"key": "content", "type": "template"},
+        ]},
+        {"id": "fetch", "type": "http.fetch", "config": {"url": "https://example.com"},
+         "params": [
+             {"key": "url", "type": "template"},
+             {"key": "timeout", "type": "number"},
+         ]},
+    ]
+    schemas, _ = native_tools(tools)
+    news, db, write, fetch = [item["function"]["parameters"] for item in schemas]
+    assert "required" not in news  # query is optional on news.headlines
+    assert db["required"] == ["sql"]
+    assert "type" not in db["properties"]["params"]  # any JSON value is allowed
+    assert write["required"] == ["path", "content"]
+    assert "required" not in fetch  # the grant already fixes the URL
+
+
 def test_anthropic_tools_use_the_messages_api_shape():
     tool = {"id": "file.read", "type": "file.read", "description": "Read",
             "params": [{"key": "path", "type": "template"}]}
@@ -232,6 +282,95 @@ def test_openai_tool_call_fragments_without_an_index_are_merged(gateway):
     assert json.loads(result["reply"]) == {
         "calls": [{"tool": "file.read", "input": {"path": "a.txt"}}],
     }
+
+
+def test_native_tools_fall_back_to_the_ability_parameter_table():
+    schemas, _ = native_tools([{"id": "fetch", "type": "http.fetch"}])
+    parameters = schemas[0]["function"]["parameters"]
+    assert "url" in parameters["properties"]
+    assert parameters["required"] == ["url"]
+
+
+def test_two_index_less_streamed_tool_calls_stay_separate(gateway):
+    provider = mock_provider({
+        ("POST", "/v1/chat/completions"): lambda handler, payload: (200, sse(
+            {"choices": [{"delta": {"tool_calls": [
+                {"function": {"name": "file_read", "arguments": '{"path": "a.txt"}'}},
+                {"function": {"name": "file_write",
+                             "arguments": '{"path": "b.txt", "content": "hi"}'}},
+            ]}}]},
+            {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+            "[DONE]",
+        )),
+    })
+    tools = [{"id": "file.read", "type": "file.read", "params": [{"key": "path"}]},
+             {"id": "file.write", "type": "file.write",
+              "params": [{"key": "path"}, {"key": "content"}]}]
+    with serving(provider) as base:
+        entry = add(gateway, "No index two", "openai", f"{base}/v1")
+        result = gateway.chat({"model": entry["id"], "message": "read and write",
+                               "tools": tools})
+    assert json.loads(result["reply"]) == {"calls": [
+        {"tool": "file.read", "input": {"path": "a.txt"}},
+        {"tool": "file.write", "input": {"path": "b.txt", "content": "hi"}},
+    ]}
+
+
+def test_two_index_less_calls_to_the_same_function_stay_separate(gateway):
+    provider = mock_provider({
+        ("POST", "/v1/chat/completions"): lambda handler, payload: (200, sse(
+            {"choices": [{"delta": {"tool_calls": [
+                {"function": {"name": "file_read", "arguments": '{"path": "a.txt"}'}},
+                {"function": {"name": "file_read", "arguments": '{"path": "b.txt"}'}},
+            ]}}]},
+            {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+            "[DONE]",
+        )),
+    })
+    tools = [{"id": "file.read", "type": "file.read", "params": [{"key": "path"}]}]
+    with serving(provider) as base:
+        entry = add(gateway, "No index same function", "openai", f"{base}/v1")
+        result = gateway.chat({"model": entry["id"], "message": "read two",
+                               "tools": tools})
+    assert json.loads(result["reply"]) == {"calls": [
+        {"tool": "file.read", "input": {"path": "a.txt"}},
+        {"tool": "file.read", "input": {"path": "b.txt"}},
+    ]}
+
+
+def test_native_tool_history_is_preserved_for_replay(gateway):
+    messages = gateway._messages({"messages": [
+        {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "call_1", "type": "function",
+            "function": {"name": "file_read", "arguments": '{"path": "a.txt"}'},
+        }]},
+        {"role": "tool", "tool_call_id": "call_1", "content": '{"content": "hi"}'},
+    ]})
+    assert messages == [
+        {"role": "assistant", "content": "", "tool_calls": [{
+            "id": "call_1", "type": "function",
+            "function": {"name": "file_read", "arguments": '{"path": "a.txt"}'},
+        }]},
+        {"role": "tool", "tool_call_id": "call_1", "content": '{"content": "hi"}'},
+    ]
+
+
+def test_a_length_stop_does_not_emit_a_partial_native_call(gateway):
+    provider = mock_provider({
+        ("POST", "/v1/chat/completions"): lambda handler, payload: (200, sse(
+            {"choices": [{"delta": {"tool_calls": [{
+                "index": 0, "function": {"name": "file_read",
+                                         "arguments": '{"path": "a.tx'}}]}}]},
+            {"choices": [{"delta": {}, "finish_reason": "length"}]},
+            "[DONE]",
+        )),
+    })
+    tool = {"id": "file.read", "type": "file.read", "params": [{"key": "path"}]}
+    with serving(provider) as base:
+        entry = add(gateway, "Truncated call", "openai", f"{base}/v1")
+        result = gateway.chat({"model": entry["id"], "message": "read", "tools": [tool]})
+    assert result["finish_reason"] == "length"
+    assert "calls" not in result["reply"]
 
 
 def test_legacy_function_call_is_accepted(gateway):
@@ -666,3 +805,43 @@ def test_anthropic_refusals_fallback_retry_and_errors(gateway):
         with pytest.raises(UpstreamError, match="does not recognise this model id"):
             gateway.chat({"model": missing["id"], "message": "hi"})
     assert anthropic.__version__
+
+
+def test_image_parts_survive_the_gateway_and_adapt_for_each_backend():
+    from mariana.studio.models.gateway import (
+        _bounded_content,
+        _content_text,
+        _flatten_content,
+    )
+
+    image = {"type": "image_url",
+             "image_url": {"url": "data:image/png;base64,AAAA"}}
+    text = {"type": "text", "text": "Describe this"}
+    content = [text, image]
+
+    assert content_text(content) == "Describe this\n[1 attached image]"
+    assert _content_text(content) == "Describe this"
+    assert _flatten_content(content) == (
+        "Describe this\n[1 attached image; this model cannot view them]")
+    assert _bounded_content(content) == content
+
+    bounded = _bounded_content([{"type": "text", "text": "x" * 40_000}, image])
+    assert bounded[1] == image and len(bounded[0]["text"]) <= 24_000
+
+    assert claude._content_blocks(content) == [
+        {"type": "text", "text": "Describe this"},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                      "data": "AAAA"}},
+    ]
+    assert ollama._messages([{"role": "user", "content": content}]) == [{
+        "role": "user", "content": "Describe this\n[1 attached image]",
+        "images": ["AAAA"],
+    }]
+
+    payload = {"messages": [{"role": "user", "content": content}],
+               "tools": [{"type": "function"}]}
+    adapted = openai.adapt_payload(payload, UpstreamError(
+        "no", detail={"status": 400, "body": "image input is not supported"}))
+    assert adapted["messages"][0]["content"] == "Describe this\n[1 attached image]"
+    assert "tools" in adapted
+    assert payload["messages"][0]["content"] == content

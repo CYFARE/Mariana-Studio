@@ -15,7 +15,7 @@
     return Studio.form.field({
       key, label, type, value: state.values[key], options: options.values,
       min: options.min, max: options.max,
-      step: options.step || (["lr", "generator_lr", "latent_grammar_prob", "w_latent_rl"].includes(key) ? "any" : 1),
+      step: options.step || (["lr", "generator_lr", "latent_grammar_prob", "w_latent_rl", "w_cf_depth", "w_cf_entropy", "w_cf_consistency", "w_cf_exit", "w_cf_ponder", "w_cf_prior", "cf_prior_lambda", "cf_full_depth_prob", "cf_halt_threshold"].includes(key) ? "any" : 1),
       placeholder: options.placeholder, help: options.help, onchange,
     });
   }
@@ -23,7 +23,9 @@
   function defaults() {
     state.values = {
       steps: 1000, batch: 16, grad_accum: 1, ctx: 128, dim: 256, heads: 4, lr: 0.003, warmup: 50, eval_every: 200, device: "auto",
-      compile: false, n_pre: 2, n_core: 2, n_post: 2, loops: 2, block_size: 32, moe: false, grouped_moe: true, latent_mode: "none",
+      compile: false, n_pre: 2, n_core: 2, n_post: 2, loops: 3, block_size: 32, moe: false, grouped_moe: true, latent_mode: "none",
+      cf_loopt: false, cf_loop_curriculum: true, cf_full_depth_prob: 0.25,
+      w_cf_depth: 0.2, w_cf_entropy: 0.01, w_cf_consistency: 0.05, w_cf_exit: 0.1, w_cf_ponder: 0.01, w_cf_prior: 0.01, cf_prior_lambda: 0.5, cf_halt_threshold: 0.0,
       thoughts: 8, latent_symbols: 256, latent_window: 32, latent_min_thoughts: 2, latent_block_size: 2, latent_continuous_slots: 2,
       latent_refine_steps: 2, latent_grammar_prob: 0.25, w_latent_rl: 0.1, tokenizer_steps: 1000, generator_lr: 0.0003,
       prefix: 64, levels: "", flex: false, cache_codes: false, tokenizer_batch: 16, tokenizer_grad_accum: 1,
@@ -65,7 +67,15 @@
         field("flex", "FlexAttention on supported GPUs", "checkbox"), field("cache_codes", "Cache tokenizer codes", "checkbox"));
     } else {
       advanced.append(field("n_pre", "Pre blocks", "number", { min: 0 }), field("n_core", "Shared core blocks", "number", { min: 0 }), field("n_post", "Post blocks", "number", { min: 0 }),
-        field("loops", "Maximum recurrent loops", "number", { min: 1 }), field("block_size", "Diffusion block size", "number", { min: 1 }),
+        field("loops", "Maximum recurrent loops", "number", { min: 1, help: "2+ enables CF-LoopT any-depth and exit supervision; the Train view defaults to 3." }), field("block_size", "Diffusion block size", "number", { min: 1 }),
+        field("cf_loopt", "CF-LoopT (cross-frequency loop state + any-depth supervision)", "checkbox"),
+        field("cf_loop_curriculum", "CF-LoopT depth curriculum (ramp sampled depths)", "checkbox"),
+        field("cf_full_depth_prob", "CF-LoopT full-depth floor probability", "number", { min: 0, max: 1 }),
+        field("w_cf_depth", "CF-LoopT any-depth weight", "number", { min: 0 }), field("w_cf_entropy", "CF-LoopT early-exit entropy weight", "number", { min: 0 }),
+        field("w_cf_consistency", "CF-LoopT self-distillation weight", "number", { min: 0 }),
+        field("w_cf_exit", "CF-LoopT exit-policy BCE weight", "number", { min: 0 }), field("w_cf_ponder", "CF-LoopT ponder (expected-depth) weight", "number", { min: 0 }),
+        field("w_cf_prior", "CF-LoopT geometric halting-prior weight", "number", { min: 0 }), field("cf_prior_lambda", "CF-LoopT halting-prior continuation rate", "number", { min: 0.001, max: 0.999 }),
+        field("cf_halt_threshold", "CF-LoopT stored halt threshold (cache-free eval; 0 = off)", "number", { min: 0, max: 1 }),
         field("moe", "Sparse mixture-of-experts FFN", "checkbox"), field("grouped_moe", "Grouped MoE kernels when available", "checkbox"),
         field("latent_mode", "Latent thought", "select", { values: [["none", "Off"], ["saint", "SAINT"], ["legacy", "Legacy discrete"]] }),
         field("thoughts", "Thought symbols", "number", { min: 1 }), field("latent_symbols", "Latent vocabulary", "number", { min: 2 }), field("latent_window", "Local raw-byte window", "number", { min: 1 }),

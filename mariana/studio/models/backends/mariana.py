@@ -6,7 +6,9 @@ from pathlib import Path
 
 import torch
 
-from ....device import pick_device
+from ....checkpoint import load_checkpoint
+from ....device import pick_device, vram_snapshot
+from ....memory import (DEFAULT_RESERVE, MemoryPressureError, check, snapshot)
 from ...validation import number
 from ..catalog import TOKENIZER_ONLY_REASON, ModelError
 from . import delta, done
@@ -14,12 +16,34 @@ from . import delta, done
 
 def load_model(path: Path, device):
     """Materialise a checkpoint and return ``(kind, cfg, model)``."""
-    state = torch.load(path, map_location="cpu", weights_only=True)
+    # Memory-map the CPU state and build the model on its final device: loading
+    # first and then copying a randomly initialised CPU model to the GPU costs
+    # one extra full copy and a second resident copy of the weights.
+    state = load_checkpoint(path, map_location="cpu", mmap=True)
     stage = state.get("stage")
     if stage == "tokenizer":
         raise ModelError(TOKENIZER_ONLY_REASON)
     if stage not in {None, "generator"} or "model" not in state or "cfg" not in state:
         raise ModelError("Select a chat-compatible Mariana DRV-LM or NCM generator checkpoint")
+    parameters = sum(value.numel() for value in state["model"].values()
+                     if hasattr(value, "numel"))
+    if parameters:
+        required = parameters * 4
+        if device.type in {"cuda", "xpu"}:
+            available = int((vram_snapshot(device) or {}).get("free") or 0)
+            where = "VRAM"
+        else:
+            info = snapshot()
+            available = (int(info.get("available") or 0)
+                         if info.get("source") == "/proc/meminfo" else 0)
+            where = "RAM"
+        try:
+            check(required, what=f"Loading {path.name}", available=available,
+                  reserve=DEFAULT_RESERVE,
+                  suggestions=(f"Close other GPU applications, choose a smaller checkpoint, "
+                               f"or free {where} before loading."))
+        except MemoryPressureError as error:
+            raise ModelError(str(error)) from error
     cfg_values = state.get("cfg", {})
     if stage == "generator" and "levels" in cfg_values:
         from ....ncm.config import NCMConfig
@@ -27,17 +51,17 @@ def load_model(path: Path, device):
         from ....ncm.tokenizer import MultiscaleTokenizer
 
         cfg = NCMConfig.from_checkpoint(state)
-        model = NCMGenerator(MultiscaleTokenizer(cfg), cfg)
+        model = NCMGenerator(MultiscaleTokenizer(cfg), cfg).to(device)
         kind = "NCM"
     else:
         from ....config import Config
         from ....model import MarianaLM
 
         cfg = Config.from_dict(cfg_values)
-        model = MarianaLM(cfg)
+        model = MarianaLM(cfg).to(device)
         kind = "DRV-LM"
     model.load_state_dict(state["model"])
-    return kind, cfg, model.to(device).eval()
+    return kind, cfg, model.eval()
 
 
 def _generate_ncm(cfg, model, prompt_text, request, device):

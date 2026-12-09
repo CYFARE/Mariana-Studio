@@ -296,6 +296,12 @@
     const autoInstall = h("input", { type: "checkbox", checked: settings.auto_install_dependencies });
     const checkUpdates = h("input", { type: "checkbox", checked: settings.check_for_updates !== false });
     const osAccess = h("input", { type: "checkbox", checked: settings.allow_os_access === true });
+    const compaction = h("input", { type: "number", min: 50, max: 95, step: 1, value: settings.compaction_percent ?? 80 });
+    const globalInstructions = h("input", { type: "checkbox", checked: settings.use_global_instructions !== false });
+    const permissions = h("textarea", { rows: 4, spellcheck: false,
+      value: JSON.stringify(settings.tool_permissions || { default: "allow", tools: {} }, null, 2) });
+    const profiles = h("textarea", { rows: 4, spellcheck: false,
+      value: JSON.stringify(settings.agent_profiles || {}, null, 2) });
     form.append(h("h2", { text: "Discovery and runtime settings" }),
       Studio.ui.field("Extra model folders (one per line)", dirs), h("label", { class: "check" }, discover, "Discover Ollama, llama.cpp, LM Studio, GPT4All, Jan and Hugging Face cache models"),
       h("div", { class: "form-grid three" }, Studio.ui.field("GGUF runtime", runtime), Studio.ui.field("llama-server binary", binary), Studio.ui.field("GPU layers", layers)),
@@ -309,11 +315,29 @@
       h("div", { class: "stack tight" },
         h("label", { class: "check" }, osAccess, "Grant agents OS access (shell commands and private-network HTTP)"),
         h("p", { class: "muted tiny", text: "Off by default. When enabled, shell.exec can run any command this user can run, and HTTP tools may reach local addresses. Enable it only on a trusted machine and for tasks that need it." })),
+      h("h2", { text: "Agents and context" }),
+      h("div", { class: "form-grid" },
+        Studio.ui.field("Consolidate older turns at this percentage of the model window", compaction),
+        h("label", { class: "check" }, globalInstructions, "Read user-global instructions from ~/.config/mariana/AGENTS.md")),
+      Studio.ui.field("Tool permissions (JSON)", permissions),
+      h("p", { class: "muted tiny", text: "A global default (allow, confirm or deny) and per-tool always_allow, always_confirm and always_deny regular expressions. A confirm call waits for this window; a non-interactive client denies it." }),
+      Studio.ui.field("Agent profiles (JSON)", profiles),
+      h("p", { class: "muted tiny", text: "Each profile may set tools (an allow-list), model, effort, fast, description and permission_default. Choose one in the IDE from More → Agent → Profile." }),
       h("div", {}, Studio.ui.button("Save settings", { kind: "primary", onclick: async event => {
+        let toolPermissions, agentProfiles;
+        try {
+          toolPermissions = JSON.parse(permissions.value || "{}");
+          agentProfiles = JSON.parse(profiles.value || "{}");
+        } catch (error) {
+          Studio.toast("Tool permissions and agent profiles must be valid JSON.", "error");
+          return;
+        }
         const body = { model_dirs: dirs.value.split("\n").map(value => value.trim()).filter(Boolean), discover_local: discover.checked,
           gguf_runtime: runtime.value, llama_server_path: binary.value.trim(), llama_gpu_layers: layers.value.trim() || "auto",
           ollama_url: url.value.trim(), idle_unload_minutes: Number(idle.value), auto_install_dependencies: autoInstall.checked,
-          check_for_updates: checkUpdates.checked, allow_os_access: osAccess.checked };
+          check_for_updates: checkUpdates.checked, allow_os_access: osAccess.checked,
+          compaction_percent: Number(compaction.value), use_global_instructions: globalInstructions.checked,
+          tool_permissions: toolPermissions, agent_profiles: agentProfiles };
         const result = await Studio.run(() => api("/api/settings", { method: "PUT", body }), event.currentTarget);
         if (result) {
           state.settings = result.settings;

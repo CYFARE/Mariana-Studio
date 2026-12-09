@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import tempfile
 
+import pytest
 import torch
 
 from mariana.config import Config
@@ -42,6 +43,81 @@ def test_export_gguf_and_safetensors():
         assert "token_embd.weight" in keys
         n_layers = cfg.n_pre + cfg.n_core * cfg.max_loops + cfg.n_post
         assert f"blk.{n_layers - 1}.attn_q.weight" in keys
+
+
+def test_llama_export_rejects_cf_loopt():
+    """GGUF/LLaMA conversion cannot represent the cross-frequency loop state."""
+    from mariana.export.compat import to_llama_state
+
+    cfg = tiny_cfg()
+    cfg.cf_loopt = True
+    model = MarianaLM(cfg)
+    with pytest.raises(ValueError, match="CF-LoopT"):
+        to_llama_state(model.state_dict(), cfg)
+
+
+def test_cf_loopt_onnx_export_keeps_the_loop_state(tmp_path):
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
+    from mariana.export.onnx_export import export_onnx
+
+    cfg = tiny_cfg()
+    cfg.cf_loopt = True
+    model = MarianaLM(cfg).eval()
+    with torch.no_grad():
+        model.cf_loopt.loop_embed.normal_(0.0, 0.02)
+        model.cf_loopt.gate.fill_(0.05)
+    out = export_onnx(model, cfg, str(tmp_path / "cf.onnx"), verify=True)
+    assert os.path.getsize(out) > 1000
+
+
+def test_moe_and_cf_onnx_and_raw_safetensors_export(tmp_path):
+    """MoE and CF-LoopT share the full-graph ONNX and raw-weight export paths."""
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
+    from safetensors import safe_open
+
+    from mariana.export.onnx_export import export_onnx
+    from mariana.export.safetensors import export_safetensors
+
+    cfg = tiny_cfg()
+    cfg.use_moe = True
+    cfg.moe_experts = 2
+    cfg.moe_topk = 1
+    cfg.cf_loopt = True
+    model = MarianaLM(cfg).eval()
+
+    onnx_path = export_onnx(model, cfg, str(tmp_path / "moe-cf.onnx"), verify=True)
+    assert os.path.getsize(onnx_path) > 1000
+
+    raw_path = export_safetensors(
+        model.state_dict(), cfg, str(tmp_path / "moe-cf.safetensors"),
+        llama_compat=False,
+    )
+    with safe_open(raw_path, framework="pt") as f:
+        keys = set(f.keys())
+    assert any(".mlp.router." in key for key in keys)
+    assert any(key.startswith("cf_loopt.") for key in keys)
+    assert os.path.exists(str(tmp_path / "moe-cf.config.json"))
+
+
+def test_export_validates_cf_before_the_optional_writer(monkeypatch):
+    from mariana.export import gguf_export, safetensors
+
+    cfg = tiny_cfg()
+    cfg.cf_loopt = True
+    state = MarianaLM(cfg).state_dict()
+
+    def missing_writer():
+        raise SystemExit("optional writer is missing")
+
+    monkeypatch.setattr(gguf_export, "_require_gguf", missing_writer)
+    with pytest.raises(ValueError, match="CF-LoopT"):
+        gguf_export.export_gguf(state, cfg, "unused.gguf")
+
+    monkeypatch.setattr(safetensors, "_require_safetensors", missing_writer)
+    with pytest.raises(ValueError, match="CF-LoopT"):
+        safetensors.export_safetensors(state, cfg, "unused.safetensors")
 
 
 def test_llama_compat_parity():

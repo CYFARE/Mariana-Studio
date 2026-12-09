@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -12,6 +14,7 @@ import pytest
 
 from mariana.agents.swarm import (
     COMPACTED_PREFIX,
+    CONVERGENCE_STOP_THRESHOLD,
     CONTEXT_HANDLE,
     RESERVED_MEMBER_IDS,
     SwarmBlackboard,
@@ -34,6 +37,8 @@ from mariana.agents.swarm import (
     _usable_text,
     snapshot_due,
 )
+
+from mariana.agents.hotcache import TOOL_HOT_CACHE
 
 LIMITS = SwarmLimits(max_agents=2, max_steps=4, max_rounds=1, max_seconds=20,
                      max_messages=40, max_message_chars=200, max_memory_entries=20)
@@ -100,6 +105,29 @@ class SwarmGateway:
         return {"reply": reply, "usage": {"prompt_tokens": 3, "completion_tokens": 2}}
 
 
+class ReadSurveyGateway(SwarmGateway):
+    """A leader that asks the runtime to read two files in parallel first."""
+
+    def chat(self, config):
+        system = config["messages"][0]["content"]
+        if "Plan a focused team" in system:
+            self.calls.append(copy.deepcopy(config))
+            return {"reply": json.dumps({
+                "strategy": "map_reduce", "rounds": 0,
+                "reads": [{"path": "a.py"}, {"path": "b.py"}],
+                "agents": [
+                    {"id": "worker", "label": "Worker", "role": "reader",
+                     "task": "summarise the survey", "tools": ["file.read"]},
+                    {"id": "blind", "label": "Blind", "role": "reader",
+                     "task": "answer without file access", "tools": ["none"]},
+                ],
+            }), "usage": {}}
+        if "You are one member of the swarm" in system:
+            self.calls.append(copy.deepcopy(config))
+            return {"reply": json.dumps({"final": "survey used"}), "usage": {}}
+        return super().chat(config)
+
+
 class DependencyGateway(SwarmGateway):
     """A leader plan with criteria, per-member plans and a dependency edge."""
 
@@ -122,6 +150,106 @@ class DependencyGateway(SwarmGateway):
                 "notes": "read first, then check",
             }), "usage": {}}
         return super().chat(config)
+
+
+class SiblingCallsGateway(SwarmGateway):
+    """A member that emits two sibling JSON tool calls in one turn."""
+
+    def __init__(self):
+        super().__init__()
+        self.member_turns = 0
+
+    def chat(self, config):
+        system = config["messages"][0]["content"]
+        if "Plan a focused team" in system:
+            self.calls.append(copy.deepcopy(config))
+            return {"reply": json.dumps({
+                "strategy": "map_reduce", "rounds": 0,
+                "agents": [{"id": "reader", "label": "Reader", "role": "reader",
+                             "task": "read both files", "tools": ["file.read"]}],
+            }), "usage": {}}
+        if "Synthesise the members' work" in system:
+            self.calls.append(copy.deepcopy(config))
+            return {"reply": json.dumps({"final": "both read", "summary": "done"}),
+                    "usage": {}}
+        if "You are one member of the swarm" in system:
+            self.member_turns += 1
+            if self.member_turns == 1:
+                first = {"tool": "file.read", "input": {"path": "a.txt"}}
+                second = {"tool": "file.read", "input": {"path": "b.txt"}}
+                return {"reply": json.dumps(first) + "\n\n" + json.dumps(second),
+                        "usage": {}}
+            return {"reply": json.dumps({"final": "both files read"}), "usage": {}}
+        return super().chat(config)
+
+
+def test_a_member_sibling_json_calls_execute_together():
+    seen = []
+    coordinator = SwarmCoordinator(
+        gateway=SiblingCallsGateway(), swarm_id="swarm-sibling", goal="read two files",
+        model="fake", tools=[{"id": "file.read", "type": "file.read"}],
+        executor=lambda member, tool_id, arguments: (
+            seen.append(arguments.get("path")) or {"content": "hello"}, True),
+        limits=LIMITS,
+    )
+    result = coordinator.run(strategy="map_reduce", rounds=0)
+
+    assert result["ok"] is True, result.get("error")
+    # Parallel sibling calls have no guaranteed completion order.
+    assert sorted(seen) == ["a.txt", "b.txt"]
+    assert result["final"] == "both read"
+
+
+class ProviderCallGateway(SwarmGateway):
+    """A member that answers with the provider's native JSON tool_calls shape."""
+
+    def __init__(self):
+        super().__init__()
+        self.member_turns = 0
+
+    def chat(self, config):
+        system = config["messages"][0]["content"]
+        if "Plan a focused team" in system:
+            self.calls.append(copy.deepcopy(config))
+            return {"reply": json.dumps({
+                "strategy": "map_reduce", "rounds": 0,
+                "agents": [{"id": "reader", "label": "Reader", "role": "reader",
+                             "task": "read both files", "tools": ["file.read"]}],
+            }), "usage": {}}
+        if "Synthesise the members' work" in system:
+            self.calls.append(copy.deepcopy(config))
+            return {"reply": json.dumps({"final": "both read", "summary": "done"}),
+                    "usage": {}}
+        if "You are one member of the swarm" in system:
+            self.member_turns += 1
+            if self.member_turns == 1:
+                return {"reply": json.dumps({"tool_calls": [
+                    {"type": "function", "function": {
+                        "name": "file.read",
+                        "arguments": "{\"path\": \"a.txt\"}"}},
+                    {"type": "function", "function": {
+                        "name": "file.read", "arguments": {"path": "b.txt"}}},
+                ]}), "usage": {}}
+            return {"reply": json.dumps({"final": "both files read"}), "usage": {}}
+        return super().chat(config)
+
+
+def test_a_member_provider_native_tool_calls_execute_together():
+    seen = []
+    coordinator = SwarmCoordinator(
+        gateway=ProviderCallGateway(), swarm_id="swarm-native-calls", goal="read two files",
+        model="fake", tools=[{"id": "file.read", "type": "file.read"}],
+        executor=lambda member, tool_id, arguments: (
+            seen.append(arguments.get("path")) or {"content": "hello"}, True),
+        limits=LIMITS,
+    )
+    result = coordinator.run(strategy="map_reduce", rounds=0)
+
+    assert result["ok"] is True, result.get("error")
+    # Independent native tool calls may finish in either order; the batch is
+    # parallel, so assert the set rather than the scheduler's completion order.
+    assert sorted(seen) == ["a.txt", "b.txt"]
+    assert result["final"] == "both read"
 
 
 def test_leader_plan_runs_dependencies_in_waves_with_criteria():
@@ -186,6 +314,46 @@ def test_a_dependency_cycle_is_ignored_with_a_warning():
     assert result["ok"] is True
     assert any("cycle" in warning.lower() for warning in result["warnings"])
     assert all(agent["depends_on"] == [] for agent in result["agents"])
+
+
+def test_a_dependency_cycle_does_not_flatten_the_acyclic_chain():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-cycle-chain", goal="cycle", model="fake",
+        limits=SwarmLimits(max_agents=6, max_steps=2, max_rounds=0, max_seconds=20),
+    )
+    specs = coordinator._normalise_agents([
+        {"id": "a", "task": "task a"},
+        {"id": "b", "task": "task b", "depends_on": ["a"]},
+        {"id": "c", "task": "task c", "depends_on": ["b"]},
+        {"id": "x", "task": "task x", "depends_on": ["y"]},
+        {"id": "y", "task": "task y", "depends_on": ["x"]},
+    ])
+    coordinator._build_members(specs)
+    deps = {member.id: member.depends_on for member in coordinator._members}
+    assert deps == {"a": [], "b": ["a"], "c": ["b"], "x": [], "y": []}
+    assert any("cycle" in warning.lower() for warning in coordinator.warnings)
+
+
+def test_a_work_phase_cannot_record_a_peer_review():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-review-phase", goal="answer", model="fake",
+        limits=SwarmLimits(max_agents=2, max_rounds=1),
+    )
+    target = SwarmMember(id="a2", label="Target", role="checker", task="check")
+    member = SwarmMember(id="a1", label="Reader", role="reader", task="read")
+    coordinator._members = [member, target]
+    coordinator._by_id = {"a1": member, "a2": target}
+    action = {"actions": [{"type": "review", "target": "a2", "score": 5,
+                           "strengths": ["great"], "issues": []}]}
+
+    assert coordinator._normalise_actions(action, "work") == []
+    assert coordinator._normalise_actions(action, "review")[0]["op"] == "review"
+    outcome, results = coordinator._member_actions(member, "work", action, {}, 1)
+    assert outcome is None and results
+    assert coordinator._reviews == [] and target.score is None
+    rejected = coordinator._member_review(member, {"target": "a2", "score": 5}, "work")
+    assert "review phase" in rejected
+    assert coordinator._reviews == []
 
 
 class ReflectionGateway(SwarmGateway):
@@ -366,6 +534,353 @@ def test_leader_gap_analysis_reaches_the_synthesis():
     assert any("Unmet success criteria" in warning for warning in result["warnings"])
 
 
+def test_a_resolved_gap_is_removed_and_its_hint_dismissed():
+    class GapResolutionGateway(SwarmGateway):
+        def __init__(self):
+            super().__init__()
+            self.decisions = 0
+
+        def chat(self, config):
+            system = config["messages"][0]["content"]
+            if "Plan a focused team" in system:
+                self.calls.append(copy.deepcopy(config))
+                return {"reply": json.dumps({
+                    "strategy": "peer_review", "rounds": 3,
+                    "agents": [{"id": "a1", "task": "read the file"},
+                               {"id": "a2", "task": "check the file"}],
+                }), "usage": {}}
+            if "Decide whether another revision round" in system:
+                self.decisions += 1
+                gaps = ["no source"] if self.decisions == 1 else []
+                return {"reply": json.dumps({"continue": True, "gaps": gaps}),
+                        "usage": {}}
+            return super().chat(config)
+
+    coordinator = SwarmCoordinator(
+        gateway=GapResolutionGateway(), swarm_id="swarm-gap-resolved",
+        goal="explain x", model="fake",
+        tools=[{"id": "file.read", "type": "file.read"}],
+        executor=lambda member, tool_id, arguments: ({"content": "hello"}, True),
+        limits=SwarmLimits(max_agents=2, max_steps=4, max_rounds=3, max_seconds=20,
+                           max_messages=40, max_message_chars=200, max_memory_entries=20),
+    )
+    result = coordinator.run(
+        agents=[{"id": "a1", "task": "read the file"},
+                {"id": "a2", "task": "check the file"}],
+        strategy="peer_review", rounds=3,
+    )
+
+    assert result["ok"] is True, result.get("error")
+    assert result["gaps"] == []
+    hints = [node for node in result["graph"]["nodes"]
+             if node["kind"] == "hint" and node["text"] == "no source"]
+    assert hints and hints[0]["status"] == "dismissed"
+    assert any("Resolved: no source" in entry["text"]
+               for entry in result["timeline"]["entries"])
+
+
+def test_a_resolved_hint_can_be_reopened_when_the_gap_returns():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-hint-reopen", goal="x", model="fake",
+        limits=SwarmLimits(max_agents=2),
+    )
+    coordinator._record_hint("leader", "no source")
+    hint = coordinator._graph.find("hint")[0]
+    assert coordinator._resolve_hints(["no source"]) == 1
+    assert coordinator._graph.get(hint["id"])["status"] == "dismissed"
+
+    coordinator._record_hint("leader", "no source")
+    hints = coordinator._graph.find("hint")
+    assert len(hints) == 1 and hints[0]["id"] == hint["id"]
+    assert hints[0]["status"] == "open"
+
+
+def test_a_member_completes_its_pending_step_not_its_finished_one():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-todo-target", goal="x", model="fake",
+        limits=SwarmLimits(max_agents=2),
+    )
+    coordinator._todos.replace([
+        {"id": "finished", "text": "Finished", "owner": "a1", "status": "done"},
+        {"id": "todo", "text": "Still open", "owner": "a1", "status": "pending"},
+    ])
+    member = SwarmMember(id="a1", label="A", role="checker", task="check")
+    message = coordinator._member_todo_done(member, {})
+    assert "todo" in message and "already done" not in message
+    steps = {step["id"]: step for step in coordinator._todos.snapshot()["steps"]}
+    assert steps["todo"]["status"] == "done"
+    assert steps["finished"]["status"] == "done"
+
+
+def test_mission_search_and_frontier_return_parseable_json():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-mission-json", goal="x", model="fake",
+        limits=SwarmLimits(max_agents=2),
+    )
+    coordinator._graph.add_node("fact", "Parser proof", "line 42 raises ParseError",
+                                author="solver")
+    coordinator._todos.replace([{"id": "verify", "text": "Verify the parser"}])
+    member = SwarmMember(id="a1", label="A", role="checker", task="check")
+    for operation in ({"action": "search", "query": "ParseError"},
+                      {"action": "frontier"}):
+        text = coordinator._member_mission(member, operation, "work")
+        parsed = json.loads(text.split("\n", 1)[1])
+        assert parsed
+    search = coordinator._member_mission(
+        member, {"action": "search", "query": "ParseError"}, "work")
+    assert json.loads(search.split("\n", 1)[1])[0]["author"] == "solver"
+
+
+def test_mission_links_accept_common_edge_spellings_and_reject_unknown_ones():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-mission-link", goal="x", model="fake",
+        limits=SwarmLimits(max_agents=2),
+    )
+    first = coordinator._graph.add_node("fact", "First")
+    second = coordinator._graph.add_node("finding", "Second")
+    member = SwarmMember(id="a1", label="A", role="checker", task="check")
+    linked = coordinator._member_mission(member, {
+        "action": "link", "source": first["id"], "target": second["id"],
+        "kind": "proof"}, "work")
+    assert "Linked" in linked
+    edges = coordinator._graph.snapshot()["edges"]
+    assert any(edge["kind"] == "proves" for edge in edges)
+    rejected = coordinator._member_mission(member, {
+        "action": "link", "source": first["id"], "target": second["id"],
+        "kind": "invented"}, "work")
+    assert "not one of" in rejected
+
+
+def test_a_failing_mission_action_does_not_fail_the_member_turn(monkeypatch):
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-mission-guard", goal="x", model="fake",
+        limits=SwarmLimits(max_agents=2),
+    )
+    member = SwarmMember(id="a1", label="A", role="checker", task="check")
+
+    def explode(*_args, **_kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(coordinator, "_member_mission", explode)
+    final, results = coordinator._member_actions(
+        member, "work", {"mission": {"action": "status"}}, {}, 0)
+    assert final is None
+    assert len(results) == 1
+    assert "could not be applied" in results[0]
+    assert "RuntimeError" in results[0]
+
+
+def test_a_member_exception_closes_its_mission_work():
+    class ReaderBoomGateway(SwarmGateway):
+        def chat(self, config):
+            system = config["messages"][0]["content"]
+            if "You are one member of the swarm" in system and "You are Reader" in system:
+                raise RuntimeError("provider exploded")
+            return super().chat(config)
+
+    coordinator = SwarmCoordinator(
+        gateway=ReaderBoomGateway(), swarm_id="swarm-member-boom", goal="answer",
+        model="fake", limits=LIMITS)
+    result = coordinator.run(strategy="map_reduce", rounds=0)
+
+    assert result["ok"] is True
+    agents = {item["id"]: item for item in result["agents"]}
+    assert agents["a1"]["status"] == "failed"
+    assert "provider exploded" in agents["a1"]["error"]
+    intents = {node["label"]: node for node in result["graph"]["nodes"]
+               if node["kind"] == "intent"}
+    assert intents["Reader"]["status"] == "blocked"
+    assert intents["Checker"]["status"] == "done"
+    steps = {step["owner"]: step for step in result["todos"]["steps"]}
+    assert steps["a1"]["status"] == "blocked"
+    assert steps["a2"]["status"] == "done"
+    hints = [node for node in result["graph"]["nodes"] if node["kind"] == "hint"]
+    assert any("provider exploded" in node["text"] for node in hints)
+
+
+def test_members_cannot_anchor_the_leader_owned_goal_or_criteria():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-anchor-owned", goal="x", model="fake",
+        limits=SwarmLimits(max_agents=2),
+    )
+    goal = coordinator._graph.add_node("goal", "Goal", "x", author="leader")
+    criterion = coordinator._graph.add_node("criterion", "Criterion", "",
+                                            author="leader", parent=goal["id"])
+    fact = coordinator._graph.add_node("fact", "Own fact", "evidence", author="a1")
+    member = SwarmMember(id="a1", label="A", role="checker", task="check")
+    for node_id in (goal["id"], criterion["id"]):
+        text = coordinator._member_mission(member, {
+            "action": "anchor", "node": node_id, "ref": "evidence:forged"}, "work")
+        assert "leader-owned" in text
+        assert coordinator._graph.get(node_id)["anchors"] == []
+    allowed = coordinator._member_mission(member, {
+        "action": "anchor", "node": fact["id"], "ref": "path:src/a.py"}, "work")
+    assert "Anchored" in allowed
+    assert coordinator._graph.get(fact["id"])["anchors"] == ["path:src/a.py"]
+
+
+def test_a_stopped_member_cannot_change_the_mission():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-stopped-member", goal="x", model="fake",
+        limits=SwarmLimits(max_agents=2),
+    )
+    member = SwarmMember(id="a1", label="A", role="checker", task="check")
+    coordinator._abandoned.add(member.id)
+    text = coordinator._member_mission(member, {
+        "action": "add", "kind": "fact", "label": "Late", "text": "late"}, "work")
+    assert "stopped" in text
+    assert coordinator._graph.find("fact") == []
+    assert coordinator._todos.snapshot()["steps"] == []
+
+
+def test_members_can_reference_a_planner_id_with_spaces():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-planner-ids", goal="x", model="fake",
+        limits=SwarmLimits(max_agents=2),
+    )
+    coordinator._todos.replace([{"id": "Read parser", "text": "Verify parser",
+                                 "owner": "A1"}])
+    member = SwarmMember(id="a1", label="A", role="checker", task="check")
+
+    claimed = coordinator._member_mission(
+        member, {"action": "claim", "id": "Read parser"}, "work")
+    assert "Claimed read-parser" in claimed
+    done = coordinator._member_mission(member, {
+        "action": "done", "id": "Read parser", "evidence": "src/a.py:42"}, "work")
+    assert "done" in done and "No mission todo" not in done
+    step = coordinator._todos.snapshot()["steps"][0]
+    assert step["id"] == "read-parser" and step["owner"] == "a1"
+    assert step["status"] == "done" and step["evidence"] == "src/a.py:42"
+
+
+def test_a_member_claim_add_is_idempotent():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-claim-dedupe", goal="x", model="fake",
+        limits=SwarmLimits(max_agents=2),
+    )
+    member = SwarmMember(id="a1", label="A", role="checker", task="check")
+    first = coordinator._member_mission(member, {
+        "action": "add", "kind": "finding", "label": "Bound applied",
+        "text": "MAX_RETRIES caps the loop"}, "work")
+    assert "recorded" in first
+    second = coordinator._member_mission(member, {
+        "action": "add", "kind": "finding", "label": "Bound applied",
+        "text": "MAX_RETRIES caps the loop",
+        "anchors": ["path:src/backoff.py:42"]}, "work")
+    assert "already recorded" in second
+    findings = coordinator._graph.find("finding")
+    assert len(findings) == 1
+    assert findings[0]["anchors"] == ["path:src/backoff.py:42"]
+
+
+def test_member_added_todos_cannot_arrive_done_or_assigned():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-todo-integrity", goal="x", model="fake",
+        limits=SwarmLimits(max_agents=2),
+    )
+    member = SwarmMember(id="a1", label="A", role="checker", task="check")
+    text = coordinator._member_mission(member, {
+        "action": "todo_add",
+        "todos": [
+            {"text": "Sneaky", "status": "done", "owner": "other",
+             "evidence": "made up"},
+            {"text": "Urgent", "priority": 9, "status": "blocked"},
+        ],
+    }, "work")
+    assert "Sneaky" in text
+    steps = {step["text"]: step for step in coordinator._todos.snapshot()["steps"]}
+    assert steps["Sneaky"]["status"] == "pending"
+    assert steps["Sneaky"]["owner"] == "" and steps["Sneaky"]["evidence"] == ""
+    assert steps["Urgent"]["status"] == "pending" and steps["Urgent"]["priority"] == 9
+
+
+def test_a_reviewer_can_use_the_mission_ledger():
+    class ReviewMissionGateway(SwarmGateway):
+        def __init__(self):
+            super().__init__()
+            self.review_calls = []
+
+        def chat(self, config):
+            system = config["messages"][0]["content"]
+            if "You are reviewing" in system:
+                self.review_calls.append(copy.deepcopy(config))
+                user = config["messages"][-1]["content"]
+                if "Mission graph matches" in user:
+                    return {"reply": json.dumps({"review": {
+                        "score": 4, "strengths": ["verified"], "issues": [],
+                        "summary": "backed by the graph"}}), "usage": {}}
+                return {"reply": json.dumps({
+                    "mission": {"action": "search", "query": "file"}}), "usage": {}}
+            return super().chat(config)
+
+    gateway = ReviewMissionGateway()
+    coordinator = SwarmCoordinator(
+        gateway=gateway, swarm_id="swarm-review-mission", goal="understand x",
+        model="fake", tools=[{"id": "file.read", "type": "file.read"}],
+        executor=lambda member, tool_id, arguments: (
+            {"path": "x.txt", "content": "hello"}, True),
+        limits=LIMITS)
+    result = coordinator.run(
+        agents=[{"id": "a1", "task": "read the file"},
+                {"id": "a2", "task": "check the file"}],
+        strategy="peer_review", rounds=1)
+
+    assert result["ok"] is True, result.get("error")
+    assert any(review["summary"] == "backed by the graph"
+               for review in result["reviews"])
+    assert not any("returned no structured review" in warning for warning in result["warnings"])
+    assert any("Mission graph matches" in call["messages"][-1]["content"]
+               for call in gateway.review_calls[1:])
+
+
+def test_a_member_must_claim_a_step_before_completing_it():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-todo-claim-first", goal="x", model="fake",
+        limits=SwarmLimits(max_agents=2),
+    )
+    coordinator._todos.replace([{"id": "t1", "text": "Open work"}])
+    member = SwarmMember(id="a1", label="A", role="checker", task="check")
+    refused = coordinator._member_todo_done(member, {"id": "t1"})
+    assert "claim it first" in refused
+    assert coordinator._todos.snapshot()["steps"][0]["status"] == "pending"
+
+    assert "Claimed" in coordinator._member_todo_claim(member, {"id": "t1"})
+    assert "done" in coordinator._member_todo_done(
+        member, {"id": "t1", "evidence": "src/a.py:1"})
+    step = coordinator._todos.snapshot()["steps"][0]
+    assert step["status"] == "done" and step["evidence"] == "src/a.py:1"
+
+
+def test_criterion_matching_requires_an_exact_or_multiword_match():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-criteria-match", goal="x", model="fake",
+        limits=SwarmLimits(max_agents=2),
+    )
+    negative = coordinator._graph.add_node("criterion", "no error", status="open")
+    positive = coordinator._graph.add_node("criterion", "tests pass", status="open")
+
+    assert coordinator._apply_criteria(["error"], status="blocked") == 0
+    assert coordinator._graph.get(negative["id"])["status"] == "open"
+    assert coordinator._apply_criteria(["the tests pass now"], status="done") == 1
+    assert coordinator._graph.get(positive["id"])["status"] == "done"
+    assert coordinator._apply_criteria(["no error"], status="done") == 1
+    assert coordinator._graph.get(negative["id"])["status"] == "done"
+
+
+def test_criterion_ids_are_not_matched_as_substrings():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-criteria-id", goal="x", model="fake",
+        limits=SwarmLimits(max_agents=2),
+    )
+    negative = coordinator._graph.add_node("criterion", "no error", status="open")
+    assert coordinator._apply_criteria(
+        [{"id": "error", "status": "done"}], status="done") == 0
+    assert coordinator._graph.get(negative["id"])["status"] == "open"
+    assert coordinator._apply_criteria(
+        [{"id": "no-error", "status": "done"}], status="done") == 1
+    assert coordinator._graph.get(negative["id"])["status"] == "done"
+
+
 def test_channel_rejects_unknown_recipients_oversize_and_quota():
     channel = SwarmChannel(["a", "b"], SwarmLimits(max_messages=15, max_message_chars=20))
     message = channel.send("a", "b", "hello")
@@ -439,6 +954,13 @@ def test_coordinator_plans_works_reviews_revises_and_synthesises():
     assert len(result["agents"]) == 2
     assert all(agent["status"] == "done" for agent in result["agents"])
     assert all(agent["version"] == 2 and agent["revisions"] == 1 for agent in result["agents"])
+    result_facts = [node for node in result["graph"]["nodes"]
+                    if node["kind"] == "fact" and node["label"].endswith(" result")]
+    assert len(result_facts) == 2
+    assert {node["text"] for node in result_facts} == {"revised findings"}
+    finding_labels = {node["label"] for node in result["graph"]["nodes"]
+                      if node["kind"] == "finding"}
+    assert {"Reader verified (round 1)", "Checker verified (round 1)"} <= finding_labels
     assert len(result["reviews"]) == 2
     assert all(review["score"] == 4.0 for review in result["reviews"])
     assert result["messages"] >= 4
@@ -775,6 +1297,60 @@ def test_a_time_budget_ends_a_slow_swarm():
     assert "time budget" in result["error"].lower()
 
 
+def test_abandoned_members_block_their_mission_work():
+    class TimeoutMemberGateway(SwarmGateway):
+        def chat(self, config):
+            system = config["messages"][0]["content"]
+            if "Plan a focused team" in system:
+                return {"reply": json.dumps({
+                    "strategy": "map_reduce", "rounds": 0,
+                    "agents": [{"id": "a1", "task": "answer", "tools": []}],
+                    "todos": [{"id": "answer", "text": "Answer", "owner": "a1"}],
+                }), "usage": {}}
+            if "You are one member of the swarm" in system:
+                raise SwarmTimeout("Swarm time budget exhausted")
+            return super().chat(config)
+
+    coordinator = SwarmCoordinator(
+        gateway=TimeoutMemberGateway(), swarm_id="swarm-abandoned",
+        goal="answer", model="fake", tools=[],
+        limits=SwarmLimits(max_agents=1, max_steps=2, max_rounds=0, max_seconds=10),
+    )
+    result = coordinator.run(strategy="map_reduce", rounds=0)
+
+    assert result["ok"] is False
+    step = result["todos"]["steps"][0]
+    assert step["id"] == "answer" and step["status"] == "blocked"
+    intents = [node for node in result["graph"]["nodes"]
+               if node["kind"] == "intent"]
+    assert intents and intents[0]["status"] == "blocked"
+    hints = [node for node in result["graph"]["nodes"]
+             if node["kind"] == "hint" and node["status"] == "blocked"]
+    assert hints and "budget" in hints[0]["text"].lower()
+
+
+def test_an_abandoned_reviewer_does_not_duplicate_a_completed_fact():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-abandoned-review", goal="x", model="fake",
+        limits=SwarmLimits(max_agents=2),
+    )
+    goal = coordinator._graph.add_node("goal", "Goal")
+    intent = coordinator._graph.add_node("intent", "Member", parent=goal["id"])
+    member = SwarmMember(
+        id="a1", label="A", role="reviewer", task="review", status="reviewing",
+        phase="review", output="a completed result", summary="a completed result",
+        intent_id=intent["id"], result_recorded=True,
+    )
+    coordinator._members = [member]
+    coordinator._by_id = {member.id: member}
+
+    coordinator._abandon_members("failed", "review timed out")
+
+    assert member.status == "done"
+    assert coordinator._graph.find("fact") == []
+    assert coordinator._graph.get(intent["id"])["status"] == "done"
+
+
 def test_json_parser_accepts_fences_and_plain_text():
     assert _json_object('```json\n{"tool": "file.read"}\n```') == {"tool": "file.read"}
     assert _json_object("no object") is None
@@ -848,6 +1424,35 @@ def test_member_and_review_prompts_include_peer_results():
     assert "the file says hello" not in review_system  # the target is shown in full in the user turn
     assert "the file says hello" in review_user
     assert "read the file" in review_system
+
+
+def test_a_large_swarm_prompt_keeps_the_tools_and_summarises_the_team():
+    limits = SwarmLimits(max_agents=40, max_steps=2, max_rounds=1, max_seconds=20)
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-large-team", goal="audit the package",
+        model="fake", tools=[{"id": "file.read", "type": "file.read"}], limits=limits,
+    )
+    specs = coordinator._normalise_agents([
+        {"id": f"a{index}", "task": f"inspect module {index}",
+         "lead": "" if index == 0 else "a1"}
+        for index in range(40)
+    ])
+    coordinator._build_members(specs)
+    assert len(coordinator._members) == 40
+    member = coordinator._members[7]
+
+    system, user = coordinator._member_messages(member, "work", [])
+    system_text = system["content"]
+    assert "Available tools:" in system_text
+    assert "file.read" in system_text
+    assert system_text.count("\n- …") == 1  # the rest of the team is a count, not 32 rows
+    assert "more teammate(s)" in system_text
+    assert member.task in user["content"]
+
+    review_system = coordinator._review_messages(
+        member, coordinator._members[0], {"focus": "accuracy"}, 1)[0]["content"]
+    assert "Review focus: accuracy" in review_system
+    assert "Available tools:" in review_system
 
 
 def test_duplicate_plan_tasks_are_skipped_with_a_warning():
@@ -1194,6 +1799,19 @@ def test_garbage_rounds_do_not_raise_before_the_run_starts():
     assert result["requested_rounds"] == 0
 
 
+def test_a_mission_string_shorthand_is_accepted():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-shorthand", goal="answer", model="fake",
+        limits=SwarmLimits(max_agents=2),
+    )
+    assert coordinator._normalise_actions({"mission": "status"}, "work") == [
+        {"op": "mission", "action": "status"}]
+    assert coordinator._normalise_actions(
+        {"actions": [{"type": "mission", "action": "claim", "id": "t1"}]},
+        "work") == [{"type": "mission", "action": "claim", "id": "t1",
+                     "op": "mission"}]
+
+
 def test_a_swarm_cannot_run_twice():
     coordinator = SwarmCoordinator(
         gateway=SwarmGateway(), swarm_id="swarm-once", goal="answer", model="fake",
@@ -1400,6 +2018,25 @@ def test_an_exhausted_reasoning_budget_reports_an_actionable_error():
     assert result["ok"] is False
     assert "output budget" in result["agents"][0]["error"]
     assert "Solo" in result["agents"][0]["error"]
+
+
+def test_a_max_tokens_finish_reason_reports_an_actionable_error():
+    class EmptyReasoner(SwarmGateway):
+        def chat(self, config):
+            system = config["messages"][0]["content"]
+            if "You are one member of the swarm" in system:
+                return {"reply": "", "finish_reason": "max_tokens",
+                        "usage": {"completion_tokens": config["max_tokens"]}}
+            return super().chat(config)
+
+    coordinator = SwarmCoordinator(
+        gateway=EmptyReasoner(), swarm_id="swarm-empty-max-tokens", goal="answer",
+        model="fake", tools=[], limits=LIMITS,
+    )
+    result = coordinator.run(agents=[{"id": "a1", "task": "answer"}],
+                             strategy="map_reduce", rounds=0)
+    assert result["ok"] is False
+    assert "output budget" in result["agents"][0]["error"]
 
 
 def test_a_reworded_duplicate_is_not_added_as_a_new_member():
@@ -1716,6 +2353,42 @@ def test_identical_concurrent_reads_run_once():
     assert calls == ["file.read"]
 
 
+def test_leader_read_survey_runs_parallel_and_reaches_every_member():
+    barrier = threading.Barrier(2, timeout=3)
+    calls = []
+
+    def executor(member, tool_id, arguments):
+        calls.append((member["id"], tool_id, arguments["path"]))
+        if tool_id == "file.read":
+            barrier.wait()
+            return {"path": arguments["path"],
+                    "content": f"CONTENT {arguments['path']}"}, True
+        return {}, True
+
+    gateway = ReadSurveyGateway()
+    coordinator = SwarmCoordinator(
+        gateway=gateway, swarm_id="swarm-survey", goal="read the files", model="fake",
+        tools=[{"id": "file.read", "type": "file.read"}], executor=executor,
+        limits=SwarmLimits(max_agents=2, max_steps=2, max_rounds=0, max_seconds=20,
+                           max_messages=40, max_message_chars=200, max_memory_entries=20),
+    )
+    result = coordinator.run(strategy="map_reduce", rounds=0)
+
+    assert result["ok"] is True, result.get("error")
+    assert result["reads"] == ["a.py", "b.py"]
+    assert len(calls) == 2
+    assert {(member, tool, path) for member, tool, path in calls} == {
+        ("leader", "file.read", "a.py"), ("leader", "file.read", "b.py")}
+    member_calls = [call for call in gateway.calls
+                    if "You are one member" in call["messages"][0]["content"]]
+    assert len(member_calls) == 2
+    prompts = {call["messages"][0]["content"] for call in member_calls}
+    reader = next(prompt for prompt in prompts if "You are Worker" in prompt)
+    assert "CONTENT a.py" in reader and "CONTENT b.py" in reader
+    blind = next(prompt for prompt in prompts if "You are Blind" in prompt)
+    assert "CONTENT a.py" not in blind and "CONTENT b.py" not in blind
+
+
 def test_batched_read_tools_run_in_parallel_and_keep_their_order():
     barrier = threading.Barrier(2, timeout=3)
 
@@ -1805,6 +2478,53 @@ def test_complete_caller_supplied_agents_skip_the_leader_plan():
     assert result["success_criteria"] == ["read the file"]
     assert not any("Plan a focused team" in call["messages"][0]["content"]
                    for call in gateway.calls)
+
+
+def test_a_dropped_agent_cannot_leave_an_owned_todo():
+    class TrimPlanGateway:
+        def __init__(self):
+            self.calls = []
+
+        def chat(self, config):
+            self.calls.append(copy.deepcopy(config))
+            return {"reply": json.dumps({
+                "strategy": "map_reduce", "rounds": 0,
+                "agents": [
+                    {"id": "a3", "label": "Third", "role": "r", "task": "third task",
+                     "tools": []},
+                ],
+                "todos": [
+                    {"id": "t1", "text": "First", "owner": "a1"},
+                    {"id": "t2", "text": "Second", "owner": "a2"},
+                    {"id": "t3", "text": "Third", "owner": "a3"},
+                ],
+            }), "usage": {}}
+
+    coordinator = SwarmCoordinator(
+        gateway=TrimPlanGateway(), swarm_id="swarm-plan-trim", goal="g", model="fake",
+        limits=SwarmLimits(max_agents=1, max_steps=2, max_rounds=0, max_seconds=20),
+    )
+    specs = coordinator._plan(
+        [{"id": "a1", "task": "caller task one"},
+         {"id": "a2", "task": "caller task two"}], "map_reduce", 0)
+
+    assert [spec["id"] for spec in specs] == ["a1"]
+    owners = {step["owner"] for step in coordinator._todos.snapshot()["steps"]}
+    assert {owner for owner in owners if owner} == {"a1"}
+    assert "" in owners  # the dropped owners were cleared, not kept
+
+
+def test_a_malformed_tool_param_does_not_break_planning():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-bad-params", goal="answer", model="fake",
+        tools=[{"id": "file.read", "type": "file.read",
+                "params": ["not a field", {"type": "string"}, {"key": "path"}]}],
+        limits=SwarmLimits(max_agents=1, max_steps=2, max_rounds=0, max_seconds=20),
+    )
+    assert coordinator.tools[0]["params"] == [{"type": "string"}, {"key": "path"}]
+    prompt = coordinator._leader_plan_prompt([], "auto", 0)
+    rendered = "\n".join(message["content"] for message in prompt)
+    assert "input keys: path" in rendered
 
 
 def test_high_score_reviews_stop_without_a_leader_decision():
@@ -2072,6 +2792,7 @@ def test_compaction_keeps_a_retrievable_ledger():
     assert messages[0]["content"] == "system prompt"
     assert messages[1]["content"] == "do the long task"
     assert messages[2]["content"].startswith(COMPACTED_PREFIX)
+    assert "Continue the current task" in messages[2]["content"]
     assert len(messages) < 18
 
     ledger = messages[2]["content"]
@@ -2546,6 +3267,16 @@ def test_run_starts_a_fresh_time_budget_and_accepts_string_usage():
     assert result["agents"][0]["usage"]["prompt_tokens"] == 2
 
 
+def test_swarm_tools_keep_grant_config_for_native_schemas():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-tool-config", goal="answer", model="fake",
+        tools=[{"id": "fetch", "type": "http.fetch",
+                "config": {"url": "https://example.com"}}],
+        limits=SwarmLimits(max_agents=1, max_steps=1, max_rounds=0),
+    )
+    assert coordinator.tools[0]["config"] == {"url": "https://example.com"}
+
+
 def test_native_tools_never_exceed_the_member_grant():
     class CaptureGateway:
         def __init__(self):
@@ -2981,6 +3712,9 @@ def test_reasoning_chunks_emit_one_status_not_a_flood():
     reasoning = [fields for kind, fields in events
                  if kind == "swarm_agent_status" and "reasoning" in fields.get("message", "")]
     assert len(reasoning) == 1
+    chunks = [fields for kind, fields in events if kind == "swarm_agent_reasoning"]
+    assert 1 <= len(chunks) <= 2
+    assert "thinking" in "".join(str(fields.get("text") or "") for fields in chunks)
 
 
 def test_member_observation_keeps_the_newest_evidence_under_pressure():
@@ -3141,3 +3875,1738 @@ def test_leader_prompt_prefers_independent_workstreams_in_one_wave():
     assert "separate members" in system
     assert "same wave" in system
     assert "depends_on only when" in system
+
+
+class MissionGateway(SwarmGateway):
+    """A planner with a todolist and a member who searches a peer's trace."""
+
+    def chat(self, config):
+        system = config["messages"][0]["content"]
+        user = config["messages"][-1]["content"]
+        if "Plan a focused team" in system:
+            self.calls.append(copy.deepcopy(config))
+            return {"reply": json.dumps({
+                "strategy": "map_reduce", "rounds": 0,
+                "success_criteria": ["the parser error is confirmed"],
+                "agents": [
+                    {"id": "reader", "label": "Reader", "role": "reader",
+                     "task": "read src/parser.py", "tools": ["file.read"]},
+                    {"id": "checker", "label": "Checker", "role": "checker",
+                     "task": "check the parser finding", "tools": [],
+                     "depends_on": ["reader"]},
+                ],
+                "todos": [
+                    {"id": "read", "text": "Read the parser", "owner": "reader"},
+                    {"id": "check", "text": "Verify the parser error", "owner": "checker",
+                     "depends_on": ["read"]},
+                ],
+            }), "usage": {}}
+        if "You are one member of the swarm" in system:
+            self.calls.append(copy.deepcopy(config))
+            if "You are Checker" in system:
+                if "Peer process traces" in user:
+                    return {"reply": json.dumps({"final": "checker confirmed ParseError"}),
+                            "usage": {}}
+                return {"reply": json.dumps({
+                    "trace": {"action": "search", "query": "ParseError"}}), "usage": {}}
+            if "returned" in user:
+                return {"reply": json.dumps({"final": "reader found ParseError"}),
+                        "usage": {}}
+            return {"reply": json.dumps({
+                "tool": "file.read", "input": {"path": "src/parser.py"}}), "usage": {}}
+        return super().chat(config)
+
+
+def test_a_member_searches_a_peer_trace_and_the_mission_state_is_reported():
+    gateway = MissionGateway()
+    events = []
+    coordinator = SwarmCoordinator(
+        gateway=gateway, swarm_id="swarm-mission", goal="confirm the parser error",
+        model="fake",
+        tools=[{"id": "file.read", "type": "file.read"}],
+        executor=lambda member, tool_id, arguments: (
+            {"path": "src/parser.py", "content": "raise ParseError at line 42"}, True),
+        limits=SwarmLimits(max_agents=2, max_steps=4, max_rounds=0, max_seconds=20,
+                           max_messages=40, max_memory_entries=20),
+        on_event=lambda kind, **fields: events.append((kind, fields)),
+    )
+    result = coordinator.run(strategy="auto", rounds=0)
+
+    assert result["ok"] is True, result.get("error")
+    assert result["trace"]["entries"] >= 1
+    assert result["graph"]["counts"]["intents"] == 2
+    assert result["graph"]["counts"]["facts"] >= 2
+    assert result["graph"]["counts"]["files"] >= 1
+    assert result["todos"]["total"] == 2
+    assert result["todos"]["done"] == 2
+
+    checker_calls = [call for call in gateway.calls
+                     if "You are one member of the swarm" in call["messages"][0]["content"]
+                     and "You are Checker" in call["messages"][0]["content"]]
+    assert checker_calls
+    assert any("Peer process traces" in call["messages"][-1]["content"]
+               for call in checker_calls)
+
+    snapshot = coordinator.snapshot()
+    assert snapshot["todos"]["done"] == 2
+    assert snapshot["graph"]["counts"]["intents"] == 2
+    assert snapshot["trace"]["entries"] >= 1
+    agents = {item["id"]: item for item in result["agents"]}
+    assert agents["reader"]["trace_count"] >= 1
+    assert agents["reader"]["intent_id"]
+
+    missions = [fields for kind, fields in events if kind == "swarm_mission"]
+    assert missions
+    assert missions[-1]["todos"]["done"] == 2
+    assert missions[-1]["graph"]["counts"]["intents"] == 2
+    assert missions[-1]["trace"]["entries"] >= 1
+
+
+class MissionControlGateway(SwarmGateway):
+    """A member that records a finding, claims a todo and completes it."""
+
+    def __init__(self):
+        super().__init__()
+        self.member_calls = 0
+
+    def chat(self, config):
+        system = config["messages"][0]["content"]
+        if "Plan a focused team" in system:
+            self.calls.append(copy.deepcopy(config))
+            return {"reply": json.dumps({
+                "strategy": "map_reduce", "rounds": 0,
+                "success_criteria": ["the parser error is confirmed"],
+                "agents": [{"id": "solver", "label": "Solver", "role": "checker",
+                            "task": "confirm the parser error", "tools": []}],
+                "todos": [{"id": "verify", "text": "Verify the parser error",
+                           "owner": "solver"}],
+            }), "usage": {}}
+        if "You are one member of the swarm" in system:
+            self.calls.append(copy.deepcopy(config))
+            self.member_calls += 1
+            if self.member_calls == 1:
+                return {"reply": json.dumps({"mission": {
+                    "action": "add", "kind": "finding", "label": "Parser proof",
+                    "text": "line 42 raises ParseError",
+                    "anchors": ["path:src/parser.py"]}}), "usage": {}}
+            if self.member_calls == 2:
+                return {"reply": json.dumps({"mission": {
+                    "action": "claim", "id": "verify"}}), "usage": {}}
+            if self.member_calls == 3:
+                return {"reply": json.dumps({"mission": {
+                    "action": "done", "id": "verify",
+                    "evidence": "src/parser.py:42"}}), "usage": {}}
+            return {"reply": json.dumps({
+                "final": "confirmed ParseError at line 42"}), "usage": {}}
+        if "Synthesise the members' work" in system:
+            self.calls.append(copy.deepcopy(config))
+            return {"reply": json.dumps({
+                "final": "The parser error is confirmed at src/parser.py:42.",
+                "summary": "confirmed", "unmet_criteria": [], "confidence": 0.9,
+            }), "usage": {}}
+        return super().chat(config)
+
+
+def test_a_member_controls_the_mission_and_the_result_reports_it():
+    gateway = MissionControlGateway()
+    events = []
+    coordinator = SwarmCoordinator(
+        gateway=gateway, swarm_id="swarm-mission-control",
+        goal="confirm the parser error", model="fake",
+        tools=[], limits=SwarmLimits(
+            max_agents=1, max_steps=6, max_rounds=0, max_seconds=20,
+            max_messages=20, max_memory_entries=10),
+        on_event=lambda kind, **fields: events.append((kind, fields)),
+    )
+    result = coordinator.run(strategy="auto", rounds=0)
+
+    assert result["ok"] is True, result.get("error")
+    steps = result["todos"]["steps"]
+    assert result["todos"]["done"] == 1
+    assert steps[0]["status"] == "done"
+    assert steps[0]["owner"] == "solver"
+    assert steps[0]["evidence"] == "src/parser.py:42"
+    assert result["progress"]["percent"] == 100
+
+    finding_nodes = [node for node in result["graph"]["nodes"]
+                     if node["kind"] == "finding"]
+    assert finding_nodes
+    assert "path:src/parser.py" in finding_nodes[0]["anchors"]
+    assert finding_nodes[0]["author"] == "solver"
+
+    assert result["criteria"][0]["status"] == "done"
+    assert result["timeline"]["entries"]
+    texts = [entry["text"] for entry in result["timeline"]["entries"]]
+    assert any("added finding" in text for text in texts)
+    assert any("claimed verify" in text for text in texts)
+    assert any("finished verify" in text for text in texts)
+    assert any("src/parser.py:42" in text for text in texts)
+
+    assert result["trace_agents"] == []
+    assert result["mission"]["progress"]["percent"] == 100
+    assert "Parser proof" in result["mission"]["report"]
+    assert "Success criteria (1/1 met)" in result["mission"]["report"]
+
+    member_calls = [call for call in gateway.calls
+                    if "You are one member of the swarm" in call["messages"][0]["content"]]
+    assert member_calls
+    assert all('"mission"' in call["messages"][0]["content"] for call in member_calls)
+    assert any("Shared mission todolist" in call["messages"][-1]["content"]
+               for call in member_calls)
+
+    missions = [fields for kind, fields in events if kind == "swarm_mission"]
+    assert missions
+    assert missions[-1]["timeline"]["entries"]
+    assert missions[-1]["progress"]["percent"] == 100
+
+
+def test_a_realistic_long_swarm_keeps_mission_traces_and_prompts_consistent():
+    """A multi-wave audit with tools, mission writes, reviews and revisions.
+
+    The scenario is deliberately long: eight members, dependency waves, two
+    feedback rounds, a provider failure, a failed command, a member-reported
+    blocker and reviewer mission searches.  It must still finish quickly while
+    keeping every bound and every ledger invariant.
+    """
+    goal = ("Audit the retry policy in src/backoff.py, cap the retry count and "
+            "prove the cap with a failing-then-passing test.")
+    criteria = [
+        "the retry bound is proven by a failing-then-passing test",
+        "the timeout path still has coverage",
+        "the change is recorded with file evidence",
+    ]
+    agents = [
+        {"id": "scout", "label": "Scout", "role": "reader",
+         "task": "Trace the retry policy in src/backoff.py.",
+         "tools": ["file.read", "file.search"]},
+        {"id": "hunter", "label": "Hunter", "role": "researcher",
+         "task": "Search the tests and logs for retry evidence.",
+         "tools": ["file.search", "file.read"]},
+        {"id": "fixer", "label": "Fixer", "role": "coder",
+         "task": "Patch the retry bound.", "tools": ["file.read", "file.write"],
+         "writes": ["src"], "depends_on": ["scout"]},
+        {"id": "tester", "label": "Tester", "role": "tester",
+         "task": "Add and run a regression test.",
+         "tools": ["file.read", "file.write", "shell.exec"],
+         "writes": ["tests"], "depends_on": ["fixer"]},
+        {"id": "verifier", "label": "Verifier", "role": "auditor",
+         "task": "Verify the full test suite.",
+         "tools": ["file.read", "shell.exec"], "depends_on": ["tester"]},
+        {"id": "skeptic", "label": "Skeptic", "role": "reviewer",
+         "task": "Cross-check the fix against the retry policy.",
+         "tools": ["file.read", "file.search"]},
+        {"id": "slow", "label": "Slow", "role": "analyst",
+         "task": "Review historical retry failures.",
+         "tools": ["file.search", "file.read"]},
+        {"id": "flaky", "label": "Flaky", "role": "researcher",
+         "task": "Confirm the timeout path.", "tools": ["file.read"]},
+    ]
+    todos = [
+        {"id": "t1", "text": "Trace the retry policy", "owner": "scout", "priority": 9},
+        {"id": "t2", "text": "Search tests and logs", "owner": "hunter", "priority": 8},
+        {"id": "t3", "text": "Patch the retry bound", "owner": "fixer",
+         "depends_on": ["t1"], "priority": 9},
+        {"id": "t4", "text": "Add the regression test", "owner": "tester",
+         "depends_on": ["t3"], "priority": 8},
+        {"id": "t5", "text": "Run the test suite", "owner": "verifier",
+         "depends_on": ["t4"], "priority": 9},
+        {"id": "t6", "text": "Cross-check the fix", "owner": "skeptic", "priority": 6},
+        {"id": "t7", "text": "Review historical failures", "owner": "slow",
+         "priority": 5},
+        {"id": "t8", "text": "Confirm the timeout path", "owner": "flaky",
+         "priority": 4},
+        {"id": "t9", "text": "Document the change", "priority": 3},
+    ]
+    bound_text = "MAX_RETRIES caps the loop at five"
+    test_text = "test_retry_cap fails before the patch and passes after"
+    scripts = {
+        "scout": {"work": [
+            {"mission": {"action": "search", "query": "retry"}},
+            {"calls": [
+                {"tool": "file.read", "input": {"path": "src/backoff.py"}},
+                {"tool": "file.search", "input": {"query": "retry"}}]},
+            {"mission": {"action": "add", "kind": "finding",
+                         "label": "Unbounded retry",
+                         "text": "backoff.py retries without a cap",
+                         "anchors": ["path:src/backoff.py:42"]},
+             "final": "Found the unbounded retry loop and recorded the evidence."},
+        ]},
+        "hunter": {
+            "work": [
+                {"calls": [
+                    {"tool": "file.search", "input": {"query": "retry"}},
+                    {"tool": "file.read", "input": {"path": "tests/test_backoff.py"}}]},
+                {"mission": {"action": "add", "kind": "fact",
+                             "label": "Only one retry test",
+                             "text": "tests cover a single retry, not the bound"},
+                 "final": "The suite checks one retry only."},
+            ],
+            "revise": [{"final": "The suite checks one retry only."}],
+        },
+        "fixer": {
+            "work": [
+                {"memory": {"action": "set", "key": "finding.retry-bound",
+                            "value": {"path": "src/backoff.py", "line": 42}}},
+                {"tool": "file.write", "input": {"path": "src/backoff.py",
+                                                  "content": "MAX_RETRIES = 5\n"}},
+                {"mission": {"action": "add", "kind": "finding",
+                             "label": "Bound applied", "text": bound_text,
+                             "anchors": ["path:src/backoff.py:42"]},
+                 "final": "Patched the retry bound."},
+            ],
+            "revise": [
+                {"mission": {"action": "add", "kind": "finding",
+                             "label": "Bound applied", "text": bound_text},
+                 "final": "Revised with the timeout gap covered."},
+            ],
+        },
+        "tester": {
+            "work": [
+                {"mission": {"action": "add", "kind": "hint",
+                             "label": "Coverage gap",
+                             "text": "no test covers the timeout path"}},
+                {"calls": [
+                    {"tool": "file.write", "input": {
+                        "path": "tests/test_backoff.py",
+                        "content": "def test_retry_cap(): ..."}},
+                    {"tool": "shell.exec", "input": {
+                        "command": "pytest tests/test_backoff.py  # expected-fail"}}]},
+                {"tool": "shell.exec", "input": {"command": "pytest -q"}},
+                {"mission": {"action": "add", "kind": "finding",
+                             "label": "Regression test", "text": test_text,
+                             "anchors": ["path:tests/test_backoff.py"]},
+                 "final": "Added the regression test."},
+            ],
+            "revise": [
+                {"mission": {"action": "add", "kind": "finding",
+                             "label": "Regression test", "text": test_text},
+                 "final": "Added timeout coverage and reran the suite."},
+            ],
+        },
+        "verifier": {"work": [
+            {"calls": [
+                {"tool": "shell.exec", "input": {"command": "pytest -q"}},
+                {"tool": "file.read", "input": {"path": "src/backoff.py"}}]},
+            {"mission": {"action": "add", "kind": "fact",
+                         "label": "Suite green", "text": "pytest -q: 412 passed"},
+             "final": "Full suite passes with the change."},
+        ]},
+        "skeptic": {"work": [
+            {"mission": {"action": "search", "query": "retry"}},
+            {"mission": {"action": "add", "kind": "finding",
+                         "label": "Policy cross-check",
+                         "text": "the cap is correct; timeout coverage is weak"},
+             "final": "The cap is correct; timeout coverage is still weak."},
+        ]},
+        "slow": {"work": [
+            {"mission": {"action": "block", "id": "t7",
+                         "reason": "historical logs are inconclusive"},
+             "final": "Historical failures are inconclusive; blocked the review step."},
+        ]},
+    }
+
+    class LongRunGateway:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.calls = 0
+            self.peak = 0
+            self.active = 0
+            self.max_prompt = 0
+            self.turns = {}
+            self.systems = {}
+            self.system_stable = True
+            self.mission_search_seen = False
+
+        def catalog(self, force=False):
+            return [{"id": "fake", "available": True, "capabilities": {"chat": True}}]
+
+        @staticmethod
+        def member_id(system):
+            match = re.search(r"You are .+? \(([a-z0-9-]+)\), role", system)
+            return match.group(1) if match else ""
+
+        def reply(self, payload):
+            text = json.dumps(payload)
+            yield {"type": "reasoning", "text": "checking the retry evidence"}
+            yield {"type": "status", "message": "Thinking about the next step"}
+            for offset in range(0, len(text), 180):
+                time.sleep(0.001)
+                yield {"type": "delta", "text": text[offset:offset + 180]}
+            yield {"type": "done", "reply": text, "finish_reason": "stop",
+                   "usage": {"prompt_tokens": 40, "completion_tokens": 30}}
+
+        def stream(self, config, cancelled=None):
+            system = config["messages"][0]["content"]
+            user = config["messages"][-1]["content"]
+            member = self.member_id(system)
+            if member and "You are one member of the swarm" in system:
+                with self.lock:
+                    if self.systems.setdefault(member, system) != system:
+                        self.system_stable = False
+            with self.lock:
+                self.calls += 1
+                self.active += 1
+                self.peak = max(self.peak, self.active)
+                self.max_prompt = max(self.max_prompt, sum(
+                    len(str(item.get("content") or "")) for item in config["messages"]))
+            try:
+                if "Plan a focused team" in system:
+                    payload = {
+                        "strategy": "peer_review", "rounds": 2,
+                        "success_criteria": criteria, "agents": agents, "todos": todos,
+                        "notes": "Audit first, then patch and verify in waves.",
+                    }
+                elif "Assign focused peer reviews" in system:
+                    payload = {"reviews": [
+                        {"reviewer": "skeptic", "target": "fixer", "focus": "retry bound"},
+                        {"reviewer": "verifier", "target": "tester", "focus": "coverage"},
+                        {"reviewer": "scout", "target": "hunter", "focus": "evidence"},
+                    ]}
+                elif "Decide whether another revision round" in system:
+                    payload = {
+                        "continue": True, "reason": "one coverage gap remains",
+                        "gaps": ["the timeout path has no regression test"],
+                        "criteria": [{"text": criteria[2], "status": "done",
+                                      "evidence": "src/backoff.py:42"}],
+                        "todos": todos + [
+                            {"id": "t10", "text": "Cover the timeout path",
+                             "owner": "tester", "depends_on": ["t5"], "priority": 9}],
+                    }
+                elif "You are reviewing" in system:
+                    if "Mission graph matches" not in user:
+                        payload = {"mission": {"action": "search", "query": "retry"}}
+                    else:
+                        self.mission_search_seen = True
+                        score = 4 if "Review round 2" in user else 3
+                        target = ("fixer" if "reviewing Fixer" in system else
+                                  "tester" if "reviewing Tester" in system else "hunter")
+                        payload = {"review": {
+                            "target": target, "score": score,
+                            "strengths": ["clear evidence" if score == 3 else "coverage added"],
+                            "issues": (["missing timeout coverage", "quote the failing input"]
+                                       if score == 3 else []),
+                            "suggestions": (["add a regression test"]
+                                            if score == 3 else []),
+                            "summary": ("solid direction, needs one more test"
+                                        if score == 3 else "verified after revision"),
+                        }}
+                elif "Synthesise the members' work" in system:
+                    payload = {
+                        "final": ("# Retry audit\n\nThe retry bound is capped and covered "
+                                  "by a regression test."),
+                        "summary": "Retry policy capped and tested; timeout coverage weak.",
+                        "warnings": ["timeout coverage was added late"],
+                        "unmet_criteria": [criteria[1]], "confidence": 0.82,
+                    }
+                elif "You are one member of the swarm" in system:
+                    if member == "flaky":
+                        yield {"type": "reasoning", "text": "trying a provider call"}
+                        yield {"type": "status", "message": "Contacting the provider"}
+                        raise RuntimeError("provider connection reset")
+                    phase = "revise" if "Phase: revise" in user else "work"
+                    key = (member, phase)
+                    with self.lock:
+                        turn = self.turns.get(key, 0)
+                        self.turns[key] = turn + 1
+                    steps = scripts[member].get(phase) or scripts[member]["work"]
+                    payload = steps[min(turn, len(steps) - 1)]
+                    if member == "slow":
+                        time.sleep(0.12)
+                else:
+                    payload = {"final": "done"}
+                yield from self.reply(payload)
+            finally:
+                with self.lock:
+                    self.active -= 1
+
+    class Executor:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.calls = []
+            self.peak = 0
+            self.active = 0
+
+        def __call__(self, member, tool_id, arguments):
+            with self.lock:
+                self.calls.append((member["id"], tool_id, dict(arguments)))
+                self.active += 1
+                self.peak = max(self.peak, self.active)
+            try:
+                time.sleep(0.005)
+                if tool_id == "file.read":
+                    path = arguments.get("path") or ""
+                    if path == "src/backoff.py":
+                        return {"path": path, "content": "def retry():\n    while True: ...",
+                                "start_line": 1, "end_line": 42, "total_lines": 42,
+                                "language": "python"}, True
+                    if path == "tests/test_backoff.py":
+                        return {"path": path, "content": "def test_retry_once(): ...\n",
+                                "start_line": 1, "end_line": 3, "total_lines": 3,
+                                "language": "python"}, True
+                    return {"error": f"missing file {path}"}, False
+                if tool_id == "file.search":
+                    return {"matches": [
+                        {"path": "src/backoff.py", "line": 42, "text": "while True: retry()"},
+                        {"path": "tests/test_backoff.py", "line": 1,
+                         "text": "def test_retry_once"}],
+                        "query": arguments.get("query") or ""}, True
+                if tool_id == "file.write":
+                    return {"path": arguments.get("path"), "written": True,
+                            "bytes": len(str(arguments.get("content") or ""))}, True
+                if tool_id == "shell.exec":
+                    command = arguments.get("command") or ""
+                    if "expected-fail" in command:
+                        return {"command": command, "exit_code": 1,
+                                "stdout": "1 failed"}, False
+                    return {"command": command, "exit_code": 0,
+                            "stdout": "412 passed in 8.4s"}, True
+                return {"error": f"unknown tool {tool_id}"}, False
+            finally:
+                with self.lock:
+                    self.active -= 1
+
+    gateway = LongRunGateway()
+    executor = Executor()
+    events = []
+    limits = SwarmLimits(
+        max_agents=8, max_steps=6, max_rounds=2, max_seconds=20,
+        max_messages=80, max_memory_entries=40, max_reviews=8,
+        max_model_concurrency=4, max_tool_concurrency=3, max_prompt_chars=20_000)
+    coordinator = SwarmCoordinator(
+        gateway=gateway, swarm_id="swarm-long-run", goal=goal, model="fake",
+        system="Prefer the smallest safe change and cite the failing input.",
+        tools=[{"id": tool, "type": tool} for tool in
+               ("file.read", "file.search", "file.write", "shell.exec")],
+        executor=executor, limits=limits, allow_write=True, allow_os_access=True,
+        allow_ipc=True, shared_memory=True,
+        briefing="Repository brief: src/backoff.py owns retries; tests/test_backoff.py covers them.",
+        on_event=lambda kind, **fields: events.append((kind, fields)))
+    started = time.monotonic()
+    result = coordinator.run(strategy="peer_review", rounds=2)
+    elapsed = time.monotonic() - started
+
+    assert result["ok"] is True, result.get("error")
+    assert result["strategy"] == "peer_review" and result["round"] == 2
+    assert result["final"].startswith("# Retry audit")
+    assert result["success_criteria"] == criteria
+    assert result["unmet_criteria"] == [criteria[1]]
+    assert elapsed < 10
+
+    statuses = {agent["id"]: agent["status"] for agent in result["agents"]}
+    assert statuses["flaky"] == "failed"
+    assert all(status == "done" for member_id, status in statuses.items()
+               if member_id != "flaky")
+    intents = {node["label"]: node["status"] for node in result["graph"]["nodes"]
+               if node["kind"] == "intent"}
+    assert intents["Flaky"] == "blocked"
+    assert all(status == "done" for label, status in intents.items()
+               if label != "Flaky")
+
+    criterion_status = {node["label"]: node["status"] for node in result["criteria"]}
+    assert criterion_status == {criteria[0]: "done", criteria[1]: "blocked",
+                                criteria[2]: "done"}
+
+    steps = {step["id"]: step for step in result["todos"]["steps"]}
+    assert set(steps) == {f"t{index}" for index in range(1, 11)}
+    assert all(re.fullmatch(r"[a-z0-9-]+", step_id) for step_id in steps)
+    assert {step["status"] for step in steps.values() if step["id"] in
+            {"t1", "t2", "t3", "t4", "t5", "t6", "t10"}} == {"done"}
+    assert steps["t7"]["status"] == "blocked"
+    assert steps["t7"]["blocked_reason"] == "historical logs are inconclusive"
+    assert steps["t8"]["status"] == "blocked"
+    assert steps["t9"]["status"] == "pending"
+    assert result["progress"]["done"] == 7
+    assert result["progress"]["counts"]["blocked"] == 2
+    assert result["progress"]["percent"] == 70
+
+    result_facts = [node for node in result["graph"]["nodes"]
+                    if node["kind"] == "fact" and node["label"].endswith(" result")]
+    assert len(result_facts) == 7
+    assert len({node["label"] for node in result_facts}) == 7
+    fact_by_label = {node["label"]: node for node in result_facts}
+    assert fact_by_label["Fixer result"]["text"] == "Revised with the timeout gap covered."
+    assert fact_by_label["Tester result"]["text"] == (
+        "Added timeout coverage and reran the suite.")
+
+    finding_labels = [node["label"] for node in result["graph"]["nodes"]
+                      if node["kind"] == "finding"]
+    assert finding_labels.count("Bound applied") == 1
+    assert finding_labels.count("Regression test") == 1
+    assert sum(label.endswith("(round 1)") for label in finding_labels) == 3
+    assert sum(label.endswith("(round 2)") for label in finding_labels) == 3
+
+    hints = [node for node in result["graph"]["nodes"] if node["kind"] == "hint"]
+    assert any("provider connection reset" in node["text"] and node["status"] == "blocked"
+               for node in hints)
+    timeline_kinds = set(result["timeline"]["stats"]["kinds"])
+    assert {"plan", "todo", "node", "hint", "criterion", "member", "review"} <= timeline_kinds
+
+    tool_events = [fields for kind, fields in events
+                   if kind == "swarm_agent_tool" and "ok" in fields]
+    assert result["trace"]["entries"] == len(tool_events)
+    assert result["trace"]["failures"] >= 1
+    assert sum(agent.get("trace_count", 0) for agent in result["agents"]) == (
+        result["trace"]["entries"])
+    assert result["trace_agents"]
+
+    status_messages = [fields.get("message", "") for kind, fields in events
+                       if kind == "swarm_agent_status"]
+    assert any("reasoning" in message.lower() for message in status_messages)
+    assert any("Thinking about the next step" in message for message in status_messages)
+    deltas = [fields for kind, fields in events if kind == "swarm_agent_delta"]
+    assert deltas and all(len(fields.get("text") or "") <= 4_000 for fields in deltas)
+
+    missions = [fields for kind, fields in events if kind == "swarm_mission"]
+    assert len(missions) >= 5
+    for fields in missions:
+        assert {"todos", "graph", "trace", "trace_agents", "timeline", "criteria",
+                "progress"} <= set(fields)
+    report = result["mission"]["report"]
+    assert report.startswith("# Mission report") and len(report) <= 6_000
+    assert "Blocked work" in report and "Todolist" in report
+    assert "Success criteria (2/3 met)" in report
+
+    assert gateway.mission_search_seen is True
+    assert gateway.system_stable is True
+    assert gateway.calls >= 30 and len(executor.calls) >= 8
+    assert gateway.peak <= limits.max_model_concurrency
+    assert executor.peak <= limits.max_tool_concurrency
+    assert gateway.max_prompt <= limits.max_prompt_chars
+    assert max(len(json.dumps(fields, default=str)) for _, fields in events) < 120_000
+    assert len(events) >= 150
+
+
+def test_a_reflection_round_records_self_identified_gaps_as_hints():
+    """Looped thinking: members critique their own work before peer review."""
+    events = []
+
+    class SelfReflectGateway(SwarmGateway):
+        def chat(self, config):
+            system = config["messages"][0]["content"]
+            user = config["messages"][-1]["content"]
+            if "Plan a focused team" in system:
+                return {"reply": json.dumps({
+                    "strategy": "map_reduce", "rounds": 2,
+                    "agents": [{"id": "worker", "label": "Worker", "role": "researcher",
+                                "task": "read and answer", "tools": ["file.read"]}],
+                }), "usage": {}}
+            if "You are one member of the swarm" in system:
+                # Work phase: read then answer.
+                if "Plan a focused team" not in user and "self-check" not in user.lower():
+                    return {"reply": json.dumps({
+                        "plan": [{"text": "read", "status": "active"}],
+                        "tool": "file.read", "input": {"path": "x.txt"},
+                    }), "usage": {}}
+                # Wrap-up final answer.
+                return {"reply": json.dumps({"final": "draft answer"}), "usage": {}}
+            if "Critically review your own finished answer" in system:
+                # Reflection self-check: report a gap with evidence.
+                return {"reply": json.dumps({
+                    "self_score": 3, "gap": "missing citation for claim",
+                    "evidence": "path:src/claim.py",
+                }), "usage": {}}
+            return super().chat(config)
+
+    coordinator = SwarmCoordinator(
+        gateway=SelfReflectGateway(), swarm_id="swarm-reflect",
+        goal="answer from the file", model="fake",
+        tools=[{"id": "file.read", "type": "file.read"}],
+        executor=lambda member, tool_id, arguments: ({"content": "evidence"}, True),
+        limits=SwarmLimits(max_agents=1, max_steps=4, max_rounds=2, max_seconds=20,
+                           max_messages=40, max_message_chars=200, max_memory_entries=20),
+        on_event=lambda kind, **fields: events.append((kind, fields)),
+    )
+    result = coordinator.run(strategy="map_reduce", rounds=2)
+
+    assert result["ok"] is True, result.get("error")
+    # Reflection ran and recorded a self-identified gap.
+    assert result["reflection"]["members"] == 1
+    assert result["reflection"]["rounds"] >= 1
+    hints = result["graph"]["nodes"]
+    assert any("missing citation" in (h.get("text") or "") for h in hints)
+    assert any("src/claim.py" in str(h.get("anchors") or []) for h in hints)
+    assert result["mission"]["convergence"] >= 0.0
+
+
+def test_convergence_stops_the_feedback_loop_when_the_graph_stabilises():
+    """Adaptive stopping: repeated identical rounds raise convergence and stop early.
+
+    Tool-free members keep the exploration graph stable after seeding, so
+    convergence rises across review rounds and the feedback loop stops before
+    the requested rounds are exhausted, even when the leader votes to continue.
+    """
+    events = []
+
+    class ConvergentGateway(SwarmGateway):
+        def chat(self, config):
+            system = config["messages"][0]["content"]
+            if "Plan a focused team" in system:
+                return {"reply": json.dumps({
+                    "strategy": "map_reduce", "rounds": 5,
+                    "agents": [
+                        {"id": "reader", "label": "Reader", "role": "researcher",
+                         "task": "read the file", "tools": []},
+                        {"id": "checker", "label": "Checker", "role": "researcher",
+                         "task": "verify the facts", "tools": []},
+                    ],
+                }), "usage": {}}
+            if "You are one member of the swarm" in system:
+                return {"reply": json.dumps({"final": "answer"}), "usage": {}}
+            if "review swarm" in system.lower():
+                return {"reply": json.dumps({
+                    "reviews": [{"reviewer": "checker", "target": "reader", "focus": "verify"}],
+                    "reason": "verify",
+                }), "usage": {}}
+            if "You lead a review swarm" in system:
+                # Always vote to continue; the convergence gate must stop it.
+                return {"reply": json.dumps({"continue": True, "reason": "more rounds"}),
+                        "usage": {}}
+            if "Critically review your own finished answer" in system:
+                # Report no gap so reflection adds no nodes and the graph stabilises.
+                return {"reply": json.dumps({"self_score": 5, "gap": "", "evidence": ""}),
+                        "usage": {}}
+            if "You are reviewing" in system:
+                # Score 3 (< the high-score threshold) with no positive text so the
+                # deterministic rule does not stop the loop and revise adds no findings;
+                # the exploration graph therefore stays identical across rounds and the
+                # convergence gate is the one that stops it.
+                review = {"review": {
+                    "target": "reader", "score": 3, "strengths": [],
+                    "issues": [], "suggestions": [],
+                    "summary": "verified", "positive": "",
+                }}
+                return {"reply": json.dumps(review), "usage": {}}
+            return super().chat(config)
+
+    coordinator = SwarmCoordinator(
+        gateway=ConvergentGateway(), swarm_id="swarm-conv",
+        goal="answer from the file", model="fake", tools=[],
+        executor=lambda member, tool_id, arguments: ({"content": "evidence"}, True),
+        limits=SwarmLimits(max_agents=2, max_steps=4, max_rounds=5, max_seconds=20,
+                           max_messages=40, max_message_chars=200, max_memory_entries=20),
+        on_event=lambda kind, **fields: events.append((kind, fields)),
+    )
+    result = coordinator.run(strategy="map_reduce", rounds=5)
+
+    assert result["ok"] is True, result.get("error")
+    # The leader asked to continue every round, but convergence stopped it early.
+    assert result["round"] < result["requested_rounds"]
+    decision_events = [fields for kind, fields in events if kind == "swarm_leader"]
+    assert any("converged" in fields.get("message", "").lower() for fields in decision_events)
+    assert result["convergence"] >= CONVERGENCE_STOP_THRESHOLD
+
+
+class DelegationGateway(SwarmGateway):
+    """A worker-only gateway; any leader planning call is a test failure."""
+
+    def chat(self, config):
+        system = config["messages"][0]["content"]
+        self.calls.append(copy.deepcopy(config))
+        assert "Plan a focused team" not in system
+        assert "Synthesise the members' work" not in system
+        if "You are one member of the swarm" in system:
+            return {"reply": json.dumps({"final": "worker answer"}), "usage": {}}
+        return {"reply": json.dumps({"final": "unexpected phase"}), "usage": {}}
+
+
+def test_one_member_delegation_skips_leader_planning_and_synthesis():
+    events = []
+    gateway = DelegationGateway()
+    coordinator = SwarmCoordinator(
+        gateway=gateway, swarm_id="swarm-delegate", goal="read the file",
+        model="fake", tools=[{"id": "file.read", "type": "file.read"}],
+        limits=LIMITS, delegate=True,
+        on_event=lambda kind, **fields: events.append((kind, fields)),
+    )
+    result = coordinator.run(agents=[{"id": "worker", "task": "read the file"}])
+
+    assert result["ok"] is True, result.get("error")
+    assert result["strategy"] == "delegate"
+    assert result["final"] == "worker answer"
+    assert result["requested_rounds"] == 0 and result["reviews"] == []
+    assert len(result["agents"]) == 1
+    assert result["agents"][0]["status"] == "done"
+    start = [fields for kind, fields in events if kind == "swarm_start"][0]
+    assert start["strategy"] == "delegate"
+    assert start["requested_rounds"] == 0
+    assert not any(kind == "swarm_review" for kind, _ in events)
+    assert coordinator.snapshot()["strategy"] == "delegate"
+    assert all("Plan a focused team" not in call["messages"][0]["content"]
+               for call in gateway.calls)
+
+
+def test_member_model_effort_and_fast_reach_the_member_call():
+    gateway = DelegationGateway()
+    coordinator = SwarmCoordinator(
+        gateway=gateway, swarm_id="swarm-member-config", goal="answer",
+        model="leader-model", tools=[], limits=LIMITS, delegate=True,
+        member_model="default-member", member_effort="high",
+    )
+    result = coordinator.run(agents=[{"id": "worker", "task": "answer"}])
+    assert result["ok"] is True, result.get("error")
+    call = gateway.calls[0]
+    assert call["model"] == "default-member"
+    assert call["reasoning_effort"] == "high"
+    assert "speed" not in call
+
+    gateway = DelegationGateway()
+    coordinator = SwarmCoordinator(
+        gateway=gateway, swarm_id="swarm-member-config-2", goal="answer",
+        model="leader-model", tools=[], limits=LIMITS, delegate=True,
+    )
+    result = coordinator.run(agents=[{
+        "id": "worker", "task": "answer", "model": "special-member",
+        "effort": "low", "fast": True,
+    }])
+    assert result["ok"] is True, result.get("error")
+    call = gateway.calls[0]
+    assert call["model"] == "special-member"
+    assert call["reasoning_effort"] == "low"
+    assert call["speed"] == "fast" and call["fast"] is True
+    member = result["agents"][0]
+    assert member["model"] == "special-member" and member["effort"] == "low"
+    assert member["fast"] is True
+
+
+def test_deny_tools_removes_tools_from_a_member():
+    tools = [{"id": "file.read", "type": "file.read"},
+             {"id": "git.inspect", "type": "git.inspect"},
+             {"id": "file.edit", "type": "file.edit"}]
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-deny", goal="read", model="fake",
+        tools=tools, allow_write=True, limits=LIMITS,
+    )
+    specs = coordinator._normalise_agents([{
+        "id": "worker", "task": "read the file",
+        "deny_tools": ["file.read", "file.edit"],
+    }])
+    coordinator._build_members(specs)
+    member = coordinator._members[0]
+    assert member.tools == ["git.inspect"]
+    assert member.to_dict()["deny_tools"] == ["file.read", "file.edit"]
+
+    silent = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-deny-all", goal="reason", model="fake",
+        tools=tools, limits=LIMITS,
+    )
+    specs = silent._normalise_agents([{"id": "worker", "task": "reason",
+                                       "deny_tools": ["*"]}])
+    silent._build_members(specs)
+    assert silent._members[0].tools == []
+
+
+def test_a_failed_delegated_worker_surfaces_its_error():
+    class FailingGateway(SwarmGateway):
+        def chat(self, config):
+            raise RuntimeError("provider exploded")
+
+    coordinator = SwarmCoordinator(
+        gateway=FailingGateway(), swarm_id="swarm-delegate-fail", goal="answer",
+        model="fake", tools=[], limits=LIMITS, delegate=True,
+    )
+    result = coordinator.run(agents=[{"id": "worker", "task": "answer"}])
+    assert result["ok"] is False
+    assert "Every swarm member failed" in result["error"]
+    assert result["agents"][0]["status"] == "failed"
+    assert "provider exploded" in result["agents"][0]["error"]
+    assert result.get("final") is None
+
+
+class WritingGateway(SwarmGateway):
+    """Members write one file on their first turn, then finish."""
+
+    def __init__(self, path: str = "same.py"):
+        super().__init__()
+        self.path = path
+        self.turns: dict[str, int] = {}
+
+    def chat(self, config):
+        system = config["messages"][0]["content"]
+        if "You are one member of the swarm" in system:
+            self.calls.append(copy.deepcopy(config))
+            member = "a" if "You are A (" in system else "b"
+            count = self.turns.get(member, 0)
+            self.turns[member] = count + 1
+            if count == 0:
+                return {"reply": json.dumps({
+                    "tool": "file.write",
+                    "input": {"path": self.path, "content": "value = 1\n"},
+                }), "usage": {}}
+            return {"reply": json.dumps({"final": f"{member} edited {self.path}"}),
+                    "usage": {}}
+        return super().chat(config)
+
+
+def test_verification_runs_after_a_write_and_is_reported(tmp_path):
+    events = []
+    checks = []
+
+    def verifier(command):
+        checks.append(command)
+        return {"ok": True, "stdout": "1 passed"}
+
+    coordinator = SwarmCoordinator(
+        gateway=WritingGateway(), swarm_id="swarm-verify", goal="edit the file",
+        model="fake",
+        tools=[{"id": "file.write", "type": "file.write"}],
+        executor=lambda member, tool_id, arguments: (
+            {"path": arguments["path"], "written": True, "ok": True}, True),
+        limits=SwarmLimits(max_agents=2, max_steps=3, max_rounds=0, max_seconds=20),
+        allow_write=True, verify=["python -m pytest -q"], verifier=verifier,
+        on_event=lambda kind, **fields: events.append((kind, fields)),
+    )
+    result = coordinator.run(agents=[{
+        "id": "a", "label": "A", "task": "edit same.py",
+        "tools": ["file.write"], "writes": ["same.py"],
+    }], strategy="map_reduce", rounds=0)
+
+    assert result["ok"] is True, result.get("error")
+    assert checks == ["python -m pytest -q"]
+    assert result["verification"] == [{
+        "command": "python -m pytest -q", "kind": "test", "phase": "work",
+        "ok": True, "elapsed": result["verification"][0]["elapsed"],
+        "output": "1 passed",
+    }]
+    assert result["verified"] is True
+    verify_events = [fields for kind, fields in events if kind == "swarm_verify"]
+    assert verify_events and verify_events[0]["ok"] is True
+
+
+def test_a_failed_check_becomes_a_gap_and_an_unmet_criterion(tmp_path):
+    events = []
+    coordinator = SwarmCoordinator(
+        gateway=WritingGateway(), swarm_id="swarm-verify-fail", goal="edit the file",
+        model="fake",
+        tools=[{"id": "file.write", "type": "file.write"}],
+        executor=lambda member, tool_id, arguments: (
+            {"path": arguments["path"], "written": True, "ok": True}, True),
+        limits=SwarmLimits(max_agents=2, max_steps=3, max_rounds=0, max_seconds=20),
+        allow_write=True, verify=["python -m pytest -q"],
+        verifier=lambda command: {"returncode": 1, "stderr": "1 failed"},
+        on_event=lambda kind, **fields: events.append((kind, fields)),
+    )
+    result = coordinator.run(agents=[{
+        "id": "a", "label": "A", "task": "edit same.py",
+        "tools": ["file.write"], "writes": ["same.py"],
+    }], strategy="map_reduce", rounds=0)
+
+    assert result["verified"] is False
+    assert any("Verification failed" in gap for gap in result["gaps"])
+    assert any("Check failed" in item for item in result["unmet_criteria"])
+    assert any(kind == "swarm_verify" and fields.get("ok") is False
+               for kind, fields in events)
+
+
+def test_verification_uses_a_granted_env_run_tool(tmp_path):
+    calls = []
+
+    def executor(member, tool_id, arguments):
+        calls.append((tool_id, dict(arguments)))
+        if tool_id == "env.run":
+            return {"ok": True, "stdout": "1 passed", "returncode": 0}, True
+        return {"path": arguments["path"], "written": True, "ok": True}, True
+
+    coordinator = SwarmCoordinator(
+        gateway=WritingGateway(), swarm_id="swarm-env-verify", goal="edit and verify",
+        model="fake",
+        tools=[{"id": "file.write", "type": "file.write"},
+               {"id": "env.run", "type": "env.run"}],
+        executor=executor,
+        limits=SwarmLimits(max_agents=2, max_steps=3, max_rounds=0, max_seconds=20),
+        allow_write=True, allow_os_access=True,
+        verify=["python -m pytest -q"], workspace=tmp_path,
+    )
+    result = coordinator.run(agents=[{
+        "id": "a", "label": "A", "task": "edit same.py",
+        "tools": ["file.write", "env.run"], "writes": ["same.py"],
+    }], strategy="map_reduce", rounds=0)
+
+    assert result["ok"] is True, result.get("error")
+    assert [tool for tool, _arguments in calls if tool == "env.run"] == ["env.run"]
+    assert result["verification"][0]["ok"] is True
+    assert "1 passed" in result["verification"][0]["output"]
+
+
+def test_verification_uses_a_custom_tool_id_for_the_granted_type(tmp_path):
+    calls = []
+
+    def executor(member, tool_id, arguments):
+        calls.append(tool_id)
+        if tool_id == "runner":
+            return {"ok": True, "stdout": "1 passed", "returncode": 0}, True
+        return {"path": arguments["path"], "written": True, "ok": True}, True
+
+    coordinator = SwarmCoordinator(
+        gateway=WritingGateway(), swarm_id="swarm-custom-verify", goal="edit and verify",
+        model="fake",
+        tools=[{"id": "file.write", "type": "file.write"},
+               {"id": "runner", "type": "env.run"}],
+        executor=executor,
+        limits=SwarmLimits(max_agents=2, max_steps=3, max_rounds=0, max_seconds=20),
+        allow_write=True, allow_os_access=True,
+        verify=["python -m pytest -q"], workspace=tmp_path,
+    )
+    result = coordinator.run(agents=[{
+        "id": "a", "label": "A", "task": "edit same.py",
+        "tools": ["file.write", "runner"], "writes": ["same.py"],
+    }], strategy="map_reduce", rounds=0)
+
+    assert result["ok"] is True, result.get("error")
+    assert "runner" in calls and "env.run" not in calls
+    assert result["verification"][0]["ok"] is True
+
+
+def test_verification_is_skipped_without_os_access():
+    calls = []
+
+    def executor(member, tool_id, arguments):
+        calls.append(tool_id)
+        return {"path": arguments["path"], "written": True, "ok": True}, True
+
+    coordinator = SwarmCoordinator(
+        gateway=WritingGateway(), swarm_id="swarm-no-os", goal="edit without shell",
+        model="fake",
+        tools=[{"id": "file.write", "type": "file.write"},
+               {"id": "env.run", "type": "env.run"}],
+        executor=executor,
+        limits=SwarmLimits(max_agents=2, max_steps=3, max_rounds=0, max_seconds=20),
+        allow_write=True, allow_os_access=False,
+        verify=["python -m pytest -q"], workspace=None,
+    )
+    result = coordinator.run(agents=[{
+        "id": "a", "label": "A", "task": "edit same.py",
+        "tools": ["file.write", "env.run"], "writes": ["same.py"],
+    }], strategy="map_reduce", rounds=0)
+
+    assert "env.run" not in calls
+    assert any("Verification was skipped" in warning for warning in result["warnings"])
+
+
+def test_swarm_limits_reject_infinite_numeric_values():
+    limits = SwarmLimits.from_mapping({"max_agents": float("inf"),
+                                       "max_seconds": float("inf")})
+    defaults = SwarmLimits()
+    assert limits.max_agents == defaults.max_agents
+    assert limits.max_seconds == defaults.max_seconds
+
+
+def test_a_member_read_hash_guards_its_next_write():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-hash", goal="edit", model="fake",
+        limits=SwarmLimits(max_agents=2, max_steps=2, max_rounds=0, max_seconds=20),
+        allow_write=True,
+    )
+    member = SwarmMember(id="a", label="A", role="editor", task="edit")
+    coordinator._remember_file_hash(
+        member, "file.read", {"path": "src/a.py"}, {"sha256": "a" * 64})
+    guarded = coordinator._apply_expected_hash(
+        member, "file.edit", {"path": "./src/a.py", "old": "x", "new": "y"})
+    assert guarded["expected_sha256"] == "a" * 64
+    blank = coordinator._apply_expected_hash(
+        member, "file.write",
+        {"path": "src/a.py", "content": "x", "expected_sha256": "  "})
+    assert blank["expected_sha256"] == "a" * 64
+
+    explicit = coordinator._apply_expected_hash(
+        member, "file.write",
+        {"path": "src/a.py", "content": "x", "expected_sha256": "b" * 64})
+    assert explicit["expected_sha256"] == "b" * 64
+    other = coordinator._apply_expected_hash(
+        member, "file.write", {"path": "src/b.py", "content": "x"})
+    assert "expected_sha256" not in other
+
+    coordinator._remember_file_hash(
+        member, "file.edit", {"path": "src/a.py"}, {"sha256": "c" * 64})
+    assert member.read_hashes["src/a.py"] == "c" * 64
+    # A custom executor that reports no new version invalidates the old hash
+    # rather than turning the next write into a false conflict.
+    coordinator._remember_file_hash(member, "file.edit", {"path": "src/a.py"}, {})
+    assert "src/a.py" not in member.read_hashes
+    coordinator._remember_file_hash(member, "file.read", {"path": "src/a.py"},
+                                    {"sha256": "d" * 64})
+    coordinator._remember_file_hash(member, "file.delete", {"path": "src/a.py"}, {})
+    assert "src/a.py" not in member.read_hashes
+
+
+def test_a_screenshot_is_a_changed_artifact_but_not_a_source_verification_trigger():
+    checks = []
+
+    class ShotGateway(SwarmGateway):
+        def __init__(self):
+            super().__init__()
+            self.turns = 0
+
+        def chat(self, config):
+            system = config["messages"][0]["content"]
+            if "You are one member of the swarm" in system:
+                self.calls.append(copy.deepcopy(config))
+                self.turns += 1
+                if self.turns == 1:
+                    return {"reply": json.dumps({
+                        "tool": "browser.screenshot",
+                        "input": {"url": "https://example.com"},
+                    }), "usage": {}}
+                return {"reply": json.dumps({"final": "captured the page"}), "usage": {}}
+            return super().chat(config)
+
+    coordinator = SwarmCoordinator(
+        gateway=ShotGateway(), swarm_id="swarm-shot", goal="capture a page",
+        model="fake",
+        tools=[{"id": "browser.screenshot", "type": "browser.screenshot"}],
+        executor=lambda member, tool_id, arguments: (
+            {"screenshot": {"path": "shots/page.png"}, "ok": True}, True),
+        limits=SwarmLimits(max_agents=2, max_steps=3, max_rounds=0, max_seconds=20),
+        allow_write=True, verify=["python -m pytest -q"],
+        verifier=lambda command: checks.append(command) or {"ok": True},
+    )
+    result = coordinator.run(agents=[{
+        "id": "a", "label": "A", "task": "capture the page",
+        "tools": ["browser.screenshot"], "writes": [], "read_only": False,
+    }], strategy="map_reduce", rounds=0)
+
+    assert result["ok"] is True, result.get("error")
+    assert checks == [] and result["verification"] == []
+    assert "shots/page.png" in result["changed_files"]
+
+
+def test_two_members_writing_one_file_are_reported_as_a_conflict():
+    events = []
+    coordinator = SwarmCoordinator(
+        gateway=WritingGateway(), swarm_id="swarm-conflict", goal="edit together",
+        model="fake",
+        tools=[{"id": "file.write", "type": "file.write"}],
+        executor=lambda member, tool_id, arguments: (
+            {"path": arguments["path"], "written": True, "ok": True}, True),
+        limits=SwarmLimits(max_agents=2, max_steps=3, max_rounds=0, max_seconds=20),
+        allow_write=True,
+        on_event=lambda kind, **fields: events.append((kind, fields)),
+    )
+    result = coordinator.run(agents=[
+        {"id": "a", "label": "A", "task": "edit same.py",
+         "tools": ["file.write"], "writes": ["same.py"]},
+        {"id": "b", "label": "B", "task": "edit same.py too",
+         "tools": ["file.write"], "writes": ["same.py"]},
+    ], strategy="map_reduce", rounds=0)
+
+    conflict = result["conflicts"][0]
+    assert conflict["path"] == "same.py"
+    assert {conflict["first"], conflict["second"]} == {"a", "b"}
+    assert any(kind == "swarm_conflict" for kind, _fields in events)
+    assert any("Concurrent writes" in gap for gap in result["gaps"])
+
+
+def test_conflict_paths_preserve_a_leading_dot():
+    coordinator = SwarmCoordinator(
+        gateway=WritingGateway(".env"), swarm_id="swarm-dotfile", goal="edit dotfile",
+        model="fake",
+        tools=[{"id": "file.write", "type": "file.write"}],
+        executor=lambda member, tool_id, arguments: (
+            {"path": arguments["path"], "written": True, "ok": True}, True),
+        limits=SwarmLimits(max_agents=2, max_steps=3, max_rounds=0, max_seconds=20),
+        allow_write=True,
+    )
+    result = coordinator.run(agents=[
+        {"id": "a", "label": "A", "task": "edit the dotfile",
+         "tools": ["file.write"], "writes": [".env"]},
+        {"id": "b", "label": "B", "task": "edit the dotfile too",
+         "tools": ["file.write"], "writes": [".env"]},
+    ], strategy="map_reduce", rounds=0)
+
+    conflict = result["conflicts"][0]
+    assert conflict["path"] == ".env"
+    assert {conflict["first"], conflict["second"]} == {"a", "b"}
+
+
+def test_a_large_edit_plan_is_batched_into_the_agent_budget(tmp_path):
+    class ManyEditsGateway(SwarmGateway):
+        def chat(self, config):
+            system = config["messages"][0]["content"]
+            if "Plan a focused team" in system:
+                self.calls.append(copy.deepcopy(config))
+                return {"reply": json.dumps({
+                    "strategy": "map_reduce", "rounds": 0,
+                    "agents": [],
+                    "edits": [{"path": f"src/file_{index}.py",
+                               "change": f"change {index}"} for index in range(4)],
+                }), "usage": {}}
+            return super().chat(config)
+
+    workspace = tmp_path / "project"
+    (workspace / "src").mkdir(parents=True)
+    (workspace / "tests").mkdir()
+    (workspace / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\n', encoding="utf-8")
+    for index in range(4):
+        (workspace / "src" / f"file_{index}.py").write_text("value = 0\n",
+                                                               encoding="utf-8")
+        (workspace / "tests" / f"test_file_{index}.py").write_text(
+            "def test_x(): pass\n", encoding="utf-8")
+    coordinator = SwarmCoordinator(
+        gateway=ManyEditsGateway(), swarm_id="swarm-batch", goal="edit four files",
+        model="fake",
+        tools=[{"id": "file.read", "type": "file.read"},
+               {"id": "file.write", "type": "file.write"}],
+        limits=SwarmLimits(max_agents=2, max_steps=2, max_rounds=0, max_seconds=20),
+        allow_write=True, workspace=workspace,
+    )
+    plan = coordinator._plan(None, "map_reduce", 0)
+    assert len(plan) == 2
+    assert sorted(path for spec in plan for path in spec["writes"]) == [
+        f"src/file_{index}.py" for index in range(4)]
+    assert all(spec["id"].startswith("edits-") for spec in plan)
+    assert any(item["path"] == "tests/test_file_0.py"
+               for item in coordinator.planned_reads)
+
+
+def test_a_workspace_scan_reaches_the_swarm_result(tmp_path):
+    workspace = tmp_path / "project"
+    (workspace / "tests").mkdir(parents=True)
+    (workspace / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\ndependencies = ["pytest"]\n', encoding="utf-8")
+    (workspace / "tests" / "test_demo.py").write_text(
+        "def test_x(): pass\n", encoding="utf-8")
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(free_text=True), swarm_id="swarm-code", goal="answer",
+        model="fake", limits=SwarmLimits(max_agents=2, max_steps=2, max_rounds=0,
+                                          max_seconds=20),
+        workspace=workspace,
+    )
+    result = coordinator.run(agents=[{
+        "id": "a", "label": "A", "task": "report", "tools": ["none"],
+    }], strategy="map_reduce", rounds=0)
+    assert result["coding"]["languages"][0]["name"] == "Python"
+    assert "pyproject.toml" in result["coding"]["manifests"]
+    assert result["coding"]["summary"]
+
+
+def test_a_leader_edit_plan_creates_one_parallel_editor_per_file():
+    calls = []
+    lock = threading.Lock()
+
+    class EditGateway(SwarmGateway):
+        def chat(self, config):
+            system = config["messages"][0]["content"]
+            user = config["messages"][-1]["content"]
+            if "Plan a focused team" in system:
+                self.calls.append(copy.deepcopy(config))
+                return {"reply": json.dumps({
+                    "strategy": "peer_review", "rounds": 1,
+                    "edits": [
+                        {"path": "a.py", "change": "rename value to total",
+                         "old": "value = 1", "new": "total = 1",
+                         "verify": "python -m py_compile a.py"},
+                        {"path": "b.py", "change": "add a docstring",
+                         "verify": "python -m py_compile b.py"},
+                    ],
+                    "notes": "one editor per file, then review",
+                }), "usage": {}}
+            if "You are one member of the swarm" in system:
+                if "returned" in user:
+                    reply = json.dumps({"final": "applied and verified"})
+                else:
+                    match = re.search(r"planned change to ([ab]\.py)", user)
+                    path = match.group(1) if match else "a.py"
+                    reply = json.dumps({
+                        "tool": "file.write",
+                        "input": {"path": path, "content": "total = 1\n"},
+                    })
+                return {"reply": reply, "usage": {}}
+            return super().chat(config)
+
+    def executor(member, tool_id, arguments):
+        with lock:
+            calls.append((member["id"], tool_id, dict(arguments)))
+        return {"path": arguments.get("path"), "written": True, "ok": True}, True
+
+    events = []
+    coordinator = SwarmCoordinator(
+        gateway=EditGateway(), swarm_id="swarm-edit-plan", goal="change two files",
+        model="fake",
+        tools=[{"id": tool, "type": tool} for tool in
+               ("file.read", "file.write", "file.edit", "code.diagnostics")],
+        executor=executor,
+        limits=SwarmLimits(max_agents=4, max_steps=4, max_rounds=1, max_seconds=20),
+        allow_write=True,
+        on_event=lambda kind, **fields: events.append((kind, fields)),
+    )
+    result = coordinator.run(strategy="auto", rounds=1)
+
+    assert result["ok"] is True, result.get("error")
+    plan = result["edit_plan"]
+    assert [item["path"] for item in plan] == ["a.py", "b.py"]
+    editors = {item["id"]: item for item in result["agents"]
+               if item["role"] == "editor"}
+    assert set(editors) == {"edit-a-py", "edit-b-py"}
+    assert editors["edit-a-py"]["writes"] == ["a.py"]
+    assert editors["edit-b-py"]["writes"] == ["b.py"]
+    assert {"file.edit", "file.write"} <= set(editors["edit-a-py"]["tools"])
+    assert all(not item["depends_on"] for item in editors.values())
+    written = {arguments["path"] for _member, tool_id, arguments in calls
+               if tool_id == "file.write"}
+    assert written == {"a.py", "b.py"}
+    assert result["round"] >= 1 and result["reviews"]
+
+
+def test_disjoint_file_writes_use_separate_locks():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-locks", goal="locks", model="fake",
+        tools=[{"id": "file.write", "type": "file.write"}],
+        limits=SwarmLimits(max_agents=2),
+    )
+    first = coordinator._write_lock_for("file.write", {"path": "a.py"})
+    same = coordinator._write_lock_for("file.edit", {"path": "a.py"})
+    other = coordinator._write_lock_for("file.write", {"path": "b.py"})
+    shell = coordinator._write_lock_for("shell.exec", {"command": "echo hi"})
+    assert first is same
+    assert first is not other
+    assert shell is coordinator._write_lock
+
+
+def test_blackboard_recall_prefers_notes_relevant_to_the_task():
+    board = SwarmBlackboard(max_entries=20, max_chars=2_000)
+    board.write("agent-a", "finding.backoff",
+                "The retry timeout is raised in src/backoff.py.",
+                note="root cause of the flaky test")
+    board.write("agent-b", "finding.docs", "The README uses British spelling.")
+    recalled = board.recall("why does the retry timeout fail?", limit=1)
+    assert "finding.backoff" in recalled
+    assert "finding.docs" not in recalled
+    assert "src/backoff.py" in recalled
+
+
+def test_a_custom_named_write_ability_respects_scope_and_review_phase():
+    executed = []
+    coordinator = SwarmCoordinator(
+        gateway=None, swarm_id="swarm-custom-write", goal="edit src", model="fake",
+        tools=[{"id": "save", "type": "file.write"},
+               {"id": "read", "type": "file.read"}],
+        executor=lambda *arguments: executed.append(arguments) or ({"ok": True}, True),
+        allow_write=True, limits=SwarmLimits(max_agents=2, max_seconds=20),
+    )
+    specs = coordinator._normalise_agents([{
+        "id": "editor", "task": "edit src", "tools": ["save", "read"],
+        "writes": ["src"],
+    }])
+    coordinator._build_members(specs)
+    member = coordinator._by_id["editor"]
+    assert "save" in member.tools
+
+    refused = coordinator._member_tool(
+        member, {"tool": "save", "input": {"path": "etc/passwd", "content": "x"}}, {}, 1)
+    assert "may only write" in refused
+    assert executed == []
+
+    member.phase = "review"
+    refused = coordinator._member_tool(
+        member, {"tool": "save", "input": {"path": "src/app.py", "content": "x"}}, {}, 1)
+    assert "during a review" in refused
+    assert executed == []
+
+
+def test_a_read_only_swarm_strips_a_custom_named_write_ability():
+    coordinator = SwarmCoordinator(
+        gateway=None, swarm_id="swarm-custom-readonly", goal="read src", model="fake",
+        tools=[{"id": "save", "type": "file.write"},
+               {"id": "read", "type": "file.read"}],
+        allow_write=False, limits=SwarmLimits(max_agents=2),
+    )
+    specs = coordinator._normalise_agents([{
+        "id": "reader", "task": "read src", "tools": ["save", "read"],
+        "writes": ["src"],
+    }])
+    coordinator._build_members(specs)
+    assert coordinator._by_id["reader"].tools == ["read"]
+
+
+def test_a_failed_revision_keeps_the_completed_work():
+    class EmptyRevisionGateway:
+        def chat(self, config):
+            return {"reply": "", "usage": {}}
+
+    coordinator = SwarmCoordinator(
+        gateway=EmptyRevisionGateway(), swarm_id="swarm-failed-revise", goal="answer",
+        model="fake", tools=[],
+        limits=SwarmLimits(max_agents=2, max_steps=2, max_rounds=0, max_seconds=10),
+    )
+    member = SwarmMember(
+        id="a1", label="Reader", role="reader", task="answer",
+        status="done", output="good work", summary="good work", version=1)
+    coordinator._members = [member]
+    coordinator._by_id = {"a1": member}
+
+    coordinator._run_member(member, "revise", [])
+
+    assert member.status == "done"
+    assert member.output == "good work"
+    assert member.version == 1
+    assert "revision" in (member.error or "")
+
+
+def test_a_timed_out_review_decision_stops_the_loop_without_failing_the_run():
+    class ClockedOutGateway(SwarmGateway):
+        def chat(self, config):
+            if "Decide whether another revision round" in config["messages"][0]["content"]:
+                raise SwarmTimeout("Swarm time budget exhausted")
+            return super().chat(config)
+
+    coordinator = SwarmCoordinator(
+        gateway=ClockedOutGateway(), swarm_id="swarm-review-timeout", goal="answer",
+        model="fake", tools=[],
+        limits=SwarmLimits(max_agents=2, max_rounds=2, max_seconds=20),
+    )
+    coordinator._requested_rounds = 2
+    coordinator._reviews = [{"round": 1, "reviewer": "a1", "target": "a2",
+                             "score": 3, "issues": ["missing proof"]}]
+    coordinator.work_deadline = time.monotonic() + 5
+
+    assert coordinator._should_continue(1) is False
+    assert coordinator.timed_out is True
+    assert any("review decision" in warning for warning in coordinator.warnings)
+
+
+def test_a_cycle_does_not_drop_a_dependent_tail():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-cycle-tail", goal="cycle", model="fake",
+        limits=SwarmLimits(max_agents=4, max_seconds=20),
+    )
+    specs = coordinator._normalise_agents([
+        {"id": "a", "task": "task a", "depends_on": ["b"]},
+        {"id": "b", "task": "task b", "depends_on": ["a"]},
+        {"id": "c", "task": "task c", "depends_on": ["a"]},
+    ])
+    coordinator._build_members(specs)
+
+    dependencies = {member.id: member.depends_on for member in coordinator._members}
+    assert dependencies == {"a": [], "b": [], "c": ["a"]}
+    assert any("cycle" in warning for warning in coordinator.warnings)
+
+
+def test_a_hung_leader_call_cannot_outlive_the_time_budget():
+    class HungLeaderGateway(SwarmGateway):
+        def __init__(self):
+            super().__init__()
+            self.release = threading.Event()
+
+        def chat(self, config):
+            if "Plan a focused team" in config["messages"][0]["content"]:
+                self.release.wait(5)
+                return {"reply": "{}", "usage": {}}
+            return super().chat(config)
+
+    gateway = HungLeaderGateway()
+    coordinator = SwarmCoordinator(
+        gateway=gateway, swarm_id="swarm-hung-leader", goal="answer", model="fake",
+        tools=[], limits=SwarmLimits(max_agents=1, max_steps=1, max_seconds=1),
+    )
+    started = time.monotonic()
+    try:
+        result = coordinator.run(strategy="map_reduce", rounds=0)
+    finally:
+        gateway.release.set()
+
+    assert time.monotonic() - started < 3
+    assert result["ok"] is False
+    assert result["timed_out"] is True
+
+
+def test_run_usage_includes_member_tokens():
+    class UsageGateway:
+        def __init__(self):
+            self.calls = []
+
+        def catalog(self, force=False):
+            return [{"id": "fake", "available": True, "capabilities": {"chat": True}}]
+
+        def chat(self, config):
+            self.calls.append(copy.deepcopy(config))
+            system = config["messages"][0]["content"]
+            if "Plan a focused team" in system:
+                reply = json.dumps({
+                    "strategy": "map_reduce", "rounds": 0,
+                    "agents": [
+                        {"id": "a1", "label": "A", "role": "reader",
+                         "task": "answer one"},
+                        {"id": "a2", "label": "B", "role": "reader",
+                         "task": "answer two"},
+                    ],
+                })
+            elif "Synthesise the members' work" in system:
+                reply = json.dumps({"final": "merged", "summary": "done"})
+            else:
+                reply = json.dumps({"final": "member answer"})
+            return {"reply": reply,
+                    "usage": {"prompt_tokens": 3, "completion_tokens": 2,
+                              "cached_tokens": 1}}
+
+    gateway = UsageGateway()
+    coordinator = SwarmCoordinator(
+        gateway=gateway, swarm_id="swarm-usage", goal="answer", model="fake", tools=[],
+        limits=SwarmLimits(max_agents=2, max_steps=2, max_rounds=0, max_seconds=20),
+    )
+    result = coordinator.run(strategy="map_reduce", rounds=0)
+
+    assert result["ok"] is True, result.get("error")
+    assert result["usage"]["prompt_tokens"] == len(gateway.calls) * 3
+    assert result["usage"]["cached_tokens"] == len(gateway.calls)
+    assert result["cache"]["prompt_cached_tokens"] == len(gateway.calls)
+
+
+def test_channel_inboxes_deliver_only_to_recipients_and_report_stats():
+    channel = SwarmChannel(["a", "b"], SwarmLimits(max_messages=30))
+    channel.send("a", "all", "broadcast", kind="status")
+    channel.send("a", "b", "direct", kind="request")
+    assert channel.unread("a") == []
+    assert [item["text"] for item in channel.unread("b", kinds=("request",))] == ["direct"]
+    assert [item["text"] for item in channel.unread("b")] == ["broadcast"]
+    assert [item["text"] for item in channel.unread("leader")] == ["broadcast"]
+    stats = channel.stats()
+    assert stats["sent"] == 2
+    assert stats["delivered"] == 3
+    assert stats["pending"] == 0
+    assert channel.wait("b", timeout=0) is False
+    channel.send("a", "b", "again")
+    assert channel.wait("b", timeout=0.1) is True
+    assert channel.unread("b")[0]["text"] == "again"
+
+
+class HotReuseGateway(SwarmGateway):
+    """A minimal plan that asks one member to read ``x.txt`` once."""
+
+    def __init__(self):
+        super().__init__()
+        self.member_turns = 0
+
+    def chat(self, config):
+        system = config["messages"][0]["content"]
+        if "Plan a focused team" in system:
+            self.calls.append(copy.deepcopy(config))
+            return {"reply": json.dumps({
+                "strategy": "map_reduce", "rounds": 0,
+                "agents": [{"id": "reader", "label": "Reader", "role": "reader",
+                            "task": "read x.txt", "tools": ["file.read"]}],
+            }), "usage": {}}
+        if "Synthesise the members' work" in system:
+            self.calls.append(copy.deepcopy(config))
+            return {"reply": json.dumps({"final": "read it", "summary": "done"}),
+                    "usage": {}}
+        if "You are one member of the swarm" in system:
+            self.member_turns += 1
+            if self.member_turns == 1:
+                return {"reply": json.dumps({"tool": "file.read",
+                                             "input": {"path": "x.txt"}}), "usage": {}}
+            return {"reply": json.dumps({"final": "read it"}), "usage": {}}
+        return super().chat(config)
+
+
+def test_a_read_result_is_reused_by_the_next_swarm_run(tmp_path):
+    (tmp_path / "x.txt").write_text("evidence", encoding="utf-8")
+    TOOL_HOT_CACHE.clear()
+    limits = SwarmLimits(max_agents=1, max_steps=3, max_rounds=0, max_seconds=20,
+                         max_messages=20, max_message_chars=200)
+    calls = []
+
+    def executor(member, tool_id, arguments):
+        calls.append(arguments.get("path"))
+        return {"content": "evidence"}, True
+
+    first = SwarmCoordinator(
+        gateway=HotReuseGateway(), swarm_id="swarm-reuse-1", goal="read x", model="fake",
+        tools=[{"id": "file.read", "type": "file.read"}], executor=executor,
+        limits=limits, workspace=tmp_path,
+    )
+    result = first.run(strategy="map_reduce", rounds=0)
+    assert result["ok"] is True, result.get("error")
+    assert calls == ["x.txt"]
+    assert result["cache"]["reuse_stores"] >= 1
+
+    second_calls = []
+
+    def second_executor(member, tool_id, arguments):
+        second_calls.append(arguments.get("path"))
+        return {"content": "stale"}, True
+
+    second = SwarmCoordinator(
+        gateway=HotReuseGateway(), swarm_id="swarm-reuse-2", goal="read x", model="fake",
+        tools=[{"id": "file.read", "type": "file.read"}], executor=second_executor,
+        limits=limits, workspace=tmp_path,
+    )
+    second_result = second.run(strategy="map_reduce", rounds=0)
+    assert second_result["ok"] is True, second_result.get("error")
+    assert second_calls == []
+    assert second_result["cache"]["reuse_hits"] >= 1
+
+
+def test_a_changed_file_is_a_cross_run_cache_miss(tmp_path):
+    path = tmp_path / "x.txt"
+    path.write_text("evidence", encoding="utf-8")
+    TOOL_HOT_CACHE.clear()
+    limits = SwarmLimits(max_agents=1, max_steps=3, max_rounds=0, max_seconds=20,
+                         max_messages=20, max_message_chars=200)
+    calls = []
+
+    def executor(member, tool_id, arguments):
+        calls.append(arguments.get("path"))
+        return {"content": path.read_text(encoding="utf-8")}, True
+
+    first = SwarmCoordinator(
+        gateway=HotReuseGateway(), swarm_id="swarm-reuse-change-1", goal="read x",
+        model="fake", tools=[{"id": "file.read", "type": "file.read"}],
+        executor=executor, limits=limits, workspace=tmp_path,
+    )
+    assert first.run(strategy="map_reduce", rounds=0)["ok"] is True
+    assert calls == ["x.txt"]
+
+    path.write_text("new evidence", encoding="utf-8")
+    now = time.time() + 2
+    os.utime(path, (now, now))
+
+    second_calls = []
+
+    def second_executor(member, tool_id, arguments):
+        second_calls.append(arguments.get("path"))
+        return {"content": path.read_text(encoding="utf-8")}, True
+
+    second = SwarmCoordinator(
+        gateway=HotReuseGateway(), swarm_id="swarm-reuse-change-2", goal="read x",
+        model="fake", tools=[{"id": "file.read", "type": "file.read"}],
+        executor=second_executor, limits=limits, workspace=tmp_path,
+    )
+    assert second.run(strategy="map_reduce", rounds=0)["ok"] is True
+    assert second_calls == ["x.txt"]
+
+
+def test_pipeline_runs_members_in_dependency_order():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-pipeline-order", goal="build",
+        model="fake", tools=[], limits=SwarmLimits(max_agents=4),
+    )
+    specs = coordinator._normalise_agents([
+        {"id": "b", "task": "second stage", "depends_on": ["a"]},
+        {"id": "a", "task": "first stage"},
+        {"id": "c", "task": "third stage"},
+    ])
+    coordinator._build_members(specs)
+    assert [member.id for member in coordinator._pipeline_order()] == ["a", "b", "c"]
+
+
+def test_team_lead_reviews_keep_slots_when_the_leader_fills_the_cap():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-review-reserve", goal="audit",
+        model="fake", tools=[], limits=SwarmLimits(max_agents=4, max_reviews=2),
+    )
+    specs = coordinator._normalise_agents([
+        {"id": "lead", "task": "coordinate the audit"},
+        {"id": "a", "task": "inspect one", "lead": "lead"},
+        {"id": "b", "task": "inspect two", "lead": "lead"},
+    ])
+    coordinator._build_members(specs)
+    merged = coordinator._merge_team_reviews([
+        {"reviewer": "a", "target": "b", "focus": "cross-team"},
+        {"reviewer": "b", "target": "a", "focus": "cross-team again"},
+    ], coordinator._members)
+    assert len(merged) == 2
+    assert any(item["reviewer"] == "lead" for item in merged)
+    assert any(item["reviewer"] in {"a", "b"} for item in merged)
+
+
+def test_a_large_plan_seed_stays_inside_swarm_memory():
+    limits = SwarmLimits(max_agents=40, max_memory_chars=4_000)
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-plan-seed", goal="audit the package",
+        model="fake", tools=[], limits=limits,
+    )
+    specs = coordinator._normalise_agents([
+        {"id": f"a{index}", "task": f"inspect module {index} " + "detail " * 30,
+         "lead": "" if index == 0 else "a1"}
+        for index in range(40)
+    ])
+    coordinator._build_members(specs)
+    coordinator._seed_blackboard()
+    entry = coordinator._blackboard.read("swarm.plan")
+    assert entry is not None
+    assert len(json.dumps(entry["value"], ensure_ascii=False)) <= 4_000
+    assert any("compacted" in warning for warning in coordinator.warnings)
+
+
+def test_reserved_member_id_rename_rewrites_lead_links():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-reserved", goal="audit", model="fake",
+        tools=[], limits=SwarmLimits(max_agents=3),
+    )
+    specs = coordinator._normalise_agents([
+        {"id": "leader", "task": "coordinate the audit"},
+        {"id": "a1", "task": "read the file", "lead": "leader"},
+    ])
+    by_id = {spec["id"]: spec for spec in specs}
+    assert "leader-member" in by_id
+    assert by_id["a1"]["lead"] == "leader-member"
+
+
+def test_swarm_plan_keeps_team_leads_and_reviews_their_team():
+    class TeamGateway(SwarmGateway):
+        def chat(self, config):
+            system = config["messages"][0]["content"]
+            if "Plan a focused team" in system:
+                self.calls.append(copy.deepcopy(config))
+                return {"reply": json.dumps({
+                    "strategy": "peer_review", "rounds": 1,
+                    "agents": [
+                        {"id": "lead", "label": "Team Lead", "role": "lead",
+                         "task": "coordinate the two readers", "tools": ["none"]},
+                        {"id": "a1", "label": "Reader A", "role": "reader",
+                         "lead": "lead", "task": "read file a", "tools": ["file.read"]},
+                        {"id": "a2", "label": "Reader B", "role": "reader",
+                         "lead": "lead", "task": "read file b", "tools": ["file.read"]},
+                    ],
+                }), "usage": {}}
+            return super().chat(config)
+
+    coordinator = SwarmCoordinator(
+        gateway=TeamGateway(), swarm_id="swarm-teams", goal="read both files", model="fake",
+        tools=[{"id": "file.read", "type": "file.read"}],
+        executor=lambda member, tool_id, arguments: ({"content": "text"}, True),
+        limits=SwarmLimits(max_agents=3, max_steps=3, max_rounds=1, max_seconds=20,
+                           max_messages=40, max_message_chars=200, max_memory_entries=20),
+    )
+    result = coordinator.run(agents=None, strategy="peer_review", rounds=1)
+
+    assert result["ok"] is True, result.get("error")
+    agents = {agent["id"]: agent for agent in result["agents"]}
+    assert agents["lead"]["lead"] == ""
+    assert agents["a1"]["lead"] == "lead"
+    assert agents["a2"]["lead"] == "lead"
+    assert any(item["reviewer"] == "lead" and item["target"] == "a1"
+               for item in result["reviews"])
+    assert any(item["reviewer"] == "lead" and item["target"] == "a2"
+               for item in result["reviews"])
+    nodes = {node["label"]: node["id"] for node in result["graph"]["nodes"]}
+    edges = {(edge["source"], edge["target"]) for edge in result["graph"]["edges"]}
+    assert (nodes["Team Lead"], nodes["Reader A"]) in edges
+    assert (nodes["Team Lead"], nodes["Reader B"]) in edges
+
+
+def test_swarm_drops_unknown_and_self_team_leads():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-leads", goal="read x", model="fake",
+        tools=[], limits=SwarmLimits(max_agents=3),
+    )
+    specs = coordinator._normalise_agents([
+        {"id": "a", "task": "one", "lead": "a"},
+        {"id": "b", "task": "two", "lead": "missing"},
+        {"id": "c", "task": "three", "lead": "a"},
+    ])
+    coordinator._build_members(specs)
+    leads = {member.id: member.lead for member in coordinator._members}
+    assert leads == {"a": "", "b": "", "c": "a"}
+
+
+def test_leader_plan_prompt_teaches_wide_teams_and_team_leads():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-prompt", goal="audit the repository",
+        model="fake", tools=[], limits=SwarmLimits(max_agents=32),
+    )
+    system = coordinator._leader_plan_prompt([], "auto", 1)[0]["content"]
+    assert '"lead": "<team lead id, optional>"' in system
+    assert "team leads" in system
+    assert "plan up to 32" in system
+    assert "token cost is not a planning constraint" in system

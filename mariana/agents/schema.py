@@ -12,22 +12,36 @@ from __future__ import annotations
 import json
 import re
 
-MAX_SCHEMA_DEPTH = 12
-MAX_SCHEMA_CHARS = 100_000
-MAX_ERRORS = 50
-MAX_PATTERN_CHARS = 300
-MAX_ENUM_ITEMS = 100
-MAX_PROPERTIES = 200
-MAX_REQUIRED = 100
-MAX_ANY_OF = 10
-TYPE_NAMES = frozenset({
-    "object", "array", "string", "number", "integer", "boolean", "null",
-})
-_SCHEMA_KEYWORDS = frozenset({
+#: The keywords the bounded subset enforces.  Discovery publishes this list so a
+#: client can build a schema editor without hardcoding the set.
+SCHEMA_KEYWORDS = (
     "type", "required", "properties", "additionalProperties", "items",
     "enum", "const", "minimum", "maximum", "minLength", "maxLength",
     "minItems", "maxItems", "pattern", "anyOf", "title", "description",
+)
+SCHEMA_LIMITS = {
+    "depth": 12,
+    "schema_chars": 100_000,
+    "errors": 50,
+    "pattern_chars": 300,
+    "enum_items": 100,
+    "properties": 200,
+    "required": 100,
+    "any_of": 10,
+}
+
+MAX_SCHEMA_DEPTH = SCHEMA_LIMITS["depth"]
+MAX_SCHEMA_CHARS = SCHEMA_LIMITS["schema_chars"]
+MAX_ERRORS = SCHEMA_LIMITS["errors"]
+MAX_PATTERN_CHARS = SCHEMA_LIMITS["pattern_chars"]
+MAX_ENUM_ITEMS = SCHEMA_LIMITS["enum_items"]
+MAX_PROPERTIES = SCHEMA_LIMITS["properties"]
+MAX_REQUIRED = SCHEMA_LIMITS["required"]
+MAX_ANY_OF = SCHEMA_LIMITS["any_of"]
+TYPE_NAMES = frozenset({
+    "object", "array", "string", "number", "integer", "boolean", "null",
 })
+_SCHEMA_KEYWORDS = frozenset(SCHEMA_KEYWORDS)
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*\Z")
 
 
@@ -123,7 +137,11 @@ def schema_errors(schema, path: str = "$", depth: int = 0) -> list[str]:
         if len(encoded) > MAX_SCHEMA_CHARS:
             return [f"$: schema exceeds {MAX_SCHEMA_CHARS:,} characters"]
 
-    unknown = sorted(set(schema) - _SCHEMA_KEYWORDS)
+    non_strings = [key for key in schema if not isinstance(key, str)]
+    if non_strings:
+        error("schema keys must be strings")
+    unknown = sorted(str(key) for key in set(schema) - _SCHEMA_KEYWORDS
+                     if isinstance(key, str))
     if unknown:
         error("unsupported keyword(s): " + ", ".join(unknown))
 

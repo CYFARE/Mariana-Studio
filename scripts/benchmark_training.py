@@ -21,9 +21,28 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from mariana.config import Config
-from mariana.device import Amp, empty_cache, pick_device
+from mariana.device import Amp, configure_training, empty_cache, pick_device
 from mariana.model import MarianaLM
 from mariana.train import make_causal_mask, train_step
+
+
+def build_config(mode: str, args) -> Config:
+    cfg = Config(
+        ctx_len=args.ctx, dim=args.dim, fast_train=mode == "fast",
+        use_moe=args.moe,
+    )
+    if args.latent:
+        # Small, representative SAINT profile: enough thoughts to exercise the
+        # cached loop without making the benchmark dominated by its output length.
+        cfg.use_latent = True
+        cfg.latent_saint = True
+        cfg.n_thoughts = 4
+        cfg.latent_local_window = 8
+        cfg.latent_continuous_slots = 2
+        cfg.latent_refine_steps = 1
+        cfg.latent_block_size = 2
+        cfg.latent_min_thoughts = 1
+    return cfg
 
 
 def synchronize(device):
@@ -38,14 +57,12 @@ def synchronize(device):
 def run(mode: str, args, device):
     random.seed(1234)
     torch.manual_seed(1234)
-    cfg = Config(ctx_len=args.ctx, dim=args.dim, fast_train=mode == "fast")
+    cfg = build_config(mode, args)
     model = MarianaLM(cfg).to(device)
     model.train()
     if args.compile:
         model = torch.compile(model, mode="default")
-    if device.type == "cuda":
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
+    configure_training(device)
     try:
         optimizer = torch.optim.AdamW(
             model.parameters(), lr=1e-4, betas=(0.9, 0.95), fused=device.type == "cuda"
@@ -78,13 +95,16 @@ def run(mode: str, args, device):
         f" | peak {torch.cuda.max_memory_allocated(device) / 2**20:.0f} MiB"
         if device.type == "cuda" else ""
     )
-    label = mode + ("+compile" if args.compile else "")
+    label = mode + (
+        "+moe" if args.moe else ""
+    ) + ("+saint" if args.latent else "") + ("+compile" if args.compile else "")
     print(
         f"{label:13s} | {seconds * 1000:7.2f} ms/step | "
         f"{tokens / seconds:10.0f} byte-tokens/s{memory} | "
         f"loss {float(losses['total']):.3f}"
     )
-    del model, optimizer, amp, causal, batch, losses
+    # Drop the graph references before returning the cached blocks to the driver.
+    model = optimizer = amp = causal = batch = losses = None
     gc.collect()
     empty_cache(device)
 
@@ -96,11 +116,21 @@ def main():
     parser.add_argument("--ctx", type=int, default=256)
     parser.add_argument("--dim", type=int, default=256)
     parser.add_argument("--compile", action="store_true", help="compile the model with Inductor")
+    parser.add_argument("--moe", action="store_true", help="enable sparse-MoE FFN layers")
+    parser.add_argument("--latent", action="store_true", help="enable the small SAINT profile")
     parser.add_argument("--steps", type=int, default=12)
     parser.add_argument("--warmup", type=int, default=3)
     args = parser.parse_args()
     device = pick_device(args.device)
-    print(f"Device: {device} | batch {args.batch} | ctx {args.ctx} | dim {args.dim}")
+    profile_parts = [
+        name for name, enabled in (
+            ("moe", args.moe), ("saint", args.latent), ("compile", args.compile),
+        ) if enabled
+    ]
+    profile = " | " + ", ".join(profile_parts) if profile_parts else ""
+    print(
+        f"Device: {device} | batch {args.batch} | ctx {args.ctx} | dim {args.dim}{profile}"
+    )
     for mode in ("legacy", "fast"):
         run(mode, args, device)
 

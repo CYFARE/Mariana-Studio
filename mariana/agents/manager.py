@@ -11,12 +11,37 @@ from datetime import datetime
 from pathlib import Path
 
 from . import aml
-from .aml import AMLValidationError, next_run_at, summarize, validate_agent
-from .runtime import FINAL_STATUSES, LiveRun, RunCancelled, RunPayloadError, execute_agent
+from .aml import AMLValidationError, next_run_at, summarize, validate_agent, validate_input
+from .permissions import normalize_policy
+from .runtime import (
+    FINAL_STATUSES, LiveRun, RunCancelled, RunInputError, RunPayloadError, execute_agent,
+)
+from .schema import SCHEMA_KEYWORDS, SCHEMA_LIMITS
 from .store import AgentStore
 from .swarm import MESSAGE_KINDS, SWARM_STRATEGIES
+from .tools import required_arguments
 
 ACTIVE_STATUSES = frozenset({"queued", "running", "paused"})
+AMP_VERSION = "1.19"
+MAX_REPORTED_INPUT_ISSUES = 5
+
+
+def _check_run_input(agent: dict, value, label: str = "Run input") -> None:
+    """Reject a manual, scheduled or child input that breaks the declared contract."""
+    issues = validate_input(agent, value)
+    if not issues:
+        return
+    detail = "; ".join(
+        f"{issue['path']}: {issue['message']}"
+        for issue in issues[:MAX_REPORTED_INPUT_ISSUES]
+    )
+    more = (f" (+{len(issues) - MAX_REPORTED_INPUT_ISSUES} more)"
+            if len(issues) > MAX_REPORTED_INPUT_ISSUES else "")
+    raise RunInputError(
+        f"{label} does not match the agent's input_schema: {detail}{more}. "
+        "Adjust the input or widen input_schema.",
+        issues,
+    )
 
 
 class AgentManager:
@@ -51,6 +76,15 @@ class AgentManager:
         except Exception:  # noqa: BLE001 - a settings failure keeps the safe default
             return False
 
+    def _tool_permissions(self) -> dict:
+        """The server tool policy applied to every AML and subagent run."""
+        try:
+            settings = self._settings()
+        except Exception:  # noqa: BLE001 - a settings failure keeps the safe default
+            settings = {}
+        value = settings.get("tool_permissions") if isinstance(settings, dict) else None
+        return normalize_policy(value)
+
     # -- agents ----------------------------------------------------------
     def known_ids(self) -> set[str]:
         return {agent["id"] for agent in self.store.list_agents()}
@@ -71,14 +105,21 @@ class AgentManager:
     def get_agent(self, agent_id: str) -> dict:
         return self.store.get_agent(agent_id)
 
-    def validate(self, document: dict) -> dict:
+    def validate(self, document: dict, sample_input=None, *,
+                 check_input: bool = False) -> dict:
+        """Validate an AML document and, optionally, a sample run input."""
         try:
-            return validate_agent(document, self.known_ids())
+            result = validate_agent(document, self.known_ids())
         except AMLValidationError as error:
             issues = [{"level": "error", "message": message, "node": None, "edge": None, "field": None}
                       for message in error.errors]
             return {"ok": False, "errors": error.errors, "warnings": error.warnings,
                     "issues": issues, "agent": document}
+        if check_input and result["ok"]:
+            issues = validate_input(result["agent"], sample_input)
+            result["input_ok"] = not issues
+            result["input_issues"] = issues
+        return result
 
     def save_agent(self, document: dict) -> dict:
         result = self.validate(document)
@@ -181,6 +222,7 @@ class AgentManager:
             raise RunPayloadError(f"Unknown breakpoint node(s): {', '.join(unknown)}")
         if len(points) > 200:
             raise RunPayloadError("At most 200 breakpoints are allowed")
+        _check_run_input(agent, payload.get("input", {}))
         payload["trigger"] = trigger
         payload["breakpoints"] = points
         with self._run_lock:
@@ -202,6 +244,10 @@ class AgentManager:
     def _new_run_locked(self, agent: dict, payload: dict,
                         parent_run_id: str | None = None) -> LiveRun:
         run_id = f"run-{int(time.time() * 1000):x}-{uuid.uuid4().hex[:6]}"
+        payload = dict(payload or {})
+        # The policy is server state, never a request field: overwrite whatever
+        # a caller put here so a run cannot grant itself a wider policy.
+        payload["permissions"] = self._tool_permissions()
         run = LiveRun(run_id, agent, payload, parent_run_id=parent_run_id)
         run.on_event = lambda live: self._maybe_save(live)
         self._runs[run_id] = run
@@ -259,6 +305,8 @@ class AgentManager:
             "input": child_input, "trigger": "subagent", "dry_run": parent_run.dry_run,
             "debug": False, "breakpoints": [],
         }
+        _check_run_input(validation["agent"], child_input,
+                         f"Child agent {agent_id} input")
         child = self._make_run(validation["agent"], payload, parent_run_id=parent_run.id)
         self._execute_live(child, validation["agent"], payload, depth)
         if child.status != "completed":
@@ -569,7 +617,7 @@ class AgentManager:
     def protocol_metadata(self) -> dict:
         return {
             "protocol": "AMP",
-            "version": "1.10",
+            "version": AMP_VERSION,
             "aml_version": aml.AML_VERSION,
             "tool_calling": {
                 "formats": ["json", "dsml", "native"],
@@ -583,6 +631,18 @@ class AgentManager:
                 "validate": "A bounded JSON schema subset validates structured output; "
                             "mode fail stops the node, mode warn exposes valid/errors.",
                 "model_fallback": "llm and agent nodes accept fallback_model for provider failures.",
+                "input_schema": "A top-level input_schema validates every manual, scheduled "
+                                "and subagent input before a run starts.",
+            },
+            "input_schema": {
+                "field": "input_schema",
+                "applies_to": ["manual", "schedule", "subagent", "foreach"],
+                "empty": "An absent or empty schema accepts any JSON input.",
+                "on_mismatch": {"status": 400, "code": "invalid_run_input",
+                                "detail": "issues"},
+                "sample": "POST /api/agents/validate with the document and an input field",
+                "keywords": list(SCHEMA_KEYWORDS),
+                "limits": dict(SCHEMA_LIMITS),
             },
             "transport": "HTTP/JSON",
             "base_path": "/api/agents",
@@ -600,6 +660,9 @@ class AgentManager:
                 {"method": "POST", "path": "/api/agents", "summary": "Create or update an agent"},
                 {"method": "POST", "path": "/api/agents/import", "summary": "Import AML text"},
                 {"method": "POST", "path": "/api/agents/validate", "summary": "Validate AML without saving"},
+                {"method": "GET", "path": "/api/agents/templates", "summary": "List starter agents"},
+                {"method": "GET", "path": "/api/agents/templates/{template_id}",
+                 "summary": "Read one starter agent"},
                 {"method": "GET", "path": "/api/agents/{id}", "summary": "Read an agent"},
                 {"method": "POST", "path": "/api/agents/{id}/clone", "summary": "Duplicate an agent"},
                 {"method": "DELETE", "path": "/api/agents/{id}", "summary": "Delete an agent"},
@@ -634,9 +697,13 @@ class AgentManager:
             },
             "common_fields": aml.COMMON_FIELDS,
             "field_types": list(aml.FIELD_TYPES),
-            "abilities": aml.ABILITY_TYPES,
+            "abilities": {
+                key: {**value, "required": list(required_arguments(key))}
+                for key, value in aml.ABILITY_TYPES.items()
+            },
             "run_payload": {
-                "input": "any JSON value passed to the start node",
+                "input": "any JSON value passed to the start node; validated against "
+                         "the document's input_schema when one is declared",
                 "dry_run": "boolean; mock LLM calls and skip side effects",
                 "debug": "boolean; pause at breakpoints",
                 "breakpoints": "array of node ids",
@@ -653,7 +720,8 @@ class AgentManager:
                 "swarm_agent_start", "swarm_agent_step", "swarm_agent_delta",
                 "swarm_agent_status", "swarm_agent_tool", "swarm_agent_plan",
                 "swarm_agent_end",
-                "swarm_message", "swarm_memory", "swarm_review", "swarm_context", "swarm_end",
+                "swarm_message", "swarm_memory", "swarm_review", "swarm_context",
+                "swarm_mission", "swarm_end",
             ],
             "swarm": {
                 "node_type": "swarm",
@@ -663,12 +731,17 @@ class AgentManager:
                 "policy": dict(aml.DEFAULT_SWARM),
                 "limits": aml.DEFAULT_SWARM,
                 "leader_protocol": {
-                    "plan": '{"strategy", "rounds", "success_criteria", "agents": '
-                            '[{"id", "label", "role", "task", "instruction", "tools", '
-                            '"writes", "read_only", "context_chars", "depends_on", '
-                            '"plan"}], "notes"}',
+                    "plan": '{"strategy", "rounds", "success_criteria", "reads": '
+                            '[{"path", "start_line", "end_line", "plan"}], '
+                            '"edits": [{"path", "change", "old", "new", "content", '
+                            '"verify"}], "agents": [{"id", "label", "role", "task", '
+                            '"instruction", "tools", "writes", "read_only", '
+                            '"context_chars", "depends_on", "plan"}], "notes"}',
                     "reviews": '{"reviews": [{"reviewer", "target", "focus"}], "reason"}',
-                    "continue": '{"continue": true|false, "reason", "gaps": ["..."]}',
+                    "continue": '{"continue": true|false, "reason", "gaps": ["..."], '
+                                '"criteria": [{"id", "status", "evidence"}], '
+                                '"todos": [{"id", "text", "status", "owner", '
+                                '"depends_on"}]}',
                     "synthesis": '{"final", "summary", "warnings", "unmet_criteria", '
                                   '"confidence"}',
                 },
@@ -683,7 +756,24 @@ class AgentManager:
                     "review": '{"review": {"target", "score": 1-5, "strengths", "issues", '
                               '"suggestions", "summary"}}',
                     "plan": '{"plan": [{"text", "status"}]}',
+                    "mission": '{"mission": {"action": "status|report|frontier|search|add|'
+                               'update|resolve|anchor|link|todo_add|claim|done|block|reopen", '
+                               '"kind", "label", "text", "anchors", "id", "evidence", '
+                               '"reason", "todos", "query"}}',
+                    "trace": '{"trace": {"action": "search|get|list", "query", '
+                             '"ids", "limit"}}',
                     "final": '{"final": "<complete findings>"}',
+                },
+                "mission": {
+                    "kinds": ["goal", "criterion", "intent", "fact", "finding", "hint"],
+                    "todo_statuses": ["pending", "active", "done", "blocked"],
+                    "actions": ["status", "report", "frontier", "search", "add", "update",
+                                "resolve", "anchor", "link", "todo_add", "claim", "done",
+                                "block", "reopen"],
+                    "rules": "Members may add facts, findings, hints and intents; they cannot "
+                             "rewrite the goal, add success criteria or declare the leader's "
+                             "criteria done. A done todo keeps its first evidence and reports "
+                             "progress in every event.",
                 },
                 "reliability": {
                     "retries": "Read-only tool failures with a temporary error are retried once; "
@@ -711,7 +801,8 @@ class AgentManager:
                     "swarm_agent_start", "swarm_agent_step", "swarm_agent_delta",
                     "swarm_agent_status", "swarm_agent_tool", "swarm_agent_plan",
                     "swarm_agent_end",
-                    "swarm_message", "swarm_memory", "swarm_review", "swarm_context", "swarm_end",
+                    "swarm_message", "swarm_memory", "swarm_review", "swarm_context",
+                    "swarm_mission", "swarm_end",
                 ],
                 "security": {
                     "ipc": "swarm-scoped only; recipients, kinds, sizes, quotas and reply_to are checked",

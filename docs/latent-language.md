@@ -55,7 +55,9 @@ Three auxiliary objectives reinforce this pressure:
 
 The synthetic batch fraction is `--latent-grammar-prob` and the auxiliary weight
 is `--w-latent-grammar`. Ordered recall is controlled separately by
-`--latent-recall-prob`.
+`--latent-recall-prob`; the two fractions share one draw, so their sum must be at
+most 1. The grammar curriculum needs a local window of at least three bytes to
+hold one `key op key` triple and is skipped on narrower windows.
 
 ### 2. Adaptive-length thought and a compute budget
 
@@ -123,7 +125,11 @@ Every backbone block has a zero-gated latent cross-attention sublayer in SAINT
 checkpoints. It is active only where `region=1` (the diffusion draft). Clean AR
 prefixes, compressed AR continuation, AR verification, and export do not use it.
 Both Sprint-DRV and legacy training pass the same differentiable memory to the
-draft on natural-context batches. Synthetic recall/grammar batches train only the
+draft on natural-context batches. The memory's context ends at or before the
+earliest draft position in the batch, so cross-attention cannot read a clean
+copy of the bytes it is asked to denoise; when the configured window leaves no
+safe natural context, the compressed objective still trains but its memory is
+withheld from the draft. Synthetic recall/grammar batches train only the
 compressed objective and do not condition the unrelated natural diffusion batch.
 Ordinary `gen` automatically summarizes the prompt for this path when the
 checkpoint has SAINT diffusion enabled; `--no-latent-diffusion` disables it for

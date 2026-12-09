@@ -201,9 +201,25 @@ def plan(root: Path, config: dict) -> dict:
         raise ModelError("Unknown corpus extraction mode")
 
     output = _checkpoint_name(config.get("name") or info["default_name"], base_path)
-    if output == base_path.name:
-        raise ModelError("Choose a new output name so the base checkpoint is preserved")
     target = root / "trained-model" / output
+    resolved_target = target.resolve()
+    if (
+        resolved_target == base_path
+        or base_path in resolved_target.parents
+        or resolved_target in base_path.parents
+    ):
+        raise ModelError("Choose a new output name so the base checkpoint is preserved")
+    # An NCM generator keeps its tokenizer in a companion file.  The base model
+    # cannot be used without it, so writing the tuned generator there is just as
+    # destructive as overwriting the base checkpoint itself.
+    if info.get("architecture", "").startswith("NCM"):
+        base_tokenizer = base_path.with_name(base_path.stem + "-tokenizer.pt").resolve()
+        if resolved_target == base_tokenizer:
+            raise ModelError(
+                "Choose a new output name so the base tokenizer is preserved"
+            )
+    if target.is_dir():
+        raise ModelError("The output checkpoint path is a directory; choose a new name")
     if target.exists() and not config.get("backup", True):
         raise ModelError("Output checkpoint exists; choose a new name or enable backups")
 

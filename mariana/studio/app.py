@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 from ..agents.manager import AgentManager
+from .chat_solo import ChatSolo
 from .chat_swarm import ChatSwarm
 from .chats import ChatStore
 from .dependencies import DependencyManager
@@ -18,6 +19,7 @@ from .models import ModelGateway
 from .models.downloads import DownloadManager
 from .monitor import SystemMonitor
 from .settings import SettingsStore
+from .telemetry import Telemetry
 from .training import TrainingJobs, TrainingManager
 from .updates import UpdateService
 from .voice import VoiceService
@@ -32,6 +34,7 @@ class Studio:
         self.root = Path(root).resolve()
         self.port: int | None = None
         self.started = time.time()
+        self.telemetry = Telemetry()
         self.monitor = SystemMonitor(self.root, self.started)
         self._close_lock = threading.Lock()
         self._closed = False
@@ -51,6 +54,7 @@ class Studio:
         self.ide = IdeService(self.root, self.gateway, settings=self.settings.get)
         self.voice = VoiceService(self.root, self.jobs)
         self.chats = ChatStore(self.root)
+        self.chat_solo = ChatSolo(self.root, self.gateway, settings=self.settings.get)
         self.chat_swarm = ChatSwarm(self.root, self.gateway, settings=self.settings.get)
         self.deploy = DeployService(self.root, self.jobs, self.gateway)
         self.dependencies = DependencyManager(self.root, self.jobs, self.settings.get)
@@ -63,8 +67,8 @@ class Studio:
                 return
             self._closed = True
         self.monitor.close()
-        for service in (self.ide, self.voice, self.agents, self.chat_swarm, self.training,
-                        self.updates, self.jobs, self.gateway):
+        for service in (self.ide, self.voice, self.agents, self.chat_solo, self.chat_swarm,
+                        self.training, self.updates, self.jobs, self.gateway):
             try:
                 service.close()
             except Exception:  # noqa: BLE001 - shutdown must reach every service

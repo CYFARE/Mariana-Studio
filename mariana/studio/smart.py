@@ -61,6 +61,8 @@ def _parameter_estimate(config, technique, options=None):
         refiners = int(options.get("latent_refine_steps", 2))
         parameters += refiners * 16 * dim**2 + 2 * slots * dim**2
         parameters += 4 * symbols * dim + 7 * dim**2
+    if options.get("cf_loopt"):
+        parameters += 2 * dim**2 + (5 * config["loops"] + 2) * dim + 1
     return parameters
 
 
@@ -68,6 +70,15 @@ def recommend_training_options(corpus, technique="fast", requested_device="auto"
     if technique not in {"fast", "legacy", "ncm"}:
         raise ValueError("Unknown training technique")
     options = dict(options or {})
+    requested_loops = options.get("loops", 2)
+    if requested_loops is None or requested_loops == "":
+        requested_loops = 2
+    try:
+        loops = int(requested_loops)
+    except (TypeError, ValueError):
+        raise ValueError("loops must be an integer") from None
+    if not 1 <= loops <= 128:
+        raise ValueError("loops must be between 1 and 128")
     latent_mode = options.get("latent_mode", "none")
     if latent_mode not in {"none", "saint", "legacy"}:
         raise ValueError("Latent mode must be none, saint, or legacy")
@@ -105,7 +116,7 @@ def recommend_training_options(corpus, technique="fast", requested_device="auto"
         "n_pre": 1 if dim <= 192 else 2,
         "n_core": 1 if dim <= 192 else 2,
         "n_post": 1 if dim <= 192 else 2,
-        "loops": 2, "block_size": min(32, ctx),
+        "loops": loops, "block_size": min(32, ctx),
     }
     if technique == "legacy":
         config["lr"] = round(min(2e-3, max(3e-4, 1.5e-3 * lr_scale)), 8)
@@ -154,7 +165,9 @@ def recommend_training_options(corpus, technique="fast", requested_device="auto"
         "batch": batch, "grad_accum": grad_accum, "steps": steps,
         "warmup": max(1, min(200, round(steps * 0.03))),
         "eval_every": max(1, round(steps / 10)),
-        "compile": device.type == "cuda" and (technique == "ncm" or latent_mode == "none"),
+        "compile": device.type == "cuda" and not (
+            technique != "ncm" and options["moe"]
+        ),
         "flex": flex_available,
         "cache_codes": technique == "ncm" and bool(options.get("cache_codes")),
     })

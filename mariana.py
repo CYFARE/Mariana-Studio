@@ -13,6 +13,9 @@ Examples:
     python mariana.py bench
     python mariana.py export --format all  # GGUF + ONNX + safetensors -> exports/
     python mariana.py setup                # pyenv + venv + core requirements (any OS)
+    python mariana.py studio               # uses .venv-nogil when it is verified
+    python mariana.py --gil studio         # force the GIL environment
+    python mariana.py runtime              # show the GIL/nogil interpreter matrix
     python mariana.py update               # update from the latest GitHub release
 
 Device selection is automatic: CUDA -> Intel XPU -> Apple MPS -> CPU.
@@ -27,6 +30,13 @@ os.environ.setdefault("OMP_NUM_THREADS", str(min(24, os.cpu_count() or 4)))
 os.environ.setdefault("MKL_NUM_THREADS", os.environ["OMP_NUM_THREADS"])
 
 from mariana.bootstrap import ensure_core  # noqa: E402 - environment is configured first
+from mariana.runtime import take_runtime_flags  # noqa: E402 - torch-free helper
+
+
+if __name__ == "__main__":
+    sys.argv, _NOGIL = take_runtime_flags(sys.argv)
+else:  # pragma: no cover - imported wrappers never choose an interpreter
+    _NOGIL = None
 
 # Setup and updating must work even when the runtime is missing, so they run
 # before torch (and before ensure_core tries to install anything).
@@ -40,10 +50,15 @@ if __name__ == "__main__" and sys.argv[1:2] == ["setup"]:
 
     raise SystemExit(setup_main(sys.argv[2:]))
 
+if __name__ == "__main__" and sys.argv[1:2] == ["runtime"]:
+    from mariana.runtime import main as runtime_main
+
+    raise SystemExit(runtime_main(sys.argv[2:]))
+
 if __name__ == "__main__":
     from mariana.setup import reexec_in_venv
 
-    reexec_in_venv()
+    reexec_in_venv(nogil=_NOGIL)
 
 ensure_core()
 

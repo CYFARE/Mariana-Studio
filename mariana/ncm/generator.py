@@ -114,9 +114,14 @@ class NCMGenerator(nn.Module):
                 f"FlexAttention requires attention head dimension >= 16; got {head_dim}. "
                 "Reduce --heads or omit --flex"
             )
+        device = torch.device(device)
+        if device.type not in ("cuda", "xpu"):
+            raise ValueError(
+                "FlexAttention training requires CUDA or XPU; its CPU/MPS backward "
+                f"kernel is unavailable (got {device.type}). Omit --flex"
+            )
         from torch.nn.attention.flex_attention import create_block_mask
 
-        device = torch.device(device)
         length = self.attention_mask.shape[-1]
         levels = torch.cat((
             torch.full((self.cfg.prefix_len,), -1, dtype=torch.long),

@@ -1,4 +1,4 @@
-"""Agent Management Language (AML) v1.9.
+"""Agent Management Language (AML) v1.19.
 
 AML is a portable JSON (or YAML, when PyYAML is available) document that
 describes an agent as a directed flowchart plus abilities, schedules and run
@@ -20,10 +20,12 @@ import re
 import time
 from datetime import datetime, timedelta
 
-from .schema import schema_errors
+from .schema import schema_errors, validate_value
 
-AML_VERSION = "1.9"
-SUPPORTED_VERSIONS = ("1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7", "1.8", "1.9")
+AML_VERSION = "1.19"
+SUPPORTED_VERSIONS = ("1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7", "1.8",
+                      "1.9", "1.10", "1.11", "1.12", "1.13", "1.14", "1.15", "1.16", "1.17",
+                      "1.18", "1.19")
 # The leader may plan a large team, but the runtime still governs how many model
 # and tool calls run at once.  Sixty-four keeps the thread and memory footprint
 # bounded on a laptop while covering broad repository-wide audits.
@@ -112,9 +114,10 @@ NODE_TYPES = {
              "help": "Optional checks the final answer must satisfy, one per line. Empty lets "
                      "the leader derive testable criteria from the goal."},
             {"key": "agents", "label": "Member tasks", "type": "json", "rows": 6,
-             "help": "Optional JSON list of {id, label, role, task, instruction, tools, writes, "
-                     "read_only, context_chars, depends_on, plan}. Empty lets the leader choose "
-                     "the team and its plan."},
+             "help": "Optional JSON list of {id, label, role, task, instruction, description, "
+                     "model, effort, fast, deny_tools, tools, writes, read_only, context_chars, "
+                     "depends_on, plan}. One member with the auto strategy is a delegation "
+                     "with no leader pass. Empty lets the leader choose the team and its plan."},
             {"key": "tools", "label": "Abilities members may use", "type": "abilities",
              "help": "None selected means every ability granted to this agent."},
             {"key": "strategy", "label": "Strategy", "type": "select",
@@ -133,12 +136,21 @@ NODE_TYPES = {
             {"key": "reflection", "label": "Self-check unfinished plans", "type": "boolean",
              "help": "Ask a member once to finish or justify plan steps that are still open "
                      "before it returns its answer."},
+            {"key": "delegate", "label": "Delegation", "type": "select",
+             "options": [["", "Infer from the team"], ["true", "Always delegate"],
+                         ["false", "Never delegate"]],
+             "help": "One explicit member with the automatic strategy is a single worker; "
+                     "override that inference when the plan needs a leader pass either way."},
             {"key": "max_agents", "label": "Max agents", "type": "number",
              "min": 1, "max": MAX_SWARM_AGENTS, "step": 1},
             {"key": "max_steps", "label": "Max model rounds per agent", "type": "number",
              "min": 1, "max": 12, "step": 1},
             {"key": "max_seconds", "label": "Time budget (seconds)", "type": "number",
              "min": 10, "max": 1800, "step": 10},
+            {"key": "checks", "label": "Verification commands", "type": "json", "rows": 4,
+             "help": "Optional commands run after edits (tests, lint, build). A JSON list. "
+                     "Empty detects test/lint/build commands from the project. The run "
+                     "reports every failed check instead of claiming success."},
             {"key": "write", "label": "Members may edit files", "type": "boolean",
              "help": "Requires swarm.allow_write at the top of the document. Write calls are serialized."},
             {"key": "memory", "label": "Shared blackboard", "type": "boolean"},
@@ -221,8 +233,8 @@ NODE_TYPES = {
         ],
     },
     "subagent": {
-        "label": "Sub-agent", "category": "action", "icon": "◈",
-        "description": "Run another agent and use its output.",
+        "label": "Delegated agent", "category": "action", "icon": "◈",
+        "description": "Run another agent as a single-member delegation and use its output.",
         "fields": [
             {"key": "agent", "label": "Agent", "type": "agent"},
             {"key": "input", "label": "Input", "type": "template", "rows": 3},
@@ -283,6 +295,41 @@ ABILITY_TYPES = {
             {"key": "timeout", "label": "Timeout (seconds)", "type": "number", "min": 1, "max": 30, "step": 1},
         ],
     },
+    "download.fetch": {
+        "label": "Download a file", "icon": "⇩",
+        "description": ("Download a public URL into the sandbox. Large files use parallel "
+                        "HTTP ranges and resume. With OS access, installed Linux/Windows "
+                        "tools (aria2c, axel, lftp, BITS, PowerShell, curl, wget/wget2, "
+                        "bitsadmin, certutil) are used after their own help confirms the "
+                        "options."),
+        "danger": True,
+        "config": {"connections": 8, "timeout": 120, "allow_private": False,
+                   "resume": True, "overwrite": False},
+        "params": [
+            {"key": "url", "label": "URL", "type": "template", "rows": 1},
+            {"key": "path", "label": "Destination", "type": "template", "rows": 1,
+             "help": "A file path or folder inside the sandbox. A folder derives the "
+                     "name from the server response."},
+            {"key": "connections", "label": "Parallel ranges", "type": "number",
+             "min": 1, "max": 16, "step": 1},
+            {"key": "tool", "label": "Accelerator", "type": "select",
+             "options": [["auto", "Auto"], ["builtin", "Built-in parallel"],
+                         ["aria2c", "aria2c"], ["axel", "axel"],
+                         ["lftp", "lftp pget"], ["bits", "BITS (Windows)"],
+                         ["powershell", "PowerShell"], ["curl", "curl"],
+                         ["wget", "wget"], ["wget2", "wget2"],
+                         ["bitsadmin", "bitsadmin (Windows)"],
+                         ["certutil", "certutil (Windows)"]]},
+            {"key": "sha256", "label": "Expected SHA-256", "type": "text",
+             "help": "Optional. A mismatch removes the downloaded file."},
+            {"key": "expected_bytes", "label": "Expected bytes", "type": "number",
+             "min": 0, "step": 1},
+            {"key": "resume", "label": "Resume a partial file", "type": "boolean"},
+            {"key": "overwrite", "label": "Replace an existing file", "type": "boolean"},
+            {"key": "timeout", "label": "Timeout (seconds)", "type": "number",
+             "min": 5, "max": 600, "step": 5},
+        ],
+    },
     "news.headlines": {
         "label": "News headlines", "icon": "🗞",
         "description": ("Read a public RSS/Atom news feed and return dated headlines with "
@@ -326,9 +373,174 @@ ABILITY_TYPES = {
              "min": 500, "max": 200_000, "step": 500},
         ],
     },
+    "browser.act": {
+        "label": "Automate a page", "icon": "🖱",
+        "description": ("Drive a page with bounded actions (click, fill, press, wait, "
+                        "scroll, goto) and return the resulting text, links and form "
+                        "fields. Requires Playwright and OS access."),
+        "danger": True,
+        "config": {"url": "", "actions": [], "timeout": 30, "max_chars": 20_000,
+                   "include_links": True, "include_forms": True, "include_aria": False,
+                   "screenshot": False, "screenshot_path": "", "full_page": False,
+                   "allow_private": False},
+        "params": [
+            {"key": "url", "label": "URL", "type": "template", "rows": 1},
+            {"key": "actions", "label": "Actions", "type": "json", "rows": 6,
+             "help": "A JSON list of {type, selector, value, key, ms, dy, url, path} "
+                     "objects. Types: click, fill, press, select, check, uncheck, hover, "
+                     "wait, wait_for, scroll, goto, reload, back, forward, upload, focus, "
+                     "blur."},
+            {"key": "timeout", "label": "Timeout (seconds)", "type": "number",
+             "min": 5, "max": 120, "step": 1},
+            {"key": "max_chars", "label": "Maximum text characters", "type": "number",
+             "min": 500, "max": 200_000, "step": 500},
+            {"key": "include_links", "label": "Include links", "type": "boolean"},
+            {"key": "include_forms", "label": "Include form fields", "type": "boolean"},
+            {"key": "include_aria", "label": "Include the ARIA snapshot", "type": "boolean",
+             "help": "A structured accessibility tree is often the best page map, but "
+                     "it can be long."},
+            {"key": "screenshot", "label": "Save a screenshot", "type": "boolean"},
+            {"key": "screenshot_path", "label": "Screenshot path", "type": "text",
+             "help": "Relative to the sandbox; empty generates .mariana/screenshots/…"},
+            {"key": "full_page", "label": "Full-page screenshot", "type": "boolean"},
+        ],
+    },
+    "browser.screenshot": {
+        "label": "Screenshot a page", "icon": "📷",
+        "description": ("Capture a page, optionally after actions, save it in the sandbox "
+                        "and analyse the image locally. Requires OS access; actions need "
+                        "Playwright."),
+        "danger": True,
+        "config": {"url": "", "path": "", "actions": [], "timeout": 30,
+                   "width": 1280, "height": 900, "full_page": False, "ocr": False,
+                   "allow_private": False},
+        "params": [
+            {"key": "url", "label": "URL", "type": "template", "rows": 1},
+            {"key": "path", "label": "Save as", "type": "text",
+             "help": "Relative path inside the sandbox; empty generates one."},
+            {"key": "actions", "label": "Actions before the shot", "type": "json",
+             "rows": 4},
+            {"key": "width", "label": "Viewport width", "type": "number",
+             "min": 320, "max": 3840, "step": 10},
+            {"key": "height", "label": "Viewport height", "type": "number",
+             "min": 200, "max": 2160, "step": 10},
+            {"key": "full_page", "label": "Capture the full page", "type": "boolean"},
+            {"key": "ocr", "label": "Read text with OCR", "type": "boolean",
+             "help": "Requires pytesseract, Pillow and the tesseract binary."},
+            {"key": "timeout", "label": "Timeout (seconds)", "type": "number",
+             "min": 5, "max": 120, "step": 1},
+        ],
+    },
+    "image.inspect": {
+        "label": "Inspect an image", "icon": "🖼",
+        "description": ("Analyse an image: format, dimensions, EXIF, brightness, "
+                        "dominant colours and optional OCR. Works offline; Pillow and "
+                        "Tesseract add pixel statistics and text."),
+        "danger": False,
+        "config": {"path": "", "ocr": False},
+        "params": [
+            {"key": "path", "label": "Image path", "type": "template", "rows": 1},
+            {"key": "ocr", "label": "Read text with OCR", "type": "boolean"},
+        ],
+    },
+    "vision.analyze": {
+        "label": "Ask a vision model", "icon": "👁",
+        "description": ("Send an image to an OpenAI-compatible multimodal endpoint and "
+                        "return the answer. The endpoint, model and API-key variable are "
+                        "author configuration; OS access is required."),
+        "danger": True,
+        "config": {"path": "", "question": "", "endpoint": "", "model": "",
+                   "api_key_env": "", "detail": "auto", "max_tokens": 700,
+                   "timeout": 60, "allow_private": False},
+        "params": [
+            {"key": "path", "label": "Image path", "type": "template", "rows": 1},
+            {"key": "question", "label": "Question", "type": "template", "rows": 3,
+             "help": "What to ask about the image; empty asks for visible text and problems."},
+            {"key": "endpoint", "label": "Chat-completions URL", "type": "text",
+             "help": "For example https://api.openai.com/v1/chat/completions."},
+            {"key": "model", "label": "Vision model", "type": "text"},
+            {"key": "api_key_env", "label": "API-key environment variable", "type": "text",
+             "help": "The name of the variable holding the key, not the key itself."},
+            {"key": "max_tokens", "label": "Maximum answer tokens", "type": "number",
+             "min": 64, "max": 4000, "step": 32},
+            {"key": "timeout", "label": "Timeout (seconds)", "type": "number",
+             "min": 5, "max": 180, "step": 5},
+        ],
+    },
+    "env.inspect": {
+        "label": "Inspect the environment", "icon": "🧭",
+        "description": ("Survey the project: languages, manifests, test/lint/build "
+                        "commands, virtual environments, packages and entry points."),
+        "danger": False,
+        "config": {"path": "", "max_files": 20_000},
+        "params": [
+            {"key": "path", "label": "Project folder", "type": "text",
+             "help": "Relative to the sandbox; empty surveys the whole workspace."},
+            {"key": "max_files", "label": "Maximum files to scan", "type": "number",
+             "min": 100, "max": 20_000, "step": 100},
+        ],
+    },
+    "env.create": {
+        "label": "Create an environment", "icon": "🧰",
+        "description": ("Create a Python virtual environment or install Node "
+                        "dependencies with the project's lockfile. Requires OS access; "
+                        "commands are fixed argument lists."),
+        "danger": True,
+        "config": {"kind": "auto", "path": "", "python": "", "install": False,
+                   "upgrade_pip": False, "timeout": 120},
+        "params": [
+            {"key": "kind", "label": "Kind", "type": "select",
+             "options": [["auto", "Detect from the project"],
+                         ["python", "Python virtual environment"],
+                         ["node", "Node dependencies"]]},
+            {"key": "path", "label": "Environment folder", "type": "text",
+             "help": "Python only; empty uses .venv."},
+            {"key": "python", "label": "Python interpreter", "type": "text",
+             "help": "A name such as python3 or an existing executable path."},
+            {"key": "install", "label": "Install dependencies", "type": "boolean",
+             "help": "Python installs requirements.txt or the project in editable mode; "
+                     "Node installs from its lockfile."},
+            {"key": "upgrade_pip", "label": "Upgrade pip first", "type": "boolean"},
+            {"key": "timeout", "label": "Timeout (seconds)", "type": "number",
+             "min": 10, "max": 600, "step": 10},
+        ],
+    },
+    "env.run": {
+        "label": "Run in the environment", "icon": "▶",
+        "description": ("Run one command with the project's virtual environment on PATH. "
+                        "The command is split into arguments unless shell is enabled. "
+                        "Requires OS access."),
+        "danger": True,
+        "config": {"command": "", "venv": "", "timeout": 60, "shell": False},
+        "params": [
+            {"key": "command", "label": "Command", "type": "template", "rows": 2},
+            {"key": "venv", "label": "Virtual environment", "type": "text",
+             "help": "Relative path; empty auto-detects .venv, venv or env."},
+            {"key": "timeout", "label": "Timeout (seconds)", "type": "number",
+             "min": 1, "max": 600, "step": 1},
+            {"key": "shell", "label": "Use a shell", "type": "boolean",
+             "help": "Off by default so pipes and substitutions are not interpreted."},
+        ],
+    },
+    "file.inspect": {
+        "label": "Inspect a file", "icon": "🔍",
+        "description": ("Type-aware metadata for any file: MIME, kind, language, "
+                        "dimensions for images, archive entries, SQLite tables, a hex "
+                        "head and a bounded text preview, plus the tool to read it next."),
+        "danger": False,
+        "config": {"preview_chars": 2_000, "max_entries": 50, "ocr": False},
+        "params": [
+            {"key": "path", "label": "Path", "type": "template", "rows": 1},
+            {"key": "preview_chars", "label": "Preview characters", "type": "number",
+             "min": 200, "max": 20_000, "step": 100},
+            {"key": "max_entries", "label": "Archive entries", "type": "number",
+             "min": 1, "max": 200, "step": 1},
+            {"key": "ocr", "label": "Read image text with OCR", "type": "boolean"},
+        ],
+    },
     "file.read": {
         "label": "Read file", "icon": "▤",
-        "description": "Read a UTF-8 file from the agent sandbox, in line ranges.",
+        "description": "Read a UTF-8 or BOM-marked UTF-16 file from the agent sandbox, in line ranges.",
         "danger": False, "config": {},
         "params": [
             {"key": "path", "label": "Path", "type": "template", "rows": 1},
@@ -342,11 +554,15 @@ ABILITY_TYPES = {
     },
     "file.write": {
         "label": "Write file", "icon": "▥",
-        "description": "Write a UTF-8 file inside the agent sandbox.",
+        "description": ("Write a UTF-8 file inside the agent sandbox. Pass expected_sha256 "
+                        "from file.read to refuse a write over a concurrent change."),
         "danger": False, "config": {},
         "params": [
             {"key": "path", "label": "Path", "type": "template", "rows": 1},
             {"key": "content", "label": "Content", "type": "template", "rows": 4},
+            {"key": "expected_sha256", "label": "Expected SHA-256", "type": "text",
+             "help": "Optional file.read hash. A mismatch refuses the write instead of "
+                     "overwriting a change made after the read."},
         ],
     },
     "file.list": {
@@ -365,13 +581,18 @@ ABILITY_TYPES = {
     },
     "file.edit": {
         "label": "Edit file", "icon": "✎",
-        "description": "Replace one exact, unique block of text in a sandbox file.",
+        "description": ("Replace one exact, unique block of text in a sandbox file. A miss "
+                        "returns the closest block with line numbers; expected_sha256 "
+                        "refuses a stale edit."),
         "danger": False, "config": {},
         "params": [
             {"key": "path", "label": "Path", "type": "template", "rows": 1},
             {"key": "old", "label": "Replace this text", "type": "template", "rows": 4},
             {"key": "new", "label": "With this text", "type": "template", "rows": 4},
             {"key": "replace_all", "label": "Replace every occurrence", "type": "boolean"},
+            {"key": "expected_sha256", "label": "Expected SHA-256", "type": "text",
+             "help": "Optional file.read hash. A mismatch refuses the edit instead of "
+                     "editing a stale version."},
         ],
     },
     "file.search": {
@@ -429,9 +650,47 @@ ABILITY_TYPES = {
         "description": "Return the current local and UTC time.",
         "danger": False, "config": {}, "params": [],
     },
+    "code.outline": {
+        "label": "Code outline", "icon": "☷",
+        "description": ("List named classes, functions, methods, types and imports in one "
+                        "source file with line numbers. Python uses the AST; other "
+                        "languages use bounded line patterns."),
+        "danger": False,
+        "config": {"path": "", "max_symbols": 300},
+        "params": [
+            {"key": "path", "label": "File path", "type": "template", "rows": 1},
+            {"key": "max_symbols", "label": "Maximum symbols", "type": "number",
+             "min": 1, "max": 300, "step": 1},
+        ],
+    },
+    "code.verify": {
+        "label": "Verify the project", "icon": "✓",
+        "description": ("Run up to five test/lint/build checks without a shell, using the "
+                        "project virtual environment, and return each status plus failure "
+                        "lines. Empty commands auto-detect project checks. OS access required."),
+        "danger": True,
+        "config": {"path": "", "commands": [], "venv": "", "timeout": 180,
+                   "max_commands": 5, "fail_fast": False},
+        "params": [
+            {"key": "commands", "label": "Checks", "type": "json", "rows": 4,
+             "help": "A JSON list of command strings (or argv lists). Empty detects the "
+                     "project's test/lint/build commands."},
+            {"key": "path", "label": "Project folder", "type": "text",
+             "help": "Relative to the sandbox; empty uses the workspace root."},
+            {"key": "venv", "label": "Virtual environment", "type": "text",
+             "help": "Relative path; empty auto-detects .venv, venv or env."},
+            {"key": "timeout", "label": "Total time budget (seconds)", "type": "number",
+             "min": 5, "max": 900, "step": 5},
+            {"key": "max_commands", "label": "Maximum checks", "type": "number",
+             "min": 1, "max": 5, "step": 1},
+            {"key": "fail_fast", "label": "Stop at the first failure", "type": "boolean"},
+        ],
+    },
     "code.diagnostics": {
         "label": "Code diagnostics", "icon": "⚕",
-        "description": "Check Python syntax (and pyflakes rules when installed) and JSON validity.",
+        "description": "Check Python syntax (and pyflakes rules when installed) and JSON validity. "
+                       "Only .py, .pyw and .json files are checked; unsupported files are reported "
+                       "as skipped rather than as a pass.",
         "danger": False, "config": {},
         "params": [{"key": "path", "label": "File or folder", "type": "text",
                    "help": "Empty checks the whole sandbox."}],
@@ -488,7 +747,23 @@ ABILITY_TYPES = {
         "danger": True, "config": {"timeout": 30},
         "params": [
             {"key": "command", "label": "Command", "type": "template", "rows": 2},
-            {"key": "timeout", "label": "Timeout (seconds)", "type": "number", "min": 1, "max": 120, "step": 1},
+            {"key": "cwd", "label": "Working folder", "type": "text",
+             "help": "Relative to the sandbox; empty runs in the workspace root."},
+            {"key": "timeout", "label": "Timeout (seconds)", "type": "number", "min": 1, "max": 600, "step": 1},
+        ],
+    },
+    "ask_user": {
+        "label": "Ask the user", "icon": "?",
+        "description": ("Ask the user a short decision question with two or more "
+                        "options, an optional free-text answer, or both."),
+        "danger": False, "config": {"timeout": 300},
+        "params": [
+            {"key": "question", "label": "Question", "type": "template", "rows": 2},
+            {"key": "options", "label": "Options", "type": "json", "rows": 3,
+             "help": "A JSON list of labels. Provide at least two unless free text is allowed."},
+            {"key": "allow_free_text", "label": "Allow a free-text answer", "type": "boolean"},
+            {"key": "timeout", "label": "Wait at most (seconds)", "type": "number",
+             "min": 1, "max": 3600, "step": 1},
         ],
     },
 }
@@ -502,8 +777,8 @@ DEFAULT_NODE_DATA = {
               "temperature": 0.3, "max_tokens": 1024, "fallback_model": ""},
     "swarm": {"model": "", "leader_model": "", "system": "", "goal": "",
               "criteria": "", "agents": [], "tools": [], "strategy": "auto", "rounds": 1,
-              "effort": "", "adaptive_effort": True, "reflection": True,
-              "max_agents": 16, "max_steps": 6, "max_seconds": 240,
+              "effort": "", "adaptive_effort": True, "reflection": True, "delegate": "",
+              "max_agents": 16, "max_steps": 6, "max_seconds": 240, "checks": [],
               "write": False, "memory": True, "ipc": True},
     "tool": {"ability": "", "input": {}},
     "condition": {"expression": "true"},
@@ -540,8 +815,8 @@ DEFAULT_SWARM = {
     "max_context_chars": 400000,
     "max_agent_context_chars": 96000,
     "max_context_item_chars": 32000,
-    "max_model_concurrency": 16,
-    "max_tool_concurrency": 32,
+    "max_model_concurrency": 32,
+    "max_tool_concurrency": 64,
     "allow_write": False,
     "allow_ipc": True,
     "shared_memory": True,
@@ -608,7 +883,7 @@ def normalize_agent(document: dict) -> dict:
             "id": ability_id,
             "type": ability_type,
             "label": str(item.get("label") or ABILITY_TYPES.get(ability_type, {}).get("label") or ability_type),
-            "enabled": item.get("enabled", True) is not False,
+            "enabled": item.get("enabled", True) is True,
             "config": config,
         })
     nodes = []
@@ -652,7 +927,7 @@ def normalize_agent(document: dict) -> dict:
         settings.update(document["settings"])
     schedule = document.get("schedule") if isinstance(document.get("schedule"), dict) else {}
     schedule = {
-        "enabled": bool(schedule.get("enabled", False)),
+        "enabled": schedule.get("enabled", False) is True,
         "type": str(schedule.get("type") or "manual"),
         "interval_minutes": _number(schedule.get("interval_minutes"), 60.0),
         "cron": str(schedule.get("cron") or ""),
@@ -660,6 +935,12 @@ def normalize_agent(document: dict) -> dict:
         "input": schedule.get("input") if isinstance(schedule.get("input"), dict) else {},
     }
     trigger = document.get("trigger") if isinstance(document.get("trigger"), dict) else {}
+    input_schema = {}
+    if isinstance(document.get("input_schema"), dict):
+        try:
+            input_schema = json.loads(json.dumps(document["input_schema"], ensure_ascii=False))
+        except (TypeError, ValueError):
+            input_schema = {}
     return {
         "aml": AML_VERSION,
         "kind": "agent",
@@ -671,6 +952,7 @@ def normalize_agent(document: dict) -> dict:
         "model": str(document.get("model") or "").strip(),
         "model_settings": document.get("model_settings") if isinstance(document.get("model_settings"), dict) else {},
         "vars": _initial_vars(document.get("vars")),
+        "input_schema": input_schema,
         "swarm": _swarm_policy(document.get("swarm")),
         "settings": {
             "max_steps": int(_number(settings.get("max_steps"), 100.0)),
@@ -690,9 +972,10 @@ def normalize_agent(document: dict) -> dict:
 
 def _number(value, default: float) -> float:
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError):
         return default
+    return number if math.isfinite(number) else default
 
 
 def _initial_vars(value):
@@ -747,9 +1030,55 @@ def validate_agent(document: dict, known_agent_ids: set[str] | None = None) -> d
     def warning(message, **where):
         problem("warning", message, **where)
 
+    # Normalisation is lossy on purpose.  Report malformed raw entries here so a
+    # document cannot silently become valid after its bad pieces were dropped.
+    for section, child_key in (("abilities", "config"), ("nodes", "data"), ("edges", None)):
+        raw_section = document.get(section)
+        if raw_section is not None and not isinstance(raw_section, list):
+            error(f"{section} must be an array", field=section)
+            continue
+        for index, item in enumerate(raw_section or []):
+            if not isinstance(item, dict):
+                error(f"{section}[{index}] must be an object", field=section)
+                continue
+            if child_key and child_key in item and not isinstance(item[child_key], dict):
+                error(f"{section}[{index}].{child_key} must be an object", field=section)
+    for index, item in enumerate(document.get("abilities") or []):
+        if isinstance(item, dict) and "enabled" in item and not isinstance(item["enabled"], bool):
+            error(f"abilities[{index}].enabled must be true or false", field="abilities")
+    raw_schedule = document.get("schedule")
+    if raw_schedule is not None and not isinstance(raw_schedule, dict):
+        error("schedule must be an object", field="schedule")
+    elif isinstance(raw_schedule, dict) and "enabled" in raw_schedule \
+            and not isinstance(raw_schedule["enabled"], bool):
+        error("schedule.enabled must be true or false", field="schedule")
+    raw_settings = document.get("model_settings")
+    if raw_settings is not None and not isinstance(raw_settings, dict):
+        error("model_settings must be an object", field="model_settings")
+    elif isinstance(raw_settings, dict):
+        if "top_p" in raw_settings:
+            try:
+                top_p = float(raw_settings["top_p"])
+                if not math.isfinite(top_p) or not 0.01 <= top_p <= 1:
+                    raise ValueError
+            except (TypeError, ValueError):
+                error("model_settings.top_p must be between 0.01 and 1",
+                      field="model_settings")
+        if "device" in raw_settings and not isinstance(raw_settings["device"], str):
+            error("model_settings.device must be a string", field="model_settings")
+
     declared = str(document.get("aml") or AML_VERSION)
     if declared not in SUPPORTED_VERSIONS:
         warning(f"Document declares AML {declared}; this runtime implements {AML_VERSION}")
+    if document.get("kind") is not None and str(document["kind"]).strip() != "agent":
+        error("AML kind must be agent", field="kind")
+    raw_input_schema = document.get("input_schema")
+    if raw_input_schema is not None:
+        if not isinstance(raw_input_schema, dict):
+            error("input_schema must be a JSON schema object", field="input_schema")
+        else:
+            for issue in schema_errors(raw_input_schema):
+                error(f"input_schema: {issue}", field="input_schema")
     raw_vars = document.get("vars")
     if raw_vars is not None and not isinstance(raw_vars, dict):
         error("vars must be a JSON object", field="vars")
@@ -768,6 +1097,8 @@ def validate_agent(document: dict, known_agent_ids: set[str] | None = None) -> d
         error("settings.max_steps must be between 1 and 1000")
     if not 1 <= agent["settings"]["timeout"] <= 3600:
         error("settings.timeout must be between 1 and 3600 seconds")
+    if not 1000 <= agent["settings"]["max_output_chars"] <= 1_000_000:
+        error("settings.max_output_chars must be between 1000 and 1000000")
     raw_swarm = document.get("swarm")
     if raw_swarm is not None and not isinstance(raw_swarm, dict):
         error("swarm must be a JSON object", field="swarm")
@@ -828,7 +1159,7 @@ def validate_agent(document: dict, known_agent_ids: set[str] | None = None) -> d
                 if not 1 <= int(data.get("max_items", 20)) <= 200:
                     error(f"For-each node {node_id} max_items must be between 1 and 200",
                           node=node_id, field="max_items")
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 error(f"For-each node {node_id} max_items must be a number", node=node_id, field="max_items")
         if node_type == "condition":
             try:
@@ -889,7 +1220,7 @@ def validate_agent(document: dict, known_agent_ids: set[str] | None = None) -> d
                 if not 1 <= int(data.get("max_iterations", 6)) <= 40:
                     error(f"AI agent node {node_id} max_iterations must be between 1 and 40",
                           node=node_id, field="max_iterations")
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 error(f"AI agent node {node_id} max_iterations must be a number",
                       node=node_id, field="max_iterations")
             chosen = data.get("abilities") or []
@@ -898,7 +1229,10 @@ def validate_agent(document: dict, known_agent_ids: set[str] | None = None) -> d
                       node=node_id, field="abilities")
                 chosen = []
             for ability_id in chosen:
-                if ability_id not in ability_ids:
+                if not isinstance(ability_id, str):
+                    error(f"Node {node_id} ability ids must be strings",
+                          node=node_id, field="abilities")
+                elif ability_id not in ability_ids:
                     error(f"Node {node_id} references missing ability {ability_id}",
                           node=node_id, field="abilities")
             if not ability_ids:
@@ -952,17 +1286,50 @@ def validate_agent(document: dict, known_agent_ids: set[str] | None = None) -> d
             warning(f"Node {node['id']} is unreachable from start", node=node["id"])
     if _has_cycle(nodes, agent["edges"]):
         warning("The flow contains a cycle; max_steps protects the run but make sure it terminates")
+    for node in agent["nodes"]:
+        if node["type"] not in {"llm", "agent", "swarm"}:
+            continue
+        for key, low, high in (("temperature", 0, 5), ("max_tokens", 1, 131072),
+                               ("retry", 0, 5), ("retry_delay", 0, 60)):
+            if key not in node["data"] or node["data"][key] in (None, ""):
+                continue
+            try:
+                value = float(node["data"][key])
+                if not math.isfinite(value) or not low <= value <= high:
+                    raise ValueError
+            except (TypeError, ValueError):
+                error(f"Node {node['id']} {key} must be between {low} and {high}",
+                      node=node["id"], field=key)
     if agent["schedule"]["enabled"]:
         if agent["schedule"]["type"] == "manual":
             error("Enable a schedule type (interval, cron, or once) or disable the schedule",
                   field="schedule")
         for message in _validate_schedule(agent["schedule"]):
             error(message, field="schedule")
+        schedule_inputs = validate_input(agent, agent["schedule"].get("input"))
+        if schedule_inputs:
+            detail = "; ".join(
+                f"{issue['path']}: {issue['message']}" for issue in schedule_inputs[:3]
+            )
+            warning(f"schedule.input does not match input_schema: {detail}", field="schedule")
     if any(ability["type"] == "shell.exec" for ability in agent["abilities"]):
         warning("This agent requests shell access; it stays disabled unless MARIANA_AGENT_ALLOW_SHELL=1")
     errors = [issue["message"] for issue in issues if issue["level"] == "error"]
     warnings = [issue["message"] for issue in issues if issue["level"] == "warning"]
     return {"ok": not errors, "errors": errors, "warnings": warnings, "issues": issues, "agent": agent}
+
+
+def validate_input(agent: dict, value) -> list[dict]:
+    """Return schema violations for a run input against an agent's input_schema.
+
+    An absent or empty schema accepts every JSON value.  The errors use the
+    same ``{path, rule, message}`` shape as a ``validate`` node, so AMP can
+    expose them unchanged.
+    """
+    schema = agent.get("input_schema") if isinstance(agent, dict) else None
+    if not isinstance(schema, dict) or not schema:
+        return []
+    return validate_value(value, schema)
 
 
 def _validate_swarm_node(node: dict, data: dict, ability_types: dict[str, str], policy: dict,
@@ -982,7 +1349,7 @@ def _validate_swarm_node(node: dict, data: dict, ability_types: dict[str, str], 
             warning(f"Swarm node {node_id} asks for {rounds} feedback rounds; "
                     f"swarm.max_rounds caps it at {policy['max_rounds']}",
                     node=node_id, field="rounds")
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         error(f"Swarm node {node_id} rounds must be a number", node=node_id, field="rounds")
     for key, low, high in (("max_agents", 1, MAX_SWARM_AGENTS), ("max_steps", 1, 12),
                            ("max_seconds", 10, 1800)):
@@ -1000,22 +1367,47 @@ def _validate_swarm_node(node: dict, data: dict, ability_types: dict[str, str], 
             elif key == "max_seconds" and value > policy["max_seconds"]:
                 warning(f"Swarm node {node_id} time budget is capped at {policy['max_seconds']} s "
                         "by the document's swarm policy", node=node_id, field=key)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             error(f"Swarm node {node_id} {key} must be a number", node=node_id, field=key)
     for key in ("write", "memory", "ipc", "reflection", "adaptive_effort"):
-        if key in data and not isinstance(data[key], bool):
+        if key in data and data[key] is not None and not isinstance(data[key], bool):
             error(f"Swarm node {node_id} {key} must be true or false", node=node_id, field=key)
+    delegate = data.get("delegate")
+    if delegate not in (None, "", "true", "false", True, False):
+        error(f"Swarm node {node_id} delegate must be empty, true or false",
+              node=node_id, field="delegate")
     effort = str(data.get("effort") or "")
     if effort not in {"", "low", "medium", "high"}:
         error(f"Swarm node {node_id} effort must be empty, low, medium or high",
               node=node_id, field="effort")
+    checks = data.get("checks")
+    if checks not in (None, "", []):
+        if isinstance(checks, str):
+            checks = [checks]
+        if not isinstance(checks, list):
+            error(f"Swarm node {node_id} checks must be a list of commands",
+                  node=node_id, field="checks")
+        else:
+            if len(checks) > 6:
+                error(f"Swarm node {node_id} allows at most 6 checks",
+                      node=node_id, field="checks")
+            for command in checks:
+                if not isinstance(command, str) or not command.strip():
+                    error(f"Swarm node {node_id} checks must be non-empty commands",
+                          node=node_id, field="checks")
+                elif len(command) > 500:
+                    error(f"Swarm node {node_id} checks are limited to 500 characters",
+                          node=node_id, field="checks")
     tools = data.get("tools") or []
     if not isinstance(tools, list):
         error(f"Swarm node {node_id} tools must be a list of ability ids",
               node=node_id, field="tools")
         tools = []
     for ability_id in tools:
-        if ability_id != "*" and ability_id not in ability_types:
+        if not isinstance(ability_id, str):
+            error(f"Swarm node {node_id} ability ids must be strings",
+                  node=node_id, field="tools")
+        elif ability_id != "*" and ability_id not in ability_types:
             error(f"Node {node_id} references missing ability {ability_id}",
                   node=node_id, field="tools")
     write = data.get("write") is True
@@ -1026,8 +1418,11 @@ def _validate_swarm_node(node: dict, data: dict, ability_types: dict[str, str], 
     if write:
         chosen = list(ability_types) if "*" in tools else tools if tools else list(ability_types)
         write_abilities = {ability_id for ability_id in chosen
-                           if ability_types.get(ability_id) in
-                           {"file.write", "file.edit", "file.delete", "shell.exec"}}
+                           if isinstance(ability_id, str)
+                           and ability_types.get(ability_id) in
+                           {"file.write", "file.edit", "file.delete", "shell.exec",
+                            "env.create", "env.run", "browser.act",
+                            "browser.screenshot", "download.fetch"}}
         if not write_abilities:
             warning(f"Swarm node {node_id} allows writing, but no write ability is granted",
                     node=node_id, field="write")
@@ -1043,9 +1438,10 @@ def _validate_swarm_node(node: dict, data: dict, ability_types: dict[str, str], 
     if agents is not None and not isinstance(agents, list):
         error(f"Swarm node {node_id} agents must be a JSON list", node=node_id, field="agents")
         agents = []
-    if len(agents) > 12:
-        error(f"Swarm node {node_id} may define at most 12 agents", node=node_id, field="agents")
-    for index, item in enumerate(agents[:12]):
+    if len(agents) > MAX_SWARM_AGENTS:
+        error(f"Swarm node {node_id} may define at most {MAX_SWARM_AGENTS} agents",
+              node=node_id, field="agents")
+    for index, item in enumerate(agents[:MAX_SWARM_AGENTS]):
         if isinstance(item, str):
             if not item.strip():
                 error(f"Swarm node {node_id} agent {index + 1} has an empty task",
@@ -1074,6 +1470,22 @@ def _validate_swarm_node(node: dict, data: dict, ability_types: dict[str, str], 
                 node=node_id, field="ipc")
 
 
+def _schedule_moment(value) -> datetime:
+    """Parse an ISO schedule time as a naive local datetime.
+
+    Aware values (``Z`` or an offset) are converted to local time so they can be
+    compared with ``datetime.now()``; the previous code accepted them during
+    validation and then raised a ``TypeError`` on every scheduler tick.
+    """
+    text = str(value or "").strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    moment = datetime.fromisoformat(text)
+    if moment.tzinfo is not None:
+        moment = moment.astimezone().replace(tzinfo=None)
+    return moment
+
+
 def _validate_schedule(schedule: dict) -> list[str]:
     kind = schedule.get("type")
     errors = []
@@ -1087,7 +1499,7 @@ def _validate_schedule(schedule: dict) -> list[str]:
             errors.append(str(error))
     elif kind == "once":
         try:
-            datetime.fromisoformat(schedule.get("once_at", ""))
+            _schedule_moment(schedule.get("once_at", ""))
         except ValueError:
             errors.append("Schedule once_at must be an ISO date-time")
     elif kind not in {"manual", "interval", "cron", "once"}:
@@ -1137,6 +1549,19 @@ def _has_cycle(nodes: dict, edges: list[dict]) -> bool:
 # ---------------------------------------------------------------------------
 class ExpressionError(ValueError):
     pass
+
+
+#: Largest string/list/tuple/dict an expression may produce.  Without a bound,
+#: ``'x' * 10**9`` allocates a gigabyte before any caller sees the result.
+MAX_EXPRESSION_RESULT = 100_000
+
+
+def _check_expression_size(value):
+    if isinstance(value, (str, bytes, list, tuple, dict, set)) \
+            and len(value) > MAX_EXPRESSION_RESULT:
+        raise ExpressionError(
+            f"Expression result is too large (max {MAX_EXPRESSION_RESULT} items)")
+    return value
 
 
 def _stringify(value) -> str:
@@ -1234,7 +1659,14 @@ class _SafeEvaluator(ast.NodeVisitor):
             tree = ast.parse(expression, mode="eval")
         except SyntaxError as error:
             raise ExpressionError(f"Invalid expression: {error.msg}") from error
-        return self.visit(tree.body)
+        try:
+            return _check_expression_size(self.visit(tree.body))
+        except ExpressionError:
+            raise
+        except Exception as error:  # noqa: BLE001 - arithmetic/type errors are expression failures
+            if self.lenient:
+                return None
+            raise ExpressionError(f"Expression failed: {error}") from error
 
     def generic_visit(self, node):
         raise ExpressionError(f"Unsupported expression element: {type(node).__name__}")
@@ -1300,17 +1732,22 @@ class _SafeEvaluator(ast.NodeVisitor):
     def visit_BinOp(self, node):
         left, right = self.visit(node.left), self.visit(node.right)
         if isinstance(node.op, ast.Add):
-            return left + right
+            return _check_expression_size(left + right)
         if isinstance(node.op, ast.Sub):
-            return left - right
+            return _check_expression_size(left - right)
         if isinstance(node.op, ast.Mult):
-            return left * right
+            for sequence, count in ((left, right), (right, left)):
+                if (isinstance(sequence, (str, list, tuple)) and isinstance(count, int)
+                        and len(sequence) * max(0, count) > MAX_EXPRESSION_RESULT):
+                    raise ExpressionError(
+                        f"Expression result is too large (max {MAX_EXPRESSION_RESULT} items)")
+            return _check_expression_size(left * right)
         if isinstance(node.op, ast.Div):
             return left / right
         if isinstance(node.op, ast.FloorDiv):
             return left // right
         if isinstance(node.op, ast.Mod):
-            return left % right
+            return _check_expression_size(left % right)
         if isinstance(node.op, ast.Pow):
             if abs(right) > 1000:
                 raise ExpressionError("Exponent is too large")
@@ -1372,9 +1809,9 @@ class _SafeEvaluator(ast.NodeVisitor):
                 return None
             raise ExpressionError(f"Expression failed: {error}") from error
         if isinstance(result, (str, int, float, bool, list, tuple, dict)) or result is None:
-            return result
+            return _check_expression_size(result)
         if type(result).__name__ in {"dict_keys", "dict_values", "dict_items"}:
-            return list(result)
+            return _check_expression_size(list(result))
         raise ExpressionError("Expression returned an unsupported value")
 
 
@@ -1489,7 +1926,11 @@ def parse_cron(expression: str) -> dict:
     hour, _ = _cron_field(fields[1], 0, 23)
     day, day_restricted = _cron_field(fields[2], 1, 31)
     month, _ = _cron_field(fields[3], 1, 12, _MONTHS)
-    weekday, weekday_restricted = _cron_field(fields[4].replace("7", "0"), 0, 6, _WEEKDAYS)
+    weekday, weekday_restricted = _cron_field(fields[4], 0, 7, _WEEKDAYS)
+    # Standard cron accepts both 0 and 7 for Sunday.  Map the value after the
+    # field is parsed so a range such as 5-7 keeps Friday and Saturday instead
+    # of becoming 5-0.
+    weekday = {0 if value == 7 else value for value in weekday}
     return {
         "minute": minute, "hour": hour, "day": day, "month": month,
         "weekday": weekday, "day_restricted": day_restricted,
@@ -1512,12 +1953,28 @@ def _cron_matches(moment: datetime, fields: dict) -> bool:
 def next_cron(expression: str, after: datetime | None = None) -> datetime:
     fields = parse_cron(expression)
     moment = (after or datetime.now()).replace(second=0, microsecond=0) + timedelta(minutes=1)
-    limit = moment + timedelta(days=366 * 2)
-    while moment < limit:
-        if _cron_matches(moment, fields):
-            return moment
-        moment += timedelta(minutes=1)
-    raise ValueError("Cron expression never matches in the next two years")
+    # Scan candidate days rather than every minute.  Eight years covers the next
+    # leap day, while a day whose date fields cannot match costs one iteration.
+    last_day = (moment + timedelta(days=366 * 8)).date()
+    day = moment.date()
+    hours = sorted(fields["hour"])
+    minutes = sorted(fields["minute"])
+    while day <= last_day:
+        month_ok = day.month in fields["month"]
+        day_ok = day.day in fields["day"]
+        weekday_ok = ((day.weekday() + 1) % 7) in fields["weekday"]
+        date_ok = ((day_ok or weekday_ok)
+                   if fields["day_restricted"] and fields["weekday_restricted"]
+                   else day_ok and weekday_ok)
+        if month_ok and date_ok:
+            midnight = datetime.combine(day, datetime.min.time())
+            for hour in hours:
+                for minute in minutes:
+                    candidate = midnight.replace(hour=hour, minute=minute)
+                    if candidate >= moment:
+                        return candidate
+        day += timedelta(days=1)
+    raise ValueError("Cron expression never matches in the next eight years")
 
 
 def next_run_at(agent: dict, after: datetime | None = None,
@@ -1538,7 +1995,7 @@ def next_run_at(agent: dict, after: datetime | None = None,
         return next_cron(schedule.get("cron", ""), now)
     if kind == "once":
         try:
-            moment = datetime.fromisoformat(schedule.get("once_at", ""))
+            moment = _schedule_moment(schedule.get("once_at", ""))
         except ValueError:
             return None
         return moment if moment > now else None

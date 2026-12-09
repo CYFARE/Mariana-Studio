@@ -134,7 +134,7 @@ def inspect_checkpoint(path: Path) -> dict:
         "step": None, "stage": None, "format": None, "parameters": None,
         "generator_parameters": None, "ctx_len": None, "dim": None,
         "heads": None, "layers": None, "latent": False, "moe": False,
-        "fast_train": False, "tokenizer": None,
+        "cf_loopt": False, "fast_train": False, "tokenizer": None,
     }
     try:
         state = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
@@ -151,6 +151,7 @@ def inspect_checkpoint(path: Path) -> dict:
     info["heads"] = cfg.get("n_heads")
     info["latent"] = bool(cfg.get("use_latent"))
     info["moe"] = bool(cfg.get("use_moe"))
+    info["cf_loopt"] = bool(cfg.get("cf_loopt"))
     info["fast_train"] = bool(cfg.get("fast_train"))
     info["layers"] = int(cfg.get("n_pre", 0)) + int(cfg.get("n_core", 0)) + int(cfg.get("n_post", 0))
     is_ncm = info["stage"] == "generator" or "levels" in cfg
@@ -207,6 +208,7 @@ def checkpoint_entry(root: Path, path: Path, source: str = "workspace") -> dict:
         "total_parameters": info["parameters"], "ctx_len": info["ctx_len"],
         "ctx_unit": "bytes", "dim": info["dim"], "heads": info["heads"],
         "layers": info["layers"], "latent": info["latent"], "moe": info["moe"],
+        "cf_loopt": info["cf_loopt"],
         "fast_train": info["fast_train"],
         "architecture": "NCM" if stage == "generator" else "DRV-LM",
     }

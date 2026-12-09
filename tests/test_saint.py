@@ -5,8 +5,10 @@ from __future__ import annotations
 from dataclasses import replace
 from unittest.mock import patch
 
+import pytest
 import torch
 
+from mariana import saint
 from mariana.cli import cfg_from_args, parse_args
 from mariana.config import Config
 from mariana.export.compat import to_llama_state
@@ -297,9 +299,9 @@ def test_long_prompt_uses_same_slice_for_memory_and_ar():
 
     real_prefill = generation.prefill
 
-    def prefill_spy(model, tokens, device, cfg):
+    def prefill_spy(model, tokens, device, cfg, **kwargs):
         seen["ar"] = tokens[0, 1:].tolist()
-        return real_prefill(model, tokens, device, cfg)
+        return real_prefill(model, tokens, device, cfg, **kwargs)
 
     with (
         patch("mariana.saint.prompt_memory", side_effect=memory_spy),
@@ -408,3 +410,88 @@ def test_cli_opts_into_saint_and_preserves_legacy_config():
     args = parse_args(["train", "--latent", "--no-latent-diffusion"])
     assert not cfg_from_args(args).latent_diffusion
     assert not Config.from_dict({"use_latent": True}).latent_saint
+
+
+def test_grammar_next_symbol_loss_targets_the_sampled_step():
+    logits = torch.zeros(1, 3, 4)
+    logits[0, 0, 1] = 30.0
+    logits[0, 1, 2] = 30.0
+    logits[0, 2, 3] = 30.0
+    symbols = torch.tensor([[1, 2, 3]])
+    actions = torch.ones(1, 3, dtype=torch.bool)
+    loss = saint._next_symbol_loss(logits, symbols, actions, eos=3)
+    assert float(loss) < 1e-4
+    shifted = saint._next_symbol_loss(
+        logits[:, :-1], symbols[:, 1:], actions[:, 1:], eos=3
+    )
+    assert float(shifted) > 10.0
+
+
+def test_order_loss_ignores_equal_adjacent_symbols():
+    cfg = tiny_cfg()
+    model = MarianaLM(cfg)
+    B, N, eos = 1, 3, cfg.n_latent_symbols
+    sym = {
+        "grammar_logits": torch.randn(B, N, eos + 1),
+        "action_mask": torch.ones(B, N, dtype=torch.bool),
+        "content_mask": torch.ones(B, N, dtype=torch.bool),
+        "symbols": torch.zeros(B, N, dtype=torch.long),
+        "symbol_embeds": torch.randn(B, N, cfg.dim),
+        "parent_symbols": torch.zeros(B, model.n_latent_parents, dtype=torch.long),
+        "parent_logits": torch.randn(B, model.n_latent_parents, eos),
+        "parent_mask": torch.ones(B, model.n_latent_parents, dtype=torch.bool),
+    }
+    _, pair, order = saint._grammar_losses(model, sym, cfg)
+    assert torch.isfinite(pair)
+    assert float(order.detach()) == 0.0
+
+
+def test_grammar_batch_skips_windows_too_narrow_for_a_triple():
+    cfg = replace(tiny_cfg(), latent_local_window=2)
+    assert make_grammar_batch(2, cfg, torch.device("cpu"), cfg.ctx_len) is None
+
+
+def test_over_subscribed_latent_curricula_are_rejected():
+    cfg = replace(tiny_cfg(), latent_recall_prob=1.0, latent_grammar_prob=1.0)
+    model = MarianaLM(cfg)
+    with pytest.raises(ValueError, match="at most 1"):
+        latent_batch_loss(
+            model, torch.zeros(1, cfg.ctx_len, dtype=torch.long),
+            cfg, torch.device("cpu"),
+        )
+
+
+def test_saint_memory_context_stays_before_the_diffusion_draft(monkeypatch):
+    cfg = replace(
+        tiny_cfg(), latent_recall_prob=0.0, latent_grammar_prob=0.0,
+        latent_discrete_dropout=0.0, latent_continuous_dropout=0.0,
+    )
+    model = MarianaLM(cfg).eval()
+    x = torch.randint(0, 256, (2, cfg.ctx_len))
+    floor = cfg.n_thoughts + cfg.latent_local_window + 1
+    calls = []
+
+    def upper(_low, high):
+        calls.append((_low, high))
+        return high
+
+    monkeypatch.setattr(saint.random, "randint", upper)
+    result = latent_batch_loss(
+        model, x, cfg, torch.device("cpu"), training=True, diffusion_floor=floor,
+    )
+    assert result["context_len"] <= floor
+    assert result["diffusion_memory"] is not None
+    assert calls and all(high <= floor for _, high in calls)
+
+
+def test_saint_memory_is_dropped_when_the_draft_precedes_the_context():
+    cfg = replace(tiny_cfg(), latent_recall_prob=0.0, latent_grammar_prob=0.0)
+    model = MarianaLM(cfg).eval()
+    x = torch.randint(0, 256, (2, cfg.ctx_len))
+    floor = cfg.n_thoughts + cfg.latent_local_window - 2
+    result = latent_batch_loss(
+        model, x, cfg, torch.device("cpu"), training=True, diffusion_floor=floor,
+    )
+    assert result["context_len"] > floor
+    assert result["diffusion_memory"] is None
+    assert result["diffusion_memory_mask"] is None

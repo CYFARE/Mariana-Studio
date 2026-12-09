@@ -89,7 +89,7 @@
 .result-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: var(--space-3); }
 .result-card { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; padding: var(--space-4);
   background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow-sm);
-  transition: border-color .12s, box-shadow .12s; }
+  transition: border-color .12s; }
 .result-card:hover { border-color: var(--border-bright); box-shadow: var(--shadow); }
 .result-card.unavailable { opacity: .78; }
 .result-head { display: flex; align-items: flex-start; gap: var(--space-3); }
@@ -209,7 +209,7 @@ a.stat:hover { border-color: var(--border-bright); }
 .meter.danger .meter-fill { background: var(--danger); }
 .progress.thin { height: 4px; }
 .progress.indeterminate .progress-fill { width: 35% !important; animation: slide 1.3s ease-in-out infinite; }
-@keyframes slide { 0% { margin-left: -35%; } 100% { margin-left: 100%; } }
+@keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(286%); } }
 .progress.done { background: var(--success-soft); }
 .progress.done .progress-fill { background: var(--success); }
 .progress.failed { background: var(--danger-soft); }
@@ -256,6 +256,10 @@ table.table { width: 100%; border-collapse: collapse; font-size: var(--text-sm);
 .code-block .code-copy { position: absolute; top: 6px; right: 6px; opacity: 0; }
 .code-block:hover .code-copy, .code-block .code-copy:focus-visible { opacity: 1; }
 .code-block .code-lang { position: absolute; top: 8px; right: 44px; font-size: 11px; color: var(--subtle); text-transform: uppercase; }
+/* A fenced diff keeps its plus/minus cues readable as colour, not just text. */
+.code-block.code-diff .tok-added { background: var(--success-soft); border-radius: 2px; }
+.code-block.code-diff .tok-removed { background: var(--danger-soft); border-radius: 2px; }
+.code-block.code-diff .tok-meta { color: var(--subtle); }
 
 /* -- markdown -------------------------------------------------------------- */
 .markdown { line-height: 1.6; overflow-wrap: anywhere; }
@@ -265,14 +269,21 @@ table.table { width: 100%; border-collapse: collapse; font-size: var(--text-sm);
 .markdown ul { padding-left: 22px; list-style: disc; }
 .markdown ol { padding-left: 22px; list-style: decimal; }
 .markdown li { margin: 2px 0; }
-.markdown h1, .markdown h2, .markdown h3, .markdown h4 { margin: 14px 0 6px; font-size: var(--text-md); }
+.markdown h1, .markdown h2, .markdown h3, .markdown h4, .markdown h5, .markdown h6 { margin: 14px 0 6px; font-size: var(--text-md); }
 .markdown h1 { font-size: var(--text-lg); }
+.markdown h5, .markdown h6 { font-size: var(--text-sm); color: var(--muted); }
 .markdown code { padding: 1px 5px; background: var(--log-bg); border: 1px solid var(--border); border-radius: 4px; }
 .markdown pre code { padding: 0; background: none; border: 0; }
 .markdown blockquote { padding: 2px 12px; color: var(--muted); border-left: 3px solid var(--border-bright); }
 .markdown hr { margin: 12px 0; border: 0; border-top: 1px solid var(--border); }
 .markdown table { border-collapse: collapse; font-size: var(--text-sm); }
 .markdown th, .markdown td { padding: 5px 10px; border: 1px solid var(--border); text-align: left; }
+.markdown th.align-center, .markdown td.align-center { text-align: center; }
+.markdown th.align-right, .markdown td.align-right { text-align: right; }
+.markdown img { max-width: 100%; border-radius: var(--radius-sm); }
+.markdown .task-list { padding-left: 20px; list-style: none; }
+.markdown .task-list-item { list-style: none; }
+.markdown .task-list-item input { margin: 0 6px 2px -17px; vertical-align: middle; }
 
 /* -- diagrams (Markdown fences and .mmd previews) -------------------------- */
 .diagram { margin: 0 0 10px; padding: var(--space-2); overflow: auto;
@@ -312,6 +323,10 @@ table.table { width: 100%; border-collapse: collapse; font-size: var(--text-sm);
 .swarm-note { padding: var(--space-1) var(--space-2); color: var(--muted); font-size: var(--text-xs);
   background: var(--panel); border-left: 2px solid var(--accent); border-radius: var(--radius-sm); }
 .swarm-agents { display: flex; flex-direction: column; gap: 2px; }
+.swarm-team { display: flex; flex-direction: column; gap: 2px; }
+.swarm-team-members { display: flex; flex-direction: column; gap: 2px; margin-left: 9px;
+  padding-left: var(--space-2); border-left: 1px solid var(--border); }
+.swarm-agent.team-lead > summary strong { color: var(--accent); }
 .swarm-agent { padding-top: 4px; border-top: 1px solid var(--border); }
 .swarm-agent:first-of-type { border-top: 0; }
 .swarm-agent > summary { display: flex; align-items: center; gap: var(--space-2); cursor: pointer;
@@ -334,8 +349,46 @@ table.table { width: 100%; border-collapse: collapse; font-size: var(--text-sm);
 .swarm-plan-step.done { color: var(--success); text-decoration: line-through; opacity: 0.75; }
 .swarm-plan-step.active { color: var(--text); font-weight: 600; }
 .swarm-plan-step.active::marker { color: var(--accent); }
-.swarm-criteria { margin: 4px 0 0; padding-left: var(--space-4); color: var(--muted);
+.swarm-criteria { margin: 4px 0 0; padding-left: 0; color: var(--muted);
+  font-size: var(--text-xs); list-style: none; }
+.swarm-mission, .swarm-graph { display: flex; flex-direction: column; gap: 2px;
   font-size: var(--text-xs); }
+.swarm-mission-step { display: flex; align-items: flex-start; gap: var(--space-2);
+  padding: 2px 4px; border-radius: var(--radius-sm); }
+.swarm-mission-marker { flex: none; width: 12px; color: var(--subtle);
+  font-variant-numeric: tabular-nums; }
+.swarm-mission-step.active { color: var(--text); background: var(--accent-soft); }
+.swarm-mission-step.active .swarm-mission-marker { color: var(--accent); }
+.swarm-mission-step.done { color: var(--success); text-decoration: line-through; opacity: .8; }
+.swarm-mission-step.blocked { color: var(--danger); }
+.swarm-mission-progress { display: flex; flex-wrap: wrap; align-items: center;
+  gap: var(--space-2); padding: 2px 4px var(--space-2); }
+.swarm-progress { flex: 1 1 120px; min-width: 80px; height: 6px; accent-color: var(--accent); }
+.swarm-mission-text { display: inline; }
+.swarm-mission-detail { display: block; color: var(--muted); font-size: var(--text-xs); }
+.swarm-mission-reason { color: var(--danger); }
+.swarm-criterion { display: flex; align-items: baseline; gap: var(--space-2); }
+.swarm-criterion-marker { flex: none; width: 12px; color: var(--subtle); }
+.swarm-criterion.done { color: var(--success); }
+.swarm-criterion.done .swarm-criterion-marker { color: var(--success); }
+.swarm-criterion.blocked { color: var(--danger); }
+.swarm-criterion.blocked .swarm-criterion-marker { color: var(--danger); }
+.swarm-timeline { display: flex; flex-direction: column; gap: 1px; font-size: var(--text-xs); }
+.swarm-timeline-entry { display: flex; align-items: baseline; gap: var(--space-2);
+  padding: 1px 0; }
+.swarm-timeline-entry + .swarm-timeline-entry { border-top: 1px solid var(--border); }
+.swarm-timeline-kind { flex: none; min-width: 52px; color: var(--muted); font-weight: 600;
+  letter-spacing: .03em; text-transform: uppercase; }
+.swarm-graph-row { display: flex; align-items: center; gap: var(--space-2); min-height: 24px; }
+.swarm-graph-kind { flex: none; min-width: 56px; padding: 0 5px; font-size: var(--text-xs);
+  font-weight: 700; letter-spacing: .04em; text-align: center; text-transform: uppercase;
+  color: var(--muted); background: var(--panel); border: 1px solid var(--border);
+  border-radius: var(--radius-pill); }
+.swarm-graph-kind.intent { color: var(--accent); border-color: var(--accent-border); }
+.swarm-graph-kind.fact { color: var(--success); border-color: var(--success-border); }
+.swarm-graph-kind.finding { color: var(--warning); border-color: var(--warning-border); }
+.swarm-graph-kind.hint { color: var(--danger); border-color: var(--danger-border); }
+.swarm-graph-kind.criterion { color: var(--accent); border-color: var(--accent-border); }
 .swarm-notes { margin: 4px 0 0; padding-left: var(--space-4); color: var(--warning);
   font-size: var(--text-xs); }
 .swarm-preview, .swarm-output, .swarm-final { max-height: 220px; margin-top: 4px; padding: var(--space-2);
@@ -360,6 +413,28 @@ table.table { width: 100%; border-collapse: collapse; font-size: var(--text-sm);
 .swarm-review, .swarm-message { display: flex; align-items: center; gap: var(--space-2);
   padding: 2px 0; font-size: var(--text-xs); }
 .swarm-review + .swarm-review, .swarm-message + .swarm-message { border-top: 1px solid var(--border); }
+
+/* -- solo tool activity ---------------------------------------------------- */
+.tool-card { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-2) var(--space-3);
+  background: var(--panel-soft); border: 1px solid var(--border); border-radius: var(--radius);
+  contain: layout paint; }
+.tool-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); cursor: pointer;
+  list-style: none; font-size: var(--text-sm); }
+.tool-head::-webkit-details-marker { display: none; }
+.tool-head:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.tool-head strong { font-size: var(--text-sm); }
+.tool-calls { display: flex; flex-direction: column; gap: var(--space-1); }
+.live-clock { font-variant-numeric: tabular-nums; }
+.tool-call { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2);
+  padding-top: var(--space-1); border-top: 1px solid var(--border); font-size: var(--text-xs); }
+.tool-call:first-child { padding-top: 0; border-top: 0; }
+.tool-name { font-family: var(--font-mono); color: var(--text); }
+.tool-detail { overflow-wrap: anywhere; }
+.tool-output { flex-basis: 100%; color: var(--muted); }
+.tool-output summary { cursor: pointer; }
+.tool-output-text { max-height: 220px; margin: var(--space-1) 0 0; padding: var(--space-2); overflow: auto;
+  color: var(--log-text); background: var(--log-bg); border-radius: var(--radius-sm);
+  white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: var(--text-xs); }
 
 /* -- dialogs, drawers, popovers ------------------------------------------- */
 dialog.dialog { width: min(560px, calc(100vw - 32px)); max-height: calc(100vh - 48px); padding: 0; overflow: hidden;

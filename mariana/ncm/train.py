@@ -7,8 +7,9 @@ import time
 import torch
 from torch.utils.data import DataLoader, TensorDataset
 
+from ..checkpoint import load_checkpoint
 from ..data import corpus_rows_split, fetch_corpus
-from ..device import Amp, empty_cache
+from ..device import Amp, configure_training, empty_cache
 from .config import NCMConfig
 from .generator import NCMGenerator
 from .tokenizer import MultiscaleTokenizer
@@ -47,10 +48,6 @@ def save_checkpoint(path, model, optimizer, cfg, step, amp, stage,
     os.replace(temporary, path)
 
 
-def load_checkpoint(path, map_location="cpu"):
-    return torch.load(path, map_location=map_location, weights_only=False)
-
-
 def make_optimizer(model, lr, device):
     decay, no_decay = [], []
     for parameter in model.parameters():
@@ -69,7 +66,7 @@ def make_optimizer(model, lr, device):
     return torch.optim.AdamW(groups, **kwargs)
 
 
-def load_optimizer_state(optimizer, state):
+def load_optimizer_state(optimizer, state, model=None):
     try:
         optimizer.load_state_dict(state)
         return
@@ -79,7 +76,22 @@ def load_optimizer_state(optimizer, state):
         new_order = [p for group in current["param_groups"] for p in group["params"]]
         if len(old_order) != len(new_order) or len(set(old_order)) != len(old_order):
             raise
-        old_to_new = dict(zip(old_order, new_order))
+        # A legacy checkpoint used one AdamW group in model order, while the
+        # current optimizer groups 2-D parameters before scalars.  Zipping the
+        # two orders would hand most parameters another tensor's moments, so
+        # recover model order from the live parameters when it is available.
+        old_to_new = None
+        if len(state["param_groups"]) == 1 and model is not None:
+            model_order = [p for p in model.parameters() if p.requires_grad]
+            live = [p for group in optimizer.param_groups for p in group["params"]]
+            if len(model_order) == len(old_order) == len(live):
+                new_ids = {id(p): new for p, new in zip(live, new_order)}
+                old_to_new = {
+                    old: new_ids[id(parameter)]
+                    for old, parameter in zip(old_order, model_order)
+                }
+        if old_to_new is None:
+            old_to_new = dict(zip(old_order, new_order))
         new_to_old = {new: old for old, new in old_to_new.items()}
         old_group_for = {
             parameter: group for group in state["param_groups"] for parameter in group["params"]
@@ -159,6 +171,7 @@ def cache_generator_codes(model, rows, cfg, args, device, amp):
 
 
 def run_training(model, train_ids, val_ids, cfg, args, device, checkpoint, stage):
+    configure_training(device)
     for name in ("steps", "batch", "grad_accum", "log_every", "eval_every"):
         if getattr(args, name) < 1:
             raise ValueError(f"--{name.replace('_', '-')} must be positive")
@@ -230,7 +243,7 @@ def run_training(model, train_ids, val_ids, cfg, args, device, checkpoint, stage
     optimizer = make_optimizer(model, args.lr, device)
     if saved_optimizer is not None:
         try:
-            load_optimizer_state(optimizer, saved_optimizer)
+            load_optimizer_state(optimizer, saved_optimizer, model)
         except (ValueError, KeyError):
             print("Checkpoint optimizer state does not match the current freeze scope; starting fresh")
     if stage == "generator" and getattr(args, "flex", False):

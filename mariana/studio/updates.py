@@ -23,10 +23,15 @@ from ..update import (
     git_available,
     is_git_checkout,
     local_version,
+    preflight_update,
 )
 from .errors import BadRequestError, ConflictError, UnavailableError
 
 CACHE_SECONDS = 600.0
+MIN_RETRY_SECONDS = 120.0
+MAX_RETRY_SECONDS = 3600.0
+DEFAULT_INTERVAL_HOURS = 6.0
+MAX_INTERVAL_HOURS = 168.0
 
 
 class UpdateService:
@@ -44,12 +49,40 @@ class UpdateService:
         self._thread: threading.Thread | None = None
         self._restart_required = False
         self._closed = False
+        self._failures = 0
+        self._retry_at = 0.0
+        self._stop = threading.Event()
+        self._timer: threading.Thread | None = None
 
     # -- checks ----------------------------------------------------------
     def start(self) -> None:
-        """Run the automatic check once when Studio boots."""
+        """Run the automatic check now and keep re-checking on a bounded interval."""
         if self._auto_check():
             self.start_check()
+        with self._lock:
+            if self._closed or self._timer is not None:
+                return
+            self._timer = threading.Thread(
+                target=self._auto_loop, name="studio-update-timer", daemon=True,
+            )
+            self._timer.start()
+
+    def _interval(self) -> float:
+        try:
+            hours = float((self.settings() or {}).get(
+                "update_check_hours", DEFAULT_INTERVAL_HOURS))
+        except Exception:  # noqa: BLE001 - a settings failure must not stop the timer
+            hours = DEFAULT_INTERVAL_HOURS
+        return max(3600.0, min(MAX_INTERVAL_HOURS, hours) * 3600.0)
+
+    def _auto_loop(self) -> None:
+        while not self._stop.wait(self._interval()):
+            if self._closed or not self._auto_check():
+                continue
+            try:
+                self.start_check()
+            except Exception:  # noqa: BLE001 - the next interval retries
+                continue
 
     def _auto_check(self) -> bool:
         try:
@@ -67,6 +100,8 @@ class UpdateService:
                 return False
             if self._thread is not None and self._thread.is_alive():
                 return False
+            if not force and time.monotonic() < self._retry_at:
+                return False
             if not force and self._cache_fresh():
                 return False
             self._thread = threading.Thread(
@@ -78,11 +113,32 @@ class UpdateService:
     def _check(self) -> dict:
         try:
             result = check_for_update(self.root, fetch=self.fetch)
+            try:
+                result["preflight"] = preflight_update(self.root, runner=self.run_git)
+            except Exception as error:  # noqa: BLE001 - a preflight must not fail the check
+                result["preflight"] = {"checkout": is_git_checkout(self.root),
+                                       "ok": False, "reasons": [str(error)]}
+            with self._lock:
+                if result.get("error"):
+                    self._failures += 1
+                    delay = min(MAX_RETRY_SECONDS,
+                                MIN_RETRY_SECONDS * (2 ** (self._failures - 1)))
+                    self._retry_at = time.monotonic() + delay
+                    result["retry_in"] = delay
+                else:
+                    self._failures = 0
+                    self._retry_at = 0.0
         except Exception as error:  # noqa: BLE001 - a failed check must settle visibly
+            with self._lock:
+                self._failures += 1
+                delay = min(MAX_RETRY_SECONDS,
+                            MIN_RETRY_SECONDS * (2 ** (self._failures - 1)))
+                self._retry_at = time.monotonic() + delay
             result = {
                 "local_version": local_version(self.root), "latest_version": None,
                 "update_available": False, "release": None, "checked_at": time.time(),
                 "error": f"Could not check for updates: {error}", "ok": False,
+                "retry_in": delay,
             }
         with self._lock:
             self._result = result
@@ -99,6 +155,7 @@ class UpdateService:
         with self._lock:
             result = self._result
             checking = bool(self._thread is not None and self._thread.is_alive())
+            retry_in = max(0.0, self._retry_at - time.monotonic())
 
         local = local_version(self.root)
         latest_job = max(
@@ -111,8 +168,10 @@ class UpdateService:
             "latest_version": (result or {}).get("latest_version"),
             "update_available": bool(result and result.get("update_available")),
             "release": (result or {}).get("release"),
+            "preflight": (result or {}).get("preflight"),
             "checked_at": (result or {}).get("checked_at"),
             "error": (result or {}).get("error"),
+            "retry_in": round(retry_in, 1),
             "checking": checking,
             "auto_check": auto,
             "restart_required": self._restart_required or local != __version__,
@@ -145,6 +204,11 @@ class UpdateService:
                 raise UnavailableError(
                     "git is not installed; install git and try again, or download the new release"
                 )
+            preflight = preflight_update(self.root, runner=self.run_git)
+            if not preflight.get("ok"):
+                reasons = ", ".join(preflight.get("reasons") or ["the checkout is not ready"])
+                raise ConflictError(f"The checkout cannot be updated: {reasons}. Commit or stash "
+                                    "tracked changes, switch to a branch, then try again.")
             release = result.get("release") or {}
             job = self.registry.create("update", "Update Mariana Studio", meta={
                 "from": result.get("local_version"),
@@ -195,3 +259,4 @@ class UpdateService:
     def close(self) -> None:
         with self._lock:
             self._closed = True
+            self._stop.set()

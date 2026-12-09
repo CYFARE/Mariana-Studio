@@ -48,6 +48,15 @@ NCM checkpoints and export paths remain separate from DRV-LM.
 │   │   annealed 0.5 → 0 over the first --anneal-frac (0.5) of training
 │   ├── Loop dropout: core loop count sampled ∈ {1..max_loops} per step,
 │   │   so every depth is a valid operating point
+│   ├── CF-LoopT (--cf-loopt, mariana/cf_loopt.py), off by default:
+│   │   ├── zero-init depth FiLM + loop embedding + per-channel token re-injection
+│   │   ├── fast working state + slow depth-EMA state with a gated mixer
+│   │   ├── depth curriculum with a full-depth floor
+│   │   ├── any-depth probes on the tied LM head: weighted CE + entropy term
+│   │   │   + stop-gradient full-depth self-distillation KL
+│   │   └── learned exit head: agreement BCE + expected-depth ponder cost
+│   │       + geometric halting-prior KL; optional eval-only, cache-free
+│   │       sequence halting
 │   ├── Sprint-DRV (--fast): ONE shared hybrid pass supplies exact causal
 │   │   prefix AR, draft diffusion/verifier, and causal-prefix MTP losses;
 │   │   random cutoffs include fully clean batches for final-byte AR coverage
@@ -186,9 +195,9 @@ NCM checkpoints and export paths remain separate from DRV-LM.
     ├── Variable-length *byte* decoding / [EXPAND] logic (SAINT thought EOS is
     │   implemented in §5; this item concerns the ordinary byte generator)
     ├── Truncated non-Markovian trajectory window (CaDDi-style context)
-    ├── Adaptive-halting *training* (ACT/ponder loss) — halting currently
-    │   inference-only (max|Δh| < tol, cache-free calls), loop dropout
-    │   provides the training-side robustness
+    ├── Per-token adaptive halting (CF-LoopT trains a sequence-level exit
+    │   head; halting is eval-only and cache-free, so cached decode and export
+    │   keep the canonical depth)
     ├── Diffusion-native CoT SFT, GRPO/RL on ELBO likelihoods,
     │   trajectory self-distillation
     ├── CUDA graphs / fused hybrid-mask kernels (SDPA/FlexAttention only)

@@ -27,6 +27,8 @@ import torch
 import torch.nn.functional as F
 
 from .config import Config
+from .device import configure_inference
+from .model import GrowingKVCache
 
 
 def sample_logits(logits, temperature=0.9, top_p=0.95, greedy=False, banned=None):
@@ -52,6 +54,7 @@ def sample_logits(logits, temperature=0.9, top_p=0.95, greedy=False, banned=None
 
 
 def _autocast(device):
+    device = torch.device(device) if isinstance(device, str) else device
     enabled = device.type in ("cuda", "xpu", "mps")
     return torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=enabled)
 
@@ -63,17 +66,22 @@ def _canonical_prompt(prompt_bytes, cfg: Config, max_new_tokens: int):
     return bytes(prompt_bytes[-max(1, limit):])
 
 
-def prefill(model, tokens, device, cfg: Config):
+def prefill(model, tokens, device, cfg: Config, grow_cache: bool = False):
     B, T = tokens.shape
     times = torch.zeros(B, T, dtype=torch.long, device=device)
     region = torch.zeros(B, T, dtype=torch.long, device=device)
-    mask = torch.tril(torch.ones(T, T, device=device)).bool().unsqueeze(0).unsqueeze(0)
     with _autocast(device):
-        logits, _, extras = model(tokens, times, region, mask, return_kv=True)
+        # The prompt is a clean causal prefix. Passing the flag instead of a
+        # materialised mask lets SDPA use the fused FlashAttention kernel; the
+        # returned KV cache is identical either way.
+        logits, _, extras = model(
+            tokens, times, region, None, return_kv=True, causal_attn=True,
+            grow_cache=grow_cache,
+        )
     return logits[:, -1, :], extras["kv"]
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def draft_refine_verify(
     model,
     prompt_bytes,
@@ -94,7 +102,17 @@ def draft_refine_verify(
     (usually much higher acceptance; output stays lossless thanks to the
     residual-rejection sampling against the AR head)."""
     model.eval()
+    device = torch.device(device) if isinstance(device, str) else device
+    configure_inference(device)
     ctx = cfg.ctx_len
+    n_steps = int(n_steps)
+    max_new_tokens = int(max_new_tokens)
+    draft_len = None if draft_len is None else int(draft_len)
+    if n_steps < 1:
+        raise ValueError(
+            "n_steps must be at least 1: the draft block is produced by the "
+            "first refinement pass; use --refine-steps 1 or more"
+        )
     prompt = _canonical_prompt(prompt_bytes, cfg, max_new_tokens)
     if (
         latent_memory is None and cfg.use_latent and cfg.latent_saint
@@ -130,7 +148,13 @@ def draft_refine_verify(
     t0 = time.time()
 
     tokens = torch.tensor([output], dtype=torch.long, device=device)
-    pending, kv_cache = prefill(model, tokens, device, cfg)
+    pending, kv_cache = prefill(model, tokens, device, cfg, grow_cache=True)
+    # Both repair forwards below reuse these small tensors; allocating them per
+    # block only creates launch overhead on the hot decoding path.
+    t_single = torch.zeros((1, 1), dtype=torch.long, device=device)
+    r_single = torch.zeros((1, 1), dtype=torch.long, device=device)
+    token_single = torch.zeros((1, 1), dtype=torch.long, device=device)
+    mask_row = torch.ones((1, 1, 1, ctx), dtype=torch.bool, device=device)
 
     while len(output) - 1 - len(prompt) < max_new_tokens:
         start = len(output)
@@ -161,14 +185,12 @@ def draft_refine_verify(
             )
             r_block = torch.ones((1, draft_len_real), dtype=torch.long, device=device)
 
-            T_total = start + draft_len_real
-            mask = torch.ones(
-                1, 1, draft_len_real, T_total, dtype=torch.bool, device=device
-            )
+            # All prefix and draft keys are valid here, so the previous
+            # all-true mask is exactly no mask; this keeps SDPA fused.
 
             with _autocast(device):
                 logits_d, verify_d, _ = model(
-                    draft, t_block, r_block, mask, kv_cache=kv_cache,
+                    draft, t_block, r_block, None, kv_cache=kv_cache,
                     latent_memory=latent_memory,
                     latent_memory_mask=latent_memory_mask,
                 )
@@ -274,6 +296,9 @@ def draft_refine_verify(
         accepted_total += accepted
 
         def _truncate(kv, length):
+            if isinstance(kv, GrowingKVCache):
+                kv.truncate(length)
+                return kv
             return [(k[:, :, :length], v[:, :, :length]) for k, v in kv]
 
         if not rejected:
@@ -284,15 +309,11 @@ def draft_refine_verify(
             # keep KV for the accepted prefix; the resampled token differs
             # from the draft, so it needs one repair forward
             kv_cache = _truncate(block_kv, start + m - 1)
-            t_single = torch.zeros((1, 1), dtype=torch.long, device=device)
-            r_single = torch.zeros((1, 1), dtype=torch.long, device=device)
-            mask_causal = torch.ones(
-                (1, 1, 1, start + m), dtype=torch.bool, device=device
-            )
+            token_single[0, 0] = commit_toks[-1]
+            mask_causal = mask_row[:, :, :, :start + m]
             with _autocast(device):
                 logits_next, _, extras = model(
-                    torch.tensor([[commit_toks[-1]]], device=device),
-                    t_single, r_single, mask_causal,
+                    token_single, t_single, r_single, mask_causal,
                     kv_cache=kv_cache, return_kv=True,
                 )
             kv_cache = extras["kv"]
@@ -317,7 +338,7 @@ def draft_refine_verify(
     )
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def ar_generate(
     model,
     prompt_bytes,
@@ -329,10 +350,18 @@ def ar_generate(
 ):
     """Plain autoregressive baseline (what the exported GGUF/ONNX model does)."""
     model.eval()
+    device = torch.device(device) if isinstance(device, str) else device
+    configure_inference(device)
+    max_new_tokens = int(max_new_tokens)
     prompt = _canonical_prompt(prompt_bytes, cfg, max_new_tokens)
     output = [cfg.bos_token] + list(prompt)
     tokens = torch.tensor([output], dtype=torch.long, device=device)
-    last_logits, kv_cache = prefill(model, tokens, device, cfg)
+    last_logits, kv_cache = prefill(model, tokens, device, cfg, grow_cache=True)
+    # One reusable 1x1 tensor: a fresh allocation per token adds dispatch
+    # overhead without changing the model input.
+    token_single = torch.zeros((1, 1), dtype=torch.long, device=device)
+    t_single = torch.zeros((1, 1), dtype=torch.long, device=device)
+    r_single = torch.zeros((1, 1), dtype=torch.long, device=device)
 
     t0 = time.time()
     for _ in range(max_new_tokens):
@@ -344,13 +373,10 @@ def ar_generate(
         output.append(tok)
         if len(output) >= cfg.ctx_len:
             break
-        t_single = torch.zeros((1, 1), dtype=torch.long, device=device)
-        r_single = torch.zeros((1, 1), dtype=torch.long, device=device)
-        mask_causal = torch.ones((1, 1, 1, len(output)), dtype=torch.bool, device=device)
+        token_single[0, 0] = tok
         with _autocast(device):
             logits, _, extras = model(
-                torch.tensor([[tok]], device=device),
-                t_single, r_single, mask_causal,
+                token_single, t_single, r_single, None,
                 kv_cache=kv_cache, return_kv=True,
             )
         kv_cache = extras["kv"]

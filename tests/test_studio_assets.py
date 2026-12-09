@@ -20,14 +20,24 @@ from mariana.studio.assets import (
 from tests.helpers import studio
 
 
+VOID_TAGS = {
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
+    "param", "source", "track", "wbr",
+}
+
+
 class PageParser(HTMLParser):
     def __init__(self):
         super().__init__()
         self.ids = []
         self.assets = []
         self.forbidden = []
+        self.stack = []
+        self.stray_text = []
 
     def handle_starttag(self, tag, attrs):
+        if tag not in VOID_TAGS:
+            self.stack.append(tag)
         for key, value in attrs:
             if key == "id":
                 self.ids.append(value)
@@ -37,6 +47,17 @@ class PageParser(HTMLParser):
                 self.assets.append(value)
             if key == "href" and tag == "link":
                 self.assets.append(value)
+
+    def handle_endtag(self, tag):
+        if tag not in self.stack:
+            return
+        while self.stack:
+            if self.stack.pop() == tag:
+                break
+
+    def handle_data(self, data):
+        if data.strip() and self.stack == ["html", "body"]:
+            self.stray_text.append(data.strip())
 
 
 def parse_page() -> PageParser:
@@ -61,6 +82,7 @@ def test_every_view_and_asset_is_assembled_without_inline_content():
     assert "<!-- include views/" not in page and "<!-- missing" not in page
     assert not any(tag == "script" and content.strip() for tag, content in re.findall(r"<(script)[^>]*>(.*?)</script>", page, re.S))
     assert not [item for item in parser.forbidden if item[1] is not None]
+    assert not parser.stray_text, f"Visible text outside the page shell: {parser.stray_text}"
     for name in ("home", "models", "train", "finetune", "chat", "agents", "ide", "deploy"):
         assert f"{name}-view" in parser.ids
     for asset in parser.assets:
@@ -76,11 +98,1263 @@ def test_frontend_modules_load_in_dependency_order():
     assert order["/js/ui.js"] < order["/js/overlay.js"] < order["/js/components.js"]
     assert order["/js/components.js"] < order["/js/views/home.js"] < order["/js/boot.js"]
     assert order["/js/ui.js"] < order["/js/split.js"] < order["/js/views/ide.js"] < order["/js/boot.js"]
+    assert order["/js/util.js"] < order["/js/agent-graph.js"] < order["/js/views/ide.js"]
+    assert order["/js/util.js"] < order["/js/training-viz.js"]
     assert order["/js/highlight.js"] < order["/js/editor.js"] < order["/js/views/ide.js"] < order["/js/boot.js"]
+    assert order["/js/highlight.js"] < order["/js/agent-output.js"] < order["/js/views/ide.js"]
     assert order["/js/symbols.js"] < order["/js/views/ide.js"]
     assert order["/js/tokens.js"] < order["/js/views/ide.js"]
     assert order["/js/accelerate.js"] < order["/js/training-viz.js"]
     assert order["/js/voice.js"] < order["/js/views/ide.js"]
+
+
+def test_ide_3d_agents_toggle_and_graph_panel_are_wired():
+    page = render_index()
+    for dom_id in ("ide-3d-toggle", "ide-3d-graph", "ide-3d-canvas", "ide-3d-inspector",
+                   "ide-3d-status", "ide-3d-reset", "ide-3d-pause", "ide-3d-close"):
+        assert f'id="{dom_id}"' in page, dom_id
+    assert 'aria-label="Interactive 3D graph of the agent run"' in page
+    assert "pinch to zoom" in page and "click a node or link" in page
+    scripts = re.findall(r'<script src="([^"]+)"', page)
+    assert scripts.index("/js/agent-graph.js") < scripts.index("/js/views/ide.js")
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for token in ("function toggleGraphMode", "Studio.agentGraph.mount",
+                  '"ide-3d-agents"', "graphView.push(event)", "3D Agents graph",
+                  "const isCurrent = Boolean(current && current.id === project.id);"):
+        assert token in source, token
+    graph = (WEB / "js/agent-graph.js").read_text(encoding="utf-8")
+    for token in ("function hitTestEdge", "function selectEdge", "function cycleNode",
+                  "function selectActive", "function sampleAt", "function flowBudget",
+                  "function advanceCamera", "function edgeReveal", "state.edgePaths",
+                  "state.dust", "pointerId"):
+        assert token in graph, token
+    css = (WEB / "css/ide.css").read_text(encoding="utf-8")
+    assert "@container ide-graph" in css
+    assert "clip-path: inset(50%);" in css
+    assert '.ide-3d-phase[data-phase="cancelled"]' in css
+
+
+def test_ide_terminal_panel_is_collapsed_by_default_and_streams_commands():
+    page = render_index()
+    for dom_id in ("ide-terminal-toggle", "ide-terminal", "ide-terminal-cwd",
+                   "ide-terminal-clear", "ide-terminal-close", "ide-terminal-output",
+                   "ide-terminal-form", "ide-terminal-input", "ide-terminal-run",
+                   "ide-terminal-stop"):
+        assert f'id="{dom_id}"' in page, dom_id
+    assert 'id="ide-terminal" class="ide-terminal hidden"' in page
+    assert 'id="ide-terminal-toggle" class="icon-button small"' in page
+    assert 'aria-controls="ide-terminal"' in page
+    assert page.index('id="ide-editor-host"') < page.index('id="ide-terminal"')
+    assert page.index('id="ide-terminal"') < page.index('class="ide-statusbar"')
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in (
+        "terminalOpen: false", "function terminalAvailable", "function renderTerminal",
+        "function appendTerminal", "function toggleTerminal", "function runTerminal",
+        "function stopTerminal", "function terminalEvent", "function terminalHistoryKey",
+        "terminalUrl", "Studio.stream", "terminalHistory", "terminalController",
+        'Studio.shortcut("mod+`"', "SHELL_DISABLED_TEXT",
+    ):
+        assert marker in source, marker
+    css = (WEB / "css/ide.css").read_text(encoding="utf-8")
+    for marker in (".ide-terminal {", ".ide-terminal.hidden", ".ide-terminal-head",
+                   ".ide-terminal-output", ".ide-terminal-form"):
+        assert marker in css, marker
+
+
+def test_ide_agent_panel_has_clean_composer_and_empty_state_affordances():
+    page = render_index()
+    assert 'id="ide-session-title">New conversation' in page
+    assert 'id="ide-queue" class="ide-queue hidden" role="list"' in page
+    assert 'id="ide-context-chips" class="ide-context-chips" role="group" aria-label="Pinned context"' in page
+    assert 'id="ide-attachments" class="ide-attachments hidden" role="group" aria-label="Attached images"' in page
+    assert 'id="ide-budget-open"' in page
+    assert 'aria-describedby="ide-budget-text"' in page
+    assert 'id="ide-budget-track" class="ide-budget-track" aria-hidden="true"' in page
+    assert 'id="ide-budget-track" class="ide-budget-track" role="meter"' not in page
+    assert 'id="ide-run-badge" class="badge running hidden"' in page
+    assert 'class="dot" aria-hidden="true"' in page
+    assert 'id="ide-send" class="button primary" type="button" disabled' in page
+    assert 'placeholder="Describe a task. Ctrl+Enter sends; Shift+Enter adds a line." disabled' in page
+    assert 'id="ide-agent-toggle"' in page and 'aria-controls="ide-agent"' in page
+    css = (WEB / "css/ide.css").read_text(encoding="utf-8")
+    assert "@container ide-agent (max-width: 360px)" in css
+    assert "#ide-run-badge .dot" in css and "@keyframes ide-run-pulse" in css
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for token in ("function updateSendButton", "function clearAgentPanel",
+                  "send.disabled = !project || !project.id || sending || !draft",
+                  "role: \"listitem\"", "project.sending", "updateSendButton(null);"):
+        assert token in source, token
+
+
+def test_agent_graph_model_visualises_parallel_swarm_thoughts_and_synergy():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const api = sandbox.window.Studio.agentGraph;
+const model = new api.GraphModel();
+model.setContext({ name: "Demo" });
+model.push({ type: "run_started", model: "test-model", mode: "edit" });
+model.push({ type: "user_message", message: "Add authentication" });
+model.push({ type: "swarm_start", swarm: "s1", strategy: "peer_review", leader: "lead",
+  agents: [{ id: "a", label: "API" }, { id: "b", label: "Tests" }] });
+model.push({ type: "swarm_plan", swarm: "s1", agents: [
+  { id: "a", label: "API", task: "Add routes", depends_on: [] },
+  { id: "b", label: "Tests", task: "Test routes", depends_on: ["a"] },
+]});
+model.push({ type: "swarm_agent_delta", swarm: "s1", agent: "a", text: "I will add a router." });
+model.push({ type: "swarm_agent_delta", swarm: "s1", agent: "b", text: "I will test it." });
+model.push({ type: "swarm_agent_tool", swarm: "s1", agent: "a", tool: "file.edit",
+  iteration: 1, input: { path: "app.py" } });
+model.push({ type: "swarm_agent_tool", swarm: "s1", agent: "a", tool: "file.edit",
+  iteration: 1, ok: true, output: { changed_files: ["app.py"] } });
+model.push({ type: "swarm_agent_tool", swarm: "s1", agent: "b", tool: "file.edit",
+  iteration: 1, input: { path: "app.py" } });
+model.push({ type: "swarm_agent_tool", swarm: "s1", agent: "b", tool: "file.edit",
+  iteration: 1, ok: true, output: { changed_files: ["app.py"] } });
+model.push({ type: "swarm_review", swarm: "s1", reviewer: "b", target: "a", score: 4.5 });
+model.push({ type: "swarm_verify", swarm: "s1", command: "pytest -q", ok: true });
+model.push({ type: "swarm_agent_end", swarm: "s1", agent: "a", ok: true, status: "done" });
+model.push({ type: "swarm_agent_end", swarm: "s1", agent: "b", ok: true, status: "done" });
+model.push({ type: "swarm_end", swarm: "s1", ok: true, output: "Done",
+  changed_files: ["app.py"] });
+const snap = model.snapshot();
+const byKind = kind => snap.nodes.filter(node => node.kind === kind);
+const edges = new Set(snap.edges.map(edge => edge.kind));
+const synergy = snap.edges.find(edge => edge.kind === "synergy");
+console.log(JSON.stringify({
+  kinds: [...new Set(snap.nodes.map(node => node.kind))].sort(),
+  tasks: byKind("task").length,
+  agents: byKind("agent").map(node => node.label).sort(),
+  agentStatuses: byKind("agent").map(node => node.status).sort(),
+  thoughts: byKind("thought").length,
+  tools: byKind("tool").length,
+  files: byKind("file").map(node => node.label).sort(),
+  dependency: edges.has("depends"),
+  review: edges.has("review"),
+  synergy: Boolean(synergy) && synergy.source !== synergy.target,
+  verify: byKind("verify").map(node => node.status),
+  result: byKind("result").length,
+  phase: snap.phase,
+}));
+"""
+    result = node_script(script, WEB / "js/agent-graph.js")
+    assert result == {
+        "kinds": ["agent", "file", "leader", "result", "root", "task",
+                  "thought", "tool", "verify"],
+        "tasks": 1,
+        "agents": ["API", "Tests"],
+        "agentStatuses": ["done", "done"],
+        "thoughts": 2,
+        "tools": 2,
+        "files": ["app.py"],
+        "dependency": True,
+        "review": True,
+        "synergy": True,
+        "verify": ["done"],
+        "result": 1,
+        "phase": "synthesis",
+    }
+
+
+def test_agent_graph_keeps_work_and_review_tool_calls_separate():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const api = sandbox.window.Studio.agentGraph;
+const model = new api.GraphModel();
+model.push({ type: "run_started", model: "m", mode: "edit" });
+model.push({ type: "user_message", message: "Review the parser" });
+model.push({ type: "swarm_start", swarm: "s", agents: [{ id: "a", label: "A" }] });
+model.push({ type: "swarm_plan", swarm: "s", agents: [
+  { id: "a", label: "A", task: "Inspect parser", depends_on: [] },
+]});
+for (const phase of ["work", "review"]) {
+  model.push({ type: "swarm_agent_tool", swarm: "s", agent: "a",
+    tool: "file.read", iteration: 1, round: 1, phase, input: { path: "a.py" } });
+  model.push({ type: "swarm_agent_tool", swarm: "s", agent: "a",
+    tool: "file.read", iteration: 1, round: 1, phase, ok: true });
+}
+const tools = model.snapshot().nodes.filter(node => node.kind === "tool");
+console.log(JSON.stringify({
+  tools: tools.length,
+  distinctIds: new Set(tools.map(node => node.id)).size,
+}));
+"""
+    result = node_script(script, WEB / "js/agent-graph.js")
+    assert result == {"tools": 2, "distinctIds": 2}
+
+
+def test_agent_graph_replays_a_session_and_bounds_a_long_run():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const api = sandbox.window.Studio.agentGraph;
+const model = new api.GraphModel();
+model.seed({
+  name: "Replay", running: false,
+  plan: [{ text: "Read files", status: "done" }],
+  entries: [
+    { role: "user", text: "Fix the parser" },
+    { role: "thinking", text: "Need to inspect parser.py" },
+    { role: "tool", tool: "file.edit", input: { path: "parser.py" },
+      change: { path: "parser.py" },
+      swarmAgents: [{ id: "w", label: "Worker", status: "done" }],
+      swarmMeta: { leader: "Lead", strategy: "map_reduce", finished: true, final: "Fixed" },
+      swarmChanged: ["parser.py"] },
+  ],
+});
+const seeded = model.snapshot();
+for (let index = 0; index < 320; index += 1) {
+  model.push({ type: "tool_call", call: `call-${index}`, tool: "file.read",
+    input: { path: `file-${index}.py` } });
+}
+const bounded = model.snapshot();
+console.log(JSON.stringify({
+  tasks: seeded.nodes.filter(node => node.kind === "task").length,
+  thoughts: seeded.nodes.filter(node => node.kind === "thought").length,
+  tools: seeded.nodes.filter(node => node.kind === "tool").length,
+  agents: seeded.nodes.filter(node => node.kind === "agent").map(node => node.label),
+  results: seeded.nodes.filter(node => node.kind === "result").length,
+  leader: seeded.nodes.find(node => node.kind === "leader").status,
+  files: seeded.nodes.filter(node => node.kind === "file").map(node => node.label),
+  phase: seeded.phase,
+  limit: api.MAX_NODES,
+  bounded: bounded.nodes.length <= api.MAX_NODES,
+  retainedRoot: bounded.nodes.some(node => node.kind === "root"),
+}));
+"""
+    result = node_script(script, WEB / "js/agent-graph.js")
+    assert result == {
+        "tasks": 1,
+        "thoughts": 1,
+        "tools": 1,
+        "agents": ["Worker"],
+        "results": 1,
+        "leader": "done",
+        "files": ["parser.py"],
+        "phase": "complete",
+        "limit": 180,
+        "bounded": True,
+        "retainedRoot": True,
+    }
+
+
+def test_agent_graph_recreates_a_pruned_file_when_it_changes_again():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const api = sandbox.window.Studio.agentGraph;
+const model = new api.GraphModel();
+model.push({ type: "run_started", model: "m", mode: "edit" });
+model.push({ type: "user_message", message: "Touch files" });
+model.push({ type: "file_changed", path: "keep.py" });
+for (let index = 0; index < 220; index += 1) {
+  model.push({ type: "file_changed", path: `f${index}.py` });
+}
+const pruned = !model.nodes.has("file:keep.py");
+model.push({ type: "file_changed", path: "keep.py" });
+const node = model.nodes.get("file:keep.py");
+console.log(JSON.stringify({
+  pruned,
+  recreated: Boolean(node),
+  status: node ? node.status : "",
+  filesBounded: model.files.size <= model.nodes.size,
+}));
+"""
+    result = node_script(script, WEB / "js/agent-graph.js")
+    assert result == {
+        "pruned": True,
+        "recreated": True,
+        "status": "done",
+        "filesBounded": True,
+    }
+
+
+def test_agent_graph_deletions_are_successful_changes():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const api = sandbox.window.Studio.agentGraph;
+const model = new api.GraphModel();
+model.push({ type: "run_started", model: "m", mode: "edit" });
+model.push({ type: "user_message", message: "Delete and edit" });
+model.push({ type: "file_changed", path: "gone.py", deleted: true });
+model.push({ type: "tool_call", call: "1", tool: "file.edit", input: { path: "edited.py" } });
+model.push({ type: "tool_result", call: "1", tool: "file.edit", ok: true,
+  change: { path: "edited.py", deleted: true } });
+const direct = model.nodes.get("file:gone.py");
+const viaTool = model.nodes.get("file:edited.py");
+console.log(JSON.stringify({
+  directStatus: direct ? direct.status : "missing",
+  directDeleted: Boolean(direct && direct.detail.includes("deleted")),
+  toolStatus: viaTool ? viaTool.status : "missing",
+  toolDeleted: Boolean(viaTool && viaTool.detail.includes("deleted")),
+}));
+"""
+    result = node_script(script, WEB / "js/agent-graph.js")
+    assert result == {
+        "directStatus": "done",
+        "directDeleted": True,
+        "toolStatus": "done",
+        "toolDeleted": True,
+    }
+
+
+def test_agent_graph_terminal_events_finish_running_work():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const api = sandbox.window.Studio.agentGraph;
+function build() {
+  const model = new api.GraphModel();
+  model.push({ type: "run_started", model: "m", mode: "edit" });
+  model.push({ type: "user_message", message: "Work" });
+  model.push({ type: "tool_call", call: "c1", tool: "file.edit", input: { path: "a.py" } });
+  model.push({ type: "permission_request", request_id: "p1", tool: "file.edit", reason: "write" });
+  model.push({ type: "plan", plan: [{ text: "one", status: "active" }] });
+  return model;
+}
+function running(model) {
+  return [...model.nodes.values()].filter(node => node.status === "running").length;
+}
+const completed = build();
+completed.push({ type: "run_completed" });
+const failed = build();
+failed.push({ type: "run_failed" });
+const cancelled = build();
+cancelled.push({ type: "run_cancelled" });
+console.log(JSON.stringify({
+  completedRunning: running(completed),
+  completedTask: completed.nodes.get("task:1").status,
+  completedGate: completed.nodes.get("gate:p1").status,
+  failedRunning: running(failed),
+  failedTask: failed.nodes.get("task:1").status,
+  failedPhase: failed.phase,
+  cancelledRunning: running(cancelled),
+  cancelledPhase: cancelled.phase,
+  cancelledRoot: cancelled.nodes.get("run").status,
+  cancelledLabel: api.PHASES.cancelled,
+}));
+"""
+    result = node_script(script, WEB / "js/agent-graph.js")
+    assert result == {
+        "completedRunning": 0,
+        "completedTask": "done",
+        "completedGate": "queued",
+        "failedRunning": 0,
+        "failedTask": "failed",
+        "failedPhase": "failed",
+        "cancelledRunning": 0,
+        "cancelledPhase": "cancelled",
+        "cancelledRoot": "queued",
+        "cancelledLabel": "Cancelled",
+    }
+
+
+def test_agent_graph_releases_completed_tools_and_relinks_a_recovered_result():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const api = sandbox.window.Studio.agentGraph;
+const model = new api.GraphModel();
+model.push({ type: "run_started", model: "m", mode: "edit" });
+model.push({ type: "user_message", message: "Run tools" });
+model.push({ type: "tool_call", call: "live", tool: "file.read", input: { path: "a.py" } });
+const pending = model.tools.size === 1;
+model.push({ type: "tool_result", call: "live", tool: "file.read", ok: true,
+  output: { text: "ok" } });
+const released = model.tools.size === 0;
+model.push({ type: "tool_call", call: "old", tool: "file.edit", input: { path: "b.py" } });
+for (let index = 0; index < 220; index += 1) {
+  model.push({ type: "file_changed", path: `f${index}.py` });
+}
+const pruned = !model.nodes.has("tool:old");
+model.push({ type: "tool_result", call: "old", tool: "file.edit", ok: true,
+  change: { path: "b.py" } });
+const tools = [...model.nodes.values()].filter(node => node.kind === "tool"
+  && node.label === "file.edit" && node.status === "done");
+const recovered = tools[tools.length - 1];
+const linked = Boolean(recovered) && model.snapshot().edges.some(edge =>
+  edge.kind === "tool" && edge.target === recovered.id);
+console.log(JSON.stringify({
+  pending,
+  released,
+  pruned,
+  recovered: Boolean(recovered),
+  linked,
+}));
+"""
+    result = node_script(script, WEB / "js/agent-graph.js")
+    assert result == {
+        "pending": True,
+        "released": True,
+        "pruned": True,
+        "recovered": True,
+        "linked": True,
+    }
+
+
+def test_agent_graph_removes_steps_dropped_by_a_plan_revision():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const api = sandbox.window.Studio.agentGraph;
+const model = new api.GraphModel();
+model.push({ type: "run_started", model: "m", mode: "edit" });
+model.push({ type: "user_message", message: "Plan" });
+model.push({ type: "plan", plan: [{ text: "a" }, { text: "b" }, { text: "c" }, { text: "d" }] });
+model.push({ type: "plan", plan: [{ text: "a" }, { text: "b" }] });
+model.push({ type: "swarm_start", swarm: "s", agents: [{ id: "a", label: "A" }] });
+model.push({ type: "swarm_plan", swarm: "s", agents: [
+  { id: "a", label: "A", plan: ["1", "2", "3", "4"] },
+] });
+model.push({ type: "swarm_agent_plan", swarm: "s", agent: "a", plan: ["1", "2"] });
+const stale = ["step:2", "step:3", "step:s:agent:s:a:2", "step:s:agent:s:a:3"]
+  .some(id => model.nodes.has(id));
+const steps = [...model.nodes.values()].filter(node => node.kind === "step").length;
+console.log(JSON.stringify({ stale, steps }));
+"""
+    result = node_script(script, WEB / "js/agent-graph.js")
+    assert result == {"stale": False, "steps": 4}
+
+
+def test_agent_graph_new_turn_files_do_not_attach_to_the_previous_tool():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const api = sandbox.window.Studio.agentGraph;
+const model = new api.GraphModel();
+model.push({ type: "run_started", model: "m", mode: "edit" });
+model.push({ type: "user_message", message: "First" });
+model.push({ type: "tool_call", call: "c1", tool: "file.read", input: { path: "a.py" } });
+model.push({ type: "tool_result", call: "c1", tool: "file.read", ok: true });
+model.push({ type: "user_message", message: "Second" });
+model.push({ type: "file_changed", path: "new.py" });
+const edge = model.snapshot().edges.find(item =>
+  item.kind === "file" && item.target === "file:new.py");
+console.log(JSON.stringify({
+  source: edge ? edge.source : "missing",
+  newTask: Boolean(model.nodes.get("task:2")),
+}));
+"""
+    result = node_script(script, WEB / "js/agent-graph.js")
+    assert result == {"source": "task:2", "newTask": True}
+
+
+def test_agent_graph_completed_seed_has_no_running_nodes():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const api = sandbox.window.Studio.agentGraph;
+function payload(running) {
+  return {
+    name: "Replay", running,
+    plan: [{ text: "one", status: "active" }],
+    entries: [
+      { role: "user", text: "Fix it" },
+      { role: "tool", tool: "file.read", pending: true, input: { path: "a.py" } },
+    ],
+  };
+}
+function running(model) {
+  return [...model.nodes.values()].filter(node => node.status === "running").length;
+}
+const completed = new api.GraphModel();
+completed.seed(payload(false));
+const live = new api.GraphModel();
+live.seed(payload(true));
+console.log(JSON.stringify({
+  completedRunning: running(completed),
+  completedRoot: completed.nodes.get("run").status,
+  completedTask: completed.nodes.get("task:seed:1").status,
+  completedPhase: completed.phase,
+  liveRunning: running(live),
+  livePhase: live.phase,
+}));
+"""
+    result = node_script(script, WEB / "js/agent-graph.js")
+    assert result == {
+        "completedRunning": 0,
+        "completedRoot": "done",
+        "completedTask": "done",
+        "completedPhase": "complete",
+        "liveRunning": 5,
+        "livePhase": "live",
+    }
+
+
+def test_agent_graph_tool_results_without_call_ids_update_the_active_tool():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const api = sandbox.window.Studio.agentGraph;
+const model = new api.GraphModel();
+model.push({ type: "run_started", model: "m", mode: "edit" });
+model.push({ type: "user_message", message: "Read a file" });
+model.push({ type: "tool_call", tool: "file.read", input: { path: "a.py" } });
+model.push({ type: "tool_result", tool: "file.read", ok: true, output: { text: "ok" } });
+const tools = [...model.nodes.values()].filter(node => node.kind === "tool");
+console.log(JSON.stringify({
+  tools: tools.length,
+  status: tools.length ? tools[0].status : "missing",
+  output: Boolean(tools.length && tools[0].detail.includes("ok")),
+}));
+"""
+    result = node_script(script, WEB / "js/agent-graph.js")
+    assert result == {"tools": 1, "status": "done", "output": True}
+
+
+def test_agent_graph_bounds_completed_swarm_groups():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const api = sandbox.window.Studio.agentGraph;
+const model = new api.GraphModel();
+model.push({ type: "run_started", model: "m", mode: "edit" });
+model.push({ type: "user_message", message: "Run many swarms" });
+for (let index = 0; index < 80; index += 1) {
+  const swarm = `s${index}`;
+  model.push({ type: "swarm_start", swarm, leader: "lead",
+    agents: [{ id: "a", label: "A" }] });
+  model.push({ type: "swarm_agent_end", swarm, agent: "a", ok: true });
+  model.push({ type: "swarm_end", swarm, ok: true, output: "ok" });
+}
+console.log(JSON.stringify({
+  nodes: model.nodes.size,
+  bounded: model.nodes.size <= api.MAX_NODES,
+  root: model.nodes.has("run"),
+  task: model.nodes.has("task:1"),
+  latest: model.nodes.has("swarm:s79"),
+}));
+"""
+    result = node_script(script, WEB / "js/agent-graph.js")
+    nodes = result.pop("nodes")
+    assert result == {
+        "bounded": True,
+        "root": True,
+        "task": True,
+        "latest": True,
+    }
+    assert 0 < nodes <= 180
+
+
+def test_agent_graph_cancelled_member_is_not_a_failure():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const api = sandbox.window.Studio.agentGraph;
+const model = new api.GraphModel();
+model.push({ type: "run_started", model: "m", mode: "edit" });
+model.push({ type: "user_message", message: "Run a swarm" });
+model.push({ type: "swarm_start", swarm: "s", agents: [{ id: "a", label: "A" }] });
+model.push({ type: "swarm_agent_end", swarm: "s", agent: "a", status: "cancelled" });
+console.log(JSON.stringify({
+  status: model.nodes.get("agent:s:a").status,
+}));
+"""
+    result = node_script(script, WEB / "js/agent-graph.js")
+    assert result == {"status": "queued"}
+
+
+def test_agent_graph_renderer_draws_and_handles_interaction_without_a_browser():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+function element() {
+  return {
+    className: "", textContent: "", type: "", children: [], dataset: {}, style: {},
+    classList: { add() {}, remove() {}, toggle() {} },
+    replaceChildren(...children) { this.children = children; },
+    append(...children) { this.children.push(...children); },
+    addEventListener() {},
+    setAttribute() {},
+  };
+}
+function gradient() { return { addColorStop() {} }; }
+const arcs = [];
+const context = {
+  fillRect() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {},
+  quadraticCurveTo() {}, stroke() {}, fill() {}, arc(x, y, radius) { arcs.push(radius); },
+  save() {}, restore() {},
+  clip() {}, rect() {}, setTransform() {}, setLineDash() {}, fillText() {},
+  createRadialGradient: gradient, fillStyle: "", strokeStyle: "", lineWidth: 1,
+  globalAlpha: 1, font: "", textAlign: "", textBaseline: "", lineDashOffset: 0,
+  measureText: text => ({ width: String(text).length * 7 }),
+};
+const listeners = {};
+const timers = [];
+const canvas = {
+  width: 0, height: 0, style: {}, clientWidth: 640, clientHeight: 360,
+  getContext: () => context,
+  getBoundingClientRect: () => ({ width: 640, height: 360, left: 0, top: 0 }),
+  addEventListener: (type, handler) => { listeners[type] = handler; },
+  setPointerCapture() {}, releasePointerCapture() {}, focus() {},
+  parentElement: null,
+};
+let time = 0;
+let frame = null;
+const sandbox = {
+  window: {
+    Studio: {},
+    devicePixelRatio: 1,
+    matchMedia: () => ({ matches: false }),
+    requestAnimationFrame: callback => { frame = callback; return 1; },
+    cancelAnimationFrame() {},
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+  },
+  document: { documentElement: {}, createElement: element },
+  console, performance: { now: () => time }, AbortController,
+  setTimeout: callback => { timers.push(callback); return timers.length; },
+  clearTimeout() {},
+  ResizeObserver: class { observe() {} disconnect() {} },
+};
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const api = sandbox.window.Studio.agentGraph;
+const inspector = element();
+const view = api.mount(canvas, { inspector, count: element(), phase: element(), status: element() });
+view.push({ type: "run_started", model: "m", mode: "edit" });
+view.push({ type: "user_message", message: "Fix it" });
+view.push({ type: "tool_call", call: "1", tool: "file.read", input: { path: "a.py" } });
+view.setVisible(true);
+for (let index = 1; index <= 3; index += 1) { time = index * 16; const callback = frame; frame = null; callback(time); }
+listeners.pointerdown({ button: 0, clientX: 120, clientY: 120, pointerId: 1 });
+listeners.pointermove({ clientX: 160, clientY: 140, pointerId: 1 });
+listeners.pointerup({ clientX: 160, clientY: 140, pointerId: 1 });
+listeners.wheel({ deltaY: -120, preventDefault() {} });
+listeners.keydown({ key: "ArrowLeft", preventDefault() {} });
+view.select("run");
+view.setPaused(true);
+time += 32;
+const callback = frame;
+if (callback) callback(time);
+const zoomBeforeCtrl = view.layout().zoom;
+let ctrlKeyPrevented = false;
+listeners.keydown({ key: "r", ctrlKey: true, preventDefault() { ctrlKeyPrevented = true; } });
+let ctrlWheelPrevented = false;
+listeners.wheel({ deltaY: -120, ctrlKey: true, preventDefault() { ctrlWheelPrevented = true; } });
+const zoomStable = Math.abs(view.layout().zoom - zoomBeforeCtrl) < 1e-9;
+const beforeBudget = view.snapshot().nodes.length;
+view.push({ type: "budget", used_tokens: 99 });
+const budgetIgnored = view.snapshot().nodes.length === beforeBudget;
+const deltaThoughtsBefore = view.snapshot().nodes.filter(node => node.kind === "thought").length;
+for (let index = 0; index < 30; index += 1) {
+  view.push({ type: "reasoning_delta", text: "x" });
+}
+const deltaThoughtsQueued = view.snapshot().nodes.filter(node => node.kind === "thought").length;
+while (timers.length) timers.shift()();
+const deltaThoughtsAfter = view.snapshot().nodes.filter(node => node.kind === "thought").length;
+const deltaNode = view.snapshot().nodes.find(node => node.kind === "thought");
+console.log(JSON.stringify({
+  nodes: view.snapshot().nodes.length - 1,
+  inspectorChildren: inspector.children.length,
+  drawn: canvas.width > 0 && canvas.height > 0,
+  kinds: view.snapshot().nodes.filter(node => node.kind !== "thought")
+    .map(node => node.kind).sort(),
+  maxArc: Math.max(0, ...arcs),
+  ctrlKeyPrevented,
+  ctrlWheelPrevented,
+  zoomStable,
+  budgetIgnored,
+  deltaThoughtsBefore,
+  deltaThoughtsQueued,
+  deltaThoughtsAfter,
+  deltaChars: deltaNode ? deltaNode.detail.length : 0,
+}));
+"""
+    result = node_script(script, WEB / "js/agent-graph.js")
+    max_arc = result.pop("maxArc")
+    assert result == {
+        "nodes": 3,
+        "inspectorChildren": 2,
+        "drawn": True,
+        "kinds": ["root", "task", "tool"],
+        "ctrlKeyPrevented": False,
+        "ctrlWheelPrevented": False,
+        "zoomStable": True,
+        "budgetIgnored": True,
+        "deltaThoughtsBefore": 0,
+        "deltaThoughtsQueued": 0,
+        "deltaThoughtsAfter": 1,
+        "deltaChars": 30,
+    }
+    assert max_arc < 100
+
+
+def test_agent_graph_keyboard_navigation_selects_and_announces_nodes():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+function element() {
+  return {
+    className: "", textContent: "", type: "", children: [], dataset: {}, style: {},
+    classList: { add() {}, remove() {}, toggle() {} },
+    replaceChildren(...children) { this.children = children; },
+    append(...children) { this.children.push(...children); },
+    addEventListener() {}, setAttribute() {},
+  };
+}
+function gradient() { return { addColorStop() {} }; }
+const context = {
+  fillRect() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {},
+  quadraticCurveTo() {}, stroke() {}, fill() {}, arc() {}, save() {}, restore() {},
+  clip() {}, rect() {}, setTransform() {}, setLineDash() {}, fillText() {},
+  drawImage() {}, createRadialGradient: gradient,
+  fillStyle: "", strokeStyle: "", lineWidth: 1, globalAlpha: 1,
+  font: "", textAlign: "", textBaseline: "", lineDashOffset: 0,
+  shadowColor: "", shadowBlur: 0,
+  measureText: text => ({ width: String(text).length * 7 }),
+};
+const listeners = {};
+let frame = null;
+const canvas = {
+  width: 0, height: 0, style: {}, clientWidth: 640, clientHeight: 360,
+  getContext: () => context,
+  getBoundingClientRect: () => ({ width: 640, height: 360, left: 0, top: 0 }),
+  addEventListener: (type, handler) => { listeners[type] = handler; },
+  setPointerCapture() {}, releasePointerCapture() {}, focus() {}, parentElement: null,
+};
+const sandbox = {
+  window: {
+    Studio: {}, devicePixelRatio: 1, matchMedia: () => ({ matches: false }),
+    requestAnimationFrame: callback => { frame = callback; return 1; },
+    cancelAnimationFrame() {}, getComputedStyle: () => ({ getPropertyValue: () => "" }),
+  },
+  document: { documentElement: {}, createElement: element },
+  console, performance: { now: () => 0 }, AbortController,
+  ResizeObserver: class { observe() {} disconnect() {} },
+};
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const api = sandbox.window.Studio.agentGraph;
+const inspector = element();
+const status = element();
+const view = api.mount(canvas, { inspector, count: element(), phase: element(), status });
+view.push({ type: "run_started", model: "m", mode: "edit" });
+view.push({ type: "user_message", message: "Fix it" });
+view.push({ type: "swarm_start", swarm: "s", leader: "lead", strategy: "peer_review",
+  agents: [{ id: "a", label: "Worker A" }, { id: "b", label: "Worker B" }] });
+view.push({ type: "swarm_agent_start", swarm: "s", agent: "a", task: "Edit the parser" });
+view.setVisible(true);
+function key(value) { listeners.keydown({ key: value, preventDefault() {} }); }
+key("]");
+const first = view.selection();
+const firstInspector = inspector.children.length;
+const firstAnnouncement = status.textContent;
+key("a");
+const active = view.selection();
+const activeAnnouncement = status.textContent;
+key("[");
+const previous = view.selection();
+key("Escape");
+const cleared = view.selection();
+const clearedAnnouncement = status.textContent;
+console.log(JSON.stringify({
+  firstType: first.type,
+  firstInspector,
+  firstAnnouncement: firstAnnouncement.includes("Project run"),
+  activeType: active.type,
+  activeIsAgent: active.id.includes("agent:"),
+  activeAnnouncement: activeAnnouncement.includes("Worker A"),
+  previousDiffers: previous.id !== active.id,
+  clearedType: cleared.type,
+  clearedAnnouncement,
+}));
+"""
+    result = node_script(script, WEB / "js/agent-graph.js")
+    assert result == {
+        "firstType": "node",
+        "firstInspector": 2,
+        "firstAnnouncement": True,
+        "activeType": "node",
+        "activeIsAgent": True,
+        "activeAnnouncement": True,
+        "previousDiffers": True,
+        "clearedType": "",
+        "clearedAnnouncement": "Selection cleared.",
+    }
+
+
+def test_agent_graph_selects_links_and_pinches_to_zoom():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+function element() {
+  return {
+    className: "", textContent: "", type: "", children: [], dataset: {}, style: {},
+    classList: { add() {}, remove() {}, toggle() {} },
+    replaceChildren(...children) { this.children = children; },
+    append(...children) { this.children.push(...children); },
+    addEventListener() {}, setAttribute() {},
+  };
+}
+function gradient() { return { addColorStop() {} }; }
+const context = {
+  fillRect() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {},
+  quadraticCurveTo() {}, stroke() {}, fill() {}, arc() {}, save() {}, restore() {},
+  clip() {}, rect() {}, setTransform() {}, setLineDash() {}, fillText() {},
+  drawImage() {}, createRadialGradient: gradient,
+  fillStyle: "", strokeStyle: "", lineWidth: 1, globalAlpha: 1,
+  font: "", textAlign: "", textBaseline: "", lineDashOffset: 0,
+  shadowColor: "", shadowBlur: 0,
+  measureText: text => ({ width: String(text).length * 7 }),
+};
+const listeners = {};
+let time = 0;
+let frame = null;
+const canvas = {
+  width: 0, height: 0, style: {}, clientWidth: 640, clientHeight: 360,
+  getContext: () => context,
+  getBoundingClientRect: () => ({ width: 640, height: 360, left: 0, top: 0 }),
+  addEventListener: (type, handler) => { listeners[type] = handler; },
+  setPointerCapture() {}, releasePointerCapture() {}, focus() {}, parentElement: null,
+};
+const sandbox = {
+  window: {
+    Studio: {}, devicePixelRatio: 1, matchMedia: () => ({ matches: false }),
+    requestAnimationFrame: callback => { frame = callback; return 1; },
+    cancelAnimationFrame() {}, getComputedStyle: () => ({ getPropertyValue: () => "" }),
+  },
+  document: { documentElement: {}, createElement: element },
+  console, performance: { now: () => time }, AbortController,
+  ResizeObserver: class { observe() {} disconnect() {} },
+};
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const api = sandbox.window.Studio.agentGraph;
+const inspector = element();
+const status = element();
+const view = api.mount(canvas, { inspector, count: element(), phase: element(), status });
+view.push({ type: "run_started", model: "m", mode: "edit" });
+view.push({ type: "user_message", message: "Fix it" });
+view.push({ type: "swarm_start", swarm: "s", leader: "lead", strategy: "peer_review",
+  agents: [{ id: "a", label: "Worker A" }, { id: "b", label: "Worker B" }] });
+view.push({ type: "swarm_agent_start", swarm: "s", agent: "a", task: "Edit the parser" });
+view.setVisible(true);
+for (let index = 1; index <= 120; index += 1) {
+  time = index * 16;
+  const callback = frame;
+  frame = null;
+  callback(time);
+}
+const layout = view.layout();
+const edge = layout.edges.find(item => item.kind === "member");
+const depths = layout.edges.map(item => item.depth);
+const depthSorted = depths.every((value, index) => index === 0 || depths[index - 1] >= value);
+const cachedSamples = layout.edges.every(item => item.samples.length === 3
+  && item.samples.every(sample => Number.isFinite(sample.x) && Number.isFinite(sample.y)));
+let point = edge.samples[1];
+for (const sample of edge.samples) {
+  const clear = layout.nodes.every(node =>
+    Math.hypot(node.x - sample.x, node.y - sample.y) > node.radius + 16);
+  if (clear) { point = sample; break; }
+}
+listeners.pointerdown({ button: 0, clientX: point.x, clientY: point.y, pointerId: 3 });
+listeners.pointerup({ clientX: point.x, clientY: point.y, pointerId: 3 });
+const selected = view.selection();
+const edgeInspector = inspector.children.length;
+const edgeAnnouncement = status.textContent.includes("→");
+const zoomBefore = view.layout().zoom;
+listeners.pointerdown({ button: 0, clientX: 100, clientY: 100, pointerId: 11 });
+listeners.pointerdown({ button: 0, clientX: 200, clientY: 100, pointerId: 12 });
+listeners.pointermove({ clientX: 300, clientY: 100, pointerId: 12 });
+const zoomAfter = view.layout().zoom;
+listeners.pointerup({ clientX: 300, clientY: 100, pointerId: 12 });
+listeners.pointerup({ clientX: 100, clientY: 100, pointerId: 11 });
+const afterPinch = view.selection();
+const nodePoint = layout.nodes[0];
+listeners.pointerdown({ button: 0, clientX: nodePoint.x, clientY: nodePoint.y, pointerId: 31 });
+listeners.pointercancel({ pointerId: 31 });
+const afterCancel = view.selection();
+function runFrames(count) {
+  for (let index = 0; index < count; index += 1) {
+    time += 16;
+    const callback = frame;
+    frame = null;
+    callback(time);
+  }
+}
+let wheelPrevented = false;
+listeners.wheel({ deltaY: -240, preventDefault() { wheelPrevented = true; } });
+const zoomKicked = view.layout();
+runFrames(40);
+const zoomEased = view.layout();
+view.setPaused(true);
+view.resetCamera();
+runFrames(50);
+const cameraReset = view.layout();
+listeners.pointerdown({ button: 0, clientX: 100, clientY: 100, pointerId: 20 });
+listeners.pointermove({ clientX: 180, clientY: 140, pointerId: 20 });
+listeners.pointerup({ clientX: 180, clientY: 140, pointerId: 20 });
+view.resetCamera();
+listeners.pointerdown({ button: 0, clientX: 0, clientY: 0, pointerId: 21 });
+listeners.pointerup({ clientX: 0, clientY: 0, pointerId: 21 });
+runFrames(50);
+const clickReset = view.layout();
+view.reset();
+const afterReset = view.selection();
+console.log(JSON.stringify({
+  edgeSelected: selected.type === "edge" && selected.id === edge.id,
+  edgeInspector,
+  edgeAnnouncement,
+  zoomGrew: zoomAfter > zoomBefore + 0.01,
+  selectionKept: afterPinch.type === "edge" && afterPinch.id === edge.id,
+  cancelKeptSelection: afterCancel.type === afterPinch.type
+    && afterCancel.id === afterPinch.id,
+  resetCleared: afterReset.type === "",
+  depthSorted,
+  cachedSamples,
+  wheelPrevented,
+  wheelTargetRaised: zoomKicked.zoomTarget > zoomKicked.zoom + 0.01,
+  wheelEased: zoomEased.zoom > zoomKicked.zoom + 0.01
+    && Math.abs(zoomEased.zoom - zoomEased.zoomTarget) < 0.03,
+  resetSettled: Math.abs(cameraReset.camera.yaw + 0.55) < 0.002
+    && Math.abs(cameraReset.camera.pitch - 0.36) < 0.002
+    && Math.abs(cameraReset.zoom - cameraReset.zoomTarget) < 0.002,
+  clickResetSettled: Math.abs(clickReset.camera.yaw + 0.55) < 0.002
+    && Math.abs(clickReset.camera.pitch - 0.36) < 0.002
+    && Math.abs(clickReset.zoom - clickReset.zoomTarget) < 0.002,
+}));
+"""
+    result = node_script(script, WEB / "js/agent-graph.js")
+    assert result == {
+        "edgeSelected": True,
+        "edgeInspector": 3,
+        "edgeAnnouncement": True,
+        "zoomGrew": True,
+        "selectionKept": True,
+        "cancelKeptSelection": True,
+        "resetCleared": True,
+        "depthSorted": True,
+        "cachedSamples": True,
+        "wheelPrevented": True,
+        "wheelTargetRaised": True,
+        "wheelEased": True,
+        "resetSettled": True,
+        "clickResetSettled": True,
+    }
+
+
+def test_agent_graph_reduced_motion_freezes_flow_and_skips_camera_tweens():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+function element() {
+  return {
+    className: "", textContent: "", type: "", children: [], dataset: {}, style: {},
+    classList: { add() {}, remove() {}, toggle() {} },
+    replaceChildren(...children) { this.children = children; },
+    append(...children) { this.children.push(...children); },
+    addEventListener() {}, setAttribute() {},
+  };
+}
+function gradient() { return { addColorStop() {} }; }
+const context = {
+  fillRect() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {},
+  quadraticCurveTo() {}, stroke() {}, fill() {}, arc() {}, save() {}, restore() {},
+  clip() {}, rect() {}, setTransform() {}, setLineDash() {}, fillText() {},
+  drawImage() {}, createRadialGradient: gradient,
+  fillStyle: "", strokeStyle: "", lineWidth: 1, globalAlpha: 1,
+  font: "", textAlign: "", textBaseline: "", lineDashOffset: 0,
+  shadowColor: "", shadowBlur: 0, lineCap: "butt",
+  measureText: text => ({ width: String(text).length * 7 }),
+};
+const listeners = {};
+let time = 0;
+let frame = null;
+const canvas = {
+  width: 0, height: 0, style: {}, clientWidth: 640, clientHeight: 360,
+  getContext: () => context,
+  getBoundingClientRect: () => ({ width: 640, height: 360, left: 0, top: 0 }),
+  addEventListener: (type, handler) => { listeners[type] = handler; },
+  setPointerCapture() {}, releasePointerCapture() {}, focus() {}, parentElement: null,
+};
+const sandbox = {
+  window: {
+    Studio: {}, devicePixelRatio: 1, matchMedia: () => ({ matches: true }),
+    requestAnimationFrame: callback => { frame = callback; return 1; },
+    cancelAnimationFrame() {}, getComputedStyle: () => ({ getPropertyValue: () => "" }),
+  },
+  document: { documentElement: {}, createElement: element },
+  console, performance: { now: () => time }, AbortController,
+  ResizeObserver: class { observe() {} disconnect() {} },
+};
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const api = sandbox.window.Studio.agentGraph;
+const view = api.mount(canvas, { inspector: element(), count: element(), phase: element(), status: element() });
+view.push({ type: "run_started", model: "m", mode: "edit" });
+view.push({ type: "user_message", message: "Fix it" });
+view.push({ type: "tool_call", call: "1", tool: "file.edit", input: { path: "a.py" } });
+view.setVisible(true);
+for (let index = 1; index <= 20; index += 1) {
+  time = index * 16;
+  const callback = frame;
+  frame = null;
+  callback(time);
+}
+const settled = view.layout();
+listeners.wheel({ deltaY: -160, preventDefault() {} });
+const zoomed = view.layout();
+view.resetCamera();
+const reset = view.layout();
+console.log(JSON.stringify({
+  flows: settled.flowCount,
+  zoomInstant: Math.abs(zoomed.zoom - zoomed.zoomTarget) < 1e-9,
+  resetYaw: Math.abs(reset.camera.yaw + 0.55) < 1e-9,
+  resetPitch: Math.abs(reset.camera.pitch - 0.36) < 1e-9,
+  resetZoom: Math.abs(reset.zoom - reset.zoomTarget) < 1e-9,
+}));
+"""
+    result = node_script(script, WEB / "js/agent-graph.js")
+    assert result == {
+        "flows": 0,
+        "zoomInstant": True,
+        "resetYaw": True,
+        "resetPitch": True,
+        "resetZoom": True,
+    }
+
+
+def test_agent_graph_metrics_adapt_to_screen_and_node_count():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const metrics = sandbox.window.Studio.agentGraph.viewMetrics;
+console.log(JSON.stringify({
+  small: metrics(400, 600, 20),
+  large: metrics(1600, 900, 20),
+  dense: metrics(400, 600, 160),
+  tiny: metrics(320, 460, 180),
+}));
+"""
+    result = node_script(script, WEB / "js/agent-graph.js")
+    small, large = result["small"], result["large"]
+    dense, tiny = result["dense"], result["tiny"]
+    assert small["spacing"] < large["spacing"]
+    assert small["nodeScale"] < large["nodeScale"]
+    assert small["maxRadius"] < large["maxRadius"]
+    assert dense["spacing"] <= small["spacing"]
+    assert dense["nodeScale"] < small["nodeScale"]
+    assert dense["maxNodeRadius"] < small["maxNodeRadius"]
+    assert tiny["spacing"] <= small["spacing"]
+    for metrics in (small, large, dense, tiny):
+        assert metrics["labelSize"] >= 12
+        assert metrics["bounds"]["left"] + metrics["bounds"]["right"] < metrics["width"]
+        assert metrics["bounds"]["top"] + metrics["bounds"]["bottom"] < metrics["height"]
+
+
+def test_agent_graph_keeps_nodes_inside_and_animates_active_pipelines():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+function element() {
+  return {
+    className: "", textContent: "", type: "", children: [], dataset: {}, style: {},
+    classList: { add() {}, remove() {}, toggle() {} },
+    replaceChildren(...children) { this.children = children; },
+    append(...children) { this.children.push(...children); },
+    addEventListener() {}, setAttribute() {},
+  };
+}
+function gradient() { return { addColorStop() {} }; }
+const context = {
+  fillRect() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {},
+  quadraticCurveTo() {}, stroke() {}, fill() {}, arc() {}, save() {}, restore() {},
+  clip() {}, rect() {}, setTransform() {}, setLineDash() {}, fillText() {},
+  drawImage() {}, createRadialGradient: gradient,
+  fillStyle: "", strokeStyle: "", lineWidth: 1, globalAlpha: 1,
+  font: "", textAlign: "", textBaseline: "", lineDashOffset: 0,
+  shadowColor: "", shadowBlur: 0,
+  measureText: text => ({ width: String(text).length * 7 }),
+};
+const listeners = {};
+const canvas = {
+  width: 0, height: 0, style: {}, clientWidth: 520, clientHeight: 620,
+  getContext: () => context,
+  getBoundingClientRect: () => ({ width: 520, height: 620, left: 0, top: 0 }),
+  addEventListener: (type, handler) => { listeners[type] = handler; },
+  setPointerCapture() {}, releasePointerCapture() {}, focus() {}, parentElement: null,
+};
+let time = 0;
+let frame = null;
+const sandbox = {
+  window: {
+    Studio: {}, devicePixelRatio: 1, matchMedia: () => ({ matches: false }),
+    requestAnimationFrame: callback => { frame = callback; return 1; },
+    cancelAnimationFrame() {}, getComputedStyle: () => ({ getPropertyValue: () => "" }),
+  },
+  document: { documentElement: {}, createElement: element },
+  console, performance: { now: () => time }, AbortController,
+  ResizeObserver: class { observe() {} disconnect() {} },
+};
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const api = sandbox.window.Studio.agentGraph;
+const view = api.mount(canvas, { inspector: element(), count: element(), phase: element(), status: element() });
+view.push({ type: "run_started", model: "m", mode: "edit" });
+view.push({ type: "user_message", message: "Read every module" });
+for (let index = 0; index < 12; index += 1) {
+  view.push({ type: "tool_call", call: `c${index}`, tool: "file.read",
+    input: { path: `file-${index}.py` } });
+}
+view.setVisible(true);
+for (let index = 1; index <= 180; index += 1) {
+  time = index * 16;
+  const callback = frame;
+  frame = null;
+  callback(time);
+}
+const layout = view.layout();
+const bounds = layout.metrics.bounds;
+const nodes = layout.nodes;
+let inside = true;
+let minGap = Infinity;
+for (let left = 0; left < nodes.length; left += 1) {
+  const a = nodes[left];
+  if (a.x - a.radius < bounds.left - 2) inside = false;
+  if (a.x + a.radius > layout.width - bounds.right + 2) inside = false;
+  if (a.y - a.radius < bounds.top - 2) inside = false;
+  if (a.y + a.radius > layout.height - bounds.bottom + 2) inside = false;
+  for (let right = left + 1; right < nodes.length; right += 1) {
+    const b = nodes[right];
+    minGap = Math.min(minGap, Math.hypot(a.x - b.x, a.y - b.y) - a.radius - b.radius);
+  }
+}
+console.log(JSON.stringify({
+  count: nodes.length,
+  inside,
+  minGap: Math.round(minGap * 10) / 10,
+  settled: layout.settled,
+  flowCount: layout.flowCount,
+  width: layout.width,
+  height: layout.height,
+}));
+"""
+    result = node_script(script, WEB / "js/agent-graph.js")
+    assert result["count"] == 14
+    assert result["inside"] is True
+    assert result["minGap"] > -3
+    assert result["settled"] is True
+    budget = max(6, min(28, (result["width"] * result["height"]) // 26000))
+    assert 0 < result["flowCount"] <= budget
+    assert result["width"] == 520 and result["height"] == 620
+
+
+def test_agent_graph_dense_run_draws_cached_arcs_within_flow_budget():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+function element() {
+  return {
+    className: "", textContent: "", type: "", children: [], dataset: {}, style: {},
+    classList: { add() {}, remove() {}, toggle() {} },
+    replaceChildren(...children) { this.children = children; },
+    append(...children) { this.children.push(...children); },
+    addEventListener() {}, setAttribute() {},
+  };
+}
+function gradient() { return { addColorStop() {} }; }
+const context = {
+  fillRect() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {},
+  quadraticCurveTo() {}, stroke() {}, fill() {}, arc() {}, save() {}, restore() {},
+  clip() {}, rect() {}, setTransform() {}, setLineDash() {}, fillText() {},
+  drawImage() {}, createRadialGradient: gradient,
+  fillStyle: "", strokeStyle: "", lineWidth: 1, globalAlpha: 1,
+  font: "", textAlign: "", textBaseline: "", lineDashOffset: 0,
+  shadowColor: "", shadowBlur: 0, lineCap: "butt",
+  measureText: text => ({ width: String(text).length * 7 }),
+};
+const listeners = {};
+let time = 0;
+let frame = null;
+const canvas = {
+  width: 0, height: 0, style: {}, clientWidth: 520, clientHeight: 620,
+  getContext: () => context,
+  getBoundingClientRect: () => ({ width: 520, height: 620, left: 0, top: 0 }),
+  addEventListener: (type, handler) => { listeners[type] = handler; },
+  setPointerCapture() {}, releasePointerCapture() {}, focus() {}, parentElement: null,
+};
+const sandbox = {
+  window: {
+    Studio: {}, devicePixelRatio: 1, matchMedia: () => ({ matches: false }),
+    requestAnimationFrame: callback => { frame = callback; return 1; },
+    cancelAnimationFrame() {}, getComputedStyle: () => ({ getPropertyValue: () => "" }),
+  },
+  document: { documentElement: {}, createElement: element },
+  console, performance: { now: () => time }, AbortController,
+  ResizeObserver: class { observe() {} disconnect() {} },
+};
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const api = sandbox.window.Studio.agentGraph;
+const view = api.mount(canvas, { inspector: element(), count: element(), phase: element(), status: element() });
+view.push({ type: "run_started", model: "m", mode: "edit" });
+view.push({ type: "user_message", message: "Edit every module" });
+for (let index = 0; index < 160; index += 1) {
+  view.push({ type: "tool_call", call: `c${index}`, tool: "file.edit",
+    input: { path: `file-${index}.py` } });
+  view.push({ type: "tool_result", call: `c${index}`, tool: "file.edit", ok: true,
+    change: { path: `file-${index}.py` },
+    output: { changed_files: [`file-${index}.py`] } });
+}
+view.setVisible(true);
+for (let index = 1; index <= 40; index += 1) {
+  time = index * 16;
+  const callback = frame;
+  frame = null;
+  callback(time);
+}
+const snapshot = view.snapshot();
+const layout = view.layout();
+const depths = layout.edges.map(edge => edge.depth);
+const depthSorted = depths.every((value, index) => index === 0 || depths[index - 1] >= value);
+const budget = Math.max(6, Math.min(28,
+  Math.floor(canvas.clientWidth * canvas.clientHeight / 26000)));
+console.log(JSON.stringify({
+  nodes: snapshot.nodes.length,
+  edges: snapshot.edges.length,
+  bounded: snapshot.nodes.length <= api.MAX_NODES && snapshot.edges.length <= 520,
+  drawn: canvas.width > 0 && canvas.height > 0,
+  depthSorted,
+  flowWithinBudget: layout.flowCount > 0 && layout.flowCount <= budget,
+  pathSamples: layout.edges.every(edge => edge.samples.every(
+    sample => Number.isFinite(sample.x) && Number.isFinite(sample.y))),
+}));
+"""
+    result = node_script(script, WEB / "js/agent-graph.js")
+    edges = result.pop("edges")
+    assert result == {
+        "nodes": 180,
+        "bounded": True,
+        "drawn": True,
+        "depthSorted": True,
+        "flowWithinBudget": True,
+        "pathSamples": True,
+    }
+    assert edges > 100
 
 
 def test_theme_defaults_to_the_system_and_restores_a_stored_choice():
@@ -124,7 +1398,7 @@ def test_home_leads_with_one_primary_action_and_recent_work():
     source = (WEB / "js/views/home.js").read_text(encoding="utf-8")
     for marker in ("home-welcome", "home-stats", "home-actions", "home-grid",
                    "Continue chatting", "Recent conversations", "Recent jobs",
-                   "No chat-ready model yet"):
+                   "No chat-ready model yet", "gpu_available", "gpu_reason"):
         assert marker in source, marker
     assert "hero(" not in source and "actionCard(" not in source
     css = (WEB / "css/views.css").read_text(encoding="utf-8")
@@ -457,8 +1731,135 @@ def test_ide_voice_and_token_meter_have_accessible_controls():
     for dom_id in ("ide-voice", "ide-voice-auto", "ide-budget-track", "ide-budget-fill",
                    "ide-budget-open", "ide-budget-text", "ide-status-tokens"):
         assert f'id="{dom_id}"' in page, dom_id
-    assert 'id="ide-budget-track" class="ide-budget-track" role="meter"' in page
-    assert 'aria-label="Context used"' in page
+    assert 'id="ide-budget-track" class="ide-budget-track" aria-hidden="true"' in page
+    assert 'aria-describedby="ide-budget-text"' in page
+    assert 'aria-label="Open context and token analysis"' in page
+    assert 'id="ide-budget-track" class="ide-budget-track" role="meter"' not in page
+
+
+def test_ide_secondary_toolbar_actions_live_in_one_menu():
+    page = render_index()
+    assert 'id="ide-more"' in page
+    assert 'aria-haspopup="menu"' in page
+    assert 'id="ide-quick-open" class="icon-button small"' in page
+    for dom_id in ("ide-layout-menu", "ide-provider-menu", "ide-refresh",
+                   "ide-revert", "ide-check"):
+        assert f'id="{dom_id}"' not in page, dom_id
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for label in ("Refresh files", "Check project", "Revert session edits…",
+                  "Layout options…", "Model providers…", "Close project",
+                  "Keyboard shortcuts"):
+        assert f'label: "{label}"' in source, label
+
+
+def test_ide_composer_uses_a_single_action_row():
+    page = render_index()
+    assert 'class="ide-compose-actions"' in page
+    assert 'id="ide-use-selection" class="icon-button small"' in page
+    assert 'id="ide-context-add" class="icon-button small"' in page
+    assert 'id="ide-context-manage"' not in page
+    assert 'id="ide-send"' in page and 'id="ide-stop"' in page
+
+
+def test_ide_compact_chrome_keeps_project_and_agent_controls_apart():
+    page = render_index()
+    toolbar = re.search(r'<header class="ide-toolbar"[^>]*>(.*?)</header>', page, re.S)
+    assert toolbar, "IDE toolbar missing"
+    toolbar = toolbar.group(1)
+    for dom_id in ("ide-workspace", "ide-new-workspace", "ide-open-folder",
+                   "ide-quick-open", "ide-terminal-toggle", "ide-agent-toggle",
+                   "ide-save", "ide-more"):
+        assert f'id="{dom_id}"' in toolbar, dom_id
+    for dom_id in ("ide-model", "ide-mode"):
+        assert f'id="{dom_id}"' not in toolbar, dom_id
+    agent = re.search(r'<header class="ide-agent-head">(.*?)</header>', page, re.S)
+    assert agent, "agent header missing"
+    for dom_id in ("ide-model", "ide-mode", "ide-session-menu"):
+        assert f'id="{dom_id}"' in agent.group(1), dom_id
+    assert 'id="ide-file-bar"' in page
+    assert page.index('id="ide-breadcrumbs"') < page.index('id="ide-view-bar"')
+    assert page.count('class="ide-compose-actions"') == 1
+
+
+def test_ide_tree_rows_and_virtualiser_use_the_same_compact_height():
+    css = (WEB / "css/ide.css").read_text(encoding="utf-8")
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    assert "const ROW_HEIGHT = 24;" in source
+    row = re.search(r'\.ide-tree-row \{[^}]*height: 24px;', css, re.S)
+    assert row, "explorer row height must match ROW_HEIGHT"
+
+
+def test_ide_hides_the_project_tab_row_until_a_second_project_is_open():
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    assert "const showTabs = state.projects.length > 1;" in source
+    assert 'root.classList.toggle("hidden", !showTabs);' in source
+    assert "Open a folder, or create a blank project." in source
+
+
+def test_ide_empty_transcript_offers_starter_prompts():
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    assert "function applyPrompt(text, promptMode)" in source
+    for label in ("Explain this project", "Review my changes", "Add a feature"):
+        assert f'"{label}"' in source, label
+    assert "input.value = text;" in source
+
+
+def test_ide_follows_agent_edits_at_the_changed_line():
+    page = render_index()
+    assert 'id="ide-follow-agent"' in page
+    assert 'aria-label="Follow agent edits"' in page
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    assert "function toggleFollowAgent()" in source
+    assert 'Studio.store.set("ide-follow-agent"' in source
+    assert "void applyAgentFileChange(project, event);" in source
+    assert "openFile(path, Number(event.line) || 0)" in source
+    assert "focused.focus({ preventScroll: true })" in source
+
+
+def test_ide_polls_for_external_workspace_changes():
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    assert "const WATCH_POLL_MS = 2000;" in source
+    assert "function startWorkspaceWatch(project)" in source
+    assert "function applyWorkspaceChanges(project, data)" in source
+    assert "`/api/ide/workspaces/${encodeURIComponent(projectId)}/changes`" in source
+    assert "your unsaved copy was kept" in source
+    assert "stopWorkspaceWatch();" in source
+    assert 'document.addEventListener("visibilitychange"' in source
+    assert "if (document.hidden)" in source
+
+
+def test_ide_reports_file_diagnostics_in_the_status_bar():
+    page = render_index()
+    assert 'id="ide-status-problems"' in page
+    assert 'aria-label="Problems in the active file"' in page
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    assert "function refreshFileDiagnostics(project, path, options = {})" in source
+    assert "function openFileProblems(project)" in source
+    assert "function updateProblemsBadge(project, tab)" in source
+    assert "diagnosticsStale" in source
+    assert "body: { path }" in source
+    assert "refreshFileDiagnostics(project, tab.path, { force: true })" in source
+
+
+def test_ide_diagnostics_modal_never_reports_a_zero_file_pass():
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    assert 'name.endsWith(".pyw")' in source
+    assert "result.ok && result.files_checked > 0" in source
+    assert "result.files_checked === 0" in source
+    assert "No supported files were checked" in source
+    assert "No supported files checked" in source  # tool call summary
+
+
+def test_ide_navigates_symbols_definitions_and_references():
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    assert 'function openProjectCodePicker(kind = "symbols", initial = "")' in source
+    assert "function goToDefinition()" in source
+    assert "function findReferences()" in source
+    assert "function declarationFor(match, query, exact)" in source
+    assert "wordAtCursor()" in source
+    assert 'Studio.shortcut("mod+t"' in source
+    assert 'Studio.shortcut("f12"' in source
+    assert "Go to symbol in project" in source
 
 
 def test_tokens_module_matches_the_server_estimate():
@@ -468,15 +1869,26 @@ const sandbox = { window: { Studio: {} }, console, TextEncoder };
 vm.createContext(sandbox);
 vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
 const tokens = sandbox.window.Studio.tokens;
+const mixed = "a😀b";
+const parts = tokens.measure(mixed);
 console.log(JSON.stringify({
   empty: tokens.estimate(""),
   ascii: tokens.estimate("hello world"),
   wide: tokens.estimate("你好世界"),
+  mixed: tokens.estimate(mixed),
   bytes: tokens.bytes("hé"),
+  bytesAscii: tokens.bytes("hello"),
+  asciiParts: tokens.measure("hello world"),
+  mixedParts: parts,
+  combined: tokens.combine(parts.ascii, parts.wide),
 }));
 """
     result = node_script(script, WEB / "js/tokens.js")
-    assert result == {"empty": 0, "ascii": 3, "wide": 3, "bytes": 3}
+    assert result == {
+        "empty": 0, "ascii": 3, "wide": 3, "mixed": 2, "bytes": 3, "bytesAscii": 5,
+        "asciiParts": {"ascii": 11, "wide": 0},
+        "mixedParts": {"ascii": 2, "wide": 1}, "combined": 2,
+    }
 
 
 def test_voice_module_strips_markdown_for_narration():
@@ -492,10 +1904,13 @@ console.log(JSON.stringify({
   text: voice.plain("## Hi **there** `code` [link](https://example.test)"),
   browser: voice.browserSupported(),
   speech: voice.synthesisSupported(),
+  send: voice.wakeCommand("Mariana, send it!"),
+  stop: voice.wakeCommand("stop the run"),
 }));
 """
     result = node_script(script, WEB / "js/voice.js")
-    assert result == {"text": "Hi there code link", "browser": False, "speech": False}
+    assert result == {"text": "Hi there code link", "browser": False, "speech": False,
+                      "send": "send it", "stop": ""}
 
 
 def test_dependency_panel_renders_completed_and_missing_file_states():
@@ -606,6 +2021,8 @@ const Studio = sandbox.window.Studio;
 let first = 0, second = 0, prevented = 0;
 Studio.shortcut("mod+s", () => { first += 1; return false; });
 Studio.shortcut("mod+s", () => { second += 1; });
+let f12 = 0, shifted = false;
+Studio.shortcut("f12", event => { f12 += 1; if (event.shiftKey) shifted = true; });
 function press(key, extra = {}) {
   const event = { key, ctrlKey: true, metaKey: false, altKey: false, shiftKey: false,
     target: {}, preventDefault() { prevented += 1; }, ...extra };
@@ -615,12 +2032,18 @@ press("s");
 const afterSave = { first, second, prevented };
 Studio.shortcut("mod+x", () => false);
 press("x");
-console.log(JSON.stringify({ afterSave, afterOptOut: prevented }));
+const afterOptOut = prevented;
+const typing = { closest: () => ({ tag: "textarea" }) };
+press("F12", { ctrlKey: false, target: typing });
+press("F12", { ctrlKey: false, shiftKey: true, target: typing });
+console.log(JSON.stringify({ afterSave, afterOptOut, f12, shifted }));
 """
     result = node_script(script, WEB / "js/events.js")
     assert result == {
         "afterSave": {"first": 1, "second": 1, "prevented": 1},
         "afterOptOut": 1,
+        "f12": 2,
+        "shifted": True,
     }
 
 
@@ -695,6 +2118,36 @@ console.log(JSON.stringify({ hostile: render(hostile), formatted, link: render('
     assert "&lt;x&gt;" in result["formatted"] and '<a href="https://example.com?a=1&amp;b=2"' in result["link"]
 
 
+def test_markdown_renders_extended_blocks_and_safe_images():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: { copy() {} } }, document: { addEventListener() {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const md = sandbox.window.Studio.markdown;
+console.log(JSON.stringify({
+  setext: md.render("Title\n====="),
+  h6: md.render("###### Six"),
+  tasks: md.render("- [ ] one\n- [x] two"),
+  table: md.render("| A | B |\n|:--|--:|\n| 1 | 2 |"),
+  tilde: md.render("~~~js\nlet a = 1;\n~~~"),
+  nestedFence: md.render("````md\n```js\nlet a = 1;\n```\n````"),
+  image: md.render("![alt](data:image/png;base64,AAAA)"),
+  unsafe: md.render("![alt](javascript:alert(1))"),
+}));
+"""
+    result = node_script(script, WEB / "js/markdown.js")
+    assert result["setext"] == "<h1>Title</h1>"
+    assert result["h6"] == "<h6>Six</h6>"
+    assert 'class="task-list"' in result["tasks"]
+    assert 'type="checkbox" disabled checked' in result["tasks"]
+    assert 'class="align-left"' in result["table"] and 'class="align-right"' in result["table"]
+    assert '<span class="code-lang">js</span>' in result["tilde"]
+    assert "```js\nlet a = 1;\n```" in result["nestedFence"]
+    assert '<img src="data:image/png;base64,AAAA" alt="alt"' in result["image"]
+    assert "<img" not in result["unsafe"] and 'href="javascript:' not in result["unsafe"]
+
+
 def test_markdown_blocks_preserve_streaming_prefixes():
     script = r"""
 const fs = require("fs"), vm = require("vm");
@@ -715,6 +2168,47 @@ console.log(JSON.stringify({
 """
     result = node_script(script, WEB / "js/markdown.js")
     assert result == {"join": True, "stable": True, "extendsTail": True, "fence": True, "stream": "function"}
+
+
+def test_markdown_highlighting_tracks_setext_tasks_tables_and_comments():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const h = sandbox.window.Studio.highlight;
+const types = (text, state) => h.scanLine(text, state || null, "markdown").tokens.map(token => token.type);
+const paragraph = h.scanLine("Title", null, "markdown");
+const blank = h.scanLine("", paragraph.state, "markdown");
+const fence = h.scanLine("```js", null, "markdown");
+const fenceBlank = h.scanLine("", fence.state, "markdown");
+const comment = h.scanLine("<!-- open", null, "markdown");
+console.log(JSON.stringify({
+  setext: types("=====", paragraph.state),
+  blank: blank.state,
+  ruleAfterBlank: types("---", blank.state),
+  fenceBlank: fenceBlank.state.kind,
+  task: types("- [x] done"),
+  divider: types("|:--|--:|"),
+  commentOpen: comment.state,
+  commentBody: types("close -->", comment.state),
+  reference: types("[label][id]"),
+  url: types("See https://example.com now"),
+  strike: types("~~old~~"),
+}));
+"""
+    result = node_script(script, WEB / "js/highlight.js")
+    assert result["setext"] == ["heading"]
+    assert result["blank"] is None
+    assert result["ruleAfterBlank"] == ["meta"]
+    assert result["fenceBlank"] == "fence"
+    assert result["task"] == ["meta", "constant"]
+    assert "punctuation" in result["divider"] and "meta" in result["divider"]
+    assert result["commentOpen"] == {"kind": "comment"}
+    assert result["commentBody"] == ["comment"]
+    assert result["reference"] == ["punctuation", "link", "string"]
+    assert result["url"] == ["link"]
+    assert result["strike"] == ["strikethrough"]
 
 
 def test_markdown_stream_assembly_matches_full_render():
@@ -849,6 +2343,13 @@ def test_long_panels_reuse_rows_and_defer_expensive_paint():
     assert "const messageCache = new WeakMap()" in artifacts
 
 
+def test_agent_inspector_exposes_the_run_input_contract():
+    source = (WEB / "js/views/agents.js").read_text(encoding="utf-8")
+    assert 'label: "Run input schema (JSON)"' in source
+    assert "state.doc.input_schema" in source
+    assert "input_schema: {}" in source
+
+
 def test_agent_run_panel_follows_the_amp_event_stream():
     source = (WEB / "js/views/agents.js").read_text(encoding="utf-8")
     assert "Studio.subscribe" in source
@@ -893,6 +2394,9 @@ def test_agent_run_snapshots_update_the_panel_in_place():
     for name in ("buildRunView", "syncRunView", "paintRunNodes"):
         assert f"function {name}" in source, f"{name} not found"
     assert "runEventsCache" in source, "event rows should be cached between snapshots"
+    assert "detailsBody.textContent = detailsText" in source, \
+        "event details should be serialized only when opened"
+    assert "ontoggle: () =>" in source
 
 
 def test_chat_streaming_renders_are_coalesced():
@@ -978,7 +2482,8 @@ console.log(JSON.stringify({
 def test_chat_streaming_exposes_live_status_and_reasoning():
     source = (WEB / "js/views/chat.js").read_text(encoding="utf-8")
     for marker in ("function streamLive", "function beginLive", "function scheduleReasoning",
-                   "stream-phase", "stream-metrics", "New output ↓", "aria-live"):
+                   "stream-phase", "stream-metrics", "New output ↓", "aria-live",
+                   "cleanReasoning"):
         assert marker in source, marker
     style = (WEB / "css/views.css").read_text(encoding="utf-8")
     for marker in (".stream-live {", ".stream-reasoning", "stream-blink", "#chat-scroll.streaming"):
@@ -989,6 +2494,7 @@ def test_agent_run_panel_streams_live_output_and_filters_deltas():
     source = (WEB / "js/views/agents.js").read_text(encoding="utf-8")
     for marker in ("function runLiveBlocks", "function renderRunLive", "function eventSummary",
                    "function nodeLivePreviews", "agent-node-live", "run-live-metrics",
+                   "cleanReasoning",
                    "Copy live output", "Hide token deltas", "DELTA_EVENTS", "run-live-indicator",
                    "run-live hidden"):
         assert marker in source, marker
@@ -1272,10 +2778,218 @@ input.selectionEnd = 4;  // ends at the start of the second line
 press("Tab", false);
 const indented = editor.value;
 press("Tab", true);
-console.log(JSON.stringify({ indented, restored: editor.value }));
+input.selectionStart = input.selectionEnd = "one\ntwo".length;
+const word = editor.wordAtCursor();
+input.selectionStart = 0;
+input.selectionEnd = 4;
+const selected = editor.wordAtCursor();
+console.log(JSON.stringify({ indented, restored: editor.value, word, selected }));
 """
     result = node_script(script, WEB / "js/editor.js")
-    assert result == {"indented": "    one\ntwo\nthree", "restored": "one\ntwo\nthree"}
+    assert result == {"indented": "    one\ntwo\nthree", "restored": "one\ntwo\nthree",
+                      "word": "two", "selected": "one"}
+
+
+def test_editor_line_index_stays_correct_across_incremental_edits():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+class Element {
+  constructor(tag) {
+    this.tag = tag; this.children = []; this.listeners = {};
+    this.classList = { toggle() {} }; this.style = {}; this.textContent = "";
+    this.value = ""; this.selectionStart = 0; this.selectionEnd = 0;
+    this.scrollTop = 0; this.scrollLeft = 0; this.clientHeight = 0; this.readOnly = false;
+  }
+  append(...nodes) { this.children.push(...nodes.filter(node => node !== null && node !== undefined)); }
+  replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
+  addEventListener(type, handler) { (this.listeners[type] = this.listeners[type] || []).push(handler); }
+  setRangeText(text, start, end, mode) {
+    this.value = this.value.slice(0, start) + text + this.value.slice(end);
+    const caret = start + text.length;
+    this.selectionStart = mode === "select" ? start : caret;
+    this.selectionEnd = caret;
+  }
+  focus() {}
+}
+function h(tag, attributes, ...children) {
+  const element = new Element(tag);
+  Object.assign(element, attributes || {});
+  element.append(...children);
+  return element;
+}
+const Studio = { h };
+const sandbox = { window: { Studio }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const editor = Studio.editor.create(new Element("div"), { value: "one\ntwo\nthree\nfour" });
+const input = editor.input;
+function edit(value) {
+  input.value = value;
+  for (const handler of input.listeners.input || []) handler({});
+}
+function lineOffset(line) {
+  editor.gotoLine(line);
+  return [input.selectionStart, editor.cursorLine()];
+}
+const results = {};
+edit("one\ntwo!\nthree\nfour");
+results.inline = lineOffset(4);
+edit("one\ntwo!\nthr\nthree\nfour");
+results.newline = lineOffset(5);
+edit("one\ntwo!\nthree\nfour");
+results.removeLine = lineOffset(4);
+console.log(JSON.stringify(results));
+"""
+    result = node_script(script, WEB / "js/editor.js")
+    assert result == {
+        "inline": [15, 4],
+        "newline": [19, 5],
+        "removeLine": [15, 4],
+    }
+
+
+def test_unlabelled_code_fences_are_classified_for_highlighting():
+    source = (WEB / "js/markdown.js").read_text(encoding="utf-8")
+    assert "Studio.agentOutput.guessLanguage(source)" in source
+    assert 'classList.add("code-diff")' in source
+
+
+def test_agent_output_detects_diffs_json_and_languages():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
+const out = sandbox.window.Studio.agentOutput;
+const diff = "--- a/src/app.py\n+++ b/src/app.py\n@@ -1,2 +1,2 @@\n-def run():\n+def go():\n     pass\n";
+const tricky = "--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n--- old\n+++ new\n keep\n";
+const multi = "--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n--- old\n+++ new\n keep\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-old\n+new\n";
+const classified = out.classify(diff, { path: "src/app.py" });
+console.log(JSON.stringify({
+  diff: out.isDiff(diff),
+  stats: out.diffStats(diff),
+  trickyStats: out.diffStats(tricky),
+  multiStats: out.diffStats(multi),
+  classified: [classified.kind, classified.language],
+  jsonPath: out.classify('{"ok": true}', { path: "src/app.py" }).language,
+  pythonPath: out.languageFor("src/app.py", "", "def go():\n    pass"),
+  json: out.languageFor("", "", '{"ok": true}'),
+  shell: out.languageFor("", "", "#!/usr/bin/env bash\necho hi"),
+  prose: out.languageFor("", "", "A plain result without code."),
+}));
+"""
+    result = node_script(script, WEB / "js/highlight.js", WEB / "js/agent-output.js")
+    assert result == {
+        "diff": True,
+        "stats": {"added": 1, "removed": 1},
+        "trickyStats": {"added": 1, "removed": 1},
+        "multiStats": {"added": 2, "removed": 2},
+        "classified": ["diff", "diff"],
+        "jsonPath": "json",
+        "pythonPath": "python",
+        "json": "json",
+        "shell": "shell",
+        "prose": "text",
+    }
+
+
+def test_agent_output_removes_marked_and_partial_dsml():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const out = sandbox.window.Studio.agentOutput;
+const single = 'Plan.\n<|DSML|function_calls><|DSML|invoke name="file.read">'
+  + '<|DSML|parameter name="path">a.py</|DSML|parameter>'
+  + '</|DSML|invoke></|DSML|function_calls>\nDone.';
+const custom = 'Plan.\n<｜｜DSML｜｜ custom_thing>secret</｜｜DSML｜｜ custom_thing>\nDone.';
+console.log(JSON.stringify({
+  single: out.reasoningText(single),
+  custom: out.reasoningText(custom),
+  unclosed: out.reasoningText('Plan.\n<|DSML|tool_calls>\n{"tool":"file.read"}'),
+  partial: out.reasoningText("Working <|DSML|inv"),
+  closer: out.reasoningText("Plan.</｜｜DSML｜｜>\nDone."),
+  math: out.reasoningText("If a < b and c > d, keep this."),
+  html: out.reasoningText('<div class="x">hello</div>'),
+}));
+"""
+    result = node_script(script, WEB / "js/agent-output.js")
+    assert "DSML" not in result["single"] and "file.read" not in result["single"]
+    assert "Plan." in result["single"] and "Done." in result["single"]
+    assert "secret" not in result["custom"] and "DSML" not in result["custom"]
+    assert result["unclosed"] == "Plan."
+    assert result["partial"] == "Working"
+    assert result["closer"] == "Plan.\nDone."
+    assert result["math"] == "If a < b and c > d, keep this."
+    assert result["html"] == '<div class="x">hello</div>'
+
+
+def test_agent_output_keeps_adjacent_context_rows_in_diffs():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
+const out = sandbox.window.Studio.agentOutput;
+const rows = out.diffRows("--- a/x\n+++ b/x\n@@ -10,3 +10,3 @@\n keep before\n-old\n+new\n keep after\n");
+console.log(JSON.stringify({
+  kinds: rows.map(row => row.kind),
+  context: rows.filter(row => row.kind === "context").map(row => [row.old, row.new, row.text]),
+  removed: rows.find(row => row.kind === "del"),
+  added: rows.find(row => row.kind === "add"),
+}));
+"""
+    result = node_script(script, WEB / "js/highlight.js", WEB / "js/agent-output.js")
+    assert result["kinds"] == ["meta", "meta", "hunk", "context", "del", "add", "context"]
+    assert result["context"] == [[10, 10, "keep before"], [12, 12, "keep after"]]
+    assert result["removed"]["old"] == 11 and result["removed"]["text"] == "old"
+    assert result["added"]["new"] == 11 and result["added"]["text"] == "new"
+
+
+def test_agent_output_hides_tool_markup_from_reasoning():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const out = sandbox.window.Studio.agentOutput;
+const block = '<｜｜DSML｜｜ invoke name="file.read">'
+  + '<｜｜DSML｜｜ parameter name="path" string="true">a.py</｜｜DSML｜｜ parameter>'
+  + '</｜｜DSML｜｜ invoke>';
+const v31 = '<｜tool\u2581calls\u2581begin｜><｜tool\u2581call\u2581begin｜>'
+  + 'file.read<｜tool\u2581sep｜>{"path":"a.py"}'
+  + '<｜tool\u2581call\u2581end｜><｜tool\u2581calls\u2581end｜>';
+console.log(JSON.stringify({
+  prose: out.reasoningText("Plan first.\n" + block + "\nThen act."),
+  only: out.reasoningText(block),
+  marker: out.reasoningText("Check ｜｜DSML｜｜ the parser."),
+  ordinary: out.reasoningText('<div class="x">hello</div>'),
+  tokens: out.reasoningText("<|im_start|>user<|im_end|><|endoftext|>"),
+  v31: out.reasoningText("Think.\n" + v31 + "\nDone."),
+  partial: out.reasoningText("Working <｜｜DSML"),
+  fenced: out.reasoningText("Plan.\n```xml\n" + block + "\n```\n"
+    + "Inline `<invoke name=\"file.read\">` is still a tag.\n"
+    + "```python\nprint('hello')\nif a < b: calls.append(a)\n```\n"
+    + "<thinking>Check the parser.</thinking>\n" + block + "\nDone."),
+}));
+"""
+    result = node_script(script, WEB / "js/agent-output.js")
+    assert "Plan first." in result["prose"] and "Then act." in result["prose"]
+    assert "DSML" not in result["prose"] and "invoke" not in result["prose"]
+    assert result["only"] == ""
+    assert result["marker"] == "Check the parser."
+    assert result["ordinary"] == '<div class="x">hello</div>'
+    assert result["tokens"] == "<|im_start|>user<|im_end|><|endoftext|>"
+    assert "Think." in result["v31"] and "Done." in result["v31"]
+    assert "calls" not in result["v31"] and "file.read" not in result["v31"]
+    assert result["partial"] == "Working"
+    assert "DSML" not in result["fenced"] and "invoke" not in result["fenced"]
+    assert "<thinking>Check the parser.</thinking>" in result["fenced"]
+    assert "print('hello')" in result["fenced"]
+    assert "if a < b: calls.append(a)" in result["fenced"]
 
 
 def test_highlight_tokenizer_covers_popular_languages_and_keeps_state():
@@ -1618,6 +3332,8 @@ const symbols = sandbox.window.Studio.symbols;
 const strip = items => items.map(item => [item.name, item.kind, item.line, item.depth]);
 console.log(JSON.stringify({
   python: strip(symbols.extract("import os\n\nclass Widget:\n    def render(self):\n        pass\n\ndef main():\n    pass\n", "Python", "a.py")),
+  pythonAsync: strip(symbols.extract("async def fetch():\n    pass\n", "Python", "a.py")),
+  pythonTab: strip(symbols.extract("def\twork():\n    pass\n", "Python", "a.py")),
   javascript: strip(symbols.extract("export function load() {}\nconst save = (value) => value;\nclass Store {}\n", "JavaScript", "a.js")),
   markdown: strip(symbols.extract("# Title\n\n```\n# not a heading\n```\n## Part\n", "Markdown", "a.md")),
   markup: strip(symbols.extract("<h1>Hello</h1>\n<section id=\"main\">\n</section>\n", "HTML", "a.html")),
@@ -1629,6 +3345,8 @@ console.log(JSON.stringify({
     assert result["python"] == [
         ["Widget", "class", 3, 0], ["render", "function", 4, 1], ["main", "function", 7, 0],
     ]
+    assert result["pythonAsync"] == [["fetch", "function", 1, 0]]
+    assert result["pythonTab"] == [["work", "function", 1, 0]]
     assert result["javascript"] == [
         ["load", "function", 1, 0], ["save", "function", 2, 0], ["Store", "class", 3, 0],
     ]
@@ -1672,7 +3390,8 @@ def test_ide_exposes_source_render_hex_and_metadata_views():
 def test_ide_context_ring_skills_editor_and_swarm_cards():
     page = render_index()
     assert page.count('id="ide-budget-track"') == 1
-    assert 'id="ide-budget-track" class="ide-budget-track" role="meter"' in page
+    assert 'id="ide-budget-track" class="ide-budget-track" aria-hidden="true"' in page
+    assert 'aria-describedby="ide-budget-text"' in page
     assert 'class="ide-budget-ring"' in page and '<circle id="ide-budget-fill"' in page
     source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
     for marker in (
@@ -1688,6 +3407,25 @@ def test_ide_context_ring_skills_editor_and_swarm_cards():
     assert ".ide-budget-ring" in css and ".ide-swarm-agent" in css
 
 
+def test_ide_context_picker_is_a_minimal_browse_first_picker():
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    assert source.count("function openContextDialog") == 1
+    for marker in (
+        "Add context…", "Active file · ", "ide-context-details",
+        'role: "status"', 'setAttribute("role", "list")',
+        "Enter pins the first match", "first 120 shown; narrow the filter",
+        "open: Boolean((project.context.items || []).length)",
+        "return new Promise(resolve", "resolve(loadContextPreview",
+    ):
+        assert marker in source, marker
+    # The results container is a list only while it holds list items; loading,
+    # empty and error states stay outside list semantics.
+    assert 'results.removeAttribute("role")' in source
+    assert 'results.append(h("p"' not in source
+    css = (WEB / "css/ide.css").read_text(encoding="utf-8")
+    assert ".ide-context-results" in css and ".ide-context-details" in css
+
+
 def test_ide_collapses_reasoning_and_follows_new_output():
     page = render_index()
     assert page.count('id="ide-scroll-latest"') == 1
@@ -1695,13 +3433,257 @@ def test_ide_collapses_reasoning_and_follows_new_output():
     for marker in (
         "thinkingBlock", "ide-thinking-tail", "THINKING_TAIL_CHARS",
         "scheduleThinkingPreview", "reasoning_delta", 'entry.role === "thinking"',
+        "cleanReasoning", "paintBody", "ide-thinking-body markdown",
+        "Studio.markdown.stream(body", "Studio.markdown.into(body",
         "followOutput", "ide-scroll-latest", "expandedEntries", "last_event_seq",
+        "ide-thinking-more", "function finishThinking", "paintSyntax", "diffLines",
+        "diffRows", "diff-num", "diff-code",
+        "requestIdleCallback", "agentOutput",
+    ):
+        assert marker in source, marker
+    assert "/js/agent-output.js" in page
+    css = (WEB / "css/ide.css").read_text(encoding="utf-8")
+    for marker in (".ide-thinking-toggle", ".ide-thinking-tail", ".ide-thinking-body",
+                   ".ide-thinking-more", ".diff-stat.add", ".diff-line.add",
+                   ".diff-line.del", ".diff-num", ".diff-code",
+                   ".ide-entry.tool > summary", ".ide-scroll-latest"):
+        assert marker in css, marker
+    components = (WEB / "css/components.css").read_text(encoding="utf-8")
+    assert ".code-block.code-diff .tok-added" in components
+    assert ".code-block.code-diff .tok-removed" in components
+
+
+def test_ide_plan_defaults_collapsed_and_changes_stay_inline():
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    assert re.search(r"planCollapsed:\s*true", source)
+    for marker in (
+        "THINKING_LIVE_CHARS", "thinking-live", "thinking-full", "syncLayout",
+        'paintTail(lastSource || "")', "Studio.markdown.enhance(body",
+        "diagrams: false", "const hasDiff", "has-change",
+        "Boolean(pending || ok === false || hasDiff)", 'row.kind || "context"',
     ):
         assert marker in source, marker
     css = (WEB / "css/ide.css").read_text(encoding="utf-8")
-    for marker in (".ide-thinking-toggle", ".ide-thinking-tail", ".ide-thinking-body",
-                   ".ide-entry.tool > summary", ".ide-scroll-latest"):
+    for marker in (
+        ".ide-entry.thinking-full", ".ide-thinking.live.expanded",
+        ".ide-thinking.live.expanded .ide-thinking-body", ".diff-line.add",
+        ".diff-line.del", ".diff-line.context",
+    ):
         assert marker in css, marker
+
+
+def test_ide_queue_threads_review_and_agent_settings_are_wired():
+    page = render_index()
+    for dom_id in ("ide-queue", "ide-attachments", "ide-change-review",
+                   "ide-effort", "ide-fast", "ide-image"):
+        assert page.count(f'id="{dom_id}"') == 1, dom_id
+    assert 'id="ide-review-bar"' not in page
+    assert 'id="ide-change-summary"' not in page
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in (
+        "function sendMessage", "project.queue.push", "function drainQueue", "steerQueued",
+        "editQueued", "function editMessage", "rewind_to", "function openThreads",
+        "function regenerateTitle", "maybeAutoTitle", "function continueSession",
+        "archiveSession", "toggleDoneNotifications", "toggleDoneSound", "toggleKeepAwake",
+        "Delegate one subtask", "function renderQueue", "function renderAttachments",
+        "function renderChangeReview", "function refreshEditorReview", "function syncChangePaths",
+        "function focusChangeReview", "changePaths", "changedDirs", "changeReviewHunk",
+        "reviewHunkBlock", "setReview", "alt+up", "alt+down", "mod+alt+j", "jumpMessage",
+        "Copy message as Markdown", "Copy reply as Markdown",
+    ):
+        assert marker in source, marker
+    # Reviewing happens inside the agent panel, not in a modal or an editor bar.
+    for stale in ("function openReview", "renderChangeSummary", "refreshInlineReview",
+                  "scheduleInlineReview", "ide-review-bar", "ide-change-summary"):
+        assert stale not in source, stale
+    css = (WEB / "css/ide.css").read_text(encoding="utf-8")
+    for marker in (".ide-queue-item", ".ide-attachment", ".ide-change-review",
+                   ".ide-change-head", ".ide-change-row", ".ide-change-hunk",
+                   ".ide-tree-row.file.added", ".ide-tree-row.file.modified",
+                   ".ide-tree-row.file.deleted", ".ide-tree-row.dir.has-changes",
+                   ".review-add", ".review-del"):
+        assert marker in css, marker
+    assert ".ide-review-bar" not in css and ".ide-change-summary" not in css
+    editor = (WEB / "js/editor.js").read_text(encoding="utf-8")
+    for marker in ("setReview", "clearReview", "review-add", "review-del"):
+        assert marker in editor, marker
+    strings = (WEB / "views/ide.html").read_text(encoding="utf-8")
+    assert "Reasoning effort" in strings and "Attach images" in strings
+
+
+def test_ide_explorer_supports_multi_selection_and_bulk_actions():
+    page = render_index()
+    assert page.count('id="ide-selection-bar"') == 1
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in (
+        "selection: new Set()", "selectionAnchor", "function selectionNodes",
+        "function topLevelSelection", "function setTreeSelection",
+        "function toggleTreeSelection", "function selectTreeRange",
+        "function renderSelectionBar", "function openTreeSelection",
+        "function copyTreeSelection", "function pinTreeSelection",
+        "function setTreeSelectionHidden", "function deleteTreeSelection",
+        "function selectChangedFiles", "function expandChangedFolders",
+        "function collapseAllFolders", "Select changed files",
+        "event.metaKey", "event.shiftKey", "selectAllVisible",
+        "aria-pressed", "ide-selection-bar",
+    ):
+        assert marker in source, marker
+    css = (WEB / "css/ide.css").read_text(encoding="utf-8")
+    for marker in (".ide-selection-bar", ".ide-tree-row.selected"):
+        assert marker in css, marker
+
+
+def test_running_tool_calls_show_a_live_elapsed_clock():
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in (
+        "started: Date.now()", "Studio.ui.liveClock(entry.started)",
+        "entry.elapsed", "event.elapsed !== undefined", "delete target.started",
+    ):
+        assert marker in source, marker
+    chat = (WEB / "js/views/chat.js").read_text(encoding="utf-8")
+    for marker in (
+        "call.started = Date.now()", "Studio.ui.liveClock(Number(call.started)",
+        "event.elapsed !== undefined", "delete call.started",
+    ):
+        assert marker in chat, marker
+    ui = (WEB / "js/ui.js").read_text(encoding="utf-8")
+    for marker in ("function liveClock", "data-live-clock", "setInterval(paintClocks",
+                   "format.duration", "liveClock,"):
+        assert marker in ui, marker
+    css = (WEB / "css/components.css").read_text(encoding="utf-8")
+    assert ".live-clock" in css
+
+
+def test_ide_focus_mode_is_a_persistent_toggle_and_defers_hidden_panes():
+    page = render_index()
+    assert page.count('id="ide-focus-toggle"') == 1
+    assert re.search(r'<button id="ide-focus-toggle"[^>]*aria-pressed="false"[^>]*>', page)
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in (
+        'focusMode: Boolean(Studio.store.get("ide-focus-mode", false))',
+        "function focusMode", "function deferHiddenRender", "function applyFocusMode",
+        "function setFocusMode", "function renderHiddenPanes", "function togglePane",
+        'Studio.store.set("ide-focus-mode"', "hiddenDirty",
+        "if (deferHiddenRender(project)) return;", "if (focusMode()) return;",
+        "renderHiddenPanes(project)", 'togglePane("sidebar")',
+    ):
+        assert marker in source, marker
+    assert "const focused = view.sidebar.collapsed" not in source
+    css = (WEB / "css/ide.css").read_text(encoding="utf-8")
+    for marker in ("body.ide-focus .ide-body", "body.ide-focus #ide-sidebar",
+                   "body.ide-focus #ide-agent", "body.ide-focus #ide-split-sidebar",
+                   "display: none !important;"):
+        assert marker in css, marker
+
+
+def test_ide_batches_high_frequency_dom_work():
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in (
+        "function scheduleChangeViews", "changeViewFrame", "requestAnimationFrame(run)",
+        "function cancelScheduledChangeViews",
+        "refreshDirectory(project, parent, { render: false })",
+        "querySelectorAll(\".ide-tree-row\")",
+        "sessionsProject === project && sessionsKey === key",
+        "scheduleChangeViews(project, { editor: false })",
+        "detailOptions",
+        "if (project.swarmTimers.has(swarm)) return;",
+    ):
+        assert marker in source, marker
+    # Selection is an attribute update, not a rebuild of the virtualised window.
+    assert "function paintSelection(project) {\n    if (!project || !isActive(project)) return;\n    paintTreeWindow" not in source
+    # A watcher batch renders the tree after its last folder, not per folder.
+    assert "for (const parent of parents) await refreshDirectory(project, parent);" not in source
+
+
+def test_ide_streams_live_output_and_bounds_long_transcripts():
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in (
+        "const MAX_RENDERED_ENTRIES = 160", "renderLimit: MAX_RENDERED_ENTRIES",
+        "function transcriptNote", "function revealOlderEntries",
+        "function trimTranscriptDom", "function appendEntryDom",
+        "Showing the last ${shown} of ${total} entries.",
+        "function transcriptCompatible", "function refreshFinalAnswer",
+        "paintToolLiveOutput", "ide-tool-live-pre", "entry.liveOutput",
+        'case "swarm_agent_reasoning"', "parallelThinkingBlock", "Expand all",
+        "setParallel = next", "syncParallelThinking",
+        "renderLiveSwarm", "liveSwarmAgent", "Studio.swarm.teamGroups",
+        "ide-live-thinking-text", "ide-live-team-members", "live: \"swarm\"",
+    ):
+        assert marker in source, marker
+    css = (WEB / "css/ide.css").read_text(encoding="utf-8")
+    for marker in (
+        ".ide-entry { display: flex", "content-visibility: auto",
+        ".ide-transcript-note", ".ide-tool-live", ".ide-tool-live-pre",
+        ".ide-parallel-thinking", ".ide-parallel-agent", ".ide-parallel-reasoning",
+        ".ide-entry.thinking { width: 100%", ".ide-entry.swarm.live",
+        ".ide-live-agent", ".ide-live-thinking-text", ".ide-live-agent-body",
+        ".ide-swarm-team-members",
+    ):
+        assert marker in css, marker
+
+
+def test_ide_explorer_keyboard_drag_voice_and_refresh_are_wired():
+    page = render_index()
+    assert page.count('id="ide-tree-refresh"') == 1
+    assert 'title="Refresh files (F5)"' in page
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in (
+        'event.key === "F5"', 'event.key === "F2"',
+        'event.key === "Delete" || event.key === "Backspace"',
+        "function wireTreeDrag", "async function moveEntry",
+        "cannot be moved into itself", "remapOpenTabs",
+        "function runVoiceCommand", "function readLastReply", "onProgress(job)",
+        'add("Dictate a task"', '"Read the last reply aloud"',
+    ):
+        assert marker in source, marker
+    css = (WEB / "css/ide.css").read_text(encoding="utf-8")
+    for marker in (".ide-tree-row.dragging", ".ide-tree-row.drop-target"):
+        assert marker in css, marker
+
+
+def test_updater_surfaces_preflight_backoff_and_periodic_checks():
+    page = render_index()
+    assert page.count('id="update-preflight"') == 1
+    source = (WEB / "js/updates.js").read_text(encoding="utf-8")
+    for marker in (
+        "status.preflight", 'update-preflight', "reasons", "Copy restart command",
+        'Checked ${checked}', '"Check again"', "retry_in", "notes.slice(0, 4000)",
+    ):
+        assert marker in source, marker
+
+
+def test_stylesheets_avoid_paint_heavy_effects_and_contain_scroll_surfaces():
+    styles = {source.name: source.read_text(encoding="utf-8")
+              for source in WEB.glob("css/*.css")}
+    for name, css in styles.items():
+        assert not re.search(r"transition:[^;{}]*box-shadow", css), name
+        assert ":has(" not in css, name
+    assert "body.menu-open { overflow: hidden; }" in styles["shell.css"]
+    assert ".view:not(.hidden):not(.fill)" in styles["shell.css"]
+    boot = (WEB / "js/boot.js").read_text(encoding="utf-8")
+    router = (WEB / "js/router.js").read_text(encoding="utf-8")
+    assert 'document.body.classList.toggle("menu-open", open);' in boot
+    assert 'document.body.classList.remove("menu-open");' in router
+    assert "translateX(-100%)" in styles["components.css"]
+    assert "margin-left: -35%" not in styles["components.css"]
+
+    def rule(name, selector):
+        match = re.search(re.escape(selector) + r"\s*\{([^}]*)\}", styles[name], re.S)
+        assert match, f"{selector} missing from {name}"
+        return match.group(1)
+
+    for name, selector in (
+        ("views.css", ".chat-messages"),
+        ("views.css", ".chat-preview-body"),
+        ("ide.css", ".ide-transcript"),
+        ("ide.css", ".ide-change-review"),
+        ("ide.css", ".code-scroll"),
+        ("agents.css", ".agent-canvas"),
+        ("components.css", ".tool-card"),
+    ):
+        assert "contain: layout paint" in rule(name, selector), selector
+    assert ".install-panel.completed::before" in styles["views.css"]
+    assert ".install-panel.completed .install-progress-fill::after" in styles["views.css"]
 
 
 def test_ide_context_ring_sits_in_the_composer_footer_and_session_can_be_cleaned():
@@ -1803,6 +3785,21 @@ def test_chat_swarm_tools_are_scoped_and_opt_in():
     assert 'id="chat-mode-swarm"' in page
 
 
+def test_chat_solo_uses_the_same_conversation_tools():
+    source = (WEB / "js/views/chat.js").read_text(encoding="utf-8")
+    assert "function toolPayload" in source and "toolPayload(target)" in source
+    assert "function toolsEnabled" in source and "toolsEnabled()" in source
+    assert "function applyToolEvent" in source
+    assert '"tool_start"' in source and '"tool_end"' in source
+    assert "function toolCard" in source and "Tool activity" in source
+    assert "call.cached" in source and "call.attempts" in source
+    assert "format.duration(Number(call.elapsed))" in source
+    assert "Chat tools" in source and "Tools work in both Solo and Swarm" in source
+    assert "assistant.tools = normaliseToolActivity" in source
+    css = (WEB / "css/components.css").read_text(encoding="utf-8")
+    assert ".tool-card" in css and ".tool-call" in css and ".tool-output-text" in css
+
+
 def test_chat_previews_files_a_swarm_writes():
     chat = (WEB / "js/views/chat.js").read_text(encoding="utf-8")
     artifacts = (WEB / "js/artifacts.js").read_text(encoding="utf-8")
@@ -1888,6 +3885,77 @@ console.log(JSON.stringify({
     assert json.loads(result.stdout) == {
         "view": "chat", "title": "Chat", "artifacts": "function", "swarm": "function",
     }
+
+
+def test_canvas_scale_caps_the_backing_store_pixel_budget():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const scale = sandbox.window.Studio.canvasScale;
+const normal = scale(800, 600, 3);
+const huge = scale(3840, 2160, 3);
+console.log(JSON.stringify({
+  normal: [normal.width, normal.height, normal.ratio, normal.capped],
+  huge: [huge.width, huge.height, huge.ratio, huge.capped],
+}));
+"""
+    result = node_script(script, WEB / "js/util.js")
+    assert result["normal"][2] == 3 and result["normal"][3] is False
+    assert result["huge"][0] * result["huge"][1] <= 8_100_000
+    assert result["huge"][2] < 2 and result["huge"][3] is True
+
+
+def test_swarm_team_groups_place_subagents_under_their_team_lead():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const groups = sandbox.window.Studio.swarm.teamGroups([
+  { id: "lead", label: "Lead" },
+  { id: "a", label: "A", lead: "lead" },
+  { id: "b", label: "B", lead: "lead" },
+  { id: "solo", label: "Solo", lead: "missing" },
+]);
+console.log(JSON.stringify(groups.map(group => ({
+  lead: group.leadId,
+  agents: group.agents.map(agent => agent.id),
+}))));
+"""
+    result = node_script(script, WEB / "js/swarm.js")
+    assert result == [
+        {"lead": "lead", "agents": ["a", "b"]},
+        {"lead": "", "agents": ["solo"]},
+    ]
+
+
+def test_swarm_team_groups_render_nested_leads_once_and_break_cycles():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const groups = sandbox.window.Studio.swarm.teamGroups([
+  { id: "r", label: "Root" },
+  { id: "m", label: "Mid", lead: "r" },
+  { id: "l", label: "Leaf", lead: "m" },
+  { id: "x", label: "X", lead: "y" },
+  { id: "y", label: "Y", lead: "x" },
+  { id: "l", label: "Leaf duplicate", lead: "r" },
+]);
+console.log(JSON.stringify(groups.map(group => ({
+  lead: group.leadId,
+  agents: group.agents.map(agent => agent.id),
+}))));
+"""
+    result = node_script(script, WEB / "js/swarm.js")
+    assert result == [
+        {"lead": "r", "agents": []},
+        {"lead": "m", "agents": ["l"]},
+        {"lead": "", "agents": ["x", "y"]},
+    ]
 
 
 def test_swarm_module_tracks_agents_and_survives_snapshots():
@@ -1989,6 +4057,42 @@ console.log(JSON.stringify({
     }
 
 
+def test_swarm_outcome_distinguishes_run_failure_and_cancellation():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const outcome = sandbox.window.Studio.swarm.outcome;
+const done = [{status: "done"}, {status: "done"}];
+console.log(JSON.stringify({
+  completed: outcome({finished: true, status: "completed", ok: true}, true, done),
+  failed: outcome({finished: true, status: "failed", ok: false}, true, done),
+  failedTool: outcome({finished: true, status: "completed"}, false, done),
+  cancelled: outcome({finished: true, status: "cancelled"}, false, done),
+  partial: outcome({finished: true, status: "completed", ok: true}, true,
+                   [{status: "done"}, {status: "failed"}]),
+  running: outcome({status: "running"}, true, [{status: "running"}]),
+  timed: outcome({finished: true, status: "completed", ok: true, timedOut: true,
+                  assembled: true}, true, done),
+}));
+"""
+    result = node_script(script, WEB / "js/swarm.js")
+    assert result["completed"]["failed"] is False
+    assert result["completed"]["finished"] is True
+    assert result["failed"]["failed"] is True
+    assert result["failedTool"]["failed"] is True
+    assert result["cancelled"]["cancelled"] is True
+    assert result["partial"]["agentFailed"] == 1
+    assert result["partial"]["failed"] is False
+    assert result["running"]["finished"] is False
+    assert result["timed"]["timedOut"] is True
+    assert result["timed"]["assembled"] is True
+
+    ide = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    assert "Studio.swarm.outcome(meta, entry.ok, agents)" in ide
+
+
 def test_native_dom_append_never_receives_an_array_as_one_argument():
     direct_map = re.compile(r"\.append\(\s*(?!\.\.\.)[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\.map\(")
     for source in WEB.glob("js/**/*.js"):
@@ -2023,3 +4127,120 @@ def test_static_assets_are_served_with_csp_and_cannot_escape(tmp_path):
                       "/css/views.css", "/css/ide.css", "/img/favicon.svg"):
             with urllib.request.urlopen(base + asset, timeout=15) as response:
                 assert response.status == 200 and response.read()
+
+
+def test_swarm_normalizes_a_stored_mission_and_watch_snapshots_keep_changed_files():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const swarm = sandbox.window.Studio.swarm;
+const stored = swarm.applySnapshot({
+  todos: {
+    steps: [{id: "t1", text: "Read", status: "done"},
+            {id: "t2", text: "Verify", status: "active"}],
+    total: 3, done: 1, counts: {active: 1, pending: 1},
+  },
+  meta: {changedFiles: ["out.md"]},
+}, {});
+const snapshot = swarm.applySnapshot(swarm.create(), {
+  changed_files: ["report.md", "notes.md"],
+});
+console.log(JSON.stringify({
+  todos: stored.todos.map(step => step.id),
+  total: stored.progress.total,
+  done: stored.progress.done,
+  active: stored.progress.counts.active,
+  storedFiles: stored.meta.changedFiles,
+  snapshotFiles: snapshot.meta.changedFiles,
+}));
+"""
+    result = node_script(script, WEB / "js/swarm.js")
+    assert result == {
+        "todos": ["t1", "t2"], "total": 3, "done": 1, "active": 1,
+        "storedFiles": ["out.md"], "snapshotFiles": ["report.md", "notes.md"],
+    }
+
+
+def test_the_event_stream_reports_a_truncated_reply():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = {
+  window: { Studio: {} }, console, TextDecoder, TextEncoder, fetch: null,
+};
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const Studio = sandbox.window.Studio;
+function response(chunks) {
+  const encoder = new TextEncoder();
+  let index = 0;
+  return {
+    ok: true,
+    headers: { get: () => "text/event-stream" },
+    body: {
+      getReader() {
+        return {
+          async read() {
+            if (index >= chunks.length) return { done: true };
+            return { done: false, value: encoder.encode(chunks[index++]) };
+          },
+        };
+      },
+    },
+  };
+}
+async function run(chunks) {
+  sandbox.fetch = async () => response(chunks);
+  const seen = [];
+  const outcome = await Studio.stream("/api/chat/stream", {}, {
+    onEvent: event => seen.push(event.type),
+  });
+  return { terminal: outcome.terminal, seen };
+}
+(async () => {
+  const truncated = await run(['data: {"type":"delta","text":"hi"}\n']);
+  const complete = await run(['data: {"type":"done","reply":"ok"}\n\n']);
+  const trailing = await run(['data: {"type":"done","reply":"ok"}\n']);
+  console.log(JSON.stringify({ truncated, complete, trailing }));
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+    result = node_script(script, WEB / "js/api.js")
+    assert result["truncated"] == {"terminal": False, "seen": ["delta"]}
+    assert result["complete"] == {"terminal": True, "seen": ["done"]}
+    assert result["trailing"] == {"terminal": True, "seen": ["done"]}
+
+
+def test_chat_run_actions_are_safe_around_streaming_and_navigation():
+    chat = (WEB / "js/views/chat.js").read_text(encoding="utf-8")
+    assert re.search(r"target\.messages\.push\(assistant\);\s*setStreaming\(true\);\s*renderMessages\(\);",
+                     chat)
+    assert len(re.findall(r"const cancelAssistant = \(\) => \{", chat)) == 2
+    assert chat.count("outcome.terminal") == 2
+    assert "requestSettings(target.settings)" in chat and "...target.settings," not in chat
+    assert "state.composerEpoch !== epoch" in chat
+    assert "const pendingSave = savesById.get(id);" in chat
+    assert "state.doc !== target" in chat
+    assert "function requestSettings(settings)" in chat
+    assert "const target = state.doc;" in chat
+
+
+def test_ide_saves_watch_reloads_and_background_runs_are_state_safe():
+    ide = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in (
+        "const sent = Studio.editor.encodeEol(tab.content",
+        "if (current === sent)",
+        "if (!startedDirty && tab.dirty)",
+        "const data = tab.kind === \"text\" && !tab.partial",
+        "const active = isActive(project);",
+        "async function openFile(path, line, target)",
+        "openFile(path, 0, project)",
+        "openFile(result.path, 0, project)",
+        "project.sessionToken !== sessionToken",
+        "++project.searchToken",
+        "function detachLive(project)",
+        "const hadLive = Boolean(project.live);",
+        "\"ide-recent-\"",
+        "if (project && !isActive(project)) return;",
+    ):
+        assert marker in ide, marker

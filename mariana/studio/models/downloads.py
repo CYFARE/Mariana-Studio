@@ -155,7 +155,8 @@ def validate_repo(repo: str) -> str:
 
 def _safe_relative(path: str) -> Path:
     relative = Path(path)
-    if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+    if (relative.is_absolute() or relative.drive or relative.root
+            or ".." in relative.parts or not relative.parts):
         raise BadRequestError(f"Refusing unsafe file path from the repository: {path}")
     return relative
 

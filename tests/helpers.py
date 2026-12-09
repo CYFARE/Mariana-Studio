@@ -54,11 +54,14 @@ def request_error(url: str, payload=None, method: str | None = None,
     try:
         request(url, payload, method=method, headers=headers)
     except urllib.error.HTTPError as error:
-        body = error.read().decode("utf-8", errors="replace")
         try:
-            return error.code, json.loads(body)
-        except json.JSONDecodeError:
-            return error.code, {"error": body}
+            body = error.read().decode("utf-8", errors="replace")
+            try:
+                return error.code, json.loads(body)
+            except json.JSONDecodeError:
+                return error.code, {"error": body}
+        finally:
+            error.close()
     raise AssertionError(f"{url} was expected to fail")
 
 

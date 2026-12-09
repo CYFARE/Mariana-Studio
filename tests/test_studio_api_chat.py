@@ -8,7 +8,7 @@ import urllib.request
 
 import pytest
 
-from mariana.studio.errors import ConflictError
+from mariana.studio.errors import BadRequestError, ConflictError
 from tests.helpers import (
     mock_provider, read_events, request, request_error, serving, studio, wait_for,
 )
@@ -48,6 +48,31 @@ class FakeSwarm:
             yield event
         if self.failure:
             raise self.failure
+
+
+class FakeSolo:
+    """A stand-in for Chat's Solo tool loop so the routes can be tested."""
+
+    def __init__(self, events=None):
+        self.events = events or []
+        self.prepared = []
+        self.chat_requests = []
+
+    def prepare(self, config):
+        self.prepared.append(config)
+        raw = config.get("tools")
+        if raw is not None and not isinstance(raw, dict):
+            raise BadRequestError("tools must be an object with files, write and web flags")
+        tools = [{"id": "file.read"}] if (raw or {}).get("files") else []
+        return type("Request", (), {"tools": tools})()
+
+    def stream(self, request, cancelled):
+        for event in self.events:
+            yield event
+
+    def chat(self, request):
+        self.chat_requests.append(request)
+        return {"reply": "agent answer", "tools": {"calls": []}}
 
 
 def test_chat_endpoints_reject_non_object_json(api):
@@ -98,6 +123,92 @@ def test_a_disconnect_cancels_the_swarm_stream(api):
     finally:
         response.close()
     assert wait_for(lambda: cancelled and cancelled[0].is_set(), timeout=5)
+
+
+def test_a_tool_request_routes_through_the_solo_loop(api):
+    server, base, _ = api
+    fake = FakeSolo([
+        {"type": "tool_start", "id": "1-0", "tool": "file.read"},
+        {"type": "done", "reply": "answer", "tools": {"calls": []}},
+    ])
+    server.app.chat_solo = fake
+    payload = {**PAYLOAD, "chat_id": "chat-abcdef", "tools": {"files": True}}
+    events = read_events(base + "/api/chat/stream", payload)
+    assert [event["type"] for event in events] == ["tool_start", "done"]
+    assert events[-1]["reply"] == "answer"
+    assert fake.prepared == [payload]
+
+    result = request(base + "/api/chat", payload)
+    assert result == {"reply": "agent answer", "tools": {"calls": []}}
+    assert fake.chat_requests
+
+
+def test_a_real_solo_tool_stream_runs_over_http(api):
+    _, base, root = api
+    workspace = root / "agent-workspace" / "files" / "chats" / "chat-tool12"
+    workspace.mkdir(parents=True)
+    (workspace / "notes.txt").write_text("hello from the workspace", encoding="utf-8")
+
+    def answer(handler, payload):
+        messages = payload.get("messages") or []
+        body = "\n".join(str(message.get("content") or "") for message in messages)
+        if "Tool result for file.read" in body:
+            reply = json.dumps({"final": "The notes say hello."})
+        else:
+            reply = json.dumps({"tool": "file.read", "input": {"path": "notes.txt"}})
+        return 200, {
+            "id": "chatcmpl-solo", "object": "chat.completion",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": reply},
+                          "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+        }
+
+    provider = mock_provider({("POST", "/v1/chat/completions"): answer})
+    with serving(provider) as upstream:
+        request(base + "/api/models/endpoints", {
+            "name": "Solo provider", "kind": "openai",
+            "base_url": f"{upstream}/v1", "model": "m",
+        })
+        events = read_events(base + "/api/chat/stream", {
+            "model": "endpoint:solo-provider",
+            "messages": [{"role": "user", "content": "Read the notes."}],
+            "chat_id": "chat-tool12",
+            "tools": {"files": True, "web": False},
+        }, limit=100)
+
+    assert events[0]["type"] == "start"
+    tool_start = next(event for event in events if event["type"] == "tool_start")
+    tool_end = next(event for event in events if event["type"] == "tool_end")
+    assert tool_start["tool"] == "file.read"
+    assert tool_end["ok"] is True
+    assert "hello from the workspace" in json.dumps(tool_end["output"], ensure_ascii=False)
+    done = events[-1]
+    assert done["type"] == "done"
+    assert done["reply"] == "The notes say hello."
+    assert done["tools"]["calls"][0]["tool"] == "file.read"
+    assert "".join(event["text"] for event in events if event["type"] == "delta") == (
+        "The notes say hello.")
+
+
+def test_a_plain_chat_never_enters_the_solo_loop(api):
+    server, base, _ = api
+
+    class ExplodingSolo:
+        def prepare(self, config):
+            raise AssertionError("Solo must not run without a tools request")
+
+    server.app.chat_solo = ExplodingSolo()
+    status, error = request_error(base + "/api/chat/stream", {
+        "model": "missing", "messages": [{"role": "user", "content": "hi"}]})
+    assert status == 400 and "Model not found" in error["error"]
+
+
+def test_a_malformed_tools_value_is_rejected_before_the_stream_opens(api):
+    server, base, _ = api
+    server.app.chat_solo = FakeSolo()
+    status, error = request_error(base + "/api/chat/stream", {
+        **PAYLOAD, "tools": ["file.read"], "chat_id": "chat-abcdef"})
+    assert status == 400 and "tools must be an object" in error["error"]
 
 
 def test_swarm_route_forwards_events_and_closes_the_stream(api):
@@ -179,3 +290,22 @@ def test_a_real_chat_swarm_streams_over_http(api):
     assert done["swarm"]["status"] == "completed"
     assert len(done["swarm"]["agents"]) == 2
     assert done["usage"]["completion_tokens"] > 0
+
+
+def test_completion_routes_accept_a_conversation_above_the_default_body_cap(api):
+    server, base, _ = api
+    solo = FakeSolo()
+    swarm = FakeSwarm([{"type": "done", "reply": "answer"}])
+    server.app.chat_solo = solo
+    server.app.chat_swarm = swarm
+    content = "x" * 1_200_000
+    payload = {"model": "fake", "messages": [{"role": "user", "content": content}],
+               "tools": {"files": True}, "chat_id": "chat-abcdef"}
+
+    result = request(base + "/api/chat", payload)
+    assert result == {"reply": "agent answer", "tools": {"calls": []}}
+    assert len(solo.prepared[0]["messages"][0]["content"]) == len(content)
+
+    events = read_events(base + "/api/chat/swarm/stream", payload)
+    assert events[-1]["type"] == "done"
+    assert len(swarm.prepared[0]["messages"][0]["content"]) == len(content)

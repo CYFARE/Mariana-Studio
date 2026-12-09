@@ -7,9 +7,10 @@ the filesystem directly.
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
-from ..errors import BadRequestError
+from ..errors import BadRequestError, StudioError
 from ..http import EventStream, Response, Router, accepted, created
 from ..ide import MAX_FILE_BYTES, MAX_READ_LINES
 from ..validation import flag
@@ -55,6 +56,27 @@ def open_workspace(app, request):
     return created({"workspace": workspace, "external": workspace.get("external", True)})
 
 
+@router.get("/api/ide/worktrees")
+def list_worktrees(app, request):
+    """Git worktrees created for focused delegation."""
+    return {"worktrees": app.ide.list_worktrees(request.arg("workspace") or None)}
+
+
+@router.post("/api/ide/workspaces/{id}/worktrees")
+def create_worktree(app, request):
+    """Create a detached Git worktree that a subagent can edit in isolation."""
+    body = request.json
+    return created(app.ide.create_worktree(
+        request.params["id"], str(body.get("label") or "")))
+
+
+@router.delete("/api/ide/worktrees/{worktree_id}")
+def remove_worktree(app, request):
+    """Remove a delegation worktree; uncommitted work requires force."""
+    return app.ide.remove_worktree(
+        request.params["worktree_id"], force=request.flag("force"))
+
+
 @router.get("/api/ide/workspaces/{id}")
 def read_workspace(app, request):
     """One workspace with its file and language statistics."""
@@ -74,6 +96,14 @@ def read_tree(app, request):
     return app.ide.tree(
         request.params["id"], request.arg("path"),
         request.int_arg("depth", 0, 0, 8),
+    )
+
+
+@router.get("/api/ide/workspaces/{id}/changes")
+def read_changes(app, request):
+    """Files changed on disk after ``since``; ``since=0`` requests a reset."""
+    return app.ide.read_workspace_changes(
+        request.params["id"], request.int_arg("since", 0, 0, 10**9),
     )
 
 
@@ -198,6 +228,24 @@ def preview_context(app, request):
     return app.ide.context_preview(request.params["id"], request.json)
 
 
+@router.get("/api/ide/workspaces/{id}/memory")
+def read_memory(app, request):
+    """Everything this workspace remembers from earlier runs."""
+    return app.ide.memory_snapshot(request.params["id"])
+
+
+@router.delete("/api/ide/workspaces/{id}/memory")
+def clear_memory(app, request):
+    """Forget every memory item for this workspace."""
+    return app.ide.clear_memory(request.params["id"])
+
+
+@router.delete("/api/ide/workspaces/{id}/memory/{item_id}")
+def forget_memory(app, request):
+    """Forget one memory item."""
+    return app.ide.forget_memory(request.params["id"], request.params["item_id"])
+
+
 @router.get("/api/ide/voice")
 def read_voice(app, request):
     """Local speech-to-text availability, accepted formats and privacy notes."""
@@ -208,6 +256,31 @@ def read_voice(app, request):
 def transcribe_voice(app, request):
     """Start a background transcription of one short microphone recording."""
     return accepted(app.voice.transcribe(request.large_json(12_000_000)))
+
+
+@router.post("/api/ide/workspaces/{id}/terminal")
+def run_terminal(app, request):
+    """Server-sent events for one command typed into the IDE terminal."""
+    body = request.json
+    app.ide.workspace_path(request.params["id"])  # fail with 404 before opening a stream
+    cancelled = threading.Event()
+
+    def events():
+        try:
+            yield from app.ide.terminal_stream(
+                request.params["id"], body.get("command"),
+                cwd=body.get("cwd") or "", timeout=body.get("timeout"),
+                cancelled=cancelled,
+            )
+        except StudioError as error:
+            yield {"type": "error", **error.payload()}
+        except Exception as error:  # noqa: BLE001 - the stream has started; report in-band
+            yield {"type": "error", "error": str(error) or type(error).__name__,
+                   "code": "server_error"}
+        finally:
+            cancelled.set()
+
+    return EventStream(events())
 
 
 @router.post("/api/ide/workspaces/{id}/search")
@@ -226,7 +299,66 @@ def check_diagnostics(app, request):
 @router.get("/api/ide/workspaces/{id}/sessions")
 def list_sessions(app, request):
     """Coding conversations in this workspace, newest first."""
-    return {"sessions": app.ide.list_sessions(request.params["id"])}
+    return {"sessions": app.ide.list_sessions(
+        request.params["id"], include_archived=request.flag("archived"))}
+
+
+@router.get("/api/ide/threads")
+def list_threads(app, request):
+    """Every conversation across projects for the global thread switcher."""
+    raw = request.arg("archived")
+    archived = None if raw in (None, "") else raw in {"1", "true", "yes", "on"}
+    return {"threads": app.ide.threads(
+        request.arg("query"), archived, request.int_arg("limit", 200, 1, 500))}
+
+
+@router.post("/api/ide/sessions/{session_id}/title")
+def generate_title(app, request):
+    """Regenerate a conversation title with the selected or supplied model."""
+    body = request.json
+    return {"session": app.ide.generate_title(
+        request.params["session_id"], str(body.get("model") or ""))}
+
+
+@router.post("/api/ide/sessions/{session_id}/continue")
+def continue_session(app, request):
+    """Start a new thread seeded with a summary of an existing conversation."""
+    return created({"session": app.ide.continue_session(request.params["session_id"])})
+
+
+@router.get("/api/ide/sessions/{session_id}/review")
+def review_session(app, request):
+    """Pending file changes and their hunks for the review panes."""
+    return app.ide.review(request.params["session_id"])
+
+
+@router.post("/api/ide/sessions/{session_id}/changes/keep")
+def keep_change(app, request):
+    """Mark one changed file reviewed without changing it."""
+    return app.ide.accept_change(request.params["session_id"],
+                                 str(request.json.get("path") or ""))
+
+
+@router.post("/api/ide/sessions/{session_id}/changes/revert")
+def revert_change(app, request):
+    """Restore one changed file to its pre-agent snapshot."""
+    return app.ide.revert_change(request.params["session_id"],
+                                 str(request.json.get("path") or ""))
+
+
+@router.post("/api/ide/sessions/{session_id}/changes/hunks")
+def review_hunks(app, request):
+    """Accept or revert selected hunks in one changed file."""
+    body = request.json
+    path = str(body.get("path") or "")
+    indices = body.get("hunks")
+    indices = [int(item) for item in indices if isinstance(item, int)] if isinstance(indices, list) else []
+    action = str(body.get("action") or "keep")
+    if action not in {"keep", "revert"}:
+        raise BadRequestError("action must be keep or revert")
+    if action == "revert":
+        return app.ide.revert_hunks(request.params["session_id"], path, indices)
+    return app.ide.accept_hunks(request.params["session_id"], path, indices)
 
 
 @router.post("/api/ide/sessions/{session_id}/consolidate")
@@ -258,6 +390,33 @@ def stream_run(app, request):
     return EventStream(app.ide.stream_run(
         request.params["run_id"], request.int_arg("since", 0, 0, 10**9),
     ))
+
+
+@router.post("/api/ide/runs/{run_id}/steer")
+def steer_run(app, request):
+    """Deliver a message to a running agent at its next model turn."""
+    body = request.json
+    return app.ide.steer_run(request.params["run_id"], str(body.get("message") or ""))
+
+
+@router.post("/api/ide/runs/{run_id}/permission")
+def answer_permission(app, request):
+    """Allow or deny one tool call that is waiting for approval."""
+    body = request.json
+    return app.ide.answer_permission(
+        request.params["run_id"], str(body.get("request_id") or ""),
+        str(body.get("decision") or ""),
+    )
+
+
+@router.post("/api/ide/runs/{run_id}/elicitation")
+def answer_elicitation(app, request):
+    """Answer one structured question the agent asked mid-run."""
+    body = request.json
+    return app.ide.answer_elicitation(
+        request.params["run_id"], str(body.get("request_id") or ""),
+        str(body.get("answer") or ""),
+    )
 
 
 @router.post("/api/ide/runs/{run_id}/cancel")

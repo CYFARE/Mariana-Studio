@@ -96,6 +96,26 @@ class Config:
     # --- loop regularisation ---------------------------------------------------
     loop_dropout: bool = True      # sample loop count in {1..max_loops} per step
 
+    # --- CF-LoopT: cross-frequency loop transformer ----------------------------
+    # Off by default so every existing checkpoint keeps its parameter layout.
+    # When enabled, shared core blocks receive a loop-index embedding, a gated
+    # re-injection of the token embedding, and a slow state that is coupled to
+    # the fast working state across loop iterations. Loop probes add any-depth
+    # supervision on the tied LM head.
+    cf_loopt: bool = False
+    w_cf_depth: float = 0.2        # any-depth probe cross-entropy weight
+    w_cf_entropy: float = 0.01     # sharp early-exit regularisation weight
+    w_cf_consistency: float = 0.05  # probe-to-final self-distillation weight
+    w_cf_exit: float = 0.1         # exit-policy BCE against final-output agreement
+    w_cf_ponder: float = 0.01      # expected-depth (ponder) cost weight
+    w_cf_prior: float = 0.01       # KL to a geometric halting prior
+    cf_prior_lambda: float = 0.5   # prior continuation rate (0..1, exclusive)
+    cf_loop_curriculum: bool = True  # ramp sampled depths over training
+    cf_full_depth_prob: float = 0.25  # keep evaluating the maximum depth
+    # Cache-free inference halting: stop after a loop when the mean exit
+    # probability reaches this value. 0 keeps canonical full depth.
+    cf_halt_threshold: float = 0.0
+
     # --- loss weights ------------------------------------------------------------
     w_ar: float = 1.0
     w_diff: float = 1.0

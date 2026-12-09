@@ -10,12 +10,15 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from mariana import memory
 from mariana.cli import cfg_from_args, cmd_train, parse_args
 from mariana.config import Config
 from mariana.data import build_dataset
 from mariana.device import Amp
 from mariana.model import MarianaLM
 from mariana.train import (
+    AUTO_COMPILE_MIN_STEPS,
+    auto_compile,
     corrupt_batch,
     evaluate,
     hybrid_losses,
@@ -24,6 +27,7 @@ from mariana.train import (
     save_checkpoint,
     train as train_model,
     train_step,
+    _fit_training_batch,
 )
 
 
@@ -40,6 +44,37 @@ def tiny_cfg(fast: bool = True) -> Config:
         mlp_mult=2,
         fast_train=fast,
     )
+
+
+def test_the_default_test_suite_does_not_initialize_cuda():
+    if os.environ.get("MARIANA_TEST_CUDA") == "1":
+        pytest.skip("CUDA parity tests are opted in")
+    assert not torch.cuda.is_available()
+
+
+def test_training_preflight_stops_before_an_impossible_allocation(monkeypatch):
+    from types import SimpleNamespace
+
+    args = SimpleNamespace(batch=100_000, grad_accum=1)
+    monkeypatch.setattr("mariana.train.memory.snapshot",
+                        lambda: {"available": 64 * memory.MIB,
+                                 "source": "/proc/meminfo"})
+    monkeypatch.delenv("MARIANA_ALLOW_LOW_MEMORY", raising=False)
+    with pytest.raises(memory.MemoryPressureError, match="MARIANA_ALLOW_LOW_MEMORY"):
+        _fit_training_batch(tiny_cfg(), args, torch.device("cpu"), 100_000)
+
+
+def test_training_preflight_reduces_the_batch_to_fit(monkeypatch):
+    from types import SimpleNamespace
+
+    args = SimpleNamespace(batch=100_000, grad_accum=1)
+    monkeypatch.setattr("mariana.train.memory.snapshot",
+                        lambda: {"available": 1_024 * memory.MIB,
+                                 "source": "/proc/meminfo"})
+    monkeypatch.delenv("MARIANA_ALLOW_LOW_MEMORY", raising=False)
+    _fit_training_batch(tiny_cfg(), args, torch.device("cpu"), 1_000)
+    assert args.batch < 100_000
+    assert args.grad_accum >= 1
 
 
 class CountingLM(MarianaLM):
@@ -106,6 +141,87 @@ def test_fixed_shape_losses_match_selected_reference():
         torch.testing.assert_close(losses[key], value, atol=1e-6, rtol=1e-6)
 
 
+def test_legacy_align_uses_the_detached_ar_distribution_as_teacher():
+    """Pin the KL direction: KL(AR || diffusion), not its reverse."""
+    torch.manual_seed(0)
+    cfg = tiny_cfg(fast=False)
+    model = MarianaLM(cfg).eval()
+    _, batch, causal = make_batch(model, cfg)
+    inputs, targets, originals, times, region, mask, flex = batch
+    losses = hybrid_losses(
+        model, inputs, targets, originals, times, region, mask, flex,
+        cfg, causal, cfg.max_loops,
+    )
+    zeros = torch.zeros_like(region)
+    with torch.no_grad():
+        logits_ar, _, _ = model(originals, zeros, zeros, causal)
+        logits, _, _ = model(
+            inputs, times, region, mask, n_loops=cfg.max_loops
+        )
+        ar = torch.log_softmax(logits_ar[:, :-1], dim=-1)
+        diffusion = torch.log_softmax(logits[:, 1:], dim=-1)
+        draft = region[:, 1:].float()
+        n_draft = draft.sum()
+        teacher_first = ((ar.exp() * (ar - diffusion)).sum(-1) * draft).sum() / n_draft
+        diffusion_first = (
+            (diffusion.exp() * (diffusion - ar)).sum(-1) * draft
+        ).sum() / n_draft
+    torch.testing.assert_close(
+        losses["align"].detach(), teacher_first, atol=1e-6, rtol=1e-6
+    )
+    assert abs(float(diffusion_first - teacher_first)) > 1e-6
+
+
+@pytest.mark.parametrize("fast", [True, False])
+def test_narrow_batches_use_a_matching_causal_mask(fast):
+    """corrupt_batch supports narrow smoke batches; legacy must too."""
+    cfg = tiny_cfg(fast=fast)
+    model = MarianaLM(cfg)
+    width = 8  # shorter than cfg.ctx_len + 1
+    x = torch.randint(0, 256, (2, width))
+    inputs, targets, originals, times, region, mask, flex = corrupt_batch(x, cfg)
+    assert inputs.shape == originals.shape == (2, width - 1)
+    causal = make_causal_mask(cfg.ctx_len).unsqueeze(0).unsqueeze(0)
+    losses = hybrid_losses(
+        model, inputs, targets, originals, times, region, mask, flex,
+        cfg, causal, cfg.max_loops,
+    )
+    assert torch.isfinite(losses["total"])
+    losses["total"].backward()
+
+
+def test_corrupt_batch_reports_the_real_minimum_row_width():
+    cfg = tiny_cfg()
+    with pytest.raises(ValueError, match=r"at least 3 bytes per row.*got 2 bytes"):
+        corrupt_batch(torch.zeros(1, 2, dtype=torch.long), cfg)
+    # BOS + one context byte + one target is the shortest usable row.
+    inputs, targets, originals, times, region, mask, flex = corrupt_batch(
+        torch.zeros(1, 3, dtype=torch.long), cfg
+    )
+    assert inputs.shape == originals.shape == (1, 2)
+    assert (times >= 0).all() and (region >= 0).all() and (region <= 1).all()
+
+
+def test_evaluate_builds_the_batch_on_the_model_device(monkeypatch):
+    cfg = tiny_cfg()
+    model = MarianaLM(cfg)
+    seen = {}
+    real = corrupt_batch
+
+    def spy(x, cfg_, **kwargs):
+        seen.update(kwargs)
+        return real(x, cfg_, **kwargs)
+
+    monkeypatch.setattr("mariana.train.corrupt_batch", spy)
+    loader = [(torch.randint(0, 256, (2, cfg.ctx_len + 1)),)]
+    result = evaluate(
+        model, loader, torch.device("cpu"), cfg, Amp(torch.device("cpu")),
+        make_causal_mask(cfg.ctx_len).unsqueeze(0).unsqueeze(0),
+    )
+    assert result and torch.isfinite(torch.tensor(result["total"]))
+    assert seen.get("device") == torch.device("cpu")
+
+
 def test_legacy_keeps_two_forward_passes():
     cfg = tiny_cfg(fast=False)
     model = CountingLM(cfg)
@@ -117,6 +233,51 @@ def test_legacy_keeps_two_forward_passes():
     )
     assert model.forward_calls == 2
     assert torch.isfinite(losses["align"])
+
+
+def test_legacy_ar_pass_uses_the_fused_causal_kernel(monkeypatch):
+    """The clean AR pass must pass the flag, not a materialised (B,L,L) mask."""
+    cfg = tiny_cfg(fast=False)
+    model = MarianaLM(cfg)
+    calls: list[tuple[tuple, dict]] = []
+    original = MarianaLM.forward
+
+    def spy(self, *args, **kwargs):
+        calls.append((args, dict(kwargs)))
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(MarianaLM, "forward", spy)
+    _, batch, causal = make_batch(model, cfg)
+    inputs, targets, originals, times, region, mask, flex = batch
+    hybrid_losses(
+        model, inputs, targets, originals, times, region, mask, flex,
+        cfg, causal, cfg.max_loops,
+    )
+    ar_args, ar_kwargs = calls[0]
+    assert ar_kwargs.get("causal_attn") is True
+    assert ar_args[3] is None, "the AR pass must not materialise a mask"
+    assert "causal_attn" not in calls[1][1]
+
+
+def test_auto_compile_covers_long_dense_and_latent_cuda_runs():
+    cfg = Config()
+    cuda = torch.device("cuda")
+    assert auto_compile(cuda, cfg, AUTO_COMPILE_MIN_STEPS)
+    assert not auto_compile(cuda, cfg, AUTO_COMPILE_MIN_STEPS - 1)
+    assert not auto_compile(torch.device("cpu"), cfg, AUTO_COMPILE_MIN_STEPS * 10)
+    # SAINT's static thought loop compiles profitably. MoE is excluded: the
+    # grouped FFN graph break makes the net gain architecture-dependent.
+    assert auto_compile(cuda, Config(use_latent=True), AUTO_COMPILE_MIN_STEPS)
+    assert not auto_compile(
+        cuda, Config(use_latent=True, use_moe=True), AUTO_COMPILE_MIN_STEPS
+    )
+    assert not auto_compile(cuda, Config(use_moe=True), AUTO_COMPILE_MIN_STEPS)
+
+
+def test_compile_flag_is_a_tri_state_default():
+    assert parse_args(["train"]).compile is None
+    assert parse_args(["train", "--compile"]).compile is True
+    assert parse_args(["train", "--no-compile"]).compile is False
 
 
 def test_fast_prefix_ar_is_exact_clean_ar():
@@ -173,6 +334,28 @@ def test_vectorized_corruption_and_masks():
             assert (block == block[0]).all()
 
 
+def test_grouped_weight_grad_matches_the_expert_loop():
+    """Balanced and collapsed routing must both produce exact weight grads."""
+    from mariana.model import _grouped_weight_grad
+
+    torch.manual_seed(0)
+    experts, k, n = 4, 8, 6
+    for counts in ([5, 5, 5, 5], [1, 0, 4, 3], [14, 2, 2, 2]):
+        total = sum(counts)
+        offsets = torch.tensor(counts, dtype=torch.int32).cumsum(0)
+        x = torch.randn(total, k)
+        grad = torch.randn(total, n)
+        weight = torch.zeros(experts, k, n)
+        actual = _grouped_weight_grad(x, grad, weight, offsets)
+        expected = torch.zeros_like(weight)
+        start = 0
+        for expert, size in enumerate(counts):
+            if size:
+                expected[expert] = x[start : start + size].T @ grad[start : start + size]
+            start += size
+        torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-6)
+
+
 def test_fast_cli_and_checkpoint_default():
     args = parse_args(["train", "--fast"])
     assert cfg_from_args(args).fast_train
@@ -220,10 +403,49 @@ def test_grouped_moe_matches_reference(dtype):
     assert grouped._gate_up_cache[0] != previous_version
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA grouped-MM test")
+def test_grouped_moe_keeps_fp32_autocast_at_fp32_precision():
+    """An fp32 autocast request must not silently select the fp16 kernel."""
+    from mariana.model import SparseMoEFFN
+
+    values = dict(
+        dim=64, mlp_mult=2, use_moe=True, moe_experts=4, moe_topk=2,
+        ctx_len=tiny_cfg().ctx_len, n_heads=4, n_pre=1, n_core=1, n_post=1,
+        max_loops=2,
+    )
+    torch.manual_seed(0)
+    reference = SparseMoEFFN(Config(grouped_moe=False, **values)).cuda()
+    grouped = SparseMoEFFN(Config(grouped_moe=True, **values)).cuda()
+    grouped.load_state_dict(reference.state_dict())
+    x = torch.randn(4, 16, 64, device="cuda") * 8
+    with torch.autocast("cuda", dtype=torch.float32):
+        expected, expected_lb = reference(x)
+        actual, actual_lb = grouped(x)
+    torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(actual_lb, expected_lb, atol=1e-6, rtol=1e-6)
+
+
 def test_grouped_moe_cli_fallback():
     args = parse_args(["train", "--moe", "--no-grouped-moe"])
     assert not cfg_from_args(args).grouped_moe
     assert cfg_from_args(parse_args(["train", "--moe"])).grouped_moe
+
+
+def test_grouped_moe_fused_cache_is_cleared_on_module_move():
+    """The fused gate/up cache must not survive .to(device/dtype)."""
+    from mariana.model import SparseMoEFFN
+
+    cfg = tiny_cfg()
+    cfg.dim = 64
+    cfg.mlp_mult = 2
+    cfg.use_moe = True
+    cfg.moe_experts = 2
+    cfg.moe_topk = 1
+    cfg.grouped_moe = True
+    module = SparseMoEFFN(cfg)
+    assert module._fused_gate_up() is not None
+    module.to(torch.float64)
+    assert module._gate_up_cache is None
 
 
 def test_small_corpus_validation_is_source_disjoint():
@@ -338,6 +560,24 @@ def test_flex_mask_receives_the_causal_annealing_rows():
     assert captured["causal_only"].tolist() == [True, True, True]
 
 
+def test_compiled_flex_requires_a_kernel_sized_head(monkeypatch):
+    from mariana.train import _flex_available
+
+    monkeypatch.setattr("mariana.train.HAS_FLEX", True)
+    cfg = tiny_cfg()
+    cuda = torch.device("cuda")
+    cfg.dim, cfg.n_heads = 32, 4  # head size 8
+    # The eager fallback materialises the score matrix and is much slower than
+    # SDPA, so FlexAttention is only selected with torch.compile.
+    assert not _flex_available(True, cfg, cuda, compiled=False)
+    assert not _flex_available(True, cfg, cuda, compiled=True)
+    cfg.dim = 64  # head size 16
+    assert _flex_available(True, cfg, cuda, compiled=True)
+    assert not _flex_available(True, cfg, cuda, compiled=False)
+    assert not _flex_available(True, cfg, torch.device("cpu"), compiled=True)
+    assert not _flex_available(False, cfg, cuda, compiled=True)
+
+
 def test_a_failed_checkpoint_write_keeps_the_previous_file(tmp_path):
     cfg = tiny_cfg()
     model = MarianaLM(cfg)
@@ -392,6 +632,49 @@ def test_invalid_geometry_is_rejected_before_training(dim, heads, message):
     ])
     with pytest.raises(ValueError, match=message):
         train_model(args, cfg_from_args(args), torch.device("cpu"))
+
+
+@pytest.mark.parametrize("flag", ["--n-pre", "--n-core", "--n-post"])
+def test_negative_block_counts_are_rejected(flag):
+    args = parse_args([
+        "train", flag, "-1", "--steps", "1", "--no-gen", "--device", "cpu",
+    ])
+    with pytest.raises(ValueError, match="zero or greater"):
+        train_model(args, cfg_from_args(args), torch.device("cpu"))
+
+
+def test_negative_freeze_layers_are_rejected():
+    args = parse_args([
+        "train", "--freeze-layers", "-1", "--steps", "1", "--no-gen",
+        "--device", "cpu",
+    ])
+    with pytest.raises(ValueError, match="zero or greater"):
+        train_model(args, cfg_from_args(args), torch.device("cpu"))
+
+
+def test_legacy_moe_load_balancing_covers_both_passes():
+    cfg = tiny_cfg(fast=False)
+    cfg.use_moe = True
+    cfg.moe_experts = 2
+    cfg.moe_topk = 1
+    cfg.grouped_moe = False
+    model = MarianaLM(cfg).eval()
+    x = torch.randint(0, 256, (2, cfg.ctx_len + 1))
+    inputs, targets, originals, times, region, mask, flex = corrupt_batch(x, cfg)
+    causal = make_causal_mask(cfg.ctx_len).unsqueeze(0).unsqueeze(0)
+    losses = hybrid_losses(
+        model, inputs, targets, originals, times, region, mask, flex,
+        cfg, causal, cfg.max_loops,
+    )
+    zeros = torch.zeros_like(region)
+    with torch.no_grad():
+        _, _, ar_extras = model(originals, zeros, zeros, causal)
+        _, _, hybrid_extras = model(
+            inputs, times, region, mask, n_loops=cfg.max_loops, block_mask=flex,
+        )
+    expected = (ar_extras["moe_lb"] + hybrid_extras["moe_lb"]) / 2
+    torch.testing.assert_close(losses["moe_lb"].detach(), expected)
+    assert torch.isfinite(losses["moe_lb_ar"])
 
 
 def test_evaluate_restores_training_mode():

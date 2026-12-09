@@ -197,8 +197,30 @@ without relying on the wrapper.
 **Remove the environment.** Delete `.venv` (and `.gitignore` already excludes
 it). The system interpreter and pyenv installations are unaffected.
 
+## Free-threaded lane
+
+The free-threaded lane is used by default when installed and verified:
+
+```bash
+python scripts/venv_matrix.py create --install
+python scripts/venv_matrix.py create --install --profile auto --reinstall
+python mariana.py studio
+python mariana.py --gil studio        # force the GIL environment
+python scripts/venv_matrix.py status
+python mariana.py runtime             # interpreter, torch build and GPU per lane
+```
+
+`create --install` defaults to the GPU-first `auto` profile, matching the GIL
+environment. A lane created by an older release with `--profile cpu` keeps its
+CPU wheel because it still satisfies `torch>=2.5`; add `--reinstall` to replace
+it with the CUDA/XPU build. The dashboard shows the lane, the torch build and a
+reason when no accelerator is available instead of silently hiding the GPU. See
+[parallel-python.md](parallel-python.md) for the measured workload, the safe
+package boundary and the GPU verification command.
+
 ## Related
 
 - [Readme quick start](../README.md#quick-start)
+- [Parallel Python venvs](parallel-python.md)
 - [Update the checkout](update.md)
 - [Engineering standard](../AGENTS.md)

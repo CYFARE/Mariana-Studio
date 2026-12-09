@@ -80,6 +80,7 @@
     <symbol id="i-table" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 10h18M3 15h18M9 5v14"/></symbol>
     <symbol id="i-paperclip" viewBox="0 0 24 24"><path d="M8 12.5l6.4-6.4a3.5 3.5 0 0 1 5 5L10 20.5a5.5 5.5 0 0 1-7.8-7.8L11.6 3.3"/></symbol>
     <symbol id="i-preview" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M14 4v16"/><path d="M7 9h4M7 13h4"/></symbol>
+    <symbol id="i-graph" viewBox="0 0 24 24"><circle cx="12" cy="5" r="2"/><circle cx="5" cy="18" r="2"/><circle cx="19" cy="18" r="2"/><path d="M12 7v4M11 12l-4.5 4M13 12l4.5 4"/></symbol>
     <symbol id="i-code" viewBox="0 0 24 24"><path d="M8 7l-5 5 5 5"/><path d="M16 7l5 5-5 5"/><path d="M14 4l-4 16"/></symbol>
   </svg>
 
@@ -175,6 +176,7 @@
     </div>
     <div id="update-versions" class="update-versions" aria-label="Versions"></div>
     <p id="update-notes" class="update-notes muted small hidden"></p>
+    <div id="update-preflight" class="update-preflight hidden" role="status"></div>
     <div id="update-progress" class="install-progress" role="progressbar" aria-label="Update progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
       <div id="update-bar" class="install-progress-fill"></div>
     </div>
@@ -265,13 +267,15 @@
   <script src="/js/form.js"></script>
   <script src="/js/components.js"></script>
   <script src="/js/swarm.js"></script>
+  <script src="/js/agent-graph.js"></script>
   <script src="/js/providers.js"></script>
   <script src="/js/accelerate.js"></script>
   <script src="/js/training-viz.js"></script>
   <script src="/js/highlight.js"></script>
+  <script src="/js/agent-output.js"></script>
   <script src="/js/editor.js"></script>
   <script src="/js/symbols.js"></script>
-  <script src="/js/jobs.js"></script>""
+  <script src="/js/jobs.js"></script>
   <script src="/js/voice.js"></script>
   <script src="/js/dependencies.js"></script>
   <script src="/js/updates.js"></script>

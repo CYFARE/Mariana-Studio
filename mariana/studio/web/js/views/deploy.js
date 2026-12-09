@@ -4,6 +4,9 @@
   const Studio = window.Studio;
   const { $, h, api, format } = Studio;
   const state = { exports: [], checkpoints: [], loaded: false };
+  const FORMAT_OPTIONS = [
+    ["gguf", "GGUF"], ["onnx", "ONNX"], ["safetensors", "Safetensors"], ["all", "All formats"],
+  ];
 
   async function load() {
     const data = await api("/api/deploy/exports");
@@ -17,17 +20,37 @@
     renderApi();
   }
 
+  function renderFormats(checkpoint) {
+    const select = $("deploy-format");
+    const allowed = new Set(Array.isArray(checkpoint && checkpoint.formats) ? checkpoint.formats : FORMAT_OPTIONS.map(option => option[0]));
+    const previous = select.value;
+    Studio.clear(select);
+    for (const [value, label] of FORMAT_OPTIONS) {
+      if (!allowed.has(value)) continue;
+      const text = value === "safetensors" && checkpoint && checkpoint.cf_loopt ? "Safetensors (raw)" : label;
+      select.append(h("option", { value, text }));
+    }
+    if (previous && allowed.has(previous)) select.value = previous;
+    else if (select.options.length) select.value = select.options[0].value;
+  }
+
   function renderCheckpoints() {
     const select = $("deploy-model");
     const previous = select.value;
     Studio.clear(select);
     if (!state.checkpoints.length) select.append(h("option", { value: "", text: "No Mariana DRV-LM checkpoints found" }));
-    for (const checkpoint of state.checkpoints) select.append(h("option", { value: checkpoint.id, text: `${checkpoint.name}${checkpoint.exportable ? "" : " · not exportable"}`, disabled: !checkpoint.exportable }));
+    for (const checkpoint of state.checkpoints) {
+      const suffix = checkpoint.exportable
+        ? (checkpoint.cf_loopt ? " · ONNX/raw safetensors" : "")
+        : " · not exportable";
+      select.append(h("option", { value: checkpoint.id, text: `${checkpoint.name}${suffix}`, disabled: !checkpoint.exportable }));
+    }
     const values = Array.from(select.options).filter(option => !option.disabled).map(option => option.value);
     if (previous && values.includes(previous)) select.value = previous;
     const checkpoint = state.checkpoints.find(item => item.id === select.value);
     $("deploy-export").disabled = !checkpoint || !checkpoint.exportable;
     if (checkpoint && !$("deploy-name").value) $("deploy-name").value = checkpoint.name.replace(/\.pt$/i, "");
+    renderFormats(checkpoint);
   }
 
   function renderArtifacts() {

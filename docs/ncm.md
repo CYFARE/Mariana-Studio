@@ -112,15 +112,19 @@ position equally and `alpha=1` weights every level equally.
   from the training RNG, and cached/uncached updates are regression-tested.
 - **Selective regularization:** AdamW decay applies to matrix/tensor weights, not
   norms, biases, or scalar temperatures. Older one-group optimizer checkpoints
-  resume with their moments intact and migrate to the new parameter groups.
+  resume with their moments mapped by parameter identity into the new
+  decay/no-decay groups, not by position in the reordered group.
 - **Operational safety:** device-independent AMP, gradient accumulation, atomic
   checkpoints, resume support, and no tokenizer or transformer dependency beyond
-  PyTorch. `--resume` fails with an actionable message when the checkpoint it
-  would continue is missing, has the wrong stage, or does not match the current
-  architecture; `--steps` must exceed the saved step. Unscaled nonfinite
-  gradients abort before they can corrupt weights; fp16 GradScaler retains its
-  normal overflow-skip behavior. Checkpoints record LR-cycle boundaries so
-  completed and partially completed runs resume correctly.
+  PyTorch. `--flex` requires CUDA or XPU because FlexAttention has no backward
+  kernel on CPU/MPS. `--resume` fails with an actionable message when the
+  checkpoint it would continue is missing, has the wrong stage, or does not
+  match the current architecture; `--steps` must exceed the saved step. Unscaled
+  nonfinite gradients abort before they can corrupt weights; fp16 GradScaler
+  retains its normal overflow-skip behavior. Checkpoints record LR-cycle
+  boundaries so completed and partially completed runs resume correctly. An
+  output name that would overwrite the base generator's companion tokenizer is
+  rejected rather than backing it up and replacing it with a generator.
 
 These are implemented design improvements, not a claim of a measured quality or
 speed advantage on a particular dataset. That requires matched training and
@@ -262,10 +266,13 @@ python mariana.py train --ncm --resume --steps 30000 \
 ```
 
 This resumes the generator when its checkpoint exists, or the tokenizer when only
-that stage exists. Checkpoint architecture takes precedence on resume; passing
-`--dim`, `--heads`, `--generator-layers`, or `--dropout` with `--resume` is
-rejected before loading. Objective overrides remain available. The requested total
-step count must exceed the saved step. Resuming a format-1
+that stage exists. Checkpoint architecture and objective settings take precedence
+on integrated resume; passing `--dim`, `--heads`, `--generator-layers`, or
+`--dropout` with `--resume` is rejected before loading, and saved prefix-noise,
+prefix-dropout, byte-weight, and free-byte-weight values are kept instead of
+being replaced by parser defaults. Use the standalone `ncm generator --resume`
+command when you deliberately want to override those objective settings. The
+requested total step count must exceed the saved step. Resuming a format-1
 generator applies the corrected objective, resets its optimizer, and restarts
 warmup/cosine scheduling over the additional steps without replacing its trained
 heads. It writes format-2 checkpoints; format-1 inference remains backward-compatible.

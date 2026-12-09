@@ -8,8 +8,8 @@ easier to review than broad rewrites.
 ## Before you start
 
 1. Read [`AGENTS.md`](AGENTS.md). It is the engineering standard for the
-   repository and covers the package map, naming, layering, errors, security,
-   tests, and the definition of done.
+   repository and covers the package map, task router, naming, layering, errors,
+   security, tests, change recipes, validation and the agent hand-off format.
 2. Read [`docs/README.md`](docs/README.md) for the runbooks and whitepapers.
 3. Check the existing tests and the source path a change belongs to. A bug fix
    should land with the regression test that would have caught it.

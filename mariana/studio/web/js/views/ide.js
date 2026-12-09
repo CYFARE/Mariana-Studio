@@ -7,14 +7,47 @@
   const Studio = window.Studio;
   const { $, h, api, format, icon } = Studio;
 
-  const ROW_HEIGHT = 28;
+  const ROW_HEIGHT = 24;
+  const COMPOSER_MIN = 52;
+  const COMPOSER_MAX = 180;
   const PREVIEW_LINES = 4000;
+  const TERMINAL_OUTPUT_CHARS = 200_000;
+  const TERMINAL_OMITTED = "[… earlier output omitted; the panel keeps the newest output …]\n";
+  const TERMINAL_HISTORY = 100;
+  const SHELL_DISABLED_TEXT = ("Shell is disabled on this server. Enable OS access in Models "
+    + "settings or start Studio with MARIANA_AGENT_ALLOW_SHELL=1.\n");
   const MAX_SAFE_EDIT_BYTES = 1_500_000;
-  const MAX_RENDERED_ENTRIES = 300;
-  const THINKING_BODY_CHARS = 20_000;
+  const MAX_RENDERED_ENTRIES = 160;
+  const THINKING_LIVE_CHARS = 120_000;
   const THINKING_TAIL_CHARS = 2_400;
+  const SWARM_LIVE_CHARS = 6_000;
+  const TOOL_GLYPHS = {
+    "file.read": "search", "file.search": "search", "file.tree": "file",
+    "file.list": "file", "file.inspect": "file", "code.outline": "code",
+    "file.write": "edit", "file.edit": "edit", "file.delete": "trash",
+    "apply_code_action": "edit", "shell.exec": "terminal", "env.run": "terminal",
+    "env.create": "terminal", "env.inspect": "terminal", "http.fetch": "globe",
+    "news.headlines": "globe", "browser.fetch": "globe", "browser.act": "globe",
+    "browser.screenshot": "eye", "download.fetch": "download", "code.verify": "check",
+    "code.diagnostics": "check", "git.inspect": "graph", "sqlite.query": "table",
+    "csv.read": "table", "image.inspect": "eye", "vision.analyze": "eye",
+    "skill.read": "book", "agent.swarm": "agents", "agent.delegate": "agents",
+    "ask_user": "chat",
+  };
+  const SYNTAX_CACHE_ENTRIES = 24;
+  const SYNTAX_CACHE_CHARS = 320_000;
   const SCROLL_SLACK = 48;
+  /* Re-rendering a transcript (session switch, run finish) used to tokenize
+     the same tool output again.  Keep a small LRU of token ranges so only new
+     output pays for scanning. */
+  const syntaxCache = new Map();
+  let syntaxCacheChars = 0;
+  const WATCH_POLL_MS = 2000;
+  const WATCH_BOOT_MS = 400;
+  const WATCH_MAX_FAILURES = 4;
+  const FOLLOW_FRESH_MS = 10000;
   const MAX_INSERTED_SELECTION = 40000;
+  let treeDragPath = "";
   const BUDGET_RING = 2 * Math.PI * 9;
   const MODE_LABELS = { ask: "Ask", edit: "Edit", auto: "Auto" };
   const PROMPTS = [
@@ -22,7 +55,8 @@
     ["Find and fix a bug", "Find the most likely bug in the open file, fix it with the smallest edit, and verify with diagnostics.", "edit"],
     ["Write tests", "Add focused tests for the open file, run them when shell access is available, and report the result.", "edit"],
     ["Review the changes", "Review the current diff for correctness and regressions. Do not change files unless asked.", "ask"],
-    ["Run an agent swarm", "Use agent.swarm with strategy peer_review and one feedback round to split this task across independent agents, let them review each other, and implement the agreed result:\n\n", "edit"],
+    ["Run an agent swarm", "Use agent.swarm with strategy peer_review, one feedback round and max_agents 32 to split this task across independent teams and subagents, let team leads review their members, and implement the agreed result:\n\n", "edit"],
+    ["Delegate one subtask", "Use agent.swarm with a single task to delegate this focused subtask to one worker, then use its answer:\n\n", "edit"],
     ["Add a feature", "Implement the feature described below, keeping the existing style and adding tests.\n\n", "edit"],
   ];
 
@@ -33,6 +67,9 @@
   const OUTLINE_DEBOUNCE = 250;
   const OUTLINE_KINDS = { function: "def", class: "class", type: "type", impl: "impl", tag: "tag" };
   let sidebarTabs = null;
+  let modeControl = null;
+  let watchTimer = null;
+  let watchProjectId = "";
   let commandsRegistered = false;
   let outlineSignature = "";
   let outlineTab = null;
@@ -40,6 +77,9 @@
   let outlineActive = null;
   let outlineKey = "";
   let outlineTimer = null;
+  let visibilityWired = false;
+  let graphView = null;
+  let graphProjectId = "";
 
   const state = {
     info: null,
@@ -48,7 +88,9 @@
     model: Studio.store.get("ide-model", ""),
     sidebarOpen: Studio.store.get("ide-sidebar", true),
     voiceAuto: Boolean(Studio.store.get("ide-voice-auto", false)),
+    followAgent: Boolean(Studio.store.get("ide-follow-agent", false)),
     voiceStatus: null,
+    focusMode: Boolean(Studio.store.get("ide-focus-mode", false)),
     projects: [],
     hiddenProjects: new Set(),
     active: "",
@@ -72,6 +114,8 @@
       treeLoaded: false,
       treeToken: 0,
       expanded: new Set(Studio.store.get(`ide-expanded-${id}`, []) || []),
+      selection: new Set(),
+      selectionAnchor: "",
       loadingDirs: new Set(),
       rows: [],
       treeDom: null,
@@ -83,7 +127,9 @@
       filterLoading: false,
       filterTimer: null,
       filterToken: 0,
-      planCollapsed: false,
+      searchToken: 0,
+      planCollapsed: true,
+      renderLimit: MAX_RENDERED_ENTRIES,
       open: [],
       activePath: "",
       closed: [],
@@ -96,6 +142,7 @@
       plan: [],
       running: false,
       runId: "",
+      sending: false,
       lastSeq: 0,
       feed: null,
       pendingTools: new Map(),
@@ -106,9 +153,26 @@
       followOutput: true,
       lastPrompt: "",
       draft: "",
+      queue: [],
+      attachments: [],
+      effort: Studio.store.get(`ide-effort-${id}`, "") || "",
+      fast: Boolean(Studio.store.get(`ide-fast-${id}`, false)),
+      graph3d: graphModeIds().has(id),
+      titleAttempted: new Set(),
+      review: null,
+      reviewData: null,
+      reviewExpanded: new Set(),
+      reviewCollapsed: false,
+      reviewLoading: false,
+      reviewToken: 0,
+      reviewTimer: null,
+      changePaths: new Map(),
+      changedDirs: new Set(),
+      wakeLock: null,
       statusText: "",
       model: Studio.store.get(`ide-model-${id}`, ""),
-      context: { include: [], exclude: [] },
+      profile: "",
+      context: { include: [], exclude: [], items: [] },
       settings: { excluded: [], context: { include: [], exclude: [] } },
       preview: null,
       previewToken: 0,
@@ -117,13 +181,28 @@
       loaded: false,
       loading: false,
       mention: null,
+      hiddenDirty: false,
+      changeViewFrame: null,
+      changeViewOptions: null,
       treeTimer: null,
+      treePaths: new Set(),
+      watchRevision: 0,
+      watchToken: 0,
+      watchPolling: false,
+      watchFailures: 0,
       voice: null,
       voiceState: "idle",
       voiceToken: 0,
       budgetLocked: false,
       usage: null,
       spokenText: "",
+      terminalOpen: false,
+      terminalCwd: "",
+      terminalOutput: "",
+      terminalHistory: [],
+      terminalHistoryIndex: -1,
+      terminalBusy: false,
+      terminalController: null,
     };
     state.data.set(id, project);
     return project;
@@ -131,6 +210,132 @@
 
   function activeProject() {
     return state.data.get(state.active) || null;
+  }
+
+  function pref(key, fallback = false) {
+    const value = Studio.store.get(key, fallback);
+    return value === undefined || value === null ? fallback : Boolean(value);
+  }
+
+  function setPref(key, value) {
+    Studio.store.set(key, Boolean(value));
+  }
+
+  function notificationSupported() {
+    return typeof window !== "undefined" && "Notification" in window;
+  }
+
+  async function requestNotificationPermission() {
+    if (!notificationSupported()) return false;
+    if (Notification.permission === "granted") return true;
+    if (Notification.permission === "denied") return false;
+    try {
+      return (await Notification.requestPermission()) === "granted";
+    } catch (error) {
+      return false;
+    }
+  }
+
+  function playDoneSound() {
+    try {
+      const Audio = window.AudioContext || window.webkitAudioContext;
+      if (!Audio) return;
+      const context = new Audio();
+      const oscillator = context.createOscillator();
+      const gain = context.createGain();
+      oscillator.frequency.value = 660;
+      gain.gain.setValueAtTime(0.001, context.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.08, context.currentTime + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, context.currentTime + 0.22);
+      oscillator.connect(gain).connect(context.destination);
+      oscillator.start();
+      oscillator.stop(context.currentTime + 0.24);
+      oscillator.addEventListener("ended", () => context.close().catch(() => {}));
+    } catch (error) {
+      /* sound is optional */
+    }
+  }
+
+  function notifyRunDone(project, status) {
+    const failed = status === "failed";
+    const title = failed ? "Mariana agent failed" : "Mariana agent finished";
+    const body = project.session && project.session.title
+      ? project.session.title
+      : (status === "cancelled" ? "Run cancelled" : "The coding task is ready to review.");
+    if (pref("ide-sound-done", false)) playDoneSound();
+    const focused = !document.hidden
+      && (typeof document.hasFocus !== "function" || document.hasFocus());
+    if (focused) return;
+    if (pref("ide-notify-done", true) && notificationSupported()
+      && Notification.permission === "granted") {
+      try {
+        const notice = new Notification(title, { body, tag: `ide-${project.id}` });
+        notice.addEventListener("click", () => {
+          window.focus();
+          activateProject(project.id);
+          notice.close();
+        });
+      } catch (error) {
+        /* the platform may reject notifications */
+      }
+    }
+  }
+
+  async function acquireWakeLock(project) {
+    if (!project || !project.running || document.hidden) return;
+    if (!pref("ide-keep-awake", true)) return;
+    if (!navigator.wakeLock || project.wakeLock) return;
+    try {
+      project.wakeLock = await navigator.wakeLock.request("screen");
+      project.wakeLock.addEventListener("release", () => { project.wakeLock = null; });
+    } catch (error) {
+      project.wakeLock = null;
+    }
+  }
+
+  function releaseWakeLock(project) {
+    const lock = project && project.wakeLock;
+    project && (project.wakeLock = null);
+    if (lock && typeof lock.release === "function") lock.release().catch(() => {});
+  }
+
+  async function toggleDoneNotifications() {
+    const granted = notificationSupported() && Notification.permission === "granted";
+    if (pref("ide-notify-done", true) && granted) {
+      setPref("ide-notify-done", false);
+      Studio.toast("Desktop notifications are off.", "info");
+      return;
+    }
+    if (!notificationSupported()) {
+      Studio.toast("This browser cannot show desktop notifications.", "info");
+      return;
+    }
+    const allowed = await requestNotificationPermission();
+    setPref("ide-notify-done", allowed);
+    Studio.toast(allowed
+      ? "Notifications are on while this tab is in the background."
+      : "Notifications are blocked; allow them in the browser's site settings.",
+    allowed ? "success" : "info");
+  }
+
+  function toggleDoneSound() {
+    const next = !pref("ide-sound-done", false);
+    setPref("ide-sound-done", next);
+    if (next) playDoneSound();
+    Studio.toast(next ? "A sound plays when a run finishes." : "The done sound is off.", "info");
+  }
+
+  function toggleKeepAwake() {
+    const next = !pref("ide-keep-awake", true);
+    setPref("ide-keep-awake", next);
+    for (const project of state.data.values()) {
+      if (!project.running) continue;
+      if (next) void acquireWakeLock(project);
+      else releaseWakeLock(project);
+    }
+    Studio.toast(next
+      ? "The screen stays awake while a run is active."
+      : "The screen may sleep while a run is active.", "info");
   }
 
   function isActive(project) {
@@ -177,6 +382,7 @@
   }
 
   function showExplorer(panel = "files") {
+    if (state.focusMode) setFocusMode(false, { silent: true });
     if (layout) {
       const view = layout.read();
       if (view && view.sidebar.collapsed) {
@@ -187,15 +393,60 @@
     if (sidebarTabs) sidebarTabs.select(panel);
   }
 
+  function focusMode() {
+    return Boolean(state.focusMode && state.viewActive);
+  }
+
+  /* A hidden pane is display:none in focus mode; skip rebuilding its DOM and
+     repaint it once when the person leaves focus mode. */
+  function deferHiddenRender(project) {
+    if (!focusMode()) return false;
+    if (project) project.hiddenDirty = true;
+    return true;
+  }
+
+  function applyFocusMode() {
+    document.body.classList.toggle("ide-focus", focusMode());
+    const button = $("ide-focus-toggle");
+    if (!button) return;
+    button.setAttribute("aria-pressed", String(Boolean(state.focusMode)));
+    button.title = state.focusMode
+      ? "Exit focus mode (Ctrl+Alt+Z)" : "Focus mode (Ctrl+Alt+Z)";
+    button.setAttribute("aria-label", button.title);
+  }
+
+  function setFocusMode(on, options = {}) {
+    state.focusMode = Boolean(on);
+    Studio.store.set("ide-focus-mode", state.focusMode);
+    applyFocusMode();
+    if (layout) layout.apply();
+    const project = activeProject();
+    if (!state.focusMode && project && isActive(project)) {
+      renderHiddenPanes(project);
+      refreshContextPreview(project);
+    }
+    if (!options.silent) {
+      Studio.toast(state.focusMode
+        ? "Focus mode: editor only. Ctrl+Alt+Z restores the panels."
+        : "Focus mode off: panels restored.", "info");
+    }
+  }
+
   function toggleFocusMode() {
+    setFocusMode(!state.focusMode);
+  }
+
+  /* The pane buttons stay visible in focus mode; using one exits focus mode
+     and reveals that pane instead of appearing to do nothing. */
+  function togglePane(name) {
     if (!layout) return;
-    const view = layout.read();
-    if (!view) return;
-    const focused = view.sidebar.collapsed && view.agent.collapsed;
-    layout.setCollapsed("sidebar", !focused, false);
-    layout.setCollapsed("agent", !focused, false);
-    layout.apply();
-    Studio.toast(focused ? "Side panels restored." : "Focus mode: editor only.", "info");
+    if (state.focusMode) {
+      setFocusMode(false, { silent: true });
+      const view = layout.read();
+      if (view && view[name] && view[name].collapsed) layout.setCollapsed(name, false);
+      return;
+    }
+    layout.toggle(name);
   }
 
   function rememberProjects() {
@@ -228,54 +479,308 @@
     return `/api/ide/sessions/${encodeURIComponent(id)}`;
   }
 
+  function terminalUrl(id) {
+    return `/api/ide/workspaces/${encodeURIComponent(id)}/terminal`;
+  }
+
   /* -- status and chrome ---------------------------------------------------- */
   function updateModeBadge() {
     $("ide-status-mode").textContent = MODE_LABELS[state.mode] || "Edit";
     $("ide-status-mode").className = `badge${state.mode === "auto" ? " running" : state.mode === "ask" ? " paused" : ""}`;
     const hint = {
       ask: "Ask mode reads and diagnoses only. Switch to Edit to let the agent change files.",
-      edit: "Edit mode snapshots every change; use Revert edits to undo the session.",
+      edit: "Edit mode snapshots every change; undo it from More → Revert session edits.",
       auto: state.info && state.info.shell_enabled
         ? "Auto mode can edit, delete and run shell commands. Every change is snapshotted."
         : "Auto mode can edit and delete. Shell stays off until MARIANA_AGENT_ALLOW_SHELL=1.",
     }[state.mode];
-    $("ide-message").placeholder = hint;
+    /* Keep the keyboard hint in the empty composer. The mode explanation is
+       still one hover away and the status bar names the current mode. */
+    const input = $("ide-message");
+    input.placeholder = "Describe a task. Ctrl+Enter sends; Shift+Enter adds a line.";
+    input.title = hint;
+  }
+
+  function updateFollowControl() {
+    const button = $("ide-follow-agent");
+    const on = Boolean(state.followAgent);
+    button.setAttribute("aria-pressed", String(on));
+    button.title = on
+      ? "Following agent edits — click to stop"
+      : "Follow agent edits: open and scroll to each changed file";
+    button.setAttribute("aria-label", on ? "Stop following agent edits" : "Follow agent edits");
+  }
+
+  function toggleFollowAgent() {
+    state.followAgent = !state.followAgent;
+    Studio.store.set("ide-follow-agent", state.followAgent);
+    updateFollowControl();
+    Studio.toast(state.followAgent
+      ? "Following agent edits: changed files open at the first change."
+      : "Stopped following agent edits.", "info");
+  }
+
+  function updateSendButton(project) {
+    if (project && !isActive(project)) return;
+    const send = $("ide-send");
+    const input = $("ide-message");
+    const draft = input ? input.value.trim() : "";
+    const sending = Boolean(project && project.sending);
+    const running = Boolean(project && project.running);
+    send.disabled = !project || !project.id || sending || !draft;
+    send.textContent = sending ? "Sending…" : running ? "Queue" : "Send";
+    send.title = !project ? "Open a project to start a task."
+      : sending ? "Sending the task…"
+        : !draft ? "Type a task first (Ctrl+Enter)"
+          : running ? "Queue this message for after the current run (Ctrl+Enter)"
+            : "Send the task (Ctrl+Enter)";
+    send.setAttribute("aria-label", send.textContent);
   }
 
   function updateBusy(project) {
     if (!isActive(project)) return;
-    $("ide-send").disabled = !project || project.running || !project.id;
+    updateSendButton(project);
     $("ide-stop").classList.toggle("hidden", !project || !project.running);
     $("ide-run-badge").classList.toggle("hidden", !project || !project.running);
-    $("ide-agent-status").textContent = project && project.statusText
+    const status = project && project.statusText
       ? project.statusText
       : project && project.running
         ? "The agent is working. You can switch projects; this run keeps going."
         : "Ask for a change; the agent reads, edits and verifies.";
+    $("ide-agent-status").textContent = status;
+    $("ide-agent-status").title = status;
   }
 
   function updateWorkspaceState() {
     const project = activeProject();
     const tab = project ? project.open.find(item => item.path === project.activePath) : null;
-    $("ide-send").disabled = !project || project.running;
+    const hasProject = Boolean(project && project.id);
+    updateSendButton(project);
+    $("ide-message").disabled = !hasProject;
+    $("ide-message").placeholder = hasProject
+      ? "Describe a task. Ctrl+Enter sends; Shift+Enter adds a line."
+      : "Open a project to start a task.";
+    $("ide-model").disabled = !hasProject;
+    for (const button of $("ide-mode").querySelectorAll("button")) button.disabled = !hasProject;
+    $("ide-effort").disabled = !hasProject;
+    $("ide-fast").disabled = !hasProject;
+    $("ide-session-menu").disabled = !hasProject;
+    $("ide-3d-toggle").disabled = !hasProject;
+    for (const id of ["ide-image", "ide-use-selection", "ide-context-add", "ide-prompt-menu"]) {
+      $(id).disabled = !hasProject;
+    }
     $("ide-save").disabled = !tab || tab.kind !== "text" || tab.readonly || tab.partial;
-    $("ide-refresh").disabled = !project;
-    $("ide-check").disabled = !project;
-    $("ide-revert").disabled = !project || project.running || !hasRevertableChanges(project);
+    $("ide-quick-open").disabled = !project;
     $("ide-status-file").textContent = tab
       ? (tab.kind === "binary" ? `${tab.path} · ${tab.mime || "binary"}` : tab.path)
       : "No file open";
     const position = tab && tab.editor ? tab.editor.position : null;
     $("ide-status-position").textContent = position
       ? `Ln ${position.index + 1}, Col ${position.column}` : "";
-    $("ide-voice").disabled = !project;
-    $("ide-budget-open").disabled = !project;
+    $("ide-voice").disabled = !hasProject;
+    $("ide-budget-open").disabled = !hasProject;
+    updateProblemsBadge(project, tab);
     updateUsageBadge(project);
     updateBudgetMeter(project);
     updateVoiceControls(project);
   }
 
+  /* -- terminal ------------------------------------------------------------ */
+  function terminalAvailable() {
+    return Boolean(state.info && state.info.shell_enabled);
+  }
+
+  function updateTerminalHeader(project) {
+    const cwd = $("ide-terminal-cwd");
+    if (!cwd) return;
+    cwd.textContent = project ? (project.terminalCwd || ".") : ".";
+    cwd.title = project && project.terminalCwd ? project.terminalCwd : "Workspace root";
+    $("ide-terminal-toggle").setAttribute(
+      "aria-pressed", String(Boolean(project && project.terminalOpen)));
+    $("ide-terminal").classList.toggle(
+      "hidden", !(project && project.terminalOpen));
+    const available = terminalAvailable();
+    const busy = Boolean(project && project.terminalBusy);
+    const input = $("ide-terminal-input");
+    input.disabled = !project || !available || busy;
+    input.placeholder = !available ? "Shell is disabled on this server"
+      : busy ? "A command is running…" : "Type a command and press Enter";
+    $("ide-terminal-run").disabled = input.disabled;
+    $("ide-terminal-stop").classList.toggle("hidden", !busy);
+  }
+
+  function renderTerminal(project) {
+    updateTerminalHeader(project);
+    const output = $("ide-terminal-output");
+    if (!project) {
+      output.textContent = "";
+      return;
+    }
+    output.textContent = !terminalAvailable() && !project.terminalOutput
+      ? SHELL_DISABLED_TEXT : project.terminalOutput;
+    output.scrollTop = output.scrollHeight;
+  }
+
+  function appendTerminal(project, text) {
+    if (!project || !text) return;
+    let next = `${project.terminalOutput}${text}`;
+    const trimmed = next.length > TERMINAL_OUTPUT_CHARS;
+    if (trimmed) {
+      // Keep a visible marker so a bounded buffer never looks like a complete log.
+      next = TERMINAL_OMITTED + next.slice(-(TERMINAL_OUTPUT_CHARS - TERMINAL_OMITTED.length));
+    }
+    project.terminalOutput = next;
+    if (!isActive(project)) return;
+    const output = $("ide-terminal-output");
+    if (!output) return;
+    const stick = output.scrollHeight - output.scrollTop - output.clientHeight < 24;
+    if (trimmed) output.textContent = project.terminalOutput;
+    else output.append(document.createTextNode(text));
+    if (stick) output.scrollTop = output.scrollHeight;
+  }
+
+  function focusTerminalInput() {
+    const input = $("ide-terminal-input");
+    const active = document.activeElement;
+    const inside = active && active.closest && active.closest("#ide-terminal");
+    if (inside || active === document.body) {
+      input.focus({ preventScroll: true });
+    }
+  }
+
+  function setTerminalBusy(project, busy) {
+    if (!project) return;
+    project.terminalBusy = Boolean(busy);
+    if (!project.terminalBusy) project.terminalController = null;
+    if (!isActive(project)) return;
+    updateTerminalHeader(project);
+    if (!project.terminalBusy && project.terminalOpen && terminalAvailable()) {
+      focusTerminalInput();
+    }
+  }
+
+  function toggleTerminal(project, next) {
+    if (!project || !project.id) {
+      Studio.toast("Open a project first.", "info");
+      return;
+    }
+    project.terminalOpen = next === undefined ? !project.terminalOpen : Boolean(next);
+    renderTerminal(project);
+    if (!project.terminalOpen) return;
+    if (!terminalAvailable()) {
+      Studio.toast("Shell is disabled on this server. Enable OS access in Models settings.",
+        "info");
+      return;
+    }
+    requestAnimationFrame(() => $("ide-terminal-input").focus({ preventScroll: true }));
+  }
+
+  function clearTerminal(project) {
+    if (!project) return;
+    project.terminalOutput = "";
+    renderTerminal(project);
+    if (project.terminalOpen && terminalAvailable()) {
+      $("ide-terminal-input").focus({ preventScroll: true });
+    }
+  }
+
+  function stopTerminal(project) {
+    if (project && project.terminalController) project.terminalController.abort();
+  }
+
+  function terminalEvent(project, event) {
+    if (!project || !event || typeof event !== "object") return;
+    if (event.type === "start") {
+      project.terminalCwd = String(event.cwd || "");
+      if (isActive(project)) updateTerminalHeader(project);
+      return;
+    }
+    if (event.type === "output") {
+      appendTerminal(project, String(event.text || ""));
+      return;
+    }
+    if (event.type === "done") {
+      project.terminalCwd = event.cwd ?? project.terminalCwd;
+      if (project.terminalOutput && !project.terminalOutput.endsWith("\n")) {
+        appendTerminal(project, "\n");
+      }
+      let note = "";
+      if (event.error) note = `${event.error}\n`;
+      else if (event.warning) note = `${event.warning}\n`;
+      else if (event.timed_out) note = `Timed out after ${Math.round(Number(event.elapsed) || 0)} s.\n`;
+      else if (!event.ok) {
+        note = event.returncode !== null && event.returncode !== undefined
+          ? `Exited with code ${event.returncode}.\n` : "The command did not finish.\n";
+      }
+      if (event.truncated) note += "[Output was truncated; rerun a narrower command to see the rest.]\n";
+      if (note) appendTerminal(project, note);
+      setTerminalBusy(project, false);
+      return;
+    }
+    if (event.type === "error") {
+      appendTerminal(project, `${String(event.error || "The terminal failed.")}\n`);
+      setTerminalBusy(project, false);
+    }
+  }
+
+  async function runTerminal(project) {
+    if (!project || !project.id || project.terminalBusy) return;
+    if (!terminalAvailable()) {
+      Studio.toast("Shell is disabled on this server.", "info");
+      return;
+    }
+    const input = $("ide-terminal-input");
+    const command = String(input.value || "").trim();
+    if (!command) return;
+    if (command === "clear" || command === "cls") {
+      input.value = "";
+      clearTerminal(project);
+      return;
+    }
+    project.terminalHistory.push(command);
+    if (project.terminalHistory.length > TERMINAL_HISTORY) project.terminalHistory.shift();
+    project.terminalHistoryIndex = project.terminalHistory.length;
+    input.value = "";
+    setTerminalBusy(project, true);
+    appendTerminal(project, `${project.terminalCwd || "."} $ ${command}\n`);
+    const controller = new AbortController();
+    project.terminalController = controller;
+    try {
+      const result = await Studio.stream(terminalUrl(project.id), {
+        command, cwd: project.terminalCwd || "",
+      }, { signal: controller.signal, onEvent: event => terminalEvent(project, event) });
+      if (result && !result.terminal && !controller.signal.aborted) {
+        appendTerminal(project, "\nThe terminal stream ended unexpectedly.\n");
+      }
+    } catch (error) {
+      if (controller.signal.aborted) appendTerminal(project, "[stopped]\n");
+      else appendTerminal(project, `${error.message || "The terminal failed."}\n`);
+    } finally {
+      if (project.terminalController === controller) {
+        setTerminalBusy(project, false);
+      }
+    }
+  }
+
+  function terminalHistoryKey(project, event) {
+    if (!project || !project.terminalHistory.length) return;
+    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+    event.preventDefault();
+    const history = project.terminalHistory;
+    let index = Number.isInteger(project.terminalHistoryIndex)
+      ? project.terminalHistoryIndex : history.length;
+    if (event.key === "ArrowUp") index = Math.max(0, index - 1);
+    else index = Math.min(history.length, index + 1);
+    project.terminalHistoryIndex = index;
+    const input = $("ide-terminal-input");
+    input.value = index >= history.length ? "" : history[index];
+    requestAnimationFrame(() => {
+      input.selectionStart = input.selectionEnd = input.value.length;
+    });
+  }
+
   function updateUsageBadge(project) {
+    if (project && !isActive(project)) return;
     const badge = $("ide-status-tokens");
     const usage = project && project.usage;
     const prompt = Number(usage && usage.prompt_tokens) || 0;
@@ -309,6 +814,11 @@
   }
 
   function updateBudgetMeter(project, draft) {
+    if (project && !isActive(project)) return;
+    if (focusMode()) {
+      if (project) project.hiddenDirty = true;
+      return;
+    }
     const track = $("ide-budget-track");
     const fill = $("ide-budget-fill");
     const button = $("ide-budget-open");
@@ -319,12 +829,11 @@
     if (!live) {
       if (row) row.classList.remove("warning", "danger");
       if (fill) fill.setAttribute("stroke-dashoffset", String(BUDGET_RING));
-      if (track) {
-        track.setAttribute("aria-valuenow", "0");
-        track.setAttribute("aria-valuetext", project ? "Context estimate unavailable" : "No project open");
+      if (text) text.textContent = project ? "Context estimate unavailable." : "No project open.";
+      if (button) {
+        button.setAttribute("aria-label", "Open context and token analysis");
+        button.title = project ? "Context estimate unavailable." : "Open a project to inspect context.";
       }
-      if (text) text.textContent = project ? "Estimating…" : "Open a project";
-      if (button) button.setAttribute("aria-label", "Open context and token analysis");
       return;
     }
     const percent = Math.max(0, live.percent);
@@ -334,19 +843,16 @@
       row.classList.toggle("danger", percent > 100);
     }
     if (fill) fill.setAttribute("stroke-dashoffset", String(BUDGET_RING * (1 - capped / 100)));
-    if (track) {
-      track.setAttribute("aria-valuenow", String(Math.round(capped)));
-      track.setAttribute("aria-valuetext",
-        `${format.number(Math.round(live.used))} of ${format.number(live.window)} ${live.unit} used`);
-    }
+    const modelName = live.budget.model && (live.budget.model.name || live.budget.model.id);
+    const warning = (live.budget.warnings || []).find(item => item.tone === "danger")
+      || (live.budget.warnings || []).find(item => item.tone === "warning");
     if (text) {
-      text.textContent = `${format.compact(live.used)} / ${format.compact(live.window)} ${live.unit} · ${format.percent(percent)}`;
+      text.textContent = `${format.number(Math.round(live.used))} of ${format.number(live.window)}`
+        + ` ${live.unit} used (${format.percent(percent)})${modelName ? ` for ${modelName}` : ""}.`
+        + (warning ? ` ${warning.text}` : "");
     }
     if (button) {
-      const modelName = live.budget.model && (live.budget.model.name || live.budget.model.id);
-      button.setAttribute("aria-label", `Open context and token analysis${modelName ? ` for ${modelName}` : ""}: ${format.number(Math.round(live.used))} of ${format.number(live.window)} ${live.unit} used`);
-      const warning = (live.budget.warnings || []).find(item => item.tone === "danger")
-        || (live.budget.warnings || []).find(item => item.tone === "warning");
+      button.setAttribute("aria-label", "Open context and token analysis");
       button.title = warning ? warning.text
         : `Context for ${modelName || "the selected model"} · ${format.number(live.window)} ${live.unit} window`;
     }
@@ -354,12 +860,13 @@
 
   function voiceIdleTitle() {
     const voiceStatus = state.voiceStatus;
-    if (!voiceStatus) return "Dictate a task";
+    const actions = " Voice actions: “Mariana send”, “Mariana stop”, “Mariana new conversation”, “Mariana read that” or “Mariana check project”.";
+    if (!voiceStatus) return `Dictate a task.${actions}`;
     if (voiceStatus.available) {
-      return `Dictate with local speech recognition (${voiceStatus.label}); audio stays on this machine`;
+      return `Dictate with local speech recognition (${voiceStatus.label}); audio stays on this machine.${actions}`;
     }
     if (Studio.voice && Studio.voice.browserSupported()) {
-      return "Dictate with browser speech recognition; your browser may use a remote service";
+      return `Dictate with browser speech recognition; your browser may use a remote service.${actions}`;
     }
     const install = voiceStatus && voiceStatus.install ? ` ${voiceStatus.install}` : "";
     return `Voice input needs a local Whisper backend or browser support.${install}`;
@@ -389,6 +896,51 @@
     auto.title = state.voiceAuto ? "Stop reading replies aloud automatically"
       : "Read replies aloud automatically";
     auto.setAttribute("aria-label", auto.title);
+  }
+
+  function lastAssistantText(project) {
+    const transcript = (project && project.session && project.session.transcript) || [];
+    for (let index = transcript.length - 1; index >= 0; index -= 1) {
+      const entry = transcript[index];
+      if (entry && entry.role === "assistant" && String(entry.text || "").trim()) {
+        return String(entry.text);
+      }
+    }
+    return "";
+  }
+
+  function readLastReply(project) {
+    if (!Studio.voice || !Studio.voice.synthesisSupported()) {
+      Studio.toast("This browser cannot read replies aloud.", "info");
+      return;
+    }
+    const text = lastAssistantText(project);
+    if (!text) {
+      Studio.toast("There is no reply to read yet.", "info");
+      return;
+    }
+    Studio.voice.speak(text, { onError: error => toastFor(project, error.message, "error") });
+  }
+
+  function runVoiceCommand(project, raw) {
+    const command = Studio.voice && Studio.voice.wakeCommand
+      ? Studio.voice.wakeCommand(raw) : "";
+    if (!command) return false;
+    const run = [
+      [/^(send|send it|submit)( now)?$/, () => { if (isActive(project)) void sendMessage(); }],
+      [/^(stop|stop the run|cancel)( the run)?$/, () => stopRun(project)],
+      [/^(new conversation|new chat)$/, () => newSession(project)],
+      [/^(save|save the file)$/, () => saveActive()],
+      [/^(check project|run checks|check the project)$/, () => checkProject()],
+      [/^(read that|read it|read the last reply|read aloud)$/, () => readLastReply(project)],
+      [/^(stop reading|silence|stop speaking)$/, () => Studio.voice.stopSpeaking()],
+      [/^(refresh files|refresh the explorer|refresh)$/, () =>
+        refreshTree(project, { deep: true })],
+    ].find(([pattern]) => pattern.test(command));
+    if (!run) return false;
+    run[1]();
+    setStatus(project, `Voice action: ${command}.`);
+    return true;
   }
 
   function stopDictation(project, cancel = false) {
@@ -463,7 +1015,17 @@
             if (!failed) setStatus(project, "Voice input ready. Review the text, then send.");
           }
         },
-        onText: text => insert(text),
+        onText: text => {
+          if (runVoiceCommand(project, text)) return;
+          insert(text);
+        },
+        onProgress(job) {
+          if (token !== project.voiceToken || !isActive(project)) return;
+          const progress = job && job.progress || {};
+          const percent = Math.round(Number(progress.percent) || 0);
+          const stage = (job && job.stage) || "Transcribing";
+          setStatus(project, `${stage}${percent ? ` · ${percent}%` : ""}…`);
+        },
         onInterim(text) {
           if (token === project.voiceToken && isActive(project)) {
             setStatus(project, text ? `Hearing: ${text}` : "Listening…");
@@ -503,7 +1065,10 @@
   function setStatus(project, text) {
     if (!project) return;
     if (text) project.statusText = text;
-    if (isActive(project) && text) $("ide-agent-status").textContent = text;
+    if (isActive(project) && text) {
+      $("ide-agent-status").textContent = text;
+      $("ide-agent-status").title = text;
+    }
   }
 
   function toastFor(project, message, kind) {
@@ -544,6 +1109,8 @@
     $("ide-status-shell").className = `badge${data.shell_enabled ? " running" : ""}`;
     updateModeBadge();
     fillModelSelect();
+    const current = state.data.get(state.active);
+    if (current && isActive(current)) updateTerminalHeader(current);
     if (options.restore === false) {
       // Refresh the workspace list without reopening a project.
       renderProjects();
@@ -735,7 +1302,16 @@
       confirmLabel: external ? "Remove folder" : "Delete copy", danger: true,
     });
     if (!confirmed) return false;
-    await api(`/api/ide/workspaces/${encodeURIComponent(workspaceId)}`, { method: "DELETE" });
+    if (project) stopTerminal(project);
+    try {
+      await api(`/api/ide/workspaces/${encodeURIComponent(workspaceId)}`, { method: "DELETE" });
+    } catch (error) {
+      // The server closes the SSE reader on its next tick; retry once for the
+      // active-terminal conflict after the abort has been observed.
+      if (!project || error.status !== 409) throw error;
+      await new Promise(resolve => setTimeout(resolve, 250));
+      await api(`/api/ide/workspaces/${encodeURIComponent(workspaceId)}`, { method: "DELETE" });
+    }
     if (project) {
       closeFeed(project);
       stopDictation(project, true);
@@ -752,7 +1328,7 @@
     state.hiddenProjects.delete(workspaceId);
     saveHiddenProjects();
     for (const key of ["ide-tabs-", "ide-active-tab-", "ide-session-",
-      "ide-expanded-", "ide-model-"]) {
+      "ide-expanded-", "ide-model-", "ide-recent-"]) {
       Studio.store.remove(`${key}${workspaceId}`);
     }
     await loadOverview({ restore: false });
@@ -777,6 +1353,7 @@
     if (!confirmed) return false;
     for (const project of Array.from(state.data.values())) {
       try {
+        stopTerminal(project);
         closeFeed(project);
         stopDictation(project, true);
         if (project.previewTimer) clearTimeout(project.previewTimer);
@@ -795,7 +1372,7 @@
       Studio.store.remove(key);
     }
     for (const prefix of ["ide-tabs-", "ide-active-tab-", "ide-session-",
-      "ide-expanded-", "ide-model-"]) {
+      "ide-expanded-", "ide-model-", "ide-recent-"]) {
       Studio.store.removePrefix(prefix);
     }
     // Update the visible session before refreshing the list: a slow or failed
@@ -815,17 +1392,16 @@
   function renderProjects() {
     selectOptions();
     const root = $("ide-project-tabs");
-    const key = JSON.stringify([state.active, state.projects.map(id => {
+    const showTabs = state.projects.length > 1;
+    root.classList.toggle("hidden", !showTabs);
+    const key = JSON.stringify([showTabs, state.active, state.projects.map(id => {
       const project = ensureProject(id);
       return [id, projectName(id), project.open.some(tab => tab.dirty), Boolean(project.running)];
     })]);
-    if (key === projectsTabKey && root.childElementCount) return;
+    if (key === projectsTabKey && (root.childElementCount || !showTabs)) return;
     projectsTabKey = key;
     Studio.ui.render(root);
-    if (!state.projects.length) {
-      root.append(h("span", { class: "ide-project-empty muted tiny", text: "Open a project from the menu to begin." }));
-      return;
-    }
+    if (!showTabs) return;
     for (const id of state.projects) {
       const project = ensureProject(id);
       const dirty = project.open.some(tab => tab.dirty);
@@ -876,6 +1452,8 @@
       { label: "Reopen closed tab", icon: "undo", disabled: !(project.closed || []).length, onSelect: () => reopenClosedTab(project) },
       { label: "Save all changed files", icon: "check", disabled: !project.open.some(tab => tab.dirty),
         onSelect: () => saveAllDirty(project) },
+      { label: "3D Agents graph", icon: "graph", hint: graphModeOn(project) ? "On" : "Off",
+        onSelect: () => toggleGraphMode(project) },
       { label: "New file here", icon: "plus", onSelect: () => newFile(project, "") },
       { label: "Add provider…", icon: "globe",
         onSelect: () => Studio.providers.addEndpointDialog({ onSaved: fillModelSelect }) },
@@ -909,8 +1487,10 @@
     updateBusy(project);
     fillModelSelect();
     if (!project.loaded && !project.loading) await loadProject(project);
+    if (!isActive(project)) return;
     if (project.running && !project.feed && state.viewActive) followRun(project, project.runId, project.lastSeq);
     updateWorkspaceState();
+    startWorkspaceWatch(project);
   }
 
   async function closeProject(id) {
@@ -932,8 +1512,10 @@
       });
       if (!close) return;
     }
+    if (state.active === id) stopWorkspaceWatch();
     closeFeed(project);
     stopDictation(project, true);
+    stopTerminal(project);
     for (const tab of project.open) destroyEditor(tab);
     project.open = [];
     state.data.delete(id);
@@ -1191,7 +1773,13 @@
 
   function renderTree(project) {
     const root = $("ide-tree");
+    if (project && deferHiddenRender(project)) return;
     if (!project) {
+      const bar = $("ide-selection-bar");
+      if (bar) {
+        bar.classList.add("hidden");
+        Studio.ui.render(bar);
+      }
       Studio.ui.render(root, Studio.ui.empty({
         compact: true, icon: "folder", title: "No project open",
         text: "Open a project from the toolbar, or ask the agent to create one.",
@@ -1208,6 +1796,8 @@
       return;
     }
     renderTreeRows(project);
+    pruneTreeSelection(project);
+    renderSelectionBar(project);
     if (!project.rows.length) {
       Studio.ui.render(root, Studio.ui.empty({
         compact: true, icon: project.filter.trim() ? "search" : "file",
@@ -1234,6 +1824,7 @@
   }
 
   function paintTreeWindow(project, force = false) {
+    if (focusMode()) return;
     if (!project || !isActive(project) || !project.treeDom) return;
     const root = $("ide-tree");
     const total = project.rows.length;
@@ -1256,16 +1847,354 @@
     }
   }
 
+  function selectionNodes(project) {
+    if (!project || !project.selection || !project.selection.size) return [];
+    const byPath = new Map();
+    for (const row of project.rows || []) byPath.set(row.node.path, row.node);
+    for (const item of project.filterRows || []) {
+      if (item && item.path) byPath.set(item.path, item);
+    }
+    const nodes = [];
+    for (const path of project.selection) {
+      const node = byPath.get(path) || findNode(project, path);
+      if (node) nodes.push({ ...node, path: node.path || path });
+    }
+    return nodes;
+  }
+
+  function topLevelSelection(nodes) {
+    const result = [];
+    for (const node of [...nodes].sort((left, right) => left.path.length - right.path.length)) {
+      if (result.some(parent => node.path === parent.path
+        || node.path.startsWith(`${parent.path}/`))) continue;
+      result.push(node);
+    }
+    return result;
+  }
+
+  function pathIsHidden(project, path) {
+    return Boolean(project && (project.settings.excluded || []).some(
+      item => path === item || path.startsWith(`${item}/`)));
+  }
+
+  function paintSelection(project) {
+    if (!project || !isActive(project)) return;
+    /* Selection changes only toggle attributes on the visible rows. Rebuilding
+       the virtualised window here made ctrl-click and shift-range O(visible
+       rows) of DOM churn for a one-bit change. */
+    const root = $("ide-tree");
+    if (root) {
+      for (const element of root.querySelectorAll(".ide-tree-row")) {
+        const selected = Boolean(project.selection && project.selection.has(element.dataset.path));
+        element.classList.toggle("selected", selected);
+        if (selected) element.setAttribute("aria-pressed", "true");
+        else element.removeAttribute("aria-pressed");
+      }
+    }
+    renderSelectionBar(project);
+  }
+
+  function setTreeSelection(project, paths, anchor = "") {
+    if (!project) return;
+    const chosen = [...new Set(paths.filter(Boolean))];
+    project.selection = new Set(chosen);
+    project.selectionAnchor = anchor || chosen[0] || "";
+    paintSelection(project);
+  }
+
+  function toggleTreeSelection(project, path) {
+    if (!project || !path) return;
+    const next = new Set(project.selection || []);
+    if (next.has(path)) next.delete(path);
+    else next.add(path);
+    project.selection = next;
+    project.selectionAnchor = path;
+    paintSelection(project);
+  }
+
+  function selectTreeRange(project, path) {
+    const rows = (project && project.rows) || [];
+    const anchor = (project && project.selectionAnchor) || path;
+    const from = rows.findIndex(row => row.node.path === anchor);
+    const to = rows.findIndex(row => row.node.path === path);
+    if (from < 0 || to < 0) {
+      setTreeSelection(project, [path], path);
+      return;
+    }
+    const start = Math.min(from, to);
+    const end = Math.max(from, to);
+    project.selection = new Set(rows.slice(start, end + 1).map(row => row.node.path));
+    project.selectionAnchor = anchor;
+    paintSelection(project);
+  }
+
+  function clearTreeSelection(project) {
+    if (!project) return;
+    project.selection = new Set();
+    project.selectionAnchor = "";
+    paintSelection(project);
+  }
+
+  function selectAllVisible(project) {
+    if (!project) return;
+    const rows = project.rows || [];
+    project.selection = new Set(rows.map(row => row.node.path));
+    project.selectionAnchor = rows.length ? rows[0].node.path : "";
+    paintSelection(project);
+  }
+
+  async function expandChangedFolders(project) {
+    if (!project) return false;
+    const parts = new Set();
+    for (const dir of [...(project.changedDirs || [])].slice(0, 200)) {
+      const segments = String(dir).split("/");
+      let prefix = "";
+      for (const segment of segments) {
+        prefix = prefix ? `${prefix}/${segment}` : segment;
+        parts.add(prefix);
+      }
+    }
+    if (!parts.size) return false;
+    for (const dir of parts) {
+      project.expanded.add(dir);
+      const node = findNode(project, dir);
+      if (node && node.type === "dir" && !node.loaded) await loadChildren(project, node);
+    }
+    rememberProject(project);
+    renderTreeRows(project);
+    renderTree(project);
+    return true;
+  }
+
+  async function selectChangedFiles(project) {
+    if (!project) return;
+    const changes = project.changePaths || new Map();
+    const paths = [...changes.keys()].filter(path => changes.get(path) !== "deleted");
+    if (!paths.length) {
+      Studio.toast("This conversation has no changed files to select.", "info");
+      return;
+    }
+    await expandChangedFolders(project);
+    const visible = new Set((project.rows || []).map(row => row.node.path));
+    const chosen = paths.filter(path => visible.has(path));
+    if (!chosen.length) {
+      Studio.toast("The changed files are not in the loaded tree; refresh the explorer.", "info");
+      return;
+    }
+    setTreeSelection(project, chosen, chosen[0]);
+    scrollToPath(project, chosen[0]);
+  }
+
+  function collapseAllFolders(project) {
+    if (!project) return;
+    project.expanded.clear();
+    project.selectionAnchor = "";
+    rememberProject(project);
+    renderTreeRows(project);
+    renderTree(project);
+    paintSelection(project);
+  }
+
+  function renderSelectionBar(project) {
+    if (!isActive(project)) return;
+    if (deferHiddenRender(project)) return;
+    const bar = $("ide-selection-bar");
+    if (!bar) return;
+    const nodes = selectionNodes(project);
+    const show = nodes.length > 1;
+    bar.classList.toggle("hidden", !show);
+    Studio.ui.render(bar);
+    if (!show) return;
+    const files = nodes.filter(node => node.type !== "dir");
+    const folders = nodes.length - files.length;
+    const label = `${nodes.length} selected`
+      + (files.length ? ` · ${files.length} file${files.length === 1 ? "" : "s"}` : "")
+      + (folders ? ` · ${folders} folder${folders === 1 ? "" : "s"}` : "");
+    bar.append(
+      h("div", { class: "ide-selection-info" },
+        icon("check", "small"),
+        h("span", { class: "grow truncate", text: label,
+          title: nodes.map(node => node.path).join("\n") }),
+        Studio.ui.iconButton("x", "Clear selection", () => clearTreeSelection(project), { small: true })),
+      h("div", { class: "ide-selection-actions" },
+        Studio.ui.button("Open", { small: true, disabled: !files.length,
+          title: "Open the selected files", onclick: () => openTreeSelection(project) }),
+        Studio.ui.button("Copy", { small: true, title: "Copy selected paths",
+          onclick: () => copyTreeSelection(project) }),
+        Studio.ui.button("Pin", { small: true, title: "Pin the selection to the agent context",
+          onclick: () => pinTreeSelection(project) }),
+        Studio.ui.button("Delete", { small: true, danger: true,
+          title: "Delete the selected items", onclick: () => deleteTreeSelection(project) })));
+  }
+
+  async function openTreeSelection(project) {
+    const files = selectionNodes(project).filter(node => node.type !== "dir");
+    if (!files.length) return;
+    const limit = 12;
+    for (const node of files.slice(0, limit)) await openFile(node.path, 0, project);
+    if (files.length > limit) {
+      Studio.toast(`Opened the first ${limit} selected files.`, "info");
+    }
+  }
+
+  function copyTreeSelection(project) {
+    const paths = selectionNodes(project).map(node => node.path);
+    if (!paths.length) return;
+    Studio.copy(paths.join("\n"), `${paths.length} path${paths.length === 1 ? "" : "s"} copied`);
+  }
+
+  function pinTreeSelection(project) {
+    const nodes = topLevelSelection(selectionNodes(project));
+    let added = 0;
+    for (const node of nodes) {
+      if (project.context.include.includes(node.path)) continue;
+      project.context.include.push(node.path);
+      added += 1;
+    }
+    if (!added) {
+      Studio.toast("The selection is already pinned to the agent context.", "info");
+      return;
+    }
+    renderContext(project);
+    persistSessionContext(project);
+    if (project.session) project.session.context = sessionContext(project);
+    toastFor(project, `${added} path${added === 1 ? "" : "s"} pinned to the agent context.`, "success");
+  }
+
+  async function setTreeSelectionHidden(project, hidden) {
+    const nodes = topLevelSelection(selectionNodes(project));
+    if (!nodes.length) return;
+    let excluded = [...(project.settings.excluded || [])];
+    for (const node of nodes) {
+      const path = node.path;
+      if (hidden) {
+        if (!excluded.some(item => path === item || path.startsWith(`${item}/`))) {
+          excluded.push(path);
+        }
+      } else {
+        excluded = excluded.filter(item => !(item === path || item.startsWith(`${path}/`)
+          || path.startsWith(`${item}/`)));
+      }
+    }
+    try {
+      const settings = await api(`/api/ide/workspaces/${encodeURIComponent(project.id)}/settings`, {
+        method: "PUT", body: { excluded },
+      });
+      project.settings = settings;
+      if (hidden) {
+        project.context.include = project.context.include.filter(item => !nodes.some(node =>
+          item === node.path || item.startsWith(`${node.path}/`)));
+        persistSessionContext(project);
+        for (const tab of [...project.open]) {
+          if (nodes.some(node => tab.path === node.path
+              || tab.path.startsWith(`${node.path}/`))) {
+            if (tab.dirty) tab.stale = true;
+            else await closeTab(project, tab.path, { force: true });
+          }
+        }
+      } else {
+        for (const node of nodes) project.expanded.add(node.path);
+      }
+      await refreshTree(project, { deep: true });
+      renderContext(project);
+      toastFor(project, hidden
+        ? `${nodes.length} item${nodes.length === 1 ? "" : "s"} hidden from the agent.`
+        : `${nodes.length} item${nodes.length === 1 ? "" : "s"} visible to the agent again.`,
+      "success");
+    } catch (error) {
+      Studio.toast(error.message, "error");
+    }
+  }
+
+  async function deleteTreeSelection(project) {
+    const nodes = topLevelSelection(selectionNodes(project));
+    if (!nodes.length) return;
+    const files = nodes.filter(node => node.type !== "dir").length;
+    const folders = nodes.length - files;
+    const confirmed = await Studio.confirm({
+      title: `Delete ${nodes.length} selected item${nodes.length === 1 ? "" : "s"}?`,
+      message: `${folders ? `${folders} folder${folders === 1 ? "" : "s"} and everything inside them, plus ` : ""}`
+        + `${files} file${files === 1 ? "" : "s"} will be deleted. This is not snapshotted; `
+        + "use agent revert for agent-made changes.",
+      confirmLabel: "Delete selected", danger: true,
+    });
+    if (!confirmed) return;
+    const failures = [];
+    for (const node of nodes) {
+      try {
+        if (node.type === "dir") {
+          await api(`/api/ide/workspaces/${encodeURIComponent(project.id)}/folder`
+            + Studio.query({ path: node.path }), { method: "DELETE" });
+        } else {
+          await api(fileUrl(project.id, node.path), { method: "DELETE" });
+        }
+        for (const tab of [...project.open]) {
+          if (tab.path === node.path
+              || (node.type === "dir" && tab.path.startsWith(`${node.path}/`))) {
+            await closeTab(project, tab.path, { force: true });
+          }
+        }
+      } catch (error) {
+        failures.push({ path: node.path, error: error.message });
+      }
+    }
+    await refreshTree(project, { deep: true });
+    if (failures.length) {
+      project.selection = new Set(failures.map(item => item.path));
+      project.selectionAnchor = failures[0].path;
+      Studio.toast(`Deleted ${nodes.length - failures.length} item(s); `
+        + `${failures.length} failed: ${failures[0].error}`, "error");
+    } else {
+      clearTreeSelection(project);
+      Studio.toast(`Deleted ${nodes.length} item${nodes.length === 1 ? "" : "s"}.`, "success");
+    }
+    paintSelection(project);
+  }
+
+  function pruneTreeSelection(project) {
+    if (!project || !project.selection || !project.selection.size) return;
+    const alive = new Set();
+    const collect = nodes => {
+      for (const node of nodes || []) {
+        alive.add(node.path);
+        if (node.type === "dir") collect(node.children);
+      }
+    };
+    collect(project.treeRoot);
+    for (const item of project.filterRows || []) {
+      if (item && item.path) alive.add(item.path);
+    }
+    const next = new Set([...project.selection].filter(path => alive.has(path)));
+    if (next.size !== project.selection.size) {
+      project.selection = next;
+      if (!next.has(project.selectionAnchor)) project.selectionAnchor = "";
+    }
+  }
+
   function treeRow(project, row) {
     const { node, depth, flat } = row;
+    const selected = Boolean(project.selection && project.selection.has(node.path));
     if (node.type === "dir") {
       const expanded = !flat && project.expanded.has(node.path);
       const loading = project.loadingDirs.has(node.path);
+      const changed = Boolean(project.changedDirs && project.changedDirs.has(node.path));
       const element = h("button", {
-        class: `ide-tree-row dir${expanded ? " expanded" : ""}`, type: "button",
-        "aria-expanded": String(expanded), title: node.path,
+        class: `ide-tree-row dir${expanded ? " expanded" : ""}${changed ? " has-changes" : ""}${selected ? " selected" : ""}`,
+        type: "button", "aria-expanded": String(expanded), "aria-pressed": selected ? "true" : null,
+        title: node.path,
         dataset: { path: node.path },
-        onclick: () => {
+        onclick: event => {
+          if (event.metaKey || event.ctrlKey) {
+            event.preventDefault();
+            toggleTreeSelection(project, node.path);
+            return;
+          }
+          if (event.shiftKey) {
+            event.preventDefault();
+            selectTreeRange(project, node.path);
+            return;
+          }
+          setTreeSelection(project, [node.path], node.path);
           if (flat) {
             project.filter = "";
             $("ide-file-filter").value = "";
@@ -1280,27 +2209,114 @@
       h("span", { class: "truncate", text: node.name }),
       h("span", { class: "ide-tree-size", text: node.loaded ? String((node.children || []).length) : "" }));
       Studio.setStyle(element, { "padding-left": `calc(var(--space-2) + ${depth * 14}px)` });
+      wireTreeDrag(project, element, node);
       return element;
     }
     const tab = project.open.find(item => item.path === node.path);
+    const change = project.changePaths && project.changePaths.get(node.path);
     const element = h("button", {
-      class: `ide-tree-row file${project.activePath === node.path ? " active" : ""}${tab && tab.dirty ? " dirty" : ""}`,
-      type: "button", title: node.path,
+      class: `ide-tree-row file${project.activePath === node.path ? " active" : ""}${tab && tab.dirty ? " dirty" : ""}${change ? ` changed ${change}` : ""}${selected ? " selected" : ""}`,
+      type: "button", "aria-pressed": selected ? "true" : null,
+      title: change ? `${node.path} — ${CHANGE_LABELS[change] || "changed"}` : node.path,
       dataset: { path: node.path },
-      onclick: () => openFile(node.path),
+      onclick: event => {
+        if (event.metaKey || event.ctrlKey) {
+          event.preventDefault();
+          toggleTreeSelection(project, node.path);
+          return;
+        }
+        if (event.shiftKey) {
+          event.preventDefault();
+          selectTreeRange(project, node.path);
+          return;
+        }
+        setTreeSelection(project, [node.path], node.path);
+        openFile(node.path);
+      },
       oncontextmenu: event => treeMenu(event, project, node),
     },
     icon("file", "small"),
     h("span", { class: "truncate", text: flat ? node.path : node.name }),
     node.bytes !== undefined ? h("span", { class: "ide-tree-size", text: format.bytes(node.bytes) }) : null);
     Studio.setStyle(element, { "padding-left": `calc(var(--space-2) + ${depth * 14}px)` });
+    wireTreeDrag(project, element, node);
     return element;
+  }
+
+  function wireTreeDrag(project, element, node) {
+    element.draggable = "true";
+    element.addEventListener("dragstart", event => {
+      treeDragPath = node.path;
+      if (event.dataTransfer) {
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("text/plain", node.path);
+      }
+      element.classList.add("dragging");
+    });
+    element.addEventListener("dragend", () => {
+      treeDragPath = "";
+      element.classList.remove("dragging");
+      $("ide-tree").querySelectorAll(".drop-target")
+        .forEach(target => target.classList.remove("drop-target"));
+    });
+    if (node.type !== "dir") return;
+    element.addEventListener("dragover", event => {
+      if (!treeDragPath || treeDragPath === node.path) return;
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+      element.classList.add("drop-target");
+    });
+    element.addEventListener("dragleave", event => {
+      if (!element.contains(event.relatedTarget)) element.classList.remove("drop-target");
+    });
+    element.addEventListener("drop", event => {
+      event.preventDefault();
+      element.classList.remove("drop-target");
+      const source = findNode(project, treeDragPath);
+      treeDragPath = "";
+      if (source) void moveEntry(project, source, node);
+    });
+  }
+
+  async function moveEntry(project, source, target) {
+    if (!project || !source || !target || target.type !== "dir") return;
+    if (target.path === source.path || target.path.startsWith(`${source.path}/`)) {
+      toastFor(project, "A folder cannot be moved into itself.", "error");
+      return;
+    }
+    const name = source.path.split("/").pop();
+    const destination = target.path ? `${target.path}/${name}` : name;
+    if (destination === source.path) return;
+    try {
+      const result = await api(`/api/ide/workspaces/${encodeURIComponent(project.id)}/move`, {
+        body: { from: source.path, to: destination },
+      });
+      remapOpenTabs(project, result.from, result.to);
+      project.selection.clear();
+      project.selectionAnchor = "";
+      await refreshTree(project, { deep: true });
+      if (isActive(project)) {
+        renderTabs(project);
+        mountEditor(project);
+        updateWorkspaceState();
+      }
+      toastFor(project, `Moved ${result.from} to ${result.to}.`, "success");
+    } catch (error) {
+      Studio.toast(error.message, "error");
+    }
   }
 
   function treeMenu(event, project, node) {
     event.preventDefault();
     event.stopPropagation();
+    if (!project.selection.has(node.path)) setTreeSelection(project, [node.path], node.path);
+    const nodes = selectionNodes(project);
+    if (nodes.length > 1) {
+      selectionMenu(event, project, nodes);
+      return;
+    }
     const items = [];
+    const hidden = pathIsHidden(project, node.path);
     if (node.type === "dir") {
       items.push(
         { heading: node.name },
@@ -1308,7 +2324,8 @@
         { label: "New folder here…", icon: "folder", onSelect: () => newFolder(project, node.path) },
         "separator",
         { label: "Pin to agent context", icon: "pin", onSelect: () => addContextPath(project, node.path) },
-        { label: "Toggle hidden from agent", icon: "eye", onSelect: () => toggleHidden(project, node.path) },
+        { label: hidden ? "Show to agent" : "Hide from agent", icon: "eye",
+          onSelect: () => toggleHidden(project, node.path) },
         { label: "Unload folder", icon: "refresh", onSelect: () => unloadFolder(project, node) },
         "separator",
         { label: "Rename…", icon: "edit", onSelect: () => renameEntry(project, node) },
@@ -1321,7 +2338,8 @@
         { heading: node.name },
         { label: "Open", icon: "file", onSelect: () => openFile(node.path) },
         { label: "Pin to agent context", icon: "pin", onSelect: () => addContextPath(project, node.path) },
-        { label: "Toggle hidden from agent", icon: "eye", onSelect: () => toggleHidden(project, node.path) },
+        { label: hidden ? "Show to agent" : "Hide from agent", icon: "eye",
+          onSelect: () => toggleHidden(project, node.path) },
         "separator",
         { label: "Rename…", icon: "edit", onSelect: () => renameEntry(project, node) },
         { label: "Copy path", icon: "copy", onSelect: () => Studio.copy(node.path) },
@@ -1330,7 +2348,30 @@
       );
       if (tab) items.push("separator", { label: "Close tab", icon: "x", onSelect: () => closeTab(project, node.path) });
     }
+    if (project.changePaths && project.changePaths.size) {
+      items.push("separator", { label: "Select changed files", icon: "file",
+        onSelect: () => selectChangedFiles(project) });
+    }
     Studio.overlay.menu({ x: event.clientX, y: event.clientY }, items, { label: `Actions for ${node.name}` });
+  }
+
+  function selectionMenu(event, project, nodes) {
+    const files = nodes.filter(node => node.type !== "dir");
+    const hidden = nodes.every(node => pathIsHidden(project, node.path));
+    const items = [
+      { heading: `${nodes.length} items selected` },
+      { label: files.length === 1 ? "Open file" : `Open ${files.length} files`,
+        icon: "file", disabled: !files.length, onSelect: () => openTreeSelection(project) },
+      { label: "Copy paths", icon: "copy", onSelect: () => copyTreeSelection(project) },
+      { label: "Pin all to agent context", icon: "pin", onSelect: () => pinTreeSelection(project) },
+      { label: hidden ? "Show all to agent" : "Hide all from agent", icon: "eye",
+        onSelect: () => setTreeSelectionHidden(project, !hidden) },
+      "separator",
+      { label: `Delete ${nodes.length} items…`, icon: "trash", danger: true,
+        onSelect: () => deleteTreeSelection(project) },
+    ];
+    Studio.overlay.menu({ x: event.clientX, y: event.clientY }, items,
+      { label: `${nodes.length} selected items` });
   }
 
   function onFilterInput() {
@@ -1414,7 +2455,8 @@
     if (!project) return;
     try {
       const data = await api(treeUrl(project.id, "", 1));
-      if (!isActive(project)) return;
+      if (state.data.get(project.id) !== project) return;
+      const active = isActive(project);
       const loaded = new Map();
       const collect = nodes => {
         for (const node of nodes || []) {
@@ -1437,7 +2479,7 @@
         }
       }
       if (options.deep) await restoreExpanded(project);
-      if (isActive(project)) {
+      if (active && options.render !== false) {
         renderTree(project);
         updateWorkspaceState();
       }
@@ -1450,9 +2492,13 @@
     if (!project) return;
     const parts = String(path || "").split("/");
     parts.pop();
-    const parent = parts.join("/");
+    await refreshDirectory(project, parts.join("/"));
+  }
+
+  async function refreshDirectory(project, parent, options = {}) {
+    if (!project) return;
     if (!parent) {
-      await refreshTree(project);
+      await refreshTree(project, options);
       return;
     }
     const node = findNode(project, parent);
@@ -1463,7 +2509,7 @@
       if (!current) return;
       current.children = data.children || [];
       current.has_children = Boolean(current.children.length);
-      if (isActive(project)) {
+      if (isActive(project) && options.render !== false) {
         renderTreeRows(project);
         renderTree(project);
       }
@@ -1473,8 +2519,159 @@
   }
 
   function refreshTreeSoon(project, path) {
+    if (!project) return;
+    project.treePaths.add(path || "");
     clearTimeout(project.treeTimer);
-    project.treeTimer = setTimeout(() => refreshParentDirectory(project, path || ""), 350);
+    project.treeTimer = setTimeout(() => {
+      const paths = [...project.treePaths];
+      project.treePaths.clear();
+      const parents = new Set();
+      for (const item of paths) {
+        const parts = String(item || "").split("/");
+        parts.pop();
+        parents.add(parts.join("/"));
+      }
+      void (async () => {
+        // A batch often touches several folders; refresh them all, then rebuild
+        // the virtualised rows and DOM once instead of once per folder.
+        for (const parent of parents) {
+          await refreshDirectory(project, parent, { render: false });
+        }
+        if (isActive(project)) {
+          renderTreeRows(project);
+          renderTree(project);
+          updateWorkspaceState();
+        }
+      })();
+    }, 350);
+  }
+
+  /* -- live workspace watch -------------------------------------------------- */
+  function stopWorkspaceWatch() {
+    if (watchTimer !== null) clearTimeout(watchTimer);
+    watchTimer = null;
+    const project = state.data.get(watchProjectId);
+    if (project) project.watchToken += 1;
+    watchProjectId = "";
+  }
+
+  function startWorkspaceWatch(project) {
+    if (!state.viewActive || !project || !project.id) return;
+    if (watchProjectId === project.id && (watchTimer !== null || project.watchPolling)) return;
+    stopWorkspaceWatch();
+    watchProjectId = project.id;
+    project.watchToken += 1;
+    project.watchFailures = 0;
+    const token = project.watchToken;
+    watchTimer = setTimeout(() => {
+      watchTimer = null;
+      void pollWorkspaceChanges(project.id, token);
+    }, 0);
+  }
+
+  async function pollWorkspaceChanges(projectId, token) {
+    const project = state.data.get(projectId);
+    if (!project || !state.viewActive || watchProjectId !== projectId
+        || project.watchToken !== token) return;
+    project.watchPolling = true;
+    let data;
+    try {
+      data = await api(`/api/ide/workspaces/${encodeURIComponent(projectId)}/changes`
+        + `?since=${encodeURIComponent(project.watchRevision || 0)}`);
+    } catch (error) {
+      if (project.watchToken === token) project.watchPolling = false;
+      if (project.watchToken !== token || watchProjectId !== projectId || !state.viewActive) return;
+      if (error.status === 404) {
+        stopWorkspaceWatch();
+        return;
+      }
+      project.watchFailures += 1;
+      if (project.watchFailures > WATCH_MAX_FAILURES) {
+        setStatus(project, "Live folder updates paused; use Refresh files to reconnect.");
+        return;
+      }
+      const delay = Math.min(15000, WATCH_POLL_MS * (2 ** project.watchFailures));
+      watchTimer = setTimeout(() => {
+        watchTimer = null;
+        void pollWorkspaceChanges(projectId, token);
+      }, delay);
+      return;
+    }
+    if (project.watchToken !== token || watchProjectId !== projectId || !state.viewActive) {
+      project.watchPolling = false;
+      return;
+    }
+    project.watchPolling = false;
+    project.watchFailures = 0;
+    if (data && data.ready !== false) await applyWorkspaceChanges(project, data);
+    if (project.watchToken !== token || watchProjectId !== projectId || !state.viewActive) return;
+    const delay = data && data.ready === false ? WATCH_BOOT_MS : WATCH_POLL_MS;
+    watchTimer = setTimeout(() => {
+      watchTimer = null;
+      void pollWorkspaceChanges(projectId, token);
+    }, delay);
+  }
+
+  async function applyWorkspaceChanges(project, data) {
+    const revision = Number(data.revision) || 0;
+    if (data.reset) {
+      if (!isActive(project)) return;
+      // A reset means the cursor fell behind: rebuild the tree and re-read the
+      // clean tabs. Dirty tabs are left alone so a watcher restart never claims
+      // an unsaved buffer changed when it did not.
+      await refreshTree(project, { deep: true });
+      if (!isActive(project)) return;
+      for (const tab of [...project.open]) {
+        if (!tab.dirty) await reloadOpenFile(project, tab.path);
+      }
+      project.watchRevision = revision;
+      return;
+    }
+    const seen = new Set();
+    for (const item of Array.isArray(data.changes) ? data.changes : []) {
+      const path = String(item && item.path || "");
+      const kind = String(item && item.kind || "changed");
+      if (!path || seen.has(`${kind}:${path}`)) continue;
+      seen.add(`${kind}:${path}`);
+      refreshTreeSoon(project, path);
+      const tab = project.open.find(open => open.path === path);
+      if (kind === "deleted") {
+        const affected = project.open.filter(open => open.path === path
+          || open.path.startsWith(`${path}/`));
+        if (affected.length) {
+          setStatus(project, `${path} was deleted on disk.`);
+          for (const open of affected) {
+            if (open.dirty) {
+              open.stale = true;
+            } else {
+              closeTab(project, open.path, { force: true });
+            }
+          }
+          if (isActive(project)) {
+            renderTabs(project);
+            renderNotice(project);
+            if (affected.some(open => open.dirty)) {
+              Studio.toast(`${path} was deleted on disk; your unsaved copy was kept.`, "info");
+            }
+          }
+        }
+        continue;
+      }
+      if (!tab) continue;
+      if (tab.dirty) {
+        if (!tab.stale) {
+          tab.stale = true;
+          if (isActive(project)) {
+            renderTabs(project);
+            renderNotice(project);
+            Studio.toast(`${path} changed on disk; your unsaved copy was kept.`, "info");
+          }
+        }
+      } else {
+        await reloadOpenFile(project, path);
+      }
+    }
+    project.watchRevision = revision;
   }
 
   /* -- tabs and editor ------------------------------------------------------ */
@@ -1511,6 +2708,10 @@
       loadedLines: data.end_line || 0,
       view: defaultView(data),
       editor: null,
+      diagnostics: null,
+      diagnosticsToken: 0,
+      diagnosticsPending: false,
+      diagnosticsStale: false,
     };
   }
 
@@ -1520,6 +2721,8 @@
 
   let tabsKey = "";
   let tabsProject = null;
+  let sessionsKey = "";
+  let sessionsProject = null;
 
   function renderTabs(project) {
     const root = $("ide-file-tabs");
@@ -1616,6 +2819,14 @@
       "separator",
       { label: "Copy path", icon: "copy", onSelect: () => Studio.copy(tab.path) },
       { label: "Pin to agent context", icon: "pin", onSelect: () => addContextPath(project, tab.path) },
+      { label: "Add selection to context", icon: "edit", disabled: !tab.editor,
+        onSelect: () => addSelectionContext(project, tab) },
+      { label: "Add symbol at cursor", icon: "search", disabled: !tab.editor,
+        onSelect: () => addSymbolContext(project, tab) },
+      { label: "Add problems in this file", icon: "alert",
+        onSelect: () => addContextItem(project, { type: "diagnostics", path: tab.path }) },
+      { label: "Add this file's diff", icon: "edit",
+        onSelect: () => addContextItem(project, { type: "diff", path: tab.path }) },
       { label: "Reload from disk", icon: "refresh", disabled: tab.dirty, onSelect: () => reloadOpenFile(project, tab.path) },
     ], { label: `Actions for ${tab.path}` });
   }
@@ -1723,13 +2934,16 @@
 
   function renderViewBar(project) {
     const root = $("ide-view-bar");
+    const bar = $("ide-file-bar");
     const tab = activeTab(project);
     renderBreadcrumbs(project, tab);
     if (!tab) {
+      if (bar) bar.classList.add("hidden");
       root.classList.add("hidden");
       Studio.clear(root);
       return;
     }
+    if (bar) bar.classList.remove("hidden");
     root.classList.remove("hidden");
     Studio.ui.render(root);
     const group = h("div", { class: "ide-view-tabs", role: "group", "aria-label": "File view" });
@@ -1884,11 +3098,12 @@
         actions: [
           Studio.ui.button("Quick open", { small: true, kind: "primary", onclick: openQuickOpen }),
           Studio.ui.button("New file", { small: true, onclick: () => newFile(project, "") }),
-          Studio.ui.button("New chat", { small: true, onclick: () => newSession(project) }),
+          Studio.ui.button("New conversation", { small: true, onclick: () => newSession(project) }),
         ],
       }));
       renderNotice(project);
       updateWorkspaceState();
+      void refreshEditorReview(project);
       return;
     }
     if (tab.kind !== "text" || tab.view !== "code") {
@@ -1896,6 +3111,7 @@
       editorHostTab = null;
       renderNotice(project);
       updateWorkspaceState();
+      void refreshEditorReview(project);
       return;
     }
     if (tab.editor) {
@@ -1912,6 +3128,10 @@
         onLanguage(value) { tab.language = value; },
         onChange(value) {
           tab.content = value;
+          if (tab.diagnostics && !tab.diagnosticsStale) {
+            tab.diagnosticsStale = true;
+            updateDiagnosticsBadge(project);
+          }
           if (!tab.dirty) {
             tab.dirty = true;
             renderTabs(project);
@@ -1936,6 +3156,10 @@
     markOutlineCursor(tab);
     renderNotice(project);
     updateWorkspaceState();
+    void refreshEditorReview(project);
+    if ((!tab.diagnostics || tab.diagnosticsStale) && !tab.dirty) {
+      void refreshFileDiagnostics(project, tab.path);
+    }
   }
 
   let editorHostTab = null;
@@ -2011,17 +3235,23 @@
     }
   }
 
-  async function openFile(path, line) {
-    const project = activeProject();
+  async function openFile(path, line, target) {
+    const project = target || activeProject();
     if (!project || !project.id) return;
     const existing = project.open.find(tab => tab.path === path);
     if (existing) {
       rememberRecent(project, path);
       const switched = Boolean(line && existing.kind === "text" && existing.view !== "code");
       if (switched) existing.view = "code";
-      activateTab(project, path);
-      if (switched) { renderViewBar(project); mountEditor(project); }
-      if (line && existing.editor) existing.editor.gotoLine(line);
+      if (isActive(project)) {
+        activateTab(project, path);
+        if (switched) { renderViewBar(project); mountEditor(project); }
+        if (line && existing.editor) existing.editor.gotoLine(line);
+      } else {
+        project.activePath = path;
+        rememberProject(project);
+      }
+      void refreshFileDiagnostics(project, path);
       return;
     }
     try {
@@ -2045,13 +3275,14 @@
       if (line && tab.editor) tab.editor.gotoLine(line);
       updateWorkspaceState();
       renderProjects();
+      void refreshFileDiagnostics(project, tab.path);
     } catch (error) {
       Studio.toast(error.message, "error");
     }
   }
 
   function activateTab(project, path) {
-    if (!project || project.activePath === path) return;
+    if (!project || project.activePath === path || !isActive(project)) return;
     project.activePath = path;
     rememberRecent(project, path);
     rememberProject(project);
@@ -2060,6 +3291,10 @@
     mountEditor(project);
     updateWorkspaceState();
     refreshContextPreview(project);
+    const tab = activeTab(project);
+    if (tab && (!tab.diagnostics || tab.diagnosticsStale) && !tab.dirty) {
+      void refreshFileDiagnostics(project, tab.path);
+    }
   }
 
   function destroyEditor(tab) {
@@ -2090,10 +3325,12 @@
       project.activePath = project.open.length ? project.open[project.open.length - 1].path : "";
     }
     rememberProject(project);
-    renderTabs(project);
-    paintTreeWindow(project, true);
-    mountEditor(project);
-    updateWorkspaceState();
+    if (isActive(project)) {
+      renderTabs(project);
+      paintTreeWindow(project, true);
+      mountEditor(project);
+      updateWorkspaceState();
+    }
     renderProjects();
   }
 
@@ -2107,7 +3344,7 @@
       Studio.toast("No closed tab to reopen.", "info");
       return;
     }
-    openFile(path);
+    openFile(path, 0, project);
   }
 
   function stepTab(project, delta) {
@@ -2136,9 +3373,23 @@
     // reload may write the buffer and the version back into the tab.
     const token = (tab.loadToken || 0) + 1;
     tab.loadToken = token;
+    const startedDirty = Boolean(tab.dirty);
     try {
-      const data = await api(previewUrl(project.id, path, { start: 0, limit: PREVIEW_LINES }));
+      const data = tab.kind === "text" && !tab.partial
+        ? await api(fileUrl(project.id, path))
+        : await api(previewUrl(project.id, path, { start: 0, limit: PREVIEW_LINES }));
       if (tab.loadToken !== token || !project.open.includes(tab)) return;
+      if (!startedDirty && tab.dirty) {
+        // The reader typed while this background reload was in flight; keep the
+        // newer buffer and tell them the file changed under it.
+        tab.stale = true;
+        if (isActive(project)) {
+          renderTabs(project);
+          renderNotice(project);
+          Studio.toast(`${path} changed on disk; your unsaved copy was kept.`, "info");
+        }
+        return;
+      }
       tab.bytes = data.bytes || 0;
       tab.mime = data.mime || tab.mime;
       tab.modified = data.modified || tab.modified;
@@ -2176,6 +3427,7 @@
         updateWorkspaceState();
         if (path === project.activePath) refreshContextPreview(project);
       }
+      void refreshFileDiagnostics(project, path, { force: true });
     } catch (error) {
       if (error.status === 404) {
         closeTab(project, path, { force: true });
@@ -2185,30 +3437,97 @@
     }
   }
 
+  async function applyAgentFileChange(project, event) {
+    const path = String(event.path || "");
+    if (!path) return;
+    if (project.session) {
+      const previous = project.session.changes && project.session.changes[path]
+        ? project.session.changes[path] : {};
+      project.session.changes = project.session.changes || {};
+      project.session.changes[path] = {
+        ...previous,
+        path,
+        added: Number(event.added) || 0,
+        removed: Number(event.removed) || 0,
+        diff: typeof event.diff === "string" ? event.diff : "",
+        truncated: Boolean(event.truncated),
+        tracked: event.tracked !== false,
+        line: Number(event.line) || 0,
+        deleted: Boolean(event.deleted),
+        existed: event.existed === undefined ? previous.existed !== false : Boolean(event.existed),
+        reverted: false,
+        accepted: false,
+        accepted_hunks: [],
+      };
+      project.reviewData = null;
+    }
+    if (isActive(project)) {
+      scheduleChangeViews(project, { editor: false });
+    }
+    const tab = project.open.find(item => item.path === path);
+    if (tab) {
+      if (!tab.dirty) {
+        await reloadOpenFile(project, path);
+      } else if (!tab.stale) {
+        tab.stale = true;
+        if (isActive(project)) {
+          renderTabs(project);
+          renderNotice(project);
+          Studio.toast(`${path} changed by the agent; your unsaved copy was kept.`, "info");
+        }
+      }
+    }
+    if (!state.followAgent || !state.viewActive || !isActive(project) || event.deleted) return;
+    // A reconnecting feed replays old events; following those would open a pile
+    // of files the agent touched minutes ago.  Only live changes move the editor.
+    const epoch = Number(event.at_epoch);
+    const at = Number.isFinite(epoch) && epoch > 0 ? epoch * 1000 : Date.parse(event.at || "");
+    if (Number.isFinite(at) && Date.now() - at > FOLLOW_FRESH_MS) return;
+    const current = project.open.find(item => item.path === path);
+    if (current && current.dirty) return;
+    const focused = typeof document !== "undefined" ? document.activeElement : null;
+    await openFile(path, Number(event.line) || 0);
+    if (isActive(project)) await revealPath(project, path);
+    if (focused && focused !== document.body && focused.isConnected
+        && typeof focused.focus === "function") {
+      focused.focus({ preventScroll: true });
+    }
+    if (isActive(project)) setStatus(project, `Following the agent in ${path}.`);
+  }
+
   async function saveTab(project, tab) {
     if (!project.id || tab.kind !== "text" || tab.readonly || tab.partial) return null;
-    const result = await api(`/api/ide/workspaces/${encodeURIComponent(project.id)}/file`, {
-      method: "PUT",
-      body: {
-        path: tab.path,
-        content: Studio.editor.encodeEol(tab.content, tab.eol || "\n"),
-        version: tab.version,
-      },
-    });
-    tab.version = result.version;
-    tab.bytes = result.bytes;
-    tab.modified = result.modified || tab.modified;
-    tab.dirty = false;
-    tab.stale = false;
-    if (isActive(project) && project.activePath === tab.path) {
-      renderViewBar(project);
-      refreshContextPreview(project);
+    if (tab.saving) return null;
+    tab.saving = true;
+    const sent = Studio.editor.encodeEol(tab.content, tab.eol || "\n");
+    try {
+      const result = await api(`/api/ide/workspaces/${encodeURIComponent(project.id)}/file`, {
+        method: "PUT",
+        body: { path: tab.path, content: sent, version: tab.version },
+      });
+      tab.version = result.version;
+      tab.bytes = result.bytes;
+      tab.modified = result.modified || tab.modified;
+      // Keystrokes typed while the request was in flight are newer than the
+      // saved bytes and must keep the tab dirty.
+      const current = Studio.editor.encodeEol(tab.content, tab.eol || "\n");
+      if (current === sent) {
+        tab.dirty = false;
+        tab.stale = false;
+      }
+      if (isActive(project) && project.activePath === tab.path) {
+        renderViewBar(project);
+        refreshContextPreview(project);
+      }
+      void refreshFileDiagnostics(project, tab.path, { force: true });
+      return result;
+    } finally {
+      tab.saving = false;
     }
-    return result;
   }
 
   async function saveAllDirty(project) {
-    const dirty = project.open.filter(tab => tab.dirty && !tab.readonly && !tab.partial);
+    const dirty = project.open.filter(tab => tab.dirty && !tab.saving && !tab.readonly && !tab.partial);
     for (const tab of dirty) await saveTab(project, tab);
     if (isActive(project)) {
       renderTabs(project);
@@ -2225,10 +3544,12 @@
     $("ide-save").disabled = true;
     try {
       await saveTab(project, tab);
-      renderTabs(project);
       renderProjects();
-      refreshParentDirectory(project, tab.path);
-      Studio.toast(`Saved ${tab.path}`, "success");
+      await refreshParentDirectory(project, tab.path);
+      if (isActive(project)) {
+        renderTabs(project);
+        Studio.toast(`Saved ${tab.path}`, "success");
+      }
     } catch (error) {
       if (error.status === 409) {
         const reload = await Studio.confirm({
@@ -2257,7 +3578,7 @@
         method: "PUT", body: { path, content: "", version: "" },
       });
       await refreshParentDirectory(project, result.path);
-      await openFile(result.path);
+      await openFile(result.path, 0, project);
     } catch (error) {
       Studio.toast(error.message, "error");
     }
@@ -2361,6 +3682,150 @@
   }
 
   /* -- search and diagnostics ----------------------------------------------- */
+  function diagnosableFile(path) {
+    const name = String(path || "").toLowerCase();
+    return name.endsWith(".py") || name.endsWith(".pyw") || name.endsWith(".json");
+  }
+
+  function problemParts(result) {
+    const issues = result && Array.isArray(result.issues) ? result.issues : [];
+    const errors = issues.filter(issue => issue.severity === "error").length;
+    return { issues, errors, warnings: issues.length - errors };
+  }
+
+  function updateProblemsBadge(project, tab) {
+    const button = $("ide-status-problems");
+    const result = tab && tab.diagnostics;
+    const { issues, errors, warnings } = problemParts(result);
+    const show = Boolean(tab && issues.length);
+    button.classList.toggle("hidden", !show);
+    button.classList.toggle("danger", show && errors > 0);
+    if (!show) {
+      button.textContent = "";
+      button.title = "Problems in the active file";
+      button.setAttribute("aria-label", "Problems in the active file");
+      return;
+    }
+    const parts = [];
+    if (errors) parts.push(`${errors} error${errors === 1 ? "" : "s"}`);
+    if (warnings) parts.push(`${warnings} warning${warnings === 1 ? "" : "s"}`);
+    button.textContent = parts.join(" · ");
+    const state = tab.diagnosticsStale ? " (stale; save to re-check)" : "";
+    button.title = `${parts.join(", ")} in ${tab.path}${state}`;
+    button.setAttribute("aria-label", `${parts.join(", ")} in ${tab.path}${state}. Open problems.`);
+  }
+
+  function updateDiagnosticsBadge(project) {
+    if (isActive(project)) updateProblemsBadge(project, activeTab(project));
+  }
+
+  async function refreshFileDiagnostics(project, path, options = {}) {
+    const tab = project && project.open.find(item => item.path === path);
+    if (!tab || !diagnosableFile(path) || tab.kind !== "text" || tab.readonly || tab.partial
+        || tab.dirty) {
+      updateDiagnosticsBadge(project);
+      return;
+    }
+    if (tab.diagnosticsPending) {
+      if (!options.force) return;
+      // A newer saved version supersedes any request still in flight.
+      tab.diagnosticsToken += 1;
+      tab.diagnosticsPending = false;
+    }
+    tab.diagnosticsPending = true;
+    if (tab.diagnostics) {
+      tab.diagnosticsStale = true;
+      updateDiagnosticsBadge(project);
+    }
+    const token = ++tab.diagnosticsToken;
+    try {
+      const result = await api(`/api/ide/workspaces/${encodeURIComponent(project.id)}/diagnostics`, {
+        body: { path },
+      });
+      if (tab.diagnosticsToken !== token || !project.open.includes(tab)) return;
+      tab.diagnostics = result;
+      tab.diagnosticsStale = Boolean(tab.dirty);
+    } catch (error) {
+      if (tab.diagnosticsToken !== token) return;
+      tab.diagnostics = { ok: false, issues: [], error: error.message };
+      tab.diagnosticsStale = false;
+    } finally {
+      if (tab.diagnosticsToken === token) tab.diagnosticsPending = false;
+      updateDiagnosticsBadge(project);
+    }
+  }
+
+  function openFileProblems(project) {
+    const tab = activeTab(project);
+    if (!project || !tab) {
+      Studio.toast("Open a file first.", "info");
+      return;
+    }
+    const handle = Studio.overlay.modal({
+      key: `ide-file-problems:${project.id}:${tab.path}`, title: "Problems",
+      subtitle: tab.path, narrow: false,
+    });
+    if (handle.reused) return;
+    const body = Studio.ui.render(handle.body);
+    const check = () => {
+      if (tab.dirty) {
+        Studio.toast("Save the file first to re-check it.", "info");
+        return;
+      }
+      handle.close();
+      void refreshFileDiagnostics(project, tab.path, { force: true }).then(() => {
+        if (isActive(project) && project.activePath === tab.path) openFileProblems(project);
+      });
+    };
+    const result = tab.diagnostics;
+    if (!result) {
+      body.append(Studio.ui.callout("info",
+        h("span", { text: "Diagnostics have not run for this file yet." })),
+      h("div", { class: "row wrap" },
+        Studio.ui.button("Check now", { small: true, kind: "primary", onclick: check })));
+      return;
+    }
+    if (result.error) {
+      body.append(Studio.ui.callout("danger", h("span", { text: result.error })),
+        h("div", { class: "row wrap" },
+          Studio.ui.button("Retry", { small: true, onclick: check })));
+      return;
+    }
+    const { issues, errors, warnings } = problemParts(result);
+    if (!issues.length) {
+      if (result.files_checked === 0) {
+        body.append(Studio.ui.callout("warning", h("span", {
+          text: result.note || "No supported files were checked for this file.",
+        })));
+        return;
+      }
+      body.append(Studio.ui.callout("success", h("span", {
+        text: tab.diagnosticsStale
+          ? "No problems in the saved file; save to check the current edits."
+          : "No problems found in this file.",
+      })));
+      return;
+    }
+    body.append(h("p", { class: "muted small",
+      text: `${errors} error(s), ${warnings} warning(s).` }));
+    if (tab.diagnosticsStale) {
+      body.append(h("p", { class: "muted small", text: "The file is edited; save it to re-check." }));
+    }
+    body.append(h("div", { class: "row wrap" },
+      Studio.ui.button("Re-check", { small: true, onclick: check })));
+    const list = h("div", { class: "ide-problems" });
+    for (const issue of issues.slice(0, 200)) {
+      list.append(h("button", {
+        class: `ide-problem ${issue.severity === "error" ? "error" : ""}`, type: "button",
+        onclick: () => { handle.close(); openFile(issue.path || tab.path, issue.line); },
+      }, Studio.ui.badge(issue.severity === "error" ? "Error" : "Warning",
+        issue.severity === "error" ? "failed" : "paused"),
+      h("span", { class: "grow wrap-anywhere", text: issue.message }),
+      h("span", { class: "muted tiny numeric", text: `${issue.path || tab.path}:${issue.line}` })));
+    }
+    body.append(list);
+  }
+
   async function runSearch() {
     const project = activeProject();
     const query = $("ide-search-query").value.trim();
@@ -2370,13 +3835,13 @@
       Studio.ui.render(root, Studio.ui.empty({ compact: true, text: "Type a search query." }));
       return;
     }
-    const token = ++project.filterToken;
+    const token = ++project.searchToken;
     Studio.ui.render(root, Studio.ui.loading("Searching…"));
     try {
       const data = await api(`/api/ide/workspaces/${encodeURIComponent(project.id)}/search`, {
         body: { query, max_results: 200 },
       });
-      if (!isActive(project) || token !== project.filterToken) return;
+      if (!isActive(project) || token !== project.searchToken) return;
       Studio.ui.render(root);
       if (!data.matches.length) {
         root.append(Studio.ui.empty({
@@ -2394,7 +3859,9 @@
       }
       if (data.truncated) root.append(h("div", { class: "muted tiny", text: "More matches were truncated; narrow the query." }));
     } catch (error) {
-      if (isActive(project)) Studio.ui.render(root, Studio.ui.empty({ compact: true, icon: "alert", text: error.message }));
+      if (isActive(project) && token === project.searchToken) {
+        Studio.ui.render(root, Studio.ui.empty({ compact: true, icon: "alert", text: error.message }));
+      }
     }
   }
 
@@ -2410,9 +3877,15 @@
     try {
       const result = await api(`/api/ide/workspaces/${encodeURIComponent(project.id)}/diagnostics`, { body: {} });
       const body = Studio.ui.render(handle.body);
-      if (result.ok) {
+      if (result.ok && result.files_checked > 0) {
         body.append(Studio.ui.callout("success",
           h("strong", { text: `No problems found in ${result.files_checked} files.` })));
+        return;
+      }
+      if (!result.issues.length) {
+        body.append(Studio.ui.callout("warning",
+          h("strong", { text: result.note || "No supported files were checked." })));
+        body.append(h("p", { class: "muted small", text: "Diagnostics cover Python (.py, .pyw) and JSON (.json); use the project's own linter for other languages." }));
         return;
       }
       body.append(h("p", { class: "muted small", text: `${result.issues.length} issue(s) across ${result.files_checked} checked files.` }));
@@ -2453,12 +3926,20 @@
 
   function renderSessions(project) {
     if (!isActive(project)) return;
+    if (deferHiddenRender(project)) return;
     const root = $("ide-sessions");
     if (!project) {
       Studio.ui.render(root);
       return;
     }
     const query = project.sessionSearch.trim().toLowerCase();
+    const key = JSON.stringify([project.id, query,
+      project.session && project.session.id,
+      project.sessions.map(session => [session.id, session.title, session.updated,
+        session.turns, Boolean(session.active), Boolean(session.pinned)])]);
+    if (sessionsProject === project && sessionsKey === key && root.childElementCount) return;
+    sessionsProject = project;
+    sessionsKey = key;
     const sessions = project.sessions.filter(session => !query
       || (session.title || "").toLowerCase().includes(query)
       || (session.preview || "").toLowerCase().includes(query));
@@ -2486,10 +3967,10 @@
       },
       h("span", { class: "ide-session-mark" }, icon(session.pinned ? "pin" : "chat", "small")),
       h("div", { class: "list-row-copy" },
-        h("strong", { class: "list-row-title", text: session.title || "Untitled session" }),
+        h("strong", { class: "list-row-title", text: session.title || "Untitled conversation" }),
         h("span", { class: "list-row-subtitle", text: `${format.ago(session.updated)} · ${session.turns} turn(s)${session.active ? " · running" : ""}` })),
       h("button", {
-        class: "icon-button small", type: "button", "aria-label": `Actions for ${session.title || "session"}`,
+        class: "icon-button small", type: "button", "aria-label": `Actions for ${session.title || "conversation"}`,
         onclick: event => { event.stopPropagation(); sessionMenu(event, project, session, event.currentTarget); },
       }, icon("more", "small")));
       root.append(row);
@@ -2507,6 +3988,12 @@
       { label: "Rename…", icon: "edit", onSelect: () => renameSession(project, session) },
       { label: session.pinned ? "Unpin" : "Pin to top", icon: "pin", onSelect: () => pinSession(project, session, !session.pinned) },
       { label: "Duplicate", icon: "copy", disabled: project.running, onSelect: () => duplicateSession(project, session.id) },
+      { label: "New from summary", icon: "sparkle", disabled: project.running,
+        onSelect: () => continueSession(project, session.id) },
+      { label: "Regenerate title", icon: "refresh", disabled: project.running,
+        onSelect: () => regenerateTitle(project, session.id) },
+      { label: session.archived ? "Restore from history" : "Archive", icon: "clock",
+        onSelect: () => archiveSession(project, session.id, !session.archived) },
       { label: "Copy conversation", icon: "copy", onSelect: () => copySession(project, session.id) },
       { label: "Export as Markdown", icon: "download", onSelect: () => exportSession(project, session.id) },
       "separator",
@@ -2526,6 +4013,160 @@
     }
   }
 
+  async function regenerateTitle(project, id, options = {}) {
+    try {
+      const data = await api(`${sessionUrl(id)}/title`, {
+        body: { model: project.model || state.model || "" },
+      });
+      const summary = data.session;
+      if (project.session && project.session.id === id) {
+        project.session.title = summary.title;
+        project.session.titled = Boolean(summary.titled);
+        if (isActive(project)) $("ide-session-title").textContent = summary.title;
+      }
+      updateSessionSummary(project, summary);
+      renderSessions(project);
+      if (!options.quiet) Studio.toast("Thread title regenerated.", "success");
+    } catch (error) {
+      if (!options.quiet) Studio.toast(error.message, "error");
+    }
+  }
+
+  /* The first completed turn gets a model-written title instead of the raw task
+     line. Only one automatic attempt is made per thread; regenerate from the
+     conversation menu when the result needs another pass. */
+  function maybeAutoTitle(project, status) {
+    const session = project && project.session;
+    if (status !== "completed" || !session || !session.id || session.titled) return;
+    if ((project.queue || []).length) return;
+    if (!(project.titleAttempted instanceof Set)) project.titleAttempted = new Set();
+    if (project.titleAttempted.has(session.id)) return;
+    project.titleAttempted.add(session.id);
+    void regenerateTitle(project, session.id, { quiet: true });
+  }
+
+  async function continueSession(project, id) {
+    try {
+      const data = await api(`${sessionUrl(id)}/continue`, { body: {} });
+      await loadSessions(project);
+      await loadSession(project, data.session.id);
+      Studio.toast("New thread started from the conversation summary.", "success");
+    } catch (error) {
+      Studio.toast(error.message, "error");
+    }
+  }
+
+  async function archiveSession(project, id, archived) {
+    try {
+      const data = await api(sessionUrl(id), { method: "PATCH", body: { archived } });
+      updateSessionSummary(project, data.session);
+      await loadSessions(project);
+      if (archived && project.session && project.session.id === id) {
+        newSession(project);
+      }
+      Studio.toast(archived ? "Conversation moved to history." : "Conversation restored.", "success");
+    } catch (error) {
+      Studio.toast(error.message, "error");
+    }
+  }
+
+  function openThreads() {
+    const handle = Studio.overlay.modal({
+      key: "ide-threads", title: "Threads", wide: true,
+      subtitle: "Every coding conversation across projects. Archive one to move it to history; restore it at any time.",
+    });
+    if (handle.reused) return;
+    const search = h("input", { type: "search", placeholder: "Search threads…", "aria-label": "Search threads" });
+    const history = Studio.ui.button("History", { small: true });
+    const list = h("div", { class: "stack" }, Studio.ui.loading("Loading threads…"));
+    let archived = false;
+    let timer = 0;
+    let token = 0;
+
+    async function load() {
+      const current = ++token;
+      try {
+        const data = await api(`/api/ide/threads?archived=${archived ? 1 : 0}`
+          + `&query=${encodeURIComponent(search.value.trim())}`);
+        if (current !== token) return;
+        Studio.ui.render(list);
+        history.textContent = archived ? "Active threads" : "History";
+        const groups = new Map();
+        for (const thread of data.threads || []) {
+          const name = thread.workspace_name || thread.workspace_id || "Project";
+          if (!groups.has(name)) groups.set(name, []);
+          groups.get(name).push(thread);
+        }
+        if (!groups.size) {
+          list.append(Studio.ui.empty({ compact: true, icon: "chat",
+            title: archived ? "No archived threads" : "No threads found",
+            text: archived ? "Archived conversations appear here." : "Start a conversation in a project first." }));
+          return;
+        }
+        for (const [name, threads] of groups) {
+          const group = h("section", { class: "ide-thread-group" }, h("h3", { text: name }));
+          for (const thread of threads) {
+            group.append(h("div", { class: "row" },
+              h("button", {
+                class: `ide-thread-row${thread.active ? " active" : ""}`, type: "button",
+                onclick: async () => {
+                  handle.close();
+                  await openProject(thread.workspace_id);
+                  const target = state.data.get(thread.workspace_id);
+                  if (target) await loadSession(target, thread.id);
+                },
+              }, h("span", { class: "grow" },
+                h("span", { class: "truncate", text: thread.title || "Untitled conversation" }),
+                h("small", { class: "truncate",
+                  text: `${format.ago(thread.updated)} · ${thread.turns} turn(s)` })),
+                thread.pinned ? Studio.ui.badge("Pinned", "accent") : null,
+                thread.active ? Studio.ui.badge("Running", "running") : null),
+              Studio.ui.button(archived ? "Restore" : "Archive", {
+                small: true, onclick: async () => {
+                  try {
+                    const data = await api(sessionUrl(thread.id), {
+                      method: "PATCH", body: { archived: !archived },
+                    });
+                    // Keep an already-open project's sidebar in step; it is not
+                    // reloaded when the user switches back to it.
+                    const target = state.data.get(thread.workspace_id);
+                    if (target) {
+                      const summary = data.session || null;
+                      if (archived && summary) {
+                        if (!(target.sessions || []).some(item => item.id === thread.id)) {
+                          target.sessions = [summary, ...(target.sessions || [])];
+                        }
+                      } else if (!archived) {
+                        target.sessions = (target.sessions || [])
+                          .filter(item => item.id !== thread.id);
+                      }
+                      if (isActive(target)) renderSessions(target);
+                    }
+                  } catch (error) {
+                    Studio.toast(error.message, "error");
+                  }
+                  load();
+                },
+              })));
+          }
+          list.append(group);
+        }
+      } catch (error) {
+        Studio.ui.render(list, Studio.ui.callout("danger", h("span", { text: error.message })));
+      }
+    }
+
+    history.addEventListener("click", () => { archived = !archived; load(); });
+    search.addEventListener("input", () => {
+      clearTimeout(timer);
+      timer = setTimeout(load, 160);
+    });
+    Studio.ui.render(handle.body, h("div", { class: "stack" },
+      h("div", { class: "row" }, search, history), list));
+    handle.footer.append(Studio.ui.button("Done", { kind: "primary", onclick: handle.close }));
+    load();
+  }
+
   async function loadSession(project, id, options = {}) {
     if (!project || !id) return;
     if (project.running && project.session && project.session.id !== id) {
@@ -2533,6 +4174,7 @@
       return;
     }
     const token = ++project.sessionToken;
+    cancelScheduledChangeViews(project);
     try {
       const data = await api(sessionUrl(id));
       if (token !== project.sessionToken || !state.data.has(project.id)) return;
@@ -2547,16 +4189,23 @@
         return;
       }
       project.session = session;
+      project.renderLimit = MAX_RENDERED_ENTRIES;
       project.sessionId = session.id;
+      project.reviewData = null;
       project.plan = session.plan || [];
       project.spokenText = "";
       project.usage = session.usage && typeof session.usage === "object" ? session.usage : null;
+      if (session.model) project.model = session.model;
+      project.profile = session.profile || "";
+      project.effort = session.effort || "";
+      project.fast = Boolean(session.fast);
       const storedContext = session.context && typeof session.context === "object" ? session.context : {};
       project.context = {
         include: Array.isArray(storedContext.include)
           ? [...storedContext.include]
           : [...(project.settings.context && project.settings.context.include || [])],
         exclude: Array.isArray(storedContext.exclude) ? [...storedContext.exclude] : [],
+        items: Array.isArray(storedContext.items) ? storedContext.items.filter(item => item && item.type) : [],
       };
       project.runId = session.active_run_id || "";
       project.running = Boolean(project.runId);
@@ -2564,15 +4213,29 @@
       project.pendingTools.clear();
       project.live = null;
       project.liveText = "";
+      project.reviewData = null;
+      project.reviewExpanded = new Set();
+      project.changePaths = new Map();
+      project.changedDirs = new Set();
+      clearTimeout(project.reviewTimer);
       project.statusText = project.runId ? "Resuming the live run…" : "";
       rememberProject(project);
       closeFeed(project);
       if (isActive(project)) {
-        $("ide-session-title").textContent = session.title || "Session";
+        $("ide-session-title").textContent = session.title || "Conversation";
+        if (session.model) {
+          const modelSelect = $("ide-model");
+          if (Array.from(modelSelect.options).some(option => option.value === session.model)) {
+            modelSelect.value = session.model;
+          }
+        }
         renderTranscript(project);
         renderPlan(project);
         renderSessions(project);
         renderContext(project);
+        renderCompose(project);
+        refreshChangeViews(project);
+        syncGraphPanel(project, { rebuild: true });
         updateWorkspaceState();
         updateBusy(project);
         if (project.runId) {
@@ -2599,6 +4262,10 @@
 
   function newSession(project) {
     if (!project) return;
+    if (project.sending) {
+      Studio.toast("Wait for the current message to start before opening a new conversation.", "info");
+      return;
+    }
     if (project.running) {
       Studio.toast("Stop the active run before starting a new conversation.", "info");
       return;
@@ -2610,7 +4277,15 @@
     project.sessionToken += 1;
     closeFeed(project);
     project.session = null;
+    project.renderLimit = MAX_RENDERED_ENTRIES;
     project.sessionId = "";
+    project.profile = "";
+    project.reviewData = null;
+    project.reviewExpanded = new Set();
+    project.changePaths = new Map();
+    project.changedDirs = new Set();
+    clearTimeout(project.reviewTimer);
+    cancelScheduledChangeViews(project);
     project.plan = [];
     project.runId = "";
     project.lastSeq = 0;
@@ -2622,14 +4297,18 @@
     project.context = {
       include: [...(project.settings.context && project.settings.context.include || [])],
       exclude: [],
+      items: [],
     };
     rememberProject(project);
     if (isActive(project)) {
-      $("ide-session-title").textContent = "New session";
+      $("ide-session-title").textContent = "New conversation";
       renderTranscript(project);
       renderPlan(project);
       renderSessions(project);
       renderContext(project);
+      renderCompose(project);
+      refreshChangeViews(project);
+      syncGraphPanel(project, { rebuild: true });
       updateBusy(project);
       updateWorkspaceState();
       $("ide-message").focus();
@@ -2724,7 +4403,10 @@
       if (entry.role === "user") lines.push("## You", "", entry.text || "", "");
       else if (entry.role === "assistant") lines.push("## Mariana", "", entry.text || "", "");
       else if (entry.role === "thinking") {
-        lines.push("<details><summary>Thinking</summary>", "", entry.text || "", "", "</details>", "");
+        const thinking = cleanReasoning(entry.text || "");
+        if (thinking) {
+          lines.push("<details><summary>Thinking</summary>", "", thinking, "", "</details>", "");
+        }
       } else if (entry.role === "plan") {
         lines.push("## Plan", "");
         for (const todo of entry.todos || []) lines.push(`- [${todo.status === "done" ? "x" : " "}] ${todo.text}`);
@@ -2755,18 +4437,30 @@
   }
 
   function updateJumpButton(project) {
-    if (!isActive(project)) return;
+    if (!isActive(project) || focusMode()) return;
     const root = $("ide-transcript");
     const button = $("ide-scroll-latest");
     const show = !project.followOutput && root.scrollHeight - root.clientHeight > 8;
     button.classList.toggle("hidden", !show);
   }
 
+  function jumpMessage(project, direction) {
+    if (!isActive(project)) return;
+    const nodes = Array.from($("ide-transcript").querySelectorAll(".ide-entry.user"));
+    if (!nodes.length) return;
+    const current = Number.isInteger(project.messageCursor) ? project.messageCursor : -1;
+    const next = Math.max(0, Math.min(nodes.length - 1, current + direction));
+    project.messageCursor = next;
+    project.followOutput = false;
+    nodes[next].scrollIntoView({ block: "center", behavior: "smooth" });
+    updateJumpButton(project);
+  }
+
   /* Follow new output only while the reader is at the bottom.  Checking the
      distance after a large tool card is inserted is too late, so the scroll
      listener records the intent before the transcript grows. */
   function scrollTranscript(project, force = false) {
-    if (!isActive(project)) return;
+    if (!isActive(project) || focusMode()) return;
     if (force) project.followOutput = true;
     if (!project.followOutput) {
       updateJumpButton(project);
@@ -2782,9 +4476,16 @@
     requestAnimationFrame(stick);
   }
 
-  /* The collapsed thinking row keeps the newest lines visible, like Zed's
-     streaming thought block: four clamped lines by default, full text on
-     demand, and the tail always pinned to the bottom. */
+  /* The collapsed thinking row keeps the newest lines visible, like an
+     editor's streaming thought block: four clamped lines by default, the full
+     text on demand, and the tail always pinned to the bottom.  While a turn is
+     still thinking the full panel opens automatically; the first visible
+     answer collapses it back to the summary so the answer owns the room. */
+  function cleanReasoning(value) {
+    return Studio.agentOutput && Studio.agentOutput.reasoningText
+      ? Studio.agentOutput.reasoningText(value) : String(value || "");
+  }
+
   function thinkingTailText(text) {
     const source = String(text || "");
     return source.length > THINKING_TAIL_CHARS ? `…${source.slice(-THINKING_TAIL_CHARS)}` : source;
@@ -2792,43 +4493,40 @@
 
   function thinkingBlock(text, options = {}) {
     let followBody = true;
-    const body = h("pre", { class: "ide-thinking-body", text: "" });
+    let live = Boolean(options.live);
+    let parallel = Boolean(options.parallel);
+    let expanded = Boolean(options.open);
+    let userSet = Boolean(options.open);
+    let lastSource = null;
+    let lastRaw = null;
+    let lastTail = null;
+    let renderedSource = "";
+    let scrollFrame = 0;
+    let label = live ? "Thinking" : "Thought";
+    if (!live && Number.isFinite(options.seconds) && options.seconds >= 0.5) {
+      label = `Thought for ${options.seconds < 10 ? options.seconds.toFixed(1) : Math.round(options.seconds)} s`;
+    }
+
+    const body = h("div", { class: "ide-thinking-body markdown" });
     body.addEventListener("scroll", () => {
       followBody = body.scrollHeight - body.scrollTop - body.clientHeight < 24;
     }, { passive: true });
     const tail = h("div", { class: "ide-thinking-tail", text: "" });
-    const meta = h("span", { class: "muted tiny ide-thinking-meta", text: "" });
+    const more = h("span", { class: "ide-thinking-more", text: "Show more" });
     const chevron = icon("chevron-right", "small");
-    const summary = h("span", { class: "grow truncate", text: options.live ? "Thinking" : "Thought" });
+    const summary = h("span", { class: "grow truncate", text: label });
     const panel = h("div", { class: "ide-thinking-panel hidden" }, body);
     const toggle = h("button", {
       class: "ide-thinking-toggle", type: "button", "aria-expanded": "false",
       title: "Show the full reasoning",
-      onclick: () => {
-        const open = toggle.getAttribute("aria-expanded") !== "true";
-        toggle.setAttribute("aria-expanded", String(open));
-        toggle.title = open ? "Hide the reasoning" : "Show the full reasoning";
-        const use = chevron.querySelector("use");
-        if (use) use.setAttribute("href", open ? "#i-chevron-down" : "#i-chevron-right");
-        panel.classList.toggle("hidden", !open);
-        tail.classList.toggle("hidden", open);
-        if (open) {
-          followBody = true;
-          body.scrollTop = body.scrollHeight;
-        }
-      },
-    }, chevron, summary, meta);
+    }, h("span", { class: "ide-thinking-glyph", "aria-hidden": "true" }, icon("sparkle", "small")),
+      summary, more, chevron);
     const element = h("div", { class: "ide-thinking hidden" }, toggle, panel, tail);
 
-    function update(next) {
-      const source = String(next || "");
-      element.classList.toggle("hidden", !source.trim());
-      body.textContent = source.slice(-THINKING_BODY_CHARS);
-      tail.textContent = thinkingTailText(source);
-      meta.textContent = source.length
-        ? `${source.length > 1000 ? `${Math.round(source.length / 100) / 10}k` : source.length} chars`
-        : "";
-      requestAnimationFrame(() => {
+    function scrollToEnd() {
+      if (scrollFrame) return;
+      scrollFrame = requestAnimationFrame(() => {
+        scrollFrame = 0;
         if (!panel.classList.contains("hidden")) {
           if (followBody) body.scrollTop = body.scrollHeight;
         } else {
@@ -2837,19 +4535,581 @@
       });
     }
 
+    function syncLayout() {
+      element.classList.toggle("live", live);
+      element.classList.toggle("expanded", expanded);
+      element.classList.toggle("done", !live);
+      const article = element.parentElement;
+      if (article && article.classList.contains("thinking-live")) {
+        const active = live && expanded && !parallel && !element.classList.contains("hidden");
+        article.classList.toggle("thinking-full", active);
+      }
+      element.classList.toggle("parallel", parallel);
+    }
+
+    function setOpen(next, fromUser = false) {
+      if (fromUser) userSet = true;
+      expanded = Boolean(next);
+      toggle.setAttribute("aria-expanded", String(expanded));
+      toggle.title = expanded ? "Hide the reasoning" : "Show the full reasoning";
+      const use = chevron.querySelector("use");
+      if (use) use.setAttribute("href", expanded ? "#i-chevron-down" : "#i-chevron-right");
+      panel.classList.toggle("hidden", !expanded);
+      tail.classList.toggle("hidden", expanded || !live);
+      more.textContent = expanded ? "Show less" : "Show more";
+      syncLayout();
+      if (!expanded && lastSource) paintTail(lastSource);
+      if (expanded) {
+        followBody = true;
+        scrollToEnd();
+      }
+    }
+
+    function paintBody(source, final = false) {
+      /* While a turn is thinking the full transcript is the panel.  The live
+         source is bounded by the event handler, not by this renderer, so no
+         reasoning is silently dropped behind a sliding character window. */
+      const visible = source;
+      /* Sanitising can remove a call envelope from the middle of the text, and
+         the visible window can slide while a run is active; both break the
+         append-only cache in markdown.stream, so start that element fresh. */
+      if (!visible.startsWith(renderedSource)) {
+        Studio.markdown.reset(body);
+      }
+      if (final) Studio.markdown.into(body, visible);
+      else {
+        Studio.markdown.stream(body, visible);
+        /* Code fences appear while the thought is still streaming.  Highlight
+           their completed blocks now instead of waiting for the final into(). */
+        Studio.markdown.enhance(body, { lazy: false, diagrams: false });
+      }
+      /* into() is authoritative; drop any incremental state so a late delta
+         cannot append a second copy. */
+      if (final) Studio.markdown.reset(body);
+      renderedSource = visible;
+    }
+
+    function paintTail(source) {
+      if (!live || expanded) return;
+      const value = thinkingTailText(source);
+      if (value === lastTail) return;
+      lastTail = value;
+      Studio.markdown.into(tail, value, { diagrams: false });
+    }
+
+    function update(next, flags = {}) {
+      if (flags.live !== undefined) live = Boolean(flags.live);
+      const raw = String(next || "");
+      const source = raw === lastRaw ? (lastSource || "") : cleanReasoning(raw);
+      lastRaw = raw;
+      element.classList.toggle("hidden", !source.trim() && !live);
+      if (source !== lastSource) {
+        lastSource = source;
+        paintBody(source, !live);
+        paintTail(source);
+      }
+      summary.textContent = live ? "Thinking" : label;
+      if (live && !expanded && !userSet) setOpen(true);
+      syncLayout();
+      scrollToEnd();
+    }
+
+    function finish(seconds) {
+      if (!live) return false;
+      live = false;
+      element.classList.add("done");
+      if (Number.isFinite(seconds) && seconds >= 0.5) {
+        label = `Thought for ${seconds < 10 ? seconds.toFixed(1) : Math.round(seconds)} s`;
+      } else {
+        label = "Thought";
+      }
+      summary.textContent = label;
+      element.classList.toggle("hidden", !(lastSource || "").trim());
+      paintBody(lastSource || "", true);
+      paintTail(lastSource || "");
+      if (!userSet) setOpen(false);
+      syncLayout();
+      scrollToEnd();
+      return true;
+    }
+
+    toggle.addEventListener("click", () => setOpen(!expanded, true));
     element.update = update;
+    element.finish = finish;
+    element.setParallel = next => { parallel = Boolean(next); syncLayout(); };
+    setOpen(expanded);
     update(text);
-    return { element, update, toggle, summary, meta };
+    return { element, update, finish, toggle, summary };
+  }
+
+  function finishThinking(project) {
+    if (!project.live || !project.live.thinking) return;
+    const seconds = project.live.thinkingStarted
+      ? (performance.now() - project.live.thinkingStarted) / 1000 : 0;
+    project.live.thinking.finish(seconds);
   }
 
   function scheduleThinkingPreview(project) {
-    if (!isActive(project) || !project.live || !project.live.thinking) return;
+    if (!isActive(project) || focusMode() || !project.live || !project.live.thinking) return;
     clearTimeout(project.live.thinkingTimer);
     project.live.thinkingTimer = setTimeout(() => {
       if (!project.live || !isActive(project)) return;
       project.live.thinking.update(project.liveReasoning);
       scrollTranscript(project);
     }, 100);
+  }
+
+  const CHANGE_LABELS = { added: "Added", modified: "Modified", deleted: "Deleted" };
+
+  function changeStatus(change) {
+    if (!change) return "";
+    if (change.deleted) return "deleted";
+    if (change.existed === false) return "added";
+    return "modified";
+  }
+
+  function pendingChanges(project) {
+    const changes = project && project.session && project.session.changes;
+    if (!changes || typeof changes !== "object") return [];
+    return Object.entries(changes)
+      .filter(([, change]) => change && !change.reverted && !change.accepted)
+      .map(([path, change]) => ({ path, change, status: changeStatus(change) }))
+      .sort((left, right) => left.path.localeCompare(right.path));
+  }
+
+  /* Every live change plus the folders that contain it, for the explorer's
+     status colours.  Kept in sync with ``session.changes`` because the Studio
+     watcher suppresses writes the agent itself makes. */
+  function syncChangePaths(project) {
+    if (!project) return;
+    const statuses = new Map();
+    const dirs = new Set();
+    const changes = project.session && project.session.changes;
+    if (changes && typeof changes === "object") {
+      for (const [path, change] of Object.entries(changes)) {
+        if (!change || change.reverted) continue;
+        statuses.set(path, changeStatus(change));
+        const parts = path.split("/");
+        parts.pop();
+        let prefix = "";
+        for (const part of parts) {
+          prefix = prefix ? `${prefix}/${part}` : part;
+          dirs.add(prefix);
+        }
+      }
+    }
+    project.changePaths = statuses;
+    project.changedDirs = dirs;
+    return statuses;
+  }
+
+  function reviewUrl(project) {
+    return `${sessionUrl(project.session.id)}/review`;
+  }
+
+  async function ensureReviewData(project, force = false) {
+    if (!project || !project.session || !project.session.id) return null;
+    if (project.reviewData && !force) return project.reviewData;
+    project.reviewData = await api(reviewUrl(project));
+    return project.reviewData;
+  }
+
+  async function loadChangeReview(project) {
+    if (!isActive(project) || focusMode() || !project.session || !project.session.id
+        || project.reviewLoading) return;
+    const sessionId = project.session.id;
+    project.reviewLoading = true;
+    try {
+      await ensureReviewData(project, true);
+    } catch (error) {
+      Studio.toast(error.message, "error");
+    } finally {
+      project.reviewLoading = false;
+    }
+    if (!isActive(project) || !project.session || project.session.id !== sessionId) return;
+    renderChangeReview(project);
+  }
+
+  function scheduleChangeReview(project) {
+    if (!project || !isActive(project) || focusMode()) return;
+    clearTimeout(project.reviewTimer);
+    project.reviewTimer = setTimeout(() => {
+      project.reviewTimer = null;
+      if (!project.reviewData) void loadChangeReview(project);
+    }, 180);
+  }
+
+  async function refreshSessionChanges(project) {
+    if (!project || !project.session || !project.session.id) return;
+    try {
+      const data = await api(sessionUrl(project.session.id));
+      project.session = data.session;
+      project.sessionId = data.session.id;
+      project.plan = data.session.plan || project.plan;
+      project.reviewData = null;
+      cancelScheduledChangeViews(project);
+      refreshChangeViews(project);
+      if (isActive(project)) renderPlan(project);
+    } catch (error) {
+      Studio.toast(error.message, "error");
+    }
+  }
+
+  async function reviewRequest(project, path, action, hunks = []) {
+    if (!project || !project.session || !project.session.id) return;
+    try {
+      let result;
+      if (action === "keep" || action === "revert") {
+        const suffix = action === "keep" ? "keep" : "revert";
+        result = await api(`${sessionUrl(project.session.id)}/changes/${suffix}`, {
+          body: { path },
+        });
+      } else {
+        result = await api(`${sessionUrl(project.session.id)}/changes/hunks`, {
+          body: { path, action: action === "keep-hunk" ? "keep" : "revert", hunks },
+        });
+      }
+      project.reviewData = result && result.review ? result.review : result;
+      await refreshSessionChanges(project);
+      project.reviewData = result && result.review ? result.review : result;
+      if (action === "revert" || action === "revert-hunk") {
+        const tab = project.open.find(item => item.path === path);
+        if (tab && !tab.dirty) await reloadOpenFile(project, path);
+        else if (tab) tab.stale = true;
+      }
+      if (isActive(project)) renderChangeReview(project);
+      return project.reviewData;
+    } catch (error) {
+      Studio.toast(error.message, "error");
+      return null;
+    }
+  }
+
+  function reviewHunkBlock(hunk) {
+    // ``hunk.lines`` holds body lines only; a removed line whose text starts
+    // with "--" appears as "--- ..." here and is still a removed line.
+    return h("pre", { class: "ide-diff" },
+      (hunk.lines || []).slice(0, 200).map(line => h("span", {
+        class: `diff-line${line.startsWith("@@") ? " hunk"
+          : line.startsWith("+") ? " add" : line.startsWith("-") ? " del" : " context"}`,
+        text: line || " ",
+      })));
+  }
+
+  function changeReviewAction(project, name, label, onclick, options = {}) {
+    const running = Boolean(project.running);
+    return h("button", {
+      class: "icon-button small ide-change-action", type: "button",
+      title: running ? `${label} — stop the run first` : (options.title || label),
+      "aria-label": label, disabled: running || Boolean(options.disabled),
+      onclick,
+    }, icon(name, "small"));
+  }
+
+  function changeReviewHunk(project, path, file, hunk, index) {
+    const accepted = (file.accepted_hunks || []).includes(hunk.index);
+    const blocked = Boolean(project.running || file.truncated || file.tracked === false);
+    const deleted = Boolean(file.deleted);
+    const total = (file.hunks || []).length;
+    return h("div", { class: "ide-change-hunk" },
+      h("div", { class: "ide-change-hunk-head" },
+        h("button", {
+          class: "ide-change-hunk-label", type: "button",
+          title: deleted ? "Deleted by this conversation" : `Open ${path} at line ${hunk.new_start}`,
+          disabled: deleted,
+          onclick: () => openFile(path, Number(hunk.new_start) || 0),
+        },
+        h("span", { class: "ide-change-hunk-index", text: `${index + 1}/${total}` }),
+        h("span", { class: "truncate", text: hunk.header || `Hunk ${index + 1}` })),
+        accepted ? h("span", { class: "tiny muted", text: "kept" }) : null,
+        h("span", { class: "diff-stat add", text: `+${Number(hunk.added) || 0}` }),
+        h("span", { class: "diff-stat del", text: `−${Number(hunk.removed) || 0}` }),
+        changeReviewAction(project, "check", `Keep hunk ${index + 1} of ${path}`, async () => {
+          if (await reviewRequest(project, path, "keep-hunk", [hunk.index])) renderChangeReview(project);
+        }, { disabled: accepted || blocked, title: accepted ? "Hunk already kept" : "Keep hunk" }),
+        changeReviewAction(project, "undo", `Revert hunk ${index + 1} of ${path}`, async () => {
+          if (await reviewRequest(project, path, "revert-hunk", [hunk.index])) renderChangeReview(project);
+        }, { disabled: blocked, title: "Revert hunk" })),
+      reviewHunkBlock(hunk));
+  }
+
+  function changeReviewRow(project, entry, files, expanded) {
+    const { path, change, status } = entry;
+    const open = expanded.has(path);
+    const file = files.get(path);
+    const hunks = (file && file.hunks) || [];
+    const deleted = status === "deleted";
+    const row = h("div", { class: `ide-change-row${open ? " open" : ""}` },
+      h("div", { class: "ide-change-row-head" },
+        h("button", {
+          class: "ide-change-file", type: "button",
+          title: deleted ? `${path} — deleted by this conversation` : path,
+          "aria-label": `${CHANGE_LABELS[status] || "Changed"} file ${path}${deleted ? "" : "; open"}`,
+          disabled: deleted,
+          onclick: () => openFile(path),
+        },
+        h("span", { class: `ide-change-kind ${status}`, title: CHANGE_LABELS[status],
+          text: (CHANGE_LABELS[status] || "Changed").charAt(0) }),
+        h("span", { class: "truncate", text: path })),
+        h("span", { class: "diff-stat add", text: `+${Number(change.added) || 0}` }),
+        h("span", { class: "diff-stat del", text: `−${Number(change.removed) || 0}` }),
+        h("div", { class: "ide-change-actions" },
+          h("button", {
+            class: "icon-button small ide-change-action", type: "button",
+            title: open ? "Hide diff" : "Show diff",
+            "aria-label": open ? `Hide diff for ${path}` : `Show diff for ${path}`,
+            "aria-expanded": String(open),
+            onclick: () => {
+              if (open) expanded.delete(path);
+              else {
+                expanded.add(path);
+                if (!project.reviewData) void loadChangeReview(project);
+              }
+              renderChangeReview(project);
+            },
+          }, icon(open ? "chevron-down" : "chevron-right", "small")),
+          changeReviewAction(project, "check", `Keep file ${path}`, async () => {
+            if (await reviewRequest(project, path, "keep")) renderChangeReview(project);
+          }, { title: "Keep this file's edits" }),
+          changeReviewAction(project, "undo", `Revert file ${path}`, async () => {
+            if (await reviewRequest(project, path, "revert")) renderChangeReview(project);
+          }, { title: "Restore this file to its pre-agent content" }))));
+    if (!open) return row;
+    const body = h("div", { class: "ide-change-hunks" });
+    if (!file) {
+      body.append(Studio.ui.loading(project.reviewLoading ? "Loading diff…" : "Diff not loaded."));
+      if (!project.reviewLoading) {
+        body.append(Studio.ui.button("Load diff", {
+          small: true, onclick: () => loadChangeReview(project),
+        }));
+      }
+    } else if (!hunks.length) {
+      body.append(h("p", { class: "help", text: change.deleted
+        ? "This file was deleted by the conversation."
+        : "No textual hunks; keep or revert the whole file." }));
+    } else {
+      hunks.forEach((hunk, index) => body.append(changeReviewHunk(project, path, file, hunk, index)));
+    }
+    if (file && file.truncated) {
+      body.append(h("p", { class: "help", text: "The diff is too large for hunk review; keep or revert the whole file." }));
+    }
+    if (file && file.tracked === false) {
+      body.append(h("p", { class: "help", text: "Binary, large or ignored file; review it as a whole." }));
+    }
+    row.append(body);
+    return row;
+  }
+
+  /* The conversation's pending edits live in the agent panel itself (as in
+     Zed) instead of a separate review modal or editor bar. */
+  function renderChangeReview(project) {
+    if (!isActive(project)) return;
+    if (deferHiddenRender(project)) return;
+    const root = $("ide-change-review");
+    if (!root) return;
+    syncChangePaths(project);
+    const entries = pendingChanges(project);
+    root.classList.toggle("hidden", !entries.length);
+    if (!entries.length) {
+      project.reviewExpanded = new Set();
+      Studio.ui.render(root);
+      return;
+    }
+    const files = new Map(((project.reviewData && project.reviewData.files) || [])
+      .map(file => [file.path, file]));
+    const expanded = project.reviewExpanded || (project.reviewExpanded = new Set());
+    const added = entries.reduce((sum, entry) => sum + (Number(entry.change.added) || 0), 0);
+    const removed = entries.reduce((sum, entry) => sum + (Number(entry.change.removed) || 0), 0);
+    const collapsed = Boolean(project.reviewCollapsed);
+    const head = h("div", { class: "ide-change-head" },
+      icon("file", "small"),
+      h("span", { class: "grow truncate",
+        text: `${entries.length} file${entries.length === 1 ? "" : "s"} changed` }),
+      h("span", { class: "diff-stat add", text: `+${added}` }),
+      h("span", { class: "diff-stat del", text: `−${removed}` }),
+      Studio.ui.button("Revert all", {
+        small: true, danger: true, disabled: Boolean(project.running),
+        title: project.running ? "Stop the run before reverting" : "Restore every file to its pre-agent content",
+        onclick: revertSession,
+      }),
+      h("button", {
+        class: "icon-button small", type: "button",
+        title: collapsed ? "Show changed files" : "Hide changed files",
+        "aria-label": collapsed ? "Show changed files" : "Hide changed files",
+        "aria-expanded": String(!collapsed),
+        onclick: () => { project.reviewCollapsed = !collapsed; renderChangeReview(project); },
+      }, icon(collapsed ? "chevron-right" : "chevron-down", "small")));
+    const list = collapsed ? null : h("div", { class: "ide-change-list" });
+    if (list) {
+      for (const entry of entries) list.append(changeReviewRow(project, entry, files, expanded));
+    }
+    Studio.ui.render(root, head, list);
+  }
+
+  function focusChangeReview(project) {
+    if (!project || !project.session) {
+      Studio.toast("Open a conversation with changes first.", "info");
+      return;
+    }
+    if (!pendingChanges(project).length) {
+      Studio.toast("This conversation has no pending changes.", "info");
+      return;
+    }
+    project.reviewCollapsed = false;
+    renderChangeReview(project);
+    const root = $("ide-change-review");
+    if (!root) return;
+    root.scrollIntoView({ block: "nearest" });
+    const first = root.querySelector(".ide-change-file");
+    if (first) first.focus({ preventScroll: true });
+  }
+
+  async function refreshEditorReview(project) {
+    if (!isActive(project)) return;
+    const token = ++project.reviewToken;
+    const tab = activeTab(project);
+    const change = tab && project.session && project.session.changes
+      ? project.session.changes[tab.path] : null;
+    if (!tab || !tab.editor || !change || change.reverted || change.accepted) {
+      if (tab && tab.editor && tab.editor.clearReview) tab.editor.clearReview();
+      return;
+    }
+    let data;
+    try {
+      data = await ensureReviewData(project);
+    } catch (error) {
+      return;
+    }
+    if (token !== project.reviewToken || !isActive(project)) return;
+    const file = ((data && data.files) || []).find(item => item.path === tab.path);
+    if (!file || file.accepted) {
+      if (tab.editor.clearReview) tab.editor.clearReview();
+      return;
+    }
+    if (tab.editor.setReview) tab.editor.setReview(file.added_lines, file.removed_anchors);
+  }
+
+  function refreshChangeViews(project, options = {}) {
+    if (!project) return;
+    syncChangePaths(project);
+    renderChangeReview(project);
+    if (!isActive(project)) return;
+    paintTreeWindow(project, true);
+    if (options.editor !== false) void refreshEditorReview(project);
+    const expanded = project.reviewExpanded;
+    if (options.review !== false && expanded && expanded.size
+        && project.session && project.session.id && !project.reviewData) {
+      scheduleChangeReview(project);
+    }
+  }
+
+  function cancelScheduledChangeViews(project) {
+    if (!project || project.changeViewFrame === null) return;
+    if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(project.changeViewFrame);
+    else clearTimeout(project.changeViewFrame);
+    project.changeViewFrame = null;
+    project.changeViewOptions = null;
+  }
+
+  /* A multi-file agent run emits one change event per write. Coalesce the visual
+     refresh to one animation frame so the card, tree and review decorations are
+     rebuilt once per batch instead of once per file. */
+  function scheduleChangeViews(project, options = {}) {
+    if (!project) return;
+    const pending = project.changeViewOptions || (project.changeViewOptions = {});
+    if (options.editor !== undefined) pending.editor = Boolean(options.editor);
+    if (options.review !== undefined) pending.review = Boolean(options.review);
+    if (project.changeViewFrame !== null) return;
+    const run = () => {
+      project.changeViewFrame = null;
+      const merged = project.changeViewOptions || {};
+      project.changeViewOptions = null;
+      if (isActive(project)) refreshChangeViews(project, merged);
+    };
+    project.changeViewFrame = typeof requestAnimationFrame === "function"
+      ? requestAnimationFrame(run) : setTimeout(run, 16);
+  }
+
+
+  function renderQueue(project) {
+    if (!isActive(project)) return;
+    if (deferHiddenRender(project)) return;
+    const root = $("ide-queue");
+    root.classList.toggle("hidden", !(project.queue || []).length);
+    Studio.ui.render(root);
+    (project.queue || []).forEach((item, index) => {
+      const row = h("div", { class: "ide-queue-item", role: "listitem" },
+        h("span", { class: "ide-queue-text", text: item.message }),
+        h("div", { class: "row" },
+          project.running ? Studio.ui.button(item.steering ? "Steered" : "Steer", {
+            small: true, disabled: Boolean(item.steering),
+            title: "Send this message at the next agent step",
+            onclick: () => steerQueued(project, index),
+          }) : null,
+          Studio.ui.button("Edit", { small: true,
+            onclick: () => editQueued(project, index) }),
+          Studio.ui.button("Remove", { small: true, danger: true,
+            onclick: () => { project.queue.splice(index, 1); renderQueue(project); } })));
+      root.append(row);
+    });
+  }
+
+  function renderAttachments(project) {
+    if (!isActive(project)) return;
+    if (deferHiddenRender(project)) return;
+    const root = $("ide-attachments");
+    root.classList.toggle("hidden", !(project.attachments || []).length);
+    Studio.ui.render(root);
+    (project.attachments || []).forEach((item, index) => {
+      root.append(h("div", { class: "ide-attachment", title: item.name },
+        h("img", { src: item.data_url, alt: item.name || "Attached image" }),
+        h("button", {
+          class: "icon-button small", type: "button",
+          "aria-label": `Remove ${item.name || "image"}`,
+          onclick: () => { project.attachments.splice(index, 1); renderAttachments(project); },
+        }, icon("x", "small"))));
+    });
+  }
+
+  function editQueued(project, index) {
+    const item = project.queue[index];
+    if (!item) return;
+    project.queue.splice(index, 1);
+    const input = $("ide-message");
+    input.value = item.message;
+    input.focus();
+    project.draft = item.message;
+    renderQueue(project);
+    onComposerInput();
+  }
+
+  async function steerQueued(project, index) {
+    const item = project.queue[index];
+    if (!item || !project.runId) return;
+    item.steering = true;
+    renderQueue(project);
+    try {
+      await api(`/api/ide/runs/${encodeURIComponent(project.runId)}/steer`, {
+        body: { message: item.message },
+      });
+      Studio.toast("Steering message queued for the next step.", "info");
+    } catch (error) {
+      item.steering = false;
+      renderQueue(project);
+      Studio.toast(error.message, "error");
+    }
+  }
+
+  function renderCompose(project) {
+    if (!isActive(project)) return;
+    if (deferHiddenRender(project)) return;
+    renderQueue(project);
+    renderAttachments(project);
+    $("ide-effort").value = project.effort || "";
+    const fast = $("ide-fast");
+    fast.setAttribute("aria-pressed", String(Boolean(project.fast)));
+    fast.classList.toggle("active", Boolean(project.fast));
+    updateSendButton(project);
   }
 
   function transcriptEmpty(project) {
@@ -2860,24 +5120,82 @@
       text: hidden
         ? `It reads the project, makes snapshotted edits and checks diagnostics. ${hidden} hidden path(s) stay out of its context.`
         : "It reads the project, makes snapshotted edits and checks diagnostics.",
+      actions: [
+        Studio.ui.button("Explain this project", { small: true, kind: "primary",
+          onclick: () => applyPrompt("Explain this project: its purpose, main folders and entry points. Do not change anything.", "ask") }),
+        Studio.ui.button("Review my changes", { small: true,
+          onclick: () => applyPrompt("Review the current changes for correctness and regressions. Do not change files unless asked.", "ask") }),
+        Studio.ui.button("Add a feature", { small: true,
+          onclick: () => applyPrompt("Implement the feature described below, keeping the existing style and adding tests.\n\n", "edit") }),
+      ],
     }));
     project.followOutput = true;
     updateJumpButton(project);
   }
 
+  function transcriptNote(project) {
+    if (!isActive(project)) return;
+    const root = $("ide-transcript");
+    const total = ((project.session && project.session.transcript) || []).length;
+    const shown = root.querySelectorAll(":scope > .ide-entry:not(.live)").length;
+    let note = root.querySelector(":scope > .ide-transcript-note");
+    if (!total || shown >= total) {
+      if (note) note.remove();
+      return;
+    }
+    if (!note) {
+      note = h("div", { class: "muted tiny ide-transcript-note row wrap between" });
+      root.prepend(note);
+    }
+    const more = Math.min(MAX_RENDERED_ENTRIES, total - shown);
+    Studio.ui.render(note,
+      h("span", { text: `Showing the last ${shown} of ${total} entries.` }),
+      h("button", { class: "link-button", type: "button",
+        onclick: () => revealOlderEntries(project) },
+        h("span", { text: `Show ${more} older` })));
+  }
+
+  function revealOlderEntries(project) {
+    const total = ((project.session && project.session.transcript) || []).length;
+    project.renderLimit = Math.min(total,
+      (Number(project.renderLimit) || MAX_RENDERED_ENTRIES) + MAX_RENDERED_ENTRIES);
+    renderTranscript(project);
+  }
+
+  function trimTranscriptDom(project) {
+    if (!isActive(project) || focusMode()) return;
+    const root = $("ide-transcript");
+    const limit = Math.max(MAX_RENDERED_ENTRIES,
+      Number(project.renderLimit) || MAX_RENDERED_ENTRIES);
+    const nodes = Array.from(root.querySelectorAll(":scope > .ide-entry:not(.live)"));
+    const excess = nodes.length - limit;
+    if (excess < 8) return;
+    const nearBottom = root.scrollHeight - root.scrollTop - root.clientHeight < SCROLL_SLACK * 2;
+    const before = root.scrollHeight;
+    for (const node of nodes.slice(0, excess)) node.remove();
+    if (!nearBottom) root.scrollTop = Math.max(0, root.scrollTop - (before - root.scrollHeight));
+    transcriptNote(project);
+  }
+
   function renderTranscript(project) {
     if (!isActive(project)) return;
+    if (deferHiddenRender(project)) return;
     const entries = (project.session && project.session.transcript) || [];
+    const hadLive = Boolean(project.live);
+    if (hadLive) {
+      // The transcript is rebuilt below; keep the accumulated live text so it
+      // can be reattached instead of showing a detached node and losing output.
+      detachLive(project);
+    }
     if (!entries.length) {
       transcriptEmpty(project);
+      if (hadLive) showLive(project);
       return;
     }
     const root = Studio.ui.render($("ide-transcript"));
-    const visible = entries.slice(-MAX_RENDERED_ENTRIES);
-    if (visible.length < entries.length) {
-      root.append(h("div", { class: "muted tiny ide-transcript-note",
-        text: `Showing the last ${visible.length} of ${entries.length} entries. Export the conversation for the full log.` }));
-    }
+    const limit = Math.max(MAX_RENDERED_ENTRIES,
+      Number(project.renderLimit) || MAX_RENDERED_ENTRIES);
+    const visible = entries.slice(-limit);
     const eagerFrom = Math.max(0, visible.length - 2);
     visible.forEach((entry, index) => {
       const node = renderEntry(project, entry, { lazy: index < eagerFrom });
@@ -2887,16 +5205,15 @@
         if (pending) pending.card = node;
       }
     });
+    transcriptNote(project);
+    if (hadLive) showLive(project);
     project.followOutput = true;
     scrollTranscript(project, true);
   }
 
-  function appendEntry(project, entry) {
-    if (!project.session) project.session = { id: "", title: "", transcript: [], changes: {} };
-    if (!project.session.transcript) project.session.transcript = [];
-    entry.at = entry.at || new Date().toISOString();
-    project.session.transcript.push(entry);
-    if (!isActive(project)) return;
+  function appendEntryDom(project, entry) {
+    if (!isActive(project)) return null;
+    if (deferHiddenRender(project)) return null;
     const root = $("ide-transcript");
     const empty = root.querySelector(".empty");
     if (empty) root.replaceChildren();
@@ -2904,12 +5221,26 @@
     if (project.live && project.live.node && project.live.node.parentNode === root) {
       root.insertBefore(node, project.live.node);
     } else root.append(node);
-    scrollTranscript(project);
+    trimTranscriptDom(project);
+    return node;
+  }
+
+  function appendEntry(project, entry) {
+    if (!project.session) project.session = { id: "", title: "", transcript: [], changes: {} };
+    if (!project.session.transcript) project.session.transcript = [];
+    entry.at = entry.at || new Date().toISOString();
+    project.session.transcript.push(entry);
+    appendEntryDom(project, entry);
+    if (isActive(project)) scrollTranscript(project);
   }
 
   function toolLabel(tool) {
     const schemas = (state.info && state.info.tool_schemas) || {};
     return (schemas[tool] && schemas[tool].label) || tool;
+  }
+
+  function toolGlyph(tool) {
+    return TOOL_GLYPHS[tool] || "bolt";
   }
 
   function pretty(value, limit = 12000) {
@@ -2918,23 +5249,50 @@
     return text.length > limit ? `${text.slice(0, limit)}\n… truncated` : text;
   }
 
-  function diffBlock(change) {
+  function diffRows(text, limit = 500) {
+    return Studio.agentOutput.diffRows(text, limit);
+  }
+
+  function diffLines(text, limit = 500) {
+    const pre = h("pre", { class: "ide-diff", role: "group", "aria-label": "Code changes" });
+    const fragment = document.createDocumentFragment();
+    for (const row of diffRows(text, limit)) {
+      const marker = row.kind === "add" ? "+" : row.kind === "del" ? "−" : " ";
+      fragment.append(h("span", { class: `diff-line ${row.kind || "context"}` },
+        h("span", { class: "diff-num", text: row.old === undefined ? "" : String(row.old) }),
+        h("span", { class: "diff-num", text: row.new === undefined ? "" : String(row.new) }),
+        h("span", { class: "diff-marker", text: marker }),
+        h("span", { class: "diff-code", text: row.text || " " })));
+    }
+    pre.append(fragment);
+    return pre;
+  }
+
+  function changeDiff(entry) {
+    const change = entry && entry.change && typeof entry.change === "object" ? entry.change : {};
+    const output = entry && entry.output && typeof entry.output === "object" ? entry.output : {};
+    const diff = typeof change.diff === "string" && change.diff ? change.diff
+      : typeof output.diff === "string" ? output.diff : "";
+    if (!diff) return null;
+    const stats = Studio.agentOutput.diffStats(diff);
+    return { ...change, diff,
+      added: change.added !== undefined ? change.added : stats.added,
+      removed: change.removed !== undefined ? change.removed : stats.removed };
+  }
+
+  function diffBlock(change, options = {}) {
     if (!change) return null;
     if (!change.diff) {
       return change.tracked === false
         ? h("p", { class: "muted tiny", text: "This file was too large to snapshot." }) : null;
     }
-    const pre = h("pre", { class: "ide-diff" });
-    const lines = String(change.diff).split("\n").slice(0, 500);
-    for (const line of lines) {
-      const kind = line.startsWith("@@") ? "hunk"
-        : line.startsWith("+++") || line.startsWith("---") ? "meta"
-          : line.startsWith("+") ? "add" : line.startsWith("-") ? "del" : "";
-      pre.append(h("span", { class: `diff-line${kind ? ` ${kind}` : ""}`, text: line || " " }));
-    }
-    return h("details", { class: "ide-diff-block", open: true },
-      h("summary", { text: `Diff +${change.added || 0} −${change.removed || 0}${change.truncated ? " (truncated)" : ""}` }),
-      pre);
+    const summary = h("summary", { class: "row between" },
+      h("span", { class: "grow", text: change.path ? `Changes in ${change.path}` : "Code changes" }),
+      h("span", { class: "diff-stat add", text: `+${change.added || 0}` }),
+      h("span", { class: "diff-stat del", text: `−${change.removed || 0}` }),
+      change.truncated ? h("span", { class: "muted tiny", text: "truncated" }) : null);
+    return h("details", { class: "ide-diff-block", open: options.open !== false },
+      summary, diffLines(change.diff, options.limit || 500));
   }
 
   function oneLine(value, limit = 90) {
@@ -2945,7 +5303,8 @@
   function toolSummary(entry) {
     const input = entry.input && typeof entry.input === "object" ? entry.input : {};
     const output = entry.output && typeof entry.output === "object" ? entry.output : {};
-    const change = entry.change || {};
+    const change = { ...output,
+      ...(entry.change && typeof entry.change === "object" ? entry.change : {}) };
     switch (entry.tool) {
       case "file.read": return [input.path || output.path, output.start_line ? `lines ${output.start_line}–${output.end_line}` : ""].filter(Boolean).join(" · ");
       case "file.write":
@@ -2956,6 +5315,7 @@
       case "file.list": return input.path || "workspace";
       case "code.diagnostics":
         if (entry.ok === undefined) return "";
+        if (!output.files_checked) return "No supported files checked";
         return output.ok === false ? `${(output.issues || []).length} issue(s)` : "No issues";
       case "skill.read": return output.id || input.name || "";
       case "agent.swarm":
@@ -2971,34 +5331,87 @@
     }
   }
 
-  function syntaxPre(source, language) {
-    const pre = h("pre", { class: "ide-tool-code" });
-    const highlighter = Studio.highlight;
-    const grammar = highlighter ? highlighter.resolve(language || "") : "text";
-    if (!highlighter || !highlighter.hasGrammar(grammar) || source.length > 60000) {
-      pre.textContent = source;
-      return pre;
+  function syntaxLines(source, grammar) {
+    const key = `${grammar}\u0000${source}`;
+    const cached = syntaxCache.get(key);
+    if (cached) {
+      syntaxCache.delete(key);
+      syntaxCache.set(key, cached);
+      return cached.lines;
     }
     let state = null;
-    const lines = source.split("\n");
-    lines.forEach((line, index) => {
-      const result = highlighter.scanLine(line, state, grammar);
+    const lines = source.split("\n").map(line => {
+      const result = Studio.highlight.scanLine(line, state, grammar);
       state = result.state;
+      return { line, tokens: result.tokens };
+    });
+    syntaxCache.set(key, { lines, chars: source.length });
+    syntaxCacheChars += source.length;
+    while (syntaxCache.size > SYNTAX_CACHE_ENTRIES || syntaxCacheChars > SYNTAX_CACHE_CHARS) {
+      const oldestKey = syntaxCache.keys().next().value;
+      const oldest = syntaxCache.get(oldestKey);
+      syntaxCache.delete(oldestKey);
+      syntaxCacheChars -= oldest ? oldest.chars : 0;
+    }
+    return lines;
+  }
+
+  function paintSyntax(pre, source, grammar) {
+    const lines = syntaxLines(source, grammar);
+    const fragment = document.createDocumentFragment();
+    lines.forEach(({ line, tokens }, index) => {
       let cursor = 0;
-      for (const token of result.tokens) {
-        if (token.start > cursor) pre.append(document.createTextNode(line.slice(cursor, token.start)));
-        pre.append(h("span", { class: `tok-${token.type}`, text: line.slice(token.start, token.end) }));
+      for (const token of tokens) {
+        if (token.start > cursor) fragment.append(document.createTextNode(line.slice(cursor, token.start)));
+        fragment.append(h("span", { class: `tok-${token.type}`, text: line.slice(token.start, token.end) }));
         cursor = token.end;
       }
-      if (cursor < line.length) pre.append(document.createTextNode(line.slice(cursor)));
-      if (index < lines.length - 1) pre.append(document.createTextNode("\n"));
+      if (cursor < line.length) fragment.append(document.createTextNode(line.slice(cursor)));
+      if (index < lines.length - 1) fragment.append(document.createTextNode("\n"));
     });
+    pre.replaceChildren(fragment);
+  }
+
+  function syntaxPre(source, language, options = {}) {
+    const pre = h("pre", { class: "ide-tool-code" });
+    const highlighter = Studio.highlight;
+    const text = String(source === null || source === undefined ? "" : source);
+    const grammar = highlighter
+      ? highlighter.resolve(language || "", options.path || "") || language || "text"
+      : "text";
+    if (!highlighter || !highlighter.hasGrammar(grammar) || text.length > 60000) {
+      pre.textContent = text;
+      return pre;
+    }
+    if (options.lazy && typeof requestIdleCallback === "function") {
+      /* Offscreen history keeps readable text now and pays for colour later. */
+      pre.textContent = text;
+      requestIdleCallback(() => {
+        if (pre.isConnected) paintSyntax(pre, text, grammar);
+      }, { timeout: 1200 });
+      return pre;
+    }
+    paintSyntax(pre, text, grammar);
     return pre;
   }
 
-  function rawDetails(label, text, language = "json") {
+  function rawDetails(label, text, language = "json", options = {}) {
     return h("details", { class: "ide-tool-io" },
-      h("summary", { text: label }), syntaxPre(text, language));
+      h("summary", { text: label }), syntaxPre(text, language, options));
+  }
+
+  function outputDetails(label, text, language, options = {}) {
+    const classified = Studio.agentOutput.classify(text);
+    if (classified.kind === "diff") {
+      return h("details", { class: "ide-diff-block", open: true },
+        h("summary", { class: "row between" },
+          h("span", { class: "grow", text: `${label} · diff` }),
+          h("span", { class: "diff-stat add", text: `+${classified.stats.added}` }),
+          h("span", { class: "diff-stat del", text: `−${classified.stats.removed}` })),
+        diffLines(classified.text, options.limit || 500));
+    }
+    return rawDetails(label, classified.text,
+      classified.language === "json" ? "json" : language, options);
   }
 
   function issueRows(issues, fallback) {
@@ -3029,11 +5442,20 @@
     return rows;
   }
 
-  function renderToolResult(entry) {
+  function renderToolResult(entry, options = {}) {
     const output = entry.output;
     if (output === undefined || output === null) return null;
-    if (typeof output !== "object") return rawDetails("Result", pretty(output), "text");
     const input = entry.input && typeof entry.input === "object" ? entry.input : {};
+    const object = output && typeof output === "object" ? output : {};
+    const path = object.path || input.path || (entry.change && entry.change.path) || "";
+    if (typeof output !== "object") {
+      const hint = entry.tool === "shell.exec" ? "shell" : "";
+      const classified = Studio.agentOutput.classify(output, { path, language: hint });
+      if (classified.kind === "diff") {
+        return diffBlock({ path, diff: classified.text, ...classified.stats }, options);
+      }
+      return rawDetails("Result", classified.text, classified.language, { ...options, path });
+    }
     const parts = h("div", { class: "stack tight" });
     const diagnostics = output.diagnostics;
     let structured = false;
@@ -3047,12 +5469,11 @@
     }
     if ((entry.tool === "file.read" || entry.tool === "skill.read") && typeof output.content === "string") {
       structured = true;
-      const path = output.path || input.path || "";
       const language = entry.tool === "skill.read" ? "markdown"
-        : output.language || (path ? Studio.highlight.resolve("", path) : "text");
+        : Studio.agentOutput.languageFor(path, output.language, output.content);
       parts.append(h("details", { class: "ide-tool-io", open: output.content.length < 2000 },
         h("summary", { text: `Contents${output.start_line ? ` · lines ${output.start_line}–${output.end_line}` : ""}` }),
-        syntaxPre(output.content, language)));
+        syntaxPre(output.content, language, { ...options, path })));
     } else if (entry.tool === "file.inspect") {
       structured = true;
       const rows = [
@@ -3062,11 +5483,17 @@
       if (output.dimensions) rows.push(["Dimensions", `${output.dimensions.width} × ${output.dimensions.height}`]);
       if (output.total_lines) rows.push(["Lines", String(output.total_lines)]);
       parts.append(Studio.ui.kv(rows));
-      if (typeof output.hex === "string" && output.hex) parts.append(rawDetails("Hex", output.hex, "text"));
+      if (typeof output.hex === "string" && output.hex) parts.append(rawDetails("Hex", output.hex, "text", options));
       if (typeof output.content === "string" && output.content) {
+        const language = Studio.agentOutput.languageFor(path, output.language, output.content);
         parts.append(h("details", { class: "ide-tool-io" },
-          h("summary", { text: "Text preview" }), syntaxPre(output.content, output.language || "text")));
+          h("summary", { text: "Text preview" }), syntaxPre(output.content, language, { ...options, path })));
       }
+    } else if (typeof output.content === "string" && output.content) {
+      structured = true;
+      const language = Studio.agentOutput.languageFor(path, output.language, output.content);
+      parts.append(h("details", { class: "ide-tool-io", open: output.content.length < 2000 },
+        h("summary", { text: "Contents" }), syntaxPre(output.content, language, { ...options, path })));
     } else if (Array.isArray(output.issues) && output.issues.length) {
       structured = true;
       parts.append(issueRows(output.issues, input.path));
@@ -3089,11 +5516,13 @@
     } else if (typeof output.command === "string" || typeof output.stdout === "string") {
       structured = true;
       if (output.command) parts.append(h("div", { class: "ide-tool-path mono tiny", text: output.command }));
-      if (typeof output.stdout === "string") parts.append(rawDetails("Output", output.stdout, "shell"));
-      if (typeof output.stderr === "string" && output.stderr) parts.append(rawDetails("Errors", output.stderr, "shell"));
+      if (typeof output.stdout === "string") parts.append(outputDetails("Output", output.stdout, "shell", options));
+      if (typeof output.stderr === "string" && output.stderr) parts.append(outputDetails("Errors", output.stderr, "shell", options));
+    } else if (typeof output.diff === "string" && output.diff) {
+      structured = true;  // the change block below owns the diff view
     }
-    if (!structured) parts.append(rawDetails("Result", pretty(output)));
-    else parts.append(rawDetails("Raw JSON", pretty(output)));
+    if (!structured) parts.append(rawDetails("Result", pretty(output), "json", options));
+    else parts.append(rawDetails("Raw JSON", pretty(output), "json", options));
     return parts;
   }
 
@@ -3120,7 +5549,217 @@
     return "Queued";
   }
 
+  function agentIsThinking(agent) {
+    return ["running", "thinking", "writing", "tool", "reviewing", "revising"]
+      .includes(swarmState(agent));
+  }
+
+  function liveSwarmAgents(project) {
+    const transcript = (project.session && project.session.transcript) || [];
+    for (let index = transcript.length - 1; index >= 0; index -= 1) {
+      const entry = transcript[index];
+      if (entry && entry.role === "tool" && entry.tool === "agent.swarm" && entry.pending) {
+        return (entry.swarmAgents || []).filter(agentIsThinking);
+      }
+    }
+    return [];
+  }
+
+  function syncParallelThinking(project) {
+    if (!project || !project.live || !project.live.thinking) return;
+    const block = project.live.thinking.element || project.live.thinking;
+    if (block && typeof block.setParallel === "function") {
+      block.setParallel(liveSwarmAgents(project).length > 1);
+    }
+  }
+
+  function parallelThinkingBlock(entry, agents) {
+    const open = entry.swarmThinkingOpen !== undefined
+      ? Boolean(entry.swarmThinkingOpen) : agents.length === 1;
+    const items = [];
+    const box = h("div", { class: `ide-parallel-thinking${agents.length === 1 ? " single" : ""}` });
+    for (const agent of agents) {
+      const label = agent.label || agent.agent || "Agent";
+      const reasoning = String(agent.reasoning || agent.text || "");
+      const item = h("details", { class: "ide-parallel-agent", open },
+        h("summary", {},
+          h("span", { class: "thinking-pulse", "aria-hidden": "true" }),
+          h("strong", { class: "grow truncate", text: label }),
+          Studio.ui.badge(swarmAgentStatusLabel(swarmState(agent)), "running")),
+        h("pre", {
+          class: "ide-parallel-reasoning", "data-agent-reasoning": agent.agent || "",
+          text: reasoning ? reasoning.slice(-6000) : "Waiting for the model…",
+        }));
+      items.push(item);
+    }
+    const toggle = h("button", { class: "button small ghost", type: "button" },
+      open ? "Collapse all" : "Expand all");
+    toggle.addEventListener("click", () => {
+      const next = !items.every(item => item.open);
+      for (const item of items) item.open = next;
+      entry.swarmThinkingOpen = next;
+      toggle.textContent = next ? "Collapse all" : "Expand all";
+    });
+    const title = agents.length === 1
+      ? `${agents[0].label || agents[0].agent || "Agent"} is thinking`
+      : `${agents.length} agents thinking`;
+    box.append(h("div", { class: "ide-parallel-head" },
+      h("span", { class: "thinking-pulse", "aria-hidden": "true" }),
+      h("strong", { class: "grow", text: title }), toggle));
+    const grid = h("div", { class: "ide-parallel-grid" });
+    for (const item of items) grid.append(item);
+    box.append(grid);
+    return box;
+  }
+
+  function applySwarmMission(entry, event) {
+    if (!entry || !event || typeof event !== "object") return;
+    if (event.todos && Array.isArray(event.todos.steps)) {
+      entry.swarmTodos = event.todos.steps;
+      if (event.todos.progress) entry.swarmProgress = event.todos.progress;
+    }
+    if (event.progress && typeof event.progress === "object") {
+      entry.swarmProgress = event.progress;
+    }
+    if (event.graph && typeof event.graph === "object") {
+      entry.swarmGraph = event.graph;
+      if (Array.isArray(event.graph.criteria)) entry.swarmCriteria = event.graph.criteria;
+    }
+    if (Array.isArray(event.criteria)) entry.swarmCriteria = event.criteria;
+    if (event.timeline !== undefined) {
+      entry.swarmTimeline = Studio.swarm.timelineEntries(event.timeline);
+    }
+    if (Array.isArray(event.trace_agents)) entry.swarmTraceAgents = event.trace_agents;
+    if (event.trace && typeof event.trace === "object") entry.swarmTrace = event.trace;
+    if (event.mission && typeof event.mission === "object" && event.mission.report) {
+      entry.swarmMissionReport = String(event.mission.report).slice(0, 6000);
+    }
+  }
+
+  function liveSwarmAgent(agent, isLead) {
+    const state = swarmState(agent);
+    const working = agentIsThinking(agent);
+    const label = agent.label || agent.agent || agent.id || "Agent";
+    const task = oneLine(agent.task || "", 120);
+    const reasoning = cleanReasoning(agent.reasoning || agent.text || "");
+    const visible = reasoning.length > SWARM_LIVE_CHARS
+      ? `…${reasoning.slice(-SWARM_LIVE_CHARS)}` : reasoning;
+    const note = visible || (agent.lastTool
+      ? `Using ${toolLabel(agent.lastTool)}…` : "Waiting for the model…");
+    const glyph = working
+      ? h("span", { class: "spinner" })
+      : h("span", { class: "ide-entry-glyph" },
+        icon(state === "failed" ? "alert" : "check", "small"));
+    const facts = [];
+    if (agent.role && !isLead) facts.push(agent.role);
+    if (agent.lastTool) facts.push(toolLabel(agent.lastTool));
+    const subtitle = working || state === "failed" ? task : "";
+    const factsText = working || state === "failed" ? facts.join(" · ") : "";
+    const statusText = state === "done"
+      ? (agent.elapsed ? `${agent.elapsed}s` : "")
+      : swarmAgentStatusLabel(state);
+    const header = h("summary", { class: "ide-live-agent-head" },
+      glyph,
+      h("div", { class: "grow ide-live-agent-title" },
+        h("strong", { class: "truncate", text: label }),
+        subtitle ? h("span", { class: "muted tiny truncate", text: subtitle }) : null),
+      isLead ? Studio.ui.badge("Team lead", "accent") : null,
+      factsText ? h("span", { class: "muted tiny truncate ide-live-agent-facts",
+        text: factsText }) : null,
+      working && agent.started ? Studio.ui.liveClock(agent.started) : null,
+      statusText ? h("span", { class: "muted tiny", text: statusText }) : null);
+    const body = working ? h("div", { class: "ide-live-agent-body" },
+      h("div", { class: `ide-live-thinking-text${visible ? "" : " empty"}`,
+        "data-agent-reasoning": agent.agent || agent.id || "", text: note }),
+      agent.error ? Studio.ui.callout("danger", h("span", { text: agent.error })) : null
+    ) : (agent.error || agent.output) ? h("div", { class: "ide-live-agent-body" },
+      agent.error ? Studio.ui.callout("danger", h("span", { text: agent.error })) : null)
+      : null;
+    const expanded = agent.open !== undefined
+      ? Boolean(agent.open) : working || state === "failed";
+    const outputText = String(agent.output || "").slice(-4000);
+    const appendOutput = () => {
+      if (!body || !outputText || body.querySelector(".ide-live-output")) return;
+      body.append(h("pre", { class: "ide-live-output", text: outputText }));
+    };
+    if (expanded) appendOutput();
+    const card = h("details", {
+      class: `ide-live-agent ${state}${isLead ? " lead" : ""}`,
+      open: expanded,
+      dataset: { agent: agent.agent || agent.id || "" },
+    }, header, body);
+    card.addEventListener("toggle", () => {
+      agent.open = card.open;
+      if (card.open) appendOutput();
+    });
+    return card;
+  }
+
+  function liveSwarmTeams(agents) {
+    const box = h("div", { class: "ide-live-teams" });
+    for (const group of Studio.swarm.teamGroups(agents)) {
+      const section = h("section", {
+        class: `ide-live-team${group.lead ? " has-lead" : ""}`,
+      });
+      if (group.lead) {
+        section.append(liveSwarmAgent(group.lead, true));
+        if (group.agents.length) {
+          const members = h("div", { class: "ide-live-team-members" });
+          for (const agent of group.agents) members.append(liveSwarmAgent(agent, false));
+          section.append(members);
+        }
+      } else {
+        for (const agent of group.agents) section.append(liveSwarmAgent(agent, false));
+      }
+      box.append(section);
+    }
+    return box;
+  }
+
+  /* While a swarm runs, the pending card is the panel: a full-width board of
+     full-width agent thought rows, newest at the bottom, completed rows collapsed
+     to one line.  The finished card replaces it in the transcript. */
+  function renderLiveSwarm(entry) {
+    const agents = entry.swarmAgents
+      || (entry.output && Array.isArray(entry.output.agents) ? entry.output.agents : []);
+    const meta = entry.swarmMeta || {};
+    const working = agents.filter(agentIsThinking).length;
+    const done = agents.filter(agent => swarmState(agent) === "done").length;
+    const failed = agents.filter(agent => swarmState(agent) === "failed").length;
+    const todoValue = entry.swarmTodos || (entry.output && entry.output.todos) || [];
+    const todos = Array.isArray(todoValue) ? todoValue
+      : (todoValue && Array.isArray(todoValue.steps) ? todoValue.steps : []);
+    const progress = entry.swarmProgress || (todoValue && todoValue.progress) || {};
+    const head = h("div", { class: "ide-live-head" },
+      h("span", { class: "spinner" }),
+      h("strong", { class: "grow truncate",
+        text: meta.strategy ? `Swarm · ${String(meta.strategy).replace(/_/g, " ")}` : "Swarm" }),
+      meta.round ? h("span", { class: "muted tiny",
+        text: `Round ${meta.round}${meta.rounds ? `/${meta.rounds}` : ""}` }) : null,
+      h("span", { class: "muted tiny",
+        text: `${working} working · ${done} done${failed ? ` · ${failed} failed` : ""}` }));
+    const node = h("article", {
+      class: "ide-entry swarm live",
+      dataset: { swarm: entry.call || "", live: "swarm" },
+    }, head);
+    if (todos.length) {
+      const progressNode = Studio.swarm.missionProgress(todos, progress);
+      if (progressNode) node.append(progressNode);
+    }
+    if (!agents.length) {
+      node.append(h("p", { class: "muted tiny", text: "The leader is planning the team…" }));
+    } else {
+      node.append(liveSwarmTeams(agents));
+    }
+    return node;
+  }
+
   function renderSwarmEntry(entry, pending) {
+    if (pending) return renderLiveSwarm(entry);
+    return renderSwarmHistory(entry, false);
+  }
+
+  function renderSwarmHistory(entry, pending) {
     const agents = entry.swarmAgents
       || (entry.output && Array.isArray(entry.output.agents) ? entry.output.agents : []);
     const meta = entry.swarmMeta || {};
@@ -3128,12 +5767,38 @@
     const messages = entry.swarmMessages || [];
     const memory = entry.swarmMemory || [];
     const changed = entry.swarmChanged || (entry.output && entry.output.changed_files) || [];
+    const edits = entry.swarmEditPlan || (entry.output && entry.output.edit_plan) || [];
+    const todoValue = entry.swarmTodos || (entry.output && entry.output.todos) || [];
+    const todos = Array.isArray(todoValue) ? todoValue
+      : (todoValue && Array.isArray(todoValue.steps) ? todoValue.steps : []);
+    const progress = entry.swarmProgress
+      || (todoValue && todoValue.progress)
+      || (entry.output && entry.output.progress) || {};
+    const mission = Studio.swarm.missionStats(todos, progress);
+    const todoDone = mission.done;
+    const graph = entry.swarmGraph || (entry.output && entry.output.graph) || {};
+    const graphNodes = Array.isArray(graph.nodes) ? graph.nodes : [];
+    const graphCounts = graph.counts || graph;
+    const outputCriteria = entry.output && Array.isArray(entry.output.criteria)
+      ? entry.output.criteria : [];
+    const graphCriteria = Array.isArray(graph.criteria) ? graph.criteria : [];
+    const criteria = (Array.isArray(entry.swarmCriteria) && entry.swarmCriteria.length)
+      ? entry.swarmCriteria
+      : (outputCriteria.length ? outputCriteria : graphCriteria);
+    const criteriaMet = criteria.filter(node => node.status === "done").length;
+    const criteriaCount = criteria.length
+      || (Array.isArray(meta.criteria) ? meta.criteria.length : 0);
+    const timeline = Studio.swarm.timelineEntries(
+      entry.swarmTimeline || (entry.output && entry.output.timeline) || []);
+    const traceStats = entry.swarmTrace || (entry.output && entry.output.trace) || {};
+    const traceEntries = Math.max(0, Number(traceStats.entries) || 0);
     const messageCount = Math.max(messages.length, Number(meta.messageCount) || 0);
     const reviewCount = Math.max(reviews.length, Number(meta.reviewCount) || 0);
     const memoryCount = Math.max(memory.length, Number(meta.memoryCount) || 0);
-    const finished = agents.filter(agent => ["done", "failed"].includes(swarmState(agent))).length;
-    const failed = agents.filter(agent => swarmState(agent) === "failed").length;
-    const active = pending && !meta.finished;
+    const run = Studio.swarm.outcome(meta, entry.ok, agents);
+    const finished = run.finishedCount;
+    const failed = run.agentFailed;
+    const active = pending && !run.finished;
     const role = meta.strategy ? String(meta.strategy).replace(/_/g, " ") : "leader-planned";
     const body = h("div", { class: "stack tight" });
 
@@ -3141,19 +5806,70 @@
       Studio.ui.badge(role, "accent"),
       meta.round ? Studio.ui.badge(`Round ${meta.round}${meta.rounds ? `/${meta.rounds}` : ""}`, "muted") : null,
       meta.phase ? Studio.ui.badge(swarmPhaseLabel(meta.phase), pending ? "running" : "muted") : null,
+      run.timedOut ? Studio.ui.badge("Time limit", "warning",
+        { title: "The work budget ended; the answer uses the work that was already collected." }) : null,
+      run.assembled && !run.timedOut
+        ? Studio.ui.badge("Assembled", "warning",
+          { title: "The leader did not synthesise; this card holds each agent's hand-off." })
+        : null,
       reviews.length ? Studio.ui.badge(`${reviewCount} review${reviewCount === 1 ? "" : "s"}`, "completed") : null,
       messageCount ? Studio.ui.badge(`${messageCount} message${messageCount === 1 ? "" : "s"}`, "muted") : null,
       memoryCount ? Studio.ui.badge(`${memoryCount} shared key${memoryCount === 1 ? "" : "s"}`, "muted") : null,
+      todos.length ? Studio.ui.badge(`Mission ${mission.done}/${mission.total} · ${mission.percent}%`,
+        mission.percent === 100 ? "completed" : "running") : null,
+      criteriaCount ? Studio.ui.badge(`Criteria ${criteriaMet}/${criteriaCount}`,
+        criteriaCount && criteriaMet === criteriaCount ? "completed" : "muted") : null,
+      mission.blocked ? Studio.ui.badge(`${mission.blocked} blocked`, "failed") : null,
+      Number(graphCounts.nodes) ? Studio.ui.badge(
+        `${graphCounts.nodes} graph node${graphCounts.nodes === 1 ? "" : "s"}`, "muted") : null,
+      traceEntries ? Studio.ui.badge(`${traceEntries} trace${traceEntries === 1 ? "" : "s"}`, "muted") : null,
+      edits.length ? Studio.ui.badge(`${edits.length} planned edit${edits.length === 1 ? "" : "s"}`, "accent") : null,
       changed.length ? Studio.ui.badge(`${changed.length} file${changed.length === 1 ? "" : "s"} changed`, "accent") : null));
 
     if (meta.leaderNote) {
       body.append(h("p", { class: "muted tiny ide-swarm-leader", text: meta.leaderNote }));
     }
-    if (Array.isArray(meta.criteria) && meta.criteria.length) {
-      const rows = h("ul", { class: "swarm-criteria" });
-      for (const item of meta.criteria) rows.append(h("li", { text: item }));
+    const thinkingAgents = active ? agents.filter(agentIsThinking) : [];
+    if (thinkingAgents.length) {
+      body.append(parallelThinkingBlock(entry, thinkingAgents));
+    }
+    if (meta.error) {
+      body.append(Studio.ui.callout("danger", h("span", { text: String(meta.error) })));
+    }
+    if (criteriaCount) {
+      const criteriaView = Studio.swarm.criteriaRows(criteria, meta.criteria);
+      if (criteriaView) {
+        body.append(h("details", { class: "ide-swarm-section", open: false },
+          h("summary", { text: `Success criteria · ${criteriaMet}/${criteriaCount} met` }),
+          criteriaView));
+      }
+    }
+    if (todos.length) {
+      body.append(h("details", { class: "ide-swarm-section", open: !meta.finished },
+        h("summary", { text: `Mission todolist · ${mission.done}/${mission.total}` }),
+        Studio.swarm.missionProgress(todos, progress),
+        Studio.swarm.missionRows(todos, progress)));
+    }
+    if (edits.length) {
+      const rows = h("div", { class: "stack tight" });
+      for (const edit of edits.slice(0, 16)) {
+        rows.append(h("div", { class: "row between wrap" },
+          h("span", { class: "mono tiny", text: edit.path || "file" }),
+          h("span", { class: "muted tiny", text: edit.agent || "editor" })));
+      }
+      body.append(h("details", { class: "ide-swarm-section", open: !meta.finished },
+        h("summary", { text: `Leader edit plan · ${edits.length} file${edits.length === 1 ? "" : "s"}` }),
+        rows));
+    }
+    const activity = Studio.swarm.timelineRows(timeline, 10);
+    if (activity) {
       body.append(h("details", { class: "ide-swarm-section", open: false },
-        h("summary", { text: `Success criteria · ${meta.criteria.length}` }), rows));
+        h("summary", { text: `Mission activity · ${timeline.length}` }), activity));
+    }
+    if (graphNodes.length) {
+      body.append(h("details", { class: "ide-swarm-section", open: false },
+        h("summary", { text: `Exploration graph · ${graphNodes.length} node${graphNodes.length === 1 ? "" : "s"}` }),
+        Studio.swarm.graphRows(graphNodes)));
     }
     const openGaps = [...(meta.gaps || []), ...(meta.unmetCriteria || [])];
     if (openGaps.length) {
@@ -3166,7 +5882,7 @@
     }
 
     const list = h("div", { class: "ide-swarm-agents" });
-    for (const agent of agents) {
+    const renderAgent = (agent, isLead) => {
       const state = swarmState(agent);
       const running = ["running", "thinking", "writing", "tool", "reviewing", "revising", "queued"].includes(state);
       const glyph = running && active
@@ -3179,6 +5895,7 @@
       const planDone = plan.filter(step => step.status === "done").length;
       const facts = [];
       if (agent.role) facts.push(agent.role);
+      if (isLead) facts.push("team lead");
       if (plan.length) facts.push(`plan ${planDone}/${plan.length}`);
       if (agent.score !== undefined && agent.score !== null) facts.push(`${agent.score}/5`);
       if (agent.version && agent.version > 1) facts.push(`v${agent.version}`);
@@ -3209,7 +5926,10 @@
       } else if (agent.text) {
         detail.append(h("pre", { class: "ide-swarm-preview", text: agent.text.slice(-4000) }));
       }
-      list.append(h("details", { class: `ide-swarm-agent ${state}`, open: running || state === "failed" },
+      return h("details", {
+        class: `ide-swarm-agent ${state}${isLead ? " team-lead" : ""}`,
+        open: running || state === "failed",
+      },
         h("summary", {},
           glyph,
           h("span", { class: "grow" },
@@ -3218,7 +5938,21 @@
           Studio.ui.badge(swarmAgentStatusLabel(state),
             state === "done" ? "completed" : state === "failed" ? "failed"
               : state === "queued" ? "muted" : "running")),
-        detail));
+        detail);
+    };
+    for (const group of Studio.swarm.teamGroups(agents)) {
+      if (group.lead) {
+        const team = h("div", { class: "ide-swarm-team" });
+        team.append(renderAgent(group.lead, true));
+        if (group.agents.length) {
+          const members = h("div", { class: "ide-swarm-team-members" });
+          for (const agent of group.agents) members.append(renderAgent(agent, false));
+          team.append(members);
+        }
+        list.append(team);
+      } else {
+        for (const agent of group.agents) list.append(renderAgent(agent, false));
+      }
     }
     body.append(list);
 
@@ -3274,18 +6008,29 @@
         h("summary", { text: "Synthesised result" }), summary));
     }
 
+    const missionReport = entry.swarmMissionReport
+      || (entry.output && entry.output.mission && entry.output.mission.report) || "";
+    if (missionReport) {
+      const report = h("div", { class: "ide-swarm-final" });
+      Studio.markdown.into(report, missionReport);
+      body.append(h("details", { class: "ide-swarm-section", open: false },
+        h("summary", { text: "Mission report" }), report));
+    }
+
     return rememberDetails(entry, h("details", {
-      class: `ide-entry tool swarm${failed ? " failed" : ""}`,
+      class: `ide-entry tool swarm${failed || run.failed ? " failed" : ""}`,
       open: expandedEntries.has(entry) ? expandedEntries.get(entry)
-        : Boolean(active || failed),
+        : Boolean(active || failed || run.failed),
     },
       h("summary", { class: "ide-entry-head" },
         h("span", { class: "ide-entry-glyph" }, icon("agents", "small")),
         h("strong", { class: "grow", text: "Agent swarm" }),
         h("span", { class: "muted tiny", text: `${finished}/${agents.length} finished` }),
         active ? Studio.ui.badge("Running", "running")
-          : Studio.ui.badge(failed ? "Finished with failures" : "Done",
-            failed ? "failed" : "completed"),
+          : run.cancelled ? Studio.ui.badge("Stopped", "muted")
+            : run.failed ? Studio.ui.badge(failed ? "Finished with failures" : "Failed", "failed")
+              : failed ? Studio.ui.badge("Finished with failures", "failed")
+                : Studio.ui.badge("Done", "completed"),
         h("span", { class: "ide-chevron" }, icon("chevron-right", "small"))),
       body));
   }
@@ -3300,11 +6045,24 @@
     return element;
   }
 
-  function renderToolEntry(entry, pending) {
+  function paintToolLiveOutput(card, entry) {
+    if (!card) return;
+    const pre = card.querySelector(".ide-tool-live-pre");
+    if (!pre) return;
+    const text = entry.liveOutput || "";
+    pre.textContent = text || "Waiting for output…";
+    pre.classList.toggle("empty", !text);
+    if (card.open) pre.scrollTop = pre.scrollHeight;
+  }
+
+  function renderToolEntry(entry, pending, options = {}) {
     if (entry.tool === "agent.swarm") return renderSwarmEntry(entry, pending);
+    const detailOptions = options.lazy === undefined ? { ...options, lazy: true } : options;
     const ok = entry.ok;
+    /* A successful call needs no badge: the check glyph and the row itself say
+       it finished. Only live and failed calls need a status word. */
     const badge = pending ? Studio.ui.badge("Running", "running")
-      : Studio.ui.badge(ok ? "Done" : "Failed", ok ? "completed" : "failed");
+      : ok === false ? Studio.ui.badge("Failed", "failed") : null;
     const input = entry.input && typeof entry.input === "object" ? entry.input : {};
     const summary = toolSummary(entry);
     const path = (entry.change && entry.change.path) || input.path || (entry.output && entry.output.path) || "";
@@ -3331,15 +6089,22 @@
         },
       }));
     }
+    const change = changeDiff(entry) || entry.change;
+    const hasDiff = Boolean(change && change.diff);
     return rememberDetails(entry, h("details", {
-      class: `ide-entry tool${ok === false ? " failed" : ""}`,
+      class: `ide-entry tool${ok === false ? " failed" : ""}${hasDiff ? " has-change" : ""}`,
       open: expandedEntries.has(entry) ? expandedEntries.get(entry)
-        : Boolean(pending || ok === false),
+        : Boolean(pending || ok === false || hasDiff),
     },
-      h("summary", { class: "ide-entry-head" },
-        h("span", { class: "ide-entry-glyph" }, icon(ok === false ? "alert" : "bolt", "small")),
+      h("summary", { class: "ide-entry-head",
+        title: pending ? "Running" : ok === false ? "Failed" : "Completed" },
+        h("span", { class: "ide-entry-glyph" },
+          icon(ok === false ? "alert" : toolGlyph(entry.tool), "small")),
         h("strong", { class: "grow", text: toolLabel(entry.tool) }),
         summary ? h("span", { class: "muted tiny truncate ide-tool-summary", text: summary }) : null,
+        pending && entry.started ? Studio.ui.liveClock(entry.started) : null,
+        !pending && Number(entry.elapsed) > 0
+          ? h("span", { class: "muted tiny", text: Studio.format.duration(Number(entry.elapsed)) }) : null,
         badge,
         h("span", { class: "ide-chevron" }, icon("chevron-right", "small"))),
       h("div", { class: "ide-entry-body" },
@@ -3347,22 +6112,47 @@
         failure ? Studio.ui.callout("danger", h("div", { class: "stack tight" },
           h("span", { text: String(failure.error || "The tool failed.") }),
           failure.hint ? h("span", { class: "muted tiny", text: String(failure.hint) }) : null)) : null,
-        Object.keys(input).length ? rawDetails("Input", pretty(input)) : null,
-        pending ? null : renderToolResult(entry),
-        diffBlock(entry.change),
+        pending ? h("div", { class: "ide-tool-live" },
+          h("div", { class: "ide-tool-live-head" }, h("span", { class: "spinner" }),
+            h("span", { text: "Live output" })),
+          h("pre", { class: `ide-tool-live-pre${entry.liveOutput ? "" : " empty"}`,
+            text: entry.liveOutput || "Waiting for output…" })) : null,
+        Object.keys(input).length ? rawDetails("Input", pretty(input), "json", detailOptions) : null,
+        pending ? null : renderToolResult(entry, detailOptions),
+        diffBlock(change, { ...detailOptions, open: true }),
         actions.length ? h("div", { class: "row wrap" }, ...actions) : null)));
   }
 
   function renderEntry(project, entry, options = {}) {
     if (!entry || !entry.role) return h("div");
     if (entry.role === "user") {
+      const bubble = h("div", { class: "ide-bubble user", text: entry.text || "" });
+      if (Array.isArray(entry.attachments) && entry.attachments.length) {
+        const images = h("div", { class: "ide-attachments" });
+        for (const attachment of entry.attachments) {
+          if (attachment && attachment.data_url) {
+            images.append(h("div", { class: "ide-attachment", title: attachment.name || "Image" },
+              h("img", { src: attachment.data_url, alt: attachment.name || "Attached image",
+                loading: "lazy" })));
+          }
+        }
+        bubble.append(images);
+      }
       return h("article", { class: "ide-entry user" },
         h("div", { class: "ide-entry-head" },
           h("span", { class: "ide-entry-glyph" }, icon("chat", "small")),
           h("strong", { text: "You" }),
-          h("button", { class: "icon-button small ide-entry-action", type: "button", "aria-label": "Copy message",
-            onclick: () => Studio.copy(entry.text || "") }, icon("copy", "small"))),
-        h("div", { class: "ide-bubble user", text: entry.text || "" }));
+          entry.steering ? Studio.ui.badge("Steered", "accent") : null,
+          h("button", { class: "icon-button small ide-entry-action", type: "button",
+            "aria-label": "Edit and resend this message",
+            title: project.running ? "Stop the run before editing a message" : "Edit and resend",
+            disabled: Boolean(project.running),
+            onclick: () => editMessage(project, entry) }, icon("edit", "small")),
+          h("button", { class: "icon-button small ide-entry-action", type: "button",
+            "aria-label": "Copy message as Markdown", title: "Copy as Markdown",
+            onclick: () => Studio.copy(entry.text || "", "Message copied as Markdown") },
+          icon("copy", "small"))),
+        bubble);
     }
     if (entry.role === "assistant") {
       const bubble = h("div", { class: "ide-bubble assistant" });
@@ -3385,13 +6175,15 @@
               }
               Studio.voice.speak(entry.text || "");
             } }, icon("volume", "small")),
-          h("button", { class: "icon-button small ide-entry-action", type: "button", "aria-label": "Copy reply",
-            onclick: () => Studio.copy(entry.text || "") }, icon("copy", "small"))),
+          h("button", { class: "icon-button small ide-entry-action", type: "button",
+            "aria-label": "Copy reply as Markdown", title: "Copy as Markdown",
+            onclick: () => Studio.copy(entry.text || "", "Reply copied as Markdown") },
+          icon("copy", "small"))),
         bubble);
     }
-    if (entry.role === "tool") return renderToolEntry(entry, Boolean(entry.pending));
+    if (entry.role === "tool") return renderToolEntry(entry, Boolean(entry.pending), options);
     if (entry.role === "thinking") {
-      const block = thinkingBlock(entry.text || "");
+      const block = thinkingBlock(entry.text || "", { seconds: entry.seconds });
       return h("article", { class: "ide-entry thinking" }, block.element);
     }
     if (entry.role === "plan") {
@@ -3422,6 +6214,7 @@
 
   function renderPlan(project) {
     if (!isActive(project)) return;
+    if (deferHiddenRender(project)) return;
     const root = $("ide-plan");
     const todos = project.plan || [];
     if (!todos.length) {
@@ -3462,6 +6255,7 @@
     project.running = true;
     updateBusy(project);
     renderProjects();
+    acquireWakeLock(project);
     project.feed = Studio.subscribe(
       () => `/api/ide/runs/${encodeURIComponent(runId)}/events?since=${project.lastSeq}`,
       event => {
@@ -3476,38 +6270,160 @@
     );
   }
 
+  /* -- 3D Agents ------------------------------------------------------------ */
+  function graphModeIds() {
+    const stored = Studio.store.get("ide-3d-agents", []);
+    return new Set(Array.isArray(stored) ? stored.filter(Boolean) : []);
+  }
+
+  function graphModeOn(project) {
+    return Boolean(project && project.graph3d);
+  }
+
+  function persistGraphMode(project, on) {
+    const ids = graphModeIds();
+    if (on) ids.add(project.id);
+    else ids.delete(project.id);
+    Studio.store.set("ide-3d-agents", Array.from(ids).slice(-32));
+  }
+
+  function ensureGraph() {
+    if (graphView) return graphView;
+    if (!Studio.agentGraph) return null;
+    const canvas = $("ide-3d-canvas");
+    if (!canvas) return null;
+    graphView = Studio.agentGraph.mount(canvas, {
+      inspector: $("ide-3d-inspector"),
+      status: $("ide-3d-status"),
+      count: $("ide-3d-count"),
+      phase: $("ide-3d-phase"),
+      resetButton: $("ide-3d-reset"),
+      pauseButton: $("ide-3d-pause"),
+      onOpen: node => {
+        if (!node || !node.path) return;
+        const project = activeProject();
+        if (project) openFile(node.path, Number(node.line) || 0, project);
+      },
+    });
+    return graphView;
+  }
+
+  function syncGraphPanel(project, options = {}) {
+    const toggle = $("ide-3d-toggle");
+    const panel = $("ide-3d-graph");
+    const agent = $("ide-agent");
+    if (!toggle || !panel || !agent) return;
+    const active = Boolean(project && isActive(project));
+    const on = active && graphModeOn(project);
+    agent.classList.toggle("graph-mode", on);
+    panel.classList.toggle("hidden", !on);
+    toggle.setAttribute("aria-pressed", String(Boolean(project && graphModeOn(project))));
+    const label = toggle.querySelector("span");
+    if (label) label.textContent = project && graphModeOn(project) ? "3D on" : "3D";
+    toggle.title = project && graphModeOn(project)
+      ? "3D Agents is on; return to the transcript"
+      : "3D Agents: visualize the run as an interactive 3D graph";
+    const view = ensureGraph();
+    if (!view) return;
+    if (project && active) {
+      view.setContext({ name: project.name, session: project.session && project.session.title });
+      if (graphProjectId !== project.id || options.rebuild) {
+        view.seed({
+          name: project.name,
+          title: project.session && project.session.title,
+          entries: (project.session && project.session.transcript) || [],
+          plan: project.plan || [],
+          running: project.running,
+        });
+        graphProjectId = project.id;
+      }
+    } else {
+      graphProjectId = "";
+    }
+    view.setVisible(on);
+  }
+
+  function toggleGraphMode(project = activeProject()) {
+    if (!project) {
+      Studio.toast("Open a project first.", "info");
+      return;
+    }
+    if (!Studio.agentGraph) {
+      Studio.toast("The 3D graph module did not load; reload Studio and try again.", "error");
+      return;
+    }
+    const on = !graphModeOn(project);
+    const current = activeProject();
+    const isCurrent = Boolean(current && current.id === project.id);
+    project.graph3d = on;
+    persistGraphMode(project, on);
+    if (!isCurrent) {
+      Studio.toast(on
+        ? `3D Agents enabled for ${project.name || projectName(project.id)}; open it to watch the run.`
+        : `3D Agents disabled for ${project.name || projectName(project.id)}.`, "info");
+      return;
+    }
+    syncGraphPanel(project);
+    if (on) {
+      Studio.toast("3D Agents on: ask a question to watch the run as a live graph.", "info");
+      setTimeout(() => {
+        const canvas = $("ide-3d-canvas");
+        if (canvas && project === activeProject()) canvas.focus({ preventScroll: true });
+      }, 0);
+    } else {
+      Studio.toast("3D Agents off: the transcript is back.", "info");
+      setTimeout(() => {
+        const input = $("ide-message");
+        if (input && project === activeProject()) input.focus();
+      }, 0);
+    }
+  }
+
   function showLive(project) {
-    if (!isActive(project)) return;
-    removeLive(project);
-    project.liveText = "";
-    project.liveReasoning = "";
-    const status = h("span", { class: "muted tiny", text: "thinking" });
-    const thinking = thinkingBlock("", { live: true });
+    if (!isActive(project) || focusMode()) return;
+    const text = project.liveText || "";
+    const reasoning = project.liveReasoning || "";
+    detachLive(project);
+    const thinking = thinkingBlock("", { live: true,
+      parallel: liveSwarmAgents(project).length > 1 });
     const preview = h("div", { class: "muted small" });
     const output = h("div", { class: "ide-live-preview hidden" }, preview);
-    const node = h("article", { class: "ide-entry live" },
-      h("div", { class: "ide-entry-head" },
-        h("span", { class: "spinner" }),
-        h("strong", { class: "grow", text: "Mariana" }),
-        status),
+    /* The thought is the panel: no author row and no card chrome, so the live
+       reasoning spans the full width while earlier entries scroll above it. */
+    const node = h("article", { class: "ide-entry live thinking-live", dataset: { live: "thinking" } },
       thinking.element,
       output);
-    project.live = { node, preview, output, thinking, status, timer: null, thinkingTimer: null };
+    project.live = { kind: "thinking", node, preview, output, thinking,
+      status: thinking.summary, timer: null, thinkingTimer: null, thinkingStarted: 0 };
     const root = $("ide-transcript");
     const empty = root.querySelector(".empty");
     if (empty) root.replaceChildren();
     root.append(node);
+    project.liveText = text;
+    project.liveReasoning = reasoning;
+    if (reasoning) {
+      thinking.update(reasoning);
+      thinking.summary.textContent = "Thinking";
+    }
+    if (text) {
+      output.classList.remove("hidden");
+      scheduleLivePreview(project);
+    }
     scrollTranscript(project);
   }
 
-  function removeLive(project) {
+  function detachLive(project) {
     if (project && project.live && project.live.timer) clearTimeout(project.live.timer);
     if (project && project.live && project.live.thinkingTimer) clearTimeout(project.live.thinkingTimer);
     if (project && project.live && project.live.node && typeof project.live.node.remove === "function") {
       project.live.node.remove();
     }
+    if (project) project.live = null;
+  }
+
+  function removeLive(project) {
+    detachLive(project);
     if (project) {
-      project.live = null;
       project.liveText = "";
       project.liveReasoning = "";
     }
@@ -3516,20 +6432,20 @@
   /* Streaming text arrives many times per second; render Markdown at most
      every 120 ms and keep the raw tail while the model is writing JSON. */
   function scrollLive(project) {
+    if (focusMode()) return;
     const box = project.live && project.live.preview && project.live.preview.parentElement;
     if (box) box.scrollTop = box.scrollHeight;
   }
 
   function scheduleLivePreview(project) {
-    if (!isActive(project) || !project.live) return;
+    if (!isActive(project) || focusMode() || !project.live) return;
     project.live.output.classList.remove("hidden");
-    project.live.thinking.summary.textContent = "Thought";
+    if (project.liveText.trim()) finishThinking(project);
     const trimmed = project.liveText.trimStart();
     if (trimmed.startsWith("{") || trimmed.startsWith("```json")) {
       clearTimeout(project.live.timer);
       const kind = /"final"\s*:/.test(trimmed) ? "writing the answer"
         : /"plan"\s*:/.test(trimmed) ? "updating the plan" : "preparing a tool call";
-      project.live.status.textContent = kind;
       Studio.markdown.reset(project.live.preview);
       project.live.preview.classList.remove("markdown");
       project.live.preview.textContent = kind === "writing the answer"
@@ -3538,7 +6454,6 @@
       scrollLive(project);
       return;
     }
-    project.live.status.textContent = "writing";
     clearTimeout(project.live.timer);
     project.live.timer = setTimeout(() => {
       if (!project.live || !isActive(project)) return;
@@ -3568,9 +6483,11 @@
     if (!Array.isArray(entry.swarmAgents)) entry.swarmAgents = [];
     let agent = entry.swarmAgents.find(item => item.agent === event.agent);
     if (!agent) {
-      agent = { agent: event.agent, label: event.label || event.agent, task: event.task || "" };
+      agent = { agent: event.agent, label: event.label || event.agent, task: event.task || "",
+        lead: event.lead || "" };
       entry.swarmAgents.push(agent);
     }
+    if (event.lead) agent.lead = event.lead;
     return { entry, agent };
   }
 
@@ -3579,16 +6496,39 @@
     if (!pending || !pending.card || !isActive(project)) return;
     const paint = () => {
       if (!pending.card || !pending.card.isConnected) return;
+      // Replacing the card would otherwise reset a member's expanded output to
+      // the top and steal focus from its summary while the swarm is running.
+      const focused = document.activeElement && pending.card.contains(document.activeElement)
+        ? document.activeElement.closest("[data-agent]") : null;
+      const focusedId = focused ? focused.dataset.agent : "";
+      const scroll = new Map();
+      for (const pre of pending.card.querySelectorAll(".ide-live-output")) {
+        const owner = pre.closest("[data-agent]");
+        if (owner && pre.scrollTop) scroll.set(owner.dataset.agent, pre.scrollTop);
+      }
       const next = renderToolEntry(pending.entry, true);
       pending.card.replaceWith(next);
       pending.card = next;
+      for (const card of next.querySelectorAll("[data-agent]")) {
+        const top = scroll.get(card.dataset.agent);
+        if (top) {
+          const pre = card.querySelector(".ide-live-output");
+          if (pre) pre.scrollTop = top;
+        }
+        if (focusedId && card.dataset.agent === focusedId) {
+          const summary = card.querySelector("summary");
+          if (summary) summary.focus({ preventScroll: true });
+        }
+      }
+      scrollTranscript(project);
     };
-    clearTimeout(project.swarmTimers.get(swarm));
     if (immediate) {
+      clearTimeout(project.swarmTimers.get(swarm));
       project.swarmTimers.delete(swarm);
       paint();
       return;
     }
+    if (project.swarmTimers.has(swarm)) return;
     project.swarmTimers.set(swarm, setTimeout(() => {
       project.swarmTimers.delete(swarm);
       paint();
@@ -3596,6 +6536,7 @@
   }
 
   function handleEvent(project, event) {
+    if (graphView && project && project.id === graphProjectId) graphView.push(event);
     switch (event.type) {
       case "run_started":
         project.running = true;
@@ -3613,7 +6554,19 @@
         renderProjects();
         setStatus(project, `Working with ${event.model || "the selected model"} (${event.mode || state.mode}).`);
         break;
+      case "user_message": {
+        const text = String(event.message || "");
+        if (!text) break;
+        const index = project.queue.findIndex(item => item.steering && item.message === text);
+        if (index >= 0) project.queue.splice(index, 1);
+        appendEntry(project, { role: "user", text, steering: true });
+        renderQueue(project);
+        scrollTranscript(project);
+        break;
+      }
       case "assistant_start":
+        project.liveText = "";
+        project.liveReasoning = "";
         showLive(project);
         break;
       case "assistant_delta":
@@ -3631,14 +6584,15 @@
       case "reasoning_delta":
         if (isActive(project)) {
           if (!project.live) showLive(project);
-          project.liveReasoning = `${project.liveReasoning}${event.text || ""}`.slice(-40000);
+          project.liveReasoning = `${project.liveReasoning}${event.text || ""}`.slice(-THINKING_LIVE_CHARS);
           if (project.live) {
-            project.live.status.textContent = "thinking";
+            if (!project.live.thinkingStarted) project.live.thinkingStarted = performance.now();
+            project.live.status.textContent = "Thinking";
             project.live.thinking.summary.textContent = "Thinking";
             scheduleThinkingPreview(project);
           }
         } else {
-          project.liveReasoning = `${project.liveReasoning}${event.text || ""}`.slice(-40000);
+          project.liveReasoning = `${project.liveReasoning}${event.text || ""}`.slice(-THINKING_LIVE_CHARS);
         }
         break;
       case "assistant_end": {
@@ -3649,9 +6603,19 @@
           project.usage = usage;
           updateUsageBadge(project);
         }
-        const reasoning = String(event.reasoning || project.liveReasoning || "").trim();
+        const liveReasoning = cleanReasoning(project.liveReasoning || "").trim();
+        const eventReasoning = cleanReasoning(
+          event.reasoning !== undefined ? event.reasoning : "").trim();
+        /* The live stream is the complete transcript; the final event carries
+           only the backend's bounded tail.  Keep the longer text so expanding
+           the collapsed thought after the answer still shows everything. */
+        const reasoning = liveReasoning.length > eventReasoning.length
+          ? liveReasoning : eventReasoning;
+        const thoughtSeconds = project.live && project.live.thinkingStarted
+          ? Math.round(((performance.now() - project.live.thinkingStarted) / 1000) * 10) / 10 : 0;
         if (reasoning && !event.empty && !event.retrying) {
-          appendEntry(project, { role: "thinking", text: reasoning.slice(-12000) });
+          appendEntry(project, { role: "thinking", text: reasoning.slice(-THINKING_LIVE_CHARS),
+            seconds: thoughtSeconds });
         }
         removeLive(project);
         scrollTranscript(project);
@@ -3659,23 +6623,36 @@
       }
       case "tool_call": {
         const entry = { role: "tool", tool: event.tool, input: event.input, call: event.call,
-          pending: true, at: new Date().toISOString() };
+          pending: true, started: Date.now(), at: new Date().toISOString() };
         if (event.tool === "agent.swarm") entry.swarmAgents = [];
         if (!project.session) project.session = { id: "", title: "", transcript: [], changes: {} };
         if (!project.session.transcript) project.session.transcript = [];
         project.session.transcript.push(entry);
         if (isActive(project)) {
-          const card = renderToolEntry(entry, true);
+          let card = null;
+          if (!focusMode()) {
+            card = renderToolEntry(entry, true);
+            const root = $("ide-transcript");
+            const empty = root.querySelector(".empty");
+            if (empty) root.replaceChildren();
+            root.append(card);
+            scrollTranscript(project);
+          }
           project.pendingTools.set(event.call, { card, entry });
-          const root = $("ide-transcript");
-          const empty = root.querySelector(".empty");
-          if (empty) root.replaceChildren();
-          root.append(card);
-          scrollTranscript(project);
         }
+        if (event.tool === "agent.swarm") syncParallelThinking(project);
         const detail = event.input && typeof event.input === "object"
           ? event.input.path || event.input.command || event.input.query || event.input.name || "" : "";
         setStatus(project, `${toolLabel(event.tool)}${detail ? ` · ${oneLine(detail, 60)}` : ""}…`);
+        break;
+      }
+      case "tool_output": {
+        const pending = project.pendingTools.get(event.call);
+        const entry = pending ? pending.entry : findPendingToolEntry(project, event.call);
+        if (entry) {
+          entry.liveOutput = `${entry.liveOutput || ""}${event.text || ""}`.slice(-24000);
+          if (pending && pending.card) paintToolLiveOutput(pending.card, entry);
+        }
         break;
       }
       case "tool_result": {
@@ -3686,11 +6663,27 @@
         target.ok = event.ok;
         target.change = event.change;
         target.pending = false;
+        if (event.elapsed !== undefined) {
+          target.elapsed = Number(event.elapsed) || 0;
+        } else if (target.started) {
+          target.elapsed = (Date.now() - target.started) / 1000;
+        }
+        delete target.started;
         if (event.tool === "agent.swarm" && event.output
           && Array.isArray(event.output.agents)) {
-          target.swarmAgents = event.output.agents.map(agent => ({
-            ...agent, status: agent.ok === false ? "failed" : "done", text: "",
-          }));
+          // The final card can be shorter than the live board (the server shrinks
+          // the largest fields first).  Merge by id so a truncated final list
+          // never drops agents the stream already showed.
+          const merged = Array.isArray(target.swarmAgents) ? target.swarmAgents.slice() : [];
+          for (const agent of event.output.agents) {
+            const id = agent.id || agent.agent;
+            const existing = merged.find(item => (item.agent || item.id) === id);
+            const next = { ...agent, agent: id,
+              status: agent.ok === false ? "failed" : "done", text: "" };
+            if (existing) Object.assign(existing, next);
+            else merged.push(next);
+          }
+          target.swarmAgents = merged;
           target.swarmMeta = {
             ...(target.swarmMeta || {}),
             strategy: event.output.strategy,
@@ -3700,20 +6693,29 @@
             final: event.output.output || event.output.text || "",
             summary: event.output.summary || "",
             messageCount: event.output.messages || 0,
-            reviewCount: Array.isArray(event.output.reviews) ? event.output.reviews.length : 0,
+            reviewCount: event.output.review_count
+              ?? (Array.isArray(event.output.reviews) ? event.output.reviews.length : 0),
             memoryCount: event.output.blackboard || 0,
             criteria: event.output.success_criteria || [],
             gaps: event.output.gaps || [],
             unmetCriteria: event.output.unmet_criteria || [],
+            ok: event.output.ok !== false,
+            status: event.output.ok === false ? "failed" : "completed",
+            timedOut: Boolean(event.output.timed_out)
+              || Boolean((target.swarmMeta || {}).timedOut),
+            assembled: Boolean(event.output.assembled),
+            error: event.output.error || "",
           };
           if (Array.isArray(event.output.reviews)) target.swarmReviews = event.output.reviews;
           target.swarmChanged = event.output.changed_files || [];
+          target.swarmEditPlan = event.output.edit_plan || target.swarmEditPlan || [];
+          applySwarmMission(target, event.output);
         }
         clearTimeout(project.swarmTimers.get(event.call));
         project.swarmTimers.delete(event.call);
         if (pending) {
           project.pendingTools.delete(event.call);
-          if (isActive(project)) {
+          if (isActive(project) && pending.card) {
             pending.card.replaceWith(renderToolEntry(target, false));
             scrollTranscript(project);
           }
@@ -3796,6 +6798,7 @@
           entry.swarmAgents = (event.agents || []).map(agent => ({
             agent: agent.id || agent.agent, label: agent.label, role: agent.role,
             task: agent.task, tools: agent.tools, writes: agent.writes,
+            lead: agent.lead || "",
             status: agent.status || "queued", score: agent.score, version: agent.version,
             plan: Array.isArray(agent.plan) ? agent.plan : [],
             depends_on: Array.isArray(agent.depends_on) ? agent.depends_on : [],
@@ -3807,9 +6810,48 @@
             criteria: Array.isArray(event.success_criteria) ? event.success_criteria : [],
             phase: "work",
           };
+          entry.swarmEditPlan = Array.isArray(event.edit_plan) ? event.edit_plan : [];
+          applySwarmMission(entry, event);
         }
         refreshSwarmCard(project, event.swarm, true);
         setStatus(project, event.message || "Swarm plan ready.");
+        syncParallelThinking(project);
+        break;
+      }
+      case "swarm_mission": {
+        const pending = project.pendingTools.get(event.swarm);
+        const entry = pending ? pending.entry : findPendingToolEntry(project, event.swarm);
+        if (entry) {
+          applySwarmMission(entry, event);
+        }
+        refreshSwarmCard(project, event.swarm, false);
+        break;
+      }
+      case "swarm_verify": {
+        const pending = project.pendingTools.get(event.swarm);
+        const entry = pending ? pending.entry : findPendingToolEntry(project, event.swarm);
+        if (entry) {
+          if (!Array.isArray(entry.swarmVerification)) entry.swarmVerification = [];
+          entry.swarmVerification.push({ command: event.command, kind: event.check_kind,
+            ok: event.ok !== false, output: event.output || "" });
+          if (entry.swarmVerification.length > 12) entry.swarmVerification.shift();
+          entry.swarmMeta = { ...(entry.swarmMeta || {}), phase: "verify",
+            leaderNote: event.message || (entry.swarmMeta || {}).leaderNote };
+        }
+        refreshSwarmCard(project, event.swarm, true);
+        if (event.message) setStatus(project, event.message);
+        break;
+      }
+      case "swarm_conflict": {
+        const pending = project.pendingTools.get(event.swarm);
+        const entry = pending ? pending.entry : findPendingToolEntry(project, event.swarm);
+        if (entry) {
+          if (!Array.isArray(entry.swarmConflicts)) entry.swarmConflicts = [];
+          entry.swarmConflicts.push({ path: event.path, first: event.first,
+            second: event.second });
+        }
+        refreshSwarmCard(project, event.swarm, true);
+        if (event.message) setStatus(project, event.message);
         break;
       }
       case "swarm_leader": {
@@ -3845,16 +6887,19 @@
           state.agent.label = event.label || state.agent.label;
           state.agent.role = event.role || state.agent.role;
           state.agent.task = event.task || state.agent.task;
+          state.agent.lead = event.lead || state.agent.lead;
           state.agent.version = event.version || state.agent.version;
+          state.agent.started = state.agent.started || Date.now();
           state.agent.status = event.phase === "review" ? "reviewing"
             : event.phase === "revise" ? "revising" : "running";
           state.agent.note = event.message || "";
           if (event.phase) {
             state.entry.swarmMeta = { ...(state.entry.swarmMeta || {}), phase: event.phase, round: event.round || 0 };
           }
-          refreshSwarmCard(project, event.swarm, true);
+          refreshSwarmCard(project, event.swarm, false);
           setStatus(project, `${state.agent.label} is ${swarmAgentStatusLabel(state.agent.status).toLowerCase()}…`);
         }
+        syncParallelThinking(project);
         break;
       }
       case "swarm_agent_step": {
@@ -3898,6 +6943,29 @@
         }
         break;
       }
+      case "swarm_agent_reasoning": {
+        const state = swarmAgentState(project, event);
+        if (state) {
+          state.agent.status = "thinking";
+          state.agent.reasoning = `${state.agent.reasoning || ""}${event.text || ""}`.slice(-24000);
+          const pending = project.pendingTools.get(event.swarm);
+          const target = pending && pending.card
+            ? [...pending.card.querySelectorAll("[data-agent-reasoning]")]
+              .find(element => element.dataset.agentReasoning === (event.agent || ""))
+            : null;
+          if (target) {
+            const text = cleanReasoning(state.agent.reasoning);
+            target.textContent = text.length > SWARM_LIVE_CHARS
+              ? `…${text.slice(-SWARM_LIVE_CHARS)}` : text;
+            target.classList.toggle("empty", !text);
+            scrollTranscript(project);
+          } else {
+            refreshSwarmCard(project, event.swarm, true);
+          }
+          syncParallelThinking(project);
+        }
+        break;
+      }
       case "swarm_agent_tool": {
         const state = swarmAgentState(project, event);
         if (state) {
@@ -3908,7 +6976,7 @@
           if (Number(event.attempts) > 1) {
             state.agent.toolRetries = (Number(state.agent.toolRetries) || 0) + 1;
           }
-          refreshSwarmCard(project, event.swarm, true);
+          refreshSwarmCard(project, event.swarm, false);
           setStatus(project, `${state.agent.label} is using ${toolLabel(event.tool)}…`);
         }
         break;
@@ -3961,7 +7029,7 @@
           });
           if (entry.swarmReviews.length > 16) entry.swarmReviews.splice(0, entry.swarmReviews.length - 16);
         }
-        refreshSwarmCard(project, event.swarm, true);
+        refreshSwarmCard(project, event.swarm, false);
         setStatus(project, event.message || "A peer review was recorded.");
         break;
       }
@@ -3969,6 +7037,7 @@
         const state = swarmAgentState(project, event);
         if (state) {
           state.agent.status = event.status || (event.ok ? "done" : "failed");
+          state.agent.lead = event.lead || state.agent.lead;
           if (event.output) state.agent.output = event.output;
           if (event.summary) state.agent.note = event.summary;
           state.agent.error = event.error || "";
@@ -3985,9 +7054,10 @@
           if (event.phase) {
             state.entry.swarmMeta = { ...(state.entry.swarmMeta || {}), phase: event.phase, round: event.round || 0 };
           }
-          refreshSwarmCard(project, event.swarm, true);
+          refreshSwarmCard(project, event.swarm, false);
           setStatus(project, event.message || `${state.agent.label} finished.`);
         }
+        syncParallelThinking(project);
         break;
       }
       case "swarm_end": {
@@ -4002,6 +7072,11 @@
           entry.swarmMeta = {
             ...(entry.swarmMeta || {}), finished: true, final: event.output || "",
             phase: "synthesis", summary: event.summary || "",
+            ok: event.ok !== false,
+            status: event.status || (event.ok === false ? "failed" : "completed"),
+            timedOut: Boolean(event.timed_out) || Boolean((entry.swarmMeta || {}).timedOut),
+            assembled: Boolean(event.assembled) || Boolean((entry.swarmMeta || {}).assembled),
+            error: event.error || "",
             strategy: entry.swarmMeta && entry.swarmMeta.strategy,
             messageCount: event.messages ?? (entry.swarmMeta || {}).messageCount,
             reviewCount: event.reviews ?? (entry.swarmMeta || {}).reviewCount,
@@ -4012,26 +7087,25 @@
               ? event.unmet_criteria : (entry.swarmMeta || {}).unmetCriteria,
           };
           if (Array.isArray(event.changed_files)) entry.swarmChanged = event.changed_files;
+          if (Array.isArray(event.verification)) entry.swarmVerification = event.verification;
+          if (Array.isArray(event.conflicts)) entry.swarmConflicts = event.conflicts;
+          applySwarmMission(entry, event);
         }
         refreshSwarmCard(project, event.swarm, true);
         if (event.message) setStatus(project, event.message);
+        syncParallelThinking(project);
         break;
       }
       case "file_changed":
         refreshTreeSoon(project, event.path || "");
         if (event.path === project.activePath) refreshContextPreview(project);
-        if (event.path) {
-          const tab = project.open.find(item => item.path === event.path);
-          if (tab && !tab.dirty) reloadOpenFile(project, event.path);
-          else if (tab && !tab.stale) {
-            tab.stale = true;
-            if (isActive(project)) {
-              renderTabs(project);
-              renderNotice(project);
-              Studio.toast(`${event.path} changed by the agent; your unsaved copy was kept.`, "info");
-            }
-          }
-        }
+        void applyAgentFileChange(project, event);
+        break;
+      case "permission_request":
+        openPermissionRequest(project, event);
+        break;
+      case "elicitation_request":
+        openElicitation(project, event);
         break;
       case "log":
         if (event.message) setStatus(project, event.message);
@@ -4046,10 +7120,95 @@
     }
   }
 
+  function openPermissionRequest(project, event) {
+    const runId = project.runId;
+    if (!runId) return;
+    const view = Studio.overlay.modal({
+      key: `ide-permission:${event.request_id}`,
+      title: "Tool permission",
+      subtitle: event.reason || "The agent needs approval for this tool call.",
+      content: [
+        h("p", { class: "muted small", text: `Tool: ${event.tool || "tool"}` }),
+        h("pre", { class: "code", text: JSON.stringify(event.input || {}, null, 2) }),
+      ],
+      onClose: value => {
+        const decision = value === "allow" ? "allow" : "deny";
+        void api(`/api/ide/runs/${runId}/permission`, {
+          method: "POST", body: { request_id: event.request_id, decision },
+        }).catch(error => toastFor(project, error.message, "error"));
+      },
+    });
+    view.footer.append(
+      Studio.ui.button("Deny", { kind: "danger", onclick: () => view.close("deny") }),
+      Studio.ui.button("Allow for this thread", { onclick: () => view.close("allow_thread") }),
+      Studio.ui.button("Allow once", { kind: "primary", onclick: () => view.close("allow") }),
+    );
+  }
+
+  function openElicitation(project, event) {
+    const runId = project.runId;
+    if (!runId) return;
+    const answer = h("input", {
+      type: "text", placeholder: "Type an answer…", "aria-label": "Answer the agent",
+    });
+    const body = h("div", { class: "stack" }, h("p", { class: "muted small", text: event.question || "" }));
+    for (const option of Array.isArray(event.options) ? event.options : []) {
+      body.append(Studio.ui.button(option, { onclick: () => view.close(option) }));
+    }
+    if (event.allow_free_text) {
+      body.append(answer, Studio.ui.button("Send answer", {
+        kind: "primary", onclick: () => view.close(answer.value.trim()),
+      }));
+    }
+    const view = Studio.overlay.modal({
+      key: `ide-elicitation:${event.request_id}`,
+      title: "Agent question",
+      subtitle: event.question || "The agent needs an answer.",
+      content: [body],
+      onClose: value => {
+        void api(`/api/ide/runs/${runId}/elicitation`, {
+          method: "POST", body: { request_id: event.request_id, answer: String(value || "") },
+        }).catch(error => toastFor(project, error.message, "error"));
+      },
+    });
+    view.footer.append(Studio.ui.button("Decline", {
+      kind: "danger", onclick: () => view.close(""),
+    }));
+    if (event.allow_free_text) setTimeout(() => answer.focus(), 0);
+  }
+
+  function transcriptKey(entry) {
+    return `${entry && entry.role || ""}|${entry && entry.tool || ""}|${entry && entry.call || ""}`;
+  }
+
+  function transcriptCompatible(current, incoming) {
+    if (!Array.isArray(current) || !Array.isArray(incoming)) return false;
+    if (current.length > incoming.length) return false;
+    for (let index = 0; index < current.length; index += 1) {
+      if (transcriptKey(current[index]) !== transcriptKey(incoming[index])) return false;
+    }
+    return true;
+  }
+
+  function refreshFinalAnswer(project, previous, incoming) {
+    if (!previous.length || !incoming.length) return;
+    const before = previous[previous.length - 1];
+    const after = incoming[incoming.length - 1];
+    if (!before || !after || before.role !== "assistant" || after.role !== "assistant"
+      || before.text === after.text) return;
+    const root = $("ide-transcript");
+    const nodes = root.querySelectorAll(":scope > .ide-entry");
+    const last = nodes[nodes.length - 1];
+    if (!last || !last.classList.contains("assistant")) return;
+    const bubble = last.querySelector(".ide-bubble");
+    if (bubble) Studio.markdown.into(bubble, after.text || "");
+  }
+
   async function finishRun(project, event) {
     if (!project.runId) return;
     const status = event.type.replace("run_", "");
     const sessionId = event.session_id || (project.session && project.session.id);
+    const sessionToken = project.sessionToken;
     project.running = false;
     project.budgetLocked = false;
     project.runId = "";
@@ -4108,10 +7267,15 @@
     if (sessionId) {
       try {
         const data = await api(sessionUrl(sessionId));
-        if (project.running
+        if (project.running || project.sessionToken !== sessionToken
           || (project.session && project.session.id && project.session.id !== sessionId)) return;
+        const previousSession = project.session;
+        const previousEntries = (previousSession && previousSession.transcript) || [];
+        const incomingEntries = data.session.transcript || [];
+        const compatible = transcriptCompatible(previousEntries, incomingEntries);
         project.session = data.session;
         project.sessionId = sessionId;
+        project.reviewData = null;
         project.plan = data.session.plan || [];
         if (data.session.usage && typeof data.session.usage === "object") {
           project.usage = data.session.usage;
@@ -4124,8 +7288,19 @@
           active: false, pinned: Boolean(data.session.pinned),
         });
         if (isActive(project)) {
-          $("ide-session-title").textContent = data.session.title || "Session";
-          renderTranscript(project);
+          $("ide-session-title").textContent = data.session.title || "Conversation";
+          if (!compatible) {
+            renderTranscript(project);
+          } else {
+            if (previousEntries.length === incomingEntries.length) {
+              refreshFinalAnswer(project, previousEntries, incomingEntries);
+            } else {
+              for (const entry of incomingEntries.slice(previousEntries.length)) {
+                appendEntryDom(project, entry);
+              }
+            }
+            transcriptNote(project);
+          }
           renderPlan(project);
           renderSessions(project);
           renderContext(project);
@@ -4147,13 +7322,23 @@
         });
       }
     }
+    releaseWakeLock(project);
+    notifyRunDone(project, status);
+    maybeAutoTitle(project, status);
+    renderCompose(project);
+    cancelScheduledChangeViews(project);
+    refreshChangeViews(project);
+    await drainQueue(project);
   }
 
   /* -- context -------------------------------------------------------------- */
   function sessionContext(project) {
     const include = [...project.context.include];
     const exclude = [...project.context.exclude];
-    return { include, exclude };
+    const items = (project.context.items || [])
+      .filter(item => item && typeof item === "object" && item.type)
+      .map(item => ({ ...item }));
+    return { include, exclude, items };
   }
 
   function addContextPath(project, path) {
@@ -4221,8 +7406,127 @@
     }
   }
 
+  function contextItemKey(item) {
+    if (!item || !item.type) return "";
+    if (item.type === "symbol") return `symbol:${item.path}:${item.name}`;
+    if (item.type === "selection") {
+      return `selection:${item.path}:${item.start_line}:${item.end_line}`;
+    }
+    if (item.type === "diagnostics") return `diagnostics:${item.path || ""}`;
+    if (item.type === "diff") return `diff:${item.path || ""}:${item.staged ? 1 : 0}`;
+    if (item.type === "thread") return `thread:${item.session_id || "current"}`;
+    if (item.type === "url") return `url:${item.url}`;
+    return `${item.type}:${item.path || ""}`;
+  }
+
+  function contextItemLabel(item) {
+    if (!item || !item.type) return "context";
+    if (item.type === "symbol") return `${item.name} · ${item.path}`;
+    if (item.type === "selection") {
+      return `${item.path}:${item.start_line}-${item.end_line}`;
+    }
+    if (item.type === "diagnostics") return item.path ? `problems · ${item.path}` : "problems · project";
+    if (item.type === "diff") return item.path ? `diff · ${item.path}` : "working-tree diff";
+    if (item.type === "thread") return item.session_id ? `thread · ${item.session_id}` : "current thread";
+    if (item.type === "url") return item.url;
+    return item.type;
+  }
+
+  function contextItemIcon(item) {
+    if (!item) return "pin";
+    if (item.type === "diagnostics") return "alert";
+    if (item.type === "diff") return "edit";
+    if (item.type === "thread") return "chat";
+    if (item.type === "url") return "globe";
+    if (item.type === "symbol") return "search";
+    return "file";
+  }
+
+  function addContextItem(project, item, message) {
+    if (!project || !item || !item.type) return;
+    const key = contextItemKey(item);
+    project.context.items = project.context.items || [];
+    if (project.context.items.some(existing => contextItemKey(existing) === key)) return;
+    project.context.items.push({ ...item });
+    renderContext(project);
+    persistSessionContext(project);
+    toastFor(project, message || `${contextItemLabel(item)} added to context.`, "success");
+    if (project.session) project.session.context = sessionContext(project);
+  }
+
+  function removeContextItem(project, item) {
+    const key = contextItemKey(item);
+    project.context.items = (project.context.items || [])
+      .filter(existing => contextItemKey(existing) !== key);
+    renderContext(project);
+    persistSessionContext(project);
+    if (project.session) project.session.context = sessionContext(project);
+  }
+
+  function addSelectionContext(project, tab) {
+    if (!project || !tab || !tab.editor) return;
+    const range = tab.editor.selectedRange();
+    if (!range || range.empty) {
+      toastFor(project, "Select a line range in the editor first.", "info");
+      return;
+    }
+    addContextItem(project, {
+      type: "selection", path: tab.path,
+      start_line: range.start_line,
+      end_line: Math.min(range.end_line, range.start_line + 199),
+    }, `Attached ${tab.path}:${range.start_line}-${Math.min(range.end_line, range.start_line + 199)}.`);
+  }
+
+  function addSymbolContext(project, tab) {
+    if (!project || !tab || !tab.editor) return;
+    const word = String(tab.editor.wordAtCursor() || "").trim();
+    if (!word) {
+      toastFor(project, "Put the cursor on a symbol first.", "info");
+      return;
+    }
+    addContextItem(project, { type: "symbol", path: tab.path, name: word },
+      `Attached the definition of ${word}.`);
+  }
+
+  async function addUrlContext(project) {
+    const url = await Studio.prompt({
+      title: "Attach a URL", label: "Page URL", placeholder: "https://example.com/spec",
+      confirmLabel: "Attach",
+    });
+    if (!url) return;
+    if (!/^https?:\/\//i.test(String(url).trim())) {
+      Studio.toast("Enter a full http(s) URL.", "error");
+      return;
+    }
+    addContextItem(project, { type: "url", url: String(url).trim() });
+  }
+
+  function addThreadContext(project, sessionId, done) {
+    addContextItem(project, { type: "thread", session_id: sessionId || project.sessionId || "" },
+      "Attached the conversation as background.");
+    if (typeof done === "function") done();
+  }
+
+  function openThreadContextMenu(project, anchor, done) {
+    const sessions = (project.sessions || []).filter(item => !project.session || item.id !== project.session.id);
+    const items = [
+      { label: "Current conversation", icon: "chat",
+        onSelect: () => addThreadContext(project, project.sessionId || "", done) },
+    ];
+    if (sessions.length) items.push("separator");
+    for (const session of sessions.slice(0, 8)) {
+      items.push({ label: session.title || session.id, icon: "chat",
+        onSelect: () => addThreadContext(project, session.id, done) });
+    }
+    if (!sessions.length) {
+      items.push({ label: "No earlier conversations yet", disabled: true });
+    }
+    Studio.overlay.menu(anchor, items, { label: "Attach a conversation" });
+  }
+
   function renderContext(project) {
     if (!isActive(project)) return;
+    if (deferHiddenRender(project)) return;
     const chipRoot = Studio.ui.render($("ide-context-chips"));
     for (const path of project.context.include) {
       chipRoot.append(h("span", { class: "ide-context-chip" },
@@ -4233,12 +7537,20 @@
           onclick: () => removeContextPath(project, path),
         }, icon("x", "small"))));
     }
+    for (const item of project.context.items || []) {
+      const label = contextItemLabel(item);
+      chipRoot.append(h("span", { class: "ide-context-chip" },
+        icon(contextItemIcon(item), "small"),
+        h("span", { class: "truncate", text: label }),
+        h("button", {
+          class: "icon-button small", type: "button",
+          "aria-label": `Remove ${label} from context`,
+          onclick: () => removeContextItem(project, item),
+        }, icon("x", "small"))));
+    }
     if (project.activePath) {
       chipRoot.append(h("span", { class: "ide-context-chip muted" },
         icon("file", "small"), h("span", { class: "truncate", text: `active: ${project.activePath}` })));
-    }
-    if (!chipRoot.children.length) {
-      chipRoot.append(h("span", { class: "muted tiny", text: "No pinned context; the agent sees the project map." }));
     }
     refreshContextPreview(project);
   }
@@ -4253,6 +7565,7 @@
         .slice(0, 4),
       model: project.model || state.model || $("ide-model").value || "",
       mode: state.mode,
+      profile: project.profile || "",
       session_id: project.sessionId || "",
       message: draft === undefined ? (project.draft || $("ide-message").value || "") : draft,
       refresh: Boolean(options.refresh),
@@ -4306,12 +7619,19 @@
   }
 
   function refreshContextPreview(project, draft, options = {}) {
+    if (!project) return Promise.resolve(null);
+    if (focusMode()) {
+      project.hiddenDirty = true;
+      return Promise.resolve(null);
+    }
     clearTimeout(project.previewTimer);
-    project.previewTimer = setTimeout(() => {
-      loadContextPreview(project, draft, options).catch(() => {
-        /* the summary line already carries the failure */
-      });
-    }, 320);
+    return new Promise(resolve => {
+      project.previewTimer = setTimeout(() => {
+        // The summary line already carries a failure; resolve null so callers
+        // that re-render after the estimate refresh never see a rejection.
+        resolve(loadContextPreview(project, draft, options).catch(() => null));
+      }, 320);
+    });
   }
 
   function tokenRow(label, tokens, unit, total, options = {}) {
@@ -4441,21 +7761,46 @@
   }
 
   async function openContextDialog(project) {
+    if (!project) return;
     const handle = Studio.overlay.modal({
       key: `ide-context:${project.id}`, title: "Agent context", wide: true,
       subtitle: "Pinned paths are added to every prompt. Hidden paths never reach the project map, searches or tool listings.",
     });
     if (handle.reused) return;
     const filter = h("input", { type: "search", placeholder: "Filter files and folders…", "aria-label": "Filter context paths" });
-    const results = h("div", { class: "ide-context-results" });
+    const results = h("div", { class: "ide-context-results", "aria-label": "Project files and folders" });
+    const resultsMeta = h("p", { class: "muted tiny", role: "status" });
+    const active = h("div");
+    const typed = h("div", { class: "ide-context-list" });
     const pinned = h("div", { class: "ide-context-list" });
     const hidden = h("div", { class: "ide-context-list" });
     const summary = h("p", { class: "muted small" });
+    const typedSummary = h("summary");
+    const pinnedSummary = h("summary");
+    const hiddenSummary = h("summary");
+    const typedSection = h("details", { class: "ide-context-details",
+      open: Boolean((project.context.items || []).length) }, typedSummary, typed);
+    const pinnedSection = h("details", { class: "ide-context-details",
+      open: Boolean(project.context.include.length) }, pinnedSummary, pinned);
+    const hiddenSection = h("details", { class: "ide-context-details" }, hiddenSummary, hidden);
 
     function renderLists() {
       const fileUnit = project.preview && project.preview.budget
         && project.preview.budget.unit === "bytes" ? "B" : "t";
+      Studio.ui.render(typed);
+      typedSummary.textContent = `Attached this turn (${(project.context.items || []).length})`;
+      if (!(project.context.items || []).length) {
+        typed.append(h("p", { class: "muted tiny", text: "No typed context attached. Use Add context for a selection, symbol, problems, diff, thread or URL." }));
+      }
+      for (const item of project.context.items || []) {
+        typed.append(h("div", { class: "ide-context-row" },
+          icon(contextItemIcon(item), "small"),
+          h("span", { class: "grow wrap-anywhere mono tiny", text: contextItemLabel(item) }),
+          Studio.ui.button("Remove", { small: true,
+            onclick: () => { removeContextItem(project, item); renderLists(); } })));
+      }
       Studio.ui.render(pinned);
+      pinnedSummary.textContent = `Pinned context (${project.context.include.length})`;
       if (!project.context.include.length) pinned.append(h("p", { class: "muted tiny", text: "Nothing pinned yet." }));
       for (const path of project.context.include) {
         const file = project.preview && (project.preview.files || [])
@@ -4468,6 +7813,7 @@
       }
       Studio.ui.render(hidden);
       const excluded = project.settings.excluded || [];
+      hiddenSummary.textContent = `Hidden from the agent (${excluded.length})`;
       if (!excluded.length) hidden.append(h("p", { class: "muted tiny", text: "Nothing is hidden." }));
       for (const path of excluded) {
         hidden.append(h("div", { class: "ide-context-row" },
@@ -4475,9 +7821,20 @@
           h("span", { class: "grow wrap-anywhere mono tiny", text: path }),
           Studio.ui.button("Show again", { small: true, onclick: () => { toggleHidden(project, path).then(renderLists); } })));
       }
+      Studio.ui.render(active);
+      active.classList.toggle("hidden", !project.activePath);
+      if (project.activePath) {
+        const pinnedNow = project.context.include.includes(project.activePath);
+        active.append(h("div", { class: "ide-context-row" },
+          icon("file", "small"),
+          h("span", { class: "grow wrap-anywhere mono tiny", text: `Active file · ${project.activePath}` }),
+          Studio.ui.button(pinnedNow ? "Pinned" : "Pin", { small: true, disabled: pinnedNow,
+            onclick: () => { addContextPath(project, project.activePath); renderLists(); } })));
+      }
       const budget = project.preview && project.preview.budget;
       summary.textContent = project.preview
         ? `${project.preview.selected} file(s) pinned · `
+          + `${(project.context.items || []).length} typed item(s) · `
           + (budget
             ? `${format.compact(budget.used_tokens)} / ${format.compact(budget.context_window)} ${budget.unit} next request`
             : `about ${project.preview.tokens} tokens`)
@@ -4488,41 +7845,74 @@
     function resultRow(item) {
       const path = item.path;
       const isPinned = project.context.include.includes(path);
-      return h("div", { class: "ide-context-row" },
+      const pinButton = Studio.ui.button(isPinned ? "Pinned" : "Pin", {
+        small: true, disabled: isPinned,
+        onclick: () => {
+          addContextPath(project, path);
+          markPinned(path);
+          renderLists();
+        },
+      });
+      rowPins.set(path, pinButton);
+      const hideButton = Studio.ui.button("Hide", {
+        small: true, kind: "ghost",
+        onclick: async () => {
+          await toggleHidden(project, path);
+          if (!results.isConnected) return;
+          renderLists();
+          renderResults();
+        },
+      });
+      return h("div", { class: "ide-context-row", role: "listitem" },
         icon(item.type === "dir" ? "folder" : "file", "small"),
         h("span", { class: "grow wrap-anywhere mono tiny", text: path }),
-        Studio.ui.button(isPinned ? "Pinned" : "Pin", {
-          small: true, disabled: isPinned,
-          onclick: () => { addContextPath(project, path); renderLists(); },
-        }),
-        Studio.ui.button("Hide", {
-          small: true, kind: "ghost",
-          onclick: async () => { await toggleHidden(project, path); renderLists(); },
-        }));
+        pinButton, hideButton);
     }
 
     let resultsToken = 0;
+    let currentRows = [];
+    const rowPins = new Map();
+
+    function markPinned(path) {
+      const button = rowPins.get(path);
+      if (!button) return;
+      button.textContent = "Pinned";
+      button.disabled = true;
+    }
+
     async function renderResults() {
       const token = ++resultsToken;
       const query = filter.value.trim();
+      currentRows = [];
+      rowPins.clear();
+      resultsMeta.textContent = query ? "Finding paths…" : "Type to browse the project; Enter pins the first match.";
+      results.removeAttribute("role");
       Studio.ui.render(results, Studio.ui.loading("Finding paths…"));
       try {
         const data = await api(`/api/ide/workspaces/${encodeURIComponent(project.id)}/files`
           + Studio.query({ query, limit: 120 }));
-        if (token !== resultsToken) return;
+        if (!results.isConnected || token !== resultsToken) return;
         Studio.ui.render(results);
+        const folders = data.folders || [];
+        const files = data.files || [];
         const rows = [
-          ...(data.folders || []).map(item => ({ ...item, type: "dir" })),
-          ...(data.files || []).map(item => ({ ...item, type: "file" })),
+          ...folders.map(item => ({ ...item, type: "dir" })),
+          ...files.map(item => ({ ...item, type: "file" })),
         ];
+        currentRows = rows;
         if (!rows.length) {
-          results.append(h("p", { class: "muted tiny", text: "No path matches this filter." }));
+          resultsMeta.textContent = "No paths match this filter.";
           return;
         }
+        resultsMeta.textContent = `${folders.length} folder${folders.length === 1 ? "" : "s"}`
+          + ` · ${files.length} file${files.length === 1 ? "" : "s"}`
+          + (data.truncated ? " · first 120 shown; narrow the filter" : "");
+        results.setAttribute("role", "list");
         for (const item of rows.slice(0, 120)) results.append(resultRow(item));
-        if (data.truncated) results.append(h("p", { class: "muted tiny", text: "More paths exist; narrow the filter." }));
       } catch (error) {
-        if (token !== resultsToken) return;
+        if (!results.isConnected || token !== resultsToken) return;
+        resultsMeta.textContent = "Could not load paths.";
+        results.removeAttribute("role");
         Studio.ui.render(results, Studio.ui.callout("danger", h("span", { text: error.message })));
       }
     }
@@ -4532,6 +7922,18 @@
       clearTimeout(filterTimer);
       filterTimer = setTimeout(renderResults, 220);
     });
+    filter.addEventListener("keydown", event => {
+      if (event.key !== "Enter") return;
+      event.preventDefault();
+      const first = currentRows.find(item => !project.context.include.includes(item.path));
+      if (first) {
+        addContextPath(project, first.path);
+        markPinned(first.path);
+        renderLists();
+      } else {
+        addTyped();
+      }
+    });
 
     function addTyped() {
       const value = filter.value.trim();
@@ -4540,20 +7942,38 @@
       renderLists();
     }
 
+    const addButton = Studio.ui.button("Add context…", { small: true, onclick: event => {
+      Studio.overlay.menu(event.currentTarget, [
+        { label: "Pin typed path", icon: "pin", disabled: !filter.value.trim(), onSelect: addTyped },
+        { label: "Add branch diff", icon: "file",
+          onSelect: () => { addContextItem(project, { type: "diff" }); renderLists(); } },
+        { label: "Add the active file's diff", icon: "file", disabled: !project.activePath,
+          onSelect: () => { addContextItem(project, { type: "diff", path: project.activePath }); renderLists(); } },
+        { label: "Add URL…", icon: "globe", onSelect: () => { addUrlContext(project).then(renderLists); } },
+        { label: "Attach conversation…", icon: "chat",
+          onSelect: () => openThreadContextMenu(project, addButton, renderLists) },
+        "separator",
+        { label: "Refresh estimate", icon: "refresh", onSelect: () => refreshContextPreview(project) },
+      ], { label: "Add context", align: "end" });
+    } });
+
     Studio.ui.render(handle.body,
       h("div", { class: "stack" },
-        h("section", { class: "stack" }, h("strong", { text: "Pinned context" }), pinned),
-        h("section", { class: "stack" }, h("strong", { text: "Hidden from the agent" }), hidden),
-        h("div", { class: "row wrap" }, Studio.ui.button("Pin typed path", { small: true, onclick: addTyped }),
-          Studio.ui.button("Refresh estimate", { small: true, onclick: () => refreshContextPreview(project) })),
-        summary,
-        filter,
-        results));
+        h("section", { class: "stack" },
+          h("div", { class: "row" }, filter, addButton),
+          resultsMeta,
+          active,
+          results),
+        typedSection,
+        pinnedSection,
+        hiddenSection,
+        summary));
     handle.footer.append(Studio.ui.button("Done", { kind: "primary", onclick: handle.close }));
     renderLists();
     renderResults();
-    refreshContextPreview(project);
-    setTimeout(() => { if (summary.isConnected) renderLists(); }, 500);
+    refreshContextPreview(project).then(() => {
+      if (summary.isConnected) renderLists();
+    });
   }
 
 
@@ -4732,7 +8152,9 @@
     const groups = [
       ["Files and tabs", [
         ["Ctrl+P", "Quick open a file"],
+        ["Ctrl+T", "Go to a symbol in the project"],
         ["Ctrl+Shift+O", "Go to a symbol in the active file"],
+        ["F12 / Shift+F12", "Go to definition / find references"],
         ["Ctrl+Shift+T", "Reopen the closed tab"],
         ["Ctrl+W", "Close the active tab"],
         ["Ctrl+PageUp / PageDown", "Previous or next tab"],
@@ -4747,17 +8169,22 @@
         ["Alt+Up / Down", "Move selected lines"],
         ["Ctrl+Shift+D", "Duplicate the line or selection"],
         ["Ctrl+M", "Tab moves focus"],
+        ["Ctrl+Shift+M", "Problems in the active file"],
       ]],
       ["Panels and commands", [
         ["Ctrl+K or Ctrl+Shift+P", "Open the command palette"],
         ["Ctrl+B", "Toggle the explorer"],
+        ["Ctrl+`", "Toggle the terminal"],
         ["Ctrl+Shift+B", "Toggle the agent panel"],
+        ["Ctrl+Alt+J", "Browse every thread across projects"],
+        ["Ctrl+Alt+Z", "Focus mode (editor only)"],
         ["Ctrl+= / Ctrl+- / Ctrl+0", "Editor font larger, smaller, reset"],
         ["Ctrl+Shift+?", "Show these shortcuts"],
       ]],
       ["Agent", [
-        ["Ctrl+Enter", "Send the task"],
+        ["Ctrl+Enter", "Send the task; while a run is active, queue it"],
         ["Shift+Enter", "Insert a line break"],
+        ["Alt+Up / Down", "Previous or next message"],
       ]],
     ];
     const handle = Studio.overlay.modal({
@@ -4789,6 +8216,10 @@
     add("Quick open a file", "Ctrl+P", "search", project, openQuickOpen);
     add("Go to a symbol in the active file", "Ctrl+Shift+O", "search", tab, openSymbolPicker,
       "outline jump navigate");
+    add("Go to a symbol in the project", "Ctrl+T", "search", project,
+      () => openProjectCodePicker("symbols"), "navigate project symbols");
+    add("Go to definition", "F12", "file", editor, goToDefinition, "navigate declaration");
+    add("Find references", "Shift+F12", "search", editor, findReferences, "usages references");
     add("Show the file outline", "Action", "sidebar", tab, () => {
       showExplorer("outline");
       renderOutline(activeProject());
@@ -4824,9 +8255,10 @@
     });
     add("Next open tab", "Ctrl+PageDown", "chevron-right", project, () => stepTab(activeProject(), 1));
     add("Previous open tab", "Ctrl+PageUp", "chevron-left", project, () => stepTab(activeProject(), -1));
-    add("Toggle the explorer", "Ctrl+B", "sidebar", ide, () => { if (layout) layout.toggle("sidebar"); });
-    add("Toggle the agent panel", "Ctrl+Shift+B", "chat", ide, () => { if (layout) layout.toggle("agent"); });
-    add("Toggle focus mode", "Editor only", "fit", ide, toggleFocusMode, "zen panes");
+    add("Toggle the explorer", "Ctrl+B", "sidebar", ide, () => togglePane("sidebar"));
+    add("Toggle the agent panel", "Ctrl+Shift+B", "chat", ide, () => togglePane("agent"));
+    add("Toggle focus mode", "Ctrl+Alt+Z · editor only", "fit", ide, toggleFocusMode, "zen panes");
+    add("Toggle follow agent edits", "Action", "eye", ide, toggleFollowAgent, "follow changes");
     add("Increase the editor font", "Ctrl+=", "zoom-in", editor, () => setEditorFontSize(editorFontSize() + 1), "zoom text");
     add("Decrease the editor font", "Ctrl+-", "zoom-out", editor, () => setEditorFontSize(editorFontSize() - 1), "zoom text");
     add("Reset the editor font", "Ctrl+0", "refresh", editor, () => setEditorFontSize(DEFAULT_EDITOR_FONT), "zoom text");
@@ -4843,12 +8275,30 @@
     add("New file", "Action", "plus", project, () => newFile(activeProject(), ""), "create");
     add("New folder", "Action", "folder", project, () => newFolder(activeProject(), ""), "create");
     add("New conversation", "Action", "chat", project, () => newSession(activeProject()));
-    add("Check the project", "Action", "check", project, () => $("ide-check").click(), "diagnostics");
+    add("Browse all threads", "Ctrl+Alt+J", "chat", ide, openThreads,
+      "conversations sessions archive history");
+    add("Show this conversation's changes", "Action", "check", project,
+      () => focusChangeReview(activeProject()), "diff hunks accept revert review");
+    add("Attach images to the task", "Action", "paperclip", project,
+      () => chooseImages(activeProject()), "screenshot vision picture");
+    add("Previous message", "Alt+Up", "chevron-left", project,
+      () => jumpMessage(activeProject(), -1), "navigate conversation");
+    add("Next message", "Alt+Down", "chevron-right", project,
+      () => jumpMessage(activeProject(), 1), "navigate conversation");
+    add("Check the project", "Action", "check", project, checkProject, "diagnostics");
+    add("Dictate a task", "Action", "mic", project, () => toggleDictation(activeProject()),
+      "voice speech microphone");
+    add("Read the last reply aloud", "Action", "volume", project,
+      () => readLastReply(activeProject()), "voice speak narration");
+    add("Stop reading aloud", "Action", "stop", ide,
+      () => Studio.voice && Studio.voice.stopSpeaking(), "voice silence");
+    add("Show problems in the active file", "Ctrl+Shift+M", "alert", tab,
+      () => openFileProblems(activeProject()), "diagnostics error warning");
     add("Refresh the explorer", "Action", "refresh", project, () => {
       const current = activeProject();
       if (current) Studio.run(() => refreshTree(current, { deep: true }));
     }, "reload");
-    add("Revert this conversation's edits", "Action", "undo", project, () => $("ide-revert").click(), "restore");
+    add("Revert this conversation's edits", "Action", "undo", project, revertSession, "restore");
     add("Show keyboard shortcuts", "Ctrl+Shift+?", "info", ide, showIdeShortcuts, "keys help");
   }
 
@@ -4980,7 +8430,7 @@
   }
 
   function scheduleOutline(project) {
-    if (!project || $("ide-outline-panel").classList.contains("hidden")) return;
+    if (!project || focusMode() || $("ide-outline-panel").classList.contains("hidden")) return;
     clearTimeout(outlineTimer);
     outlineTimer = setTimeout(() => {
       outlineTimer = null;
@@ -4989,7 +8439,7 @@
   }
 
   function markOutlineLine(line) {
-    if (!outlineElements.length) return;
+    if (focusMode() || !outlineElements.length) return;
     let low = 0;
     let high = outlineElements.length - 1;
     let found = -1;
@@ -5014,6 +8464,10 @@
   }
 
   function renderOutline(project) {
+    if (focusMode()) {
+      if (project) project.hiddenDirty = true;
+      return;
+    }
     if ($("ide-outline-panel").classList.contains("hidden")) return;
     const root = $("ide-outline");
     const filter = $("ide-outline-filter");
@@ -5170,6 +8624,202 @@
     input.focus();
   }
 
+  function escapeRegExp(value) {
+    return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+
+  function declarationFor(match, query, exact) {
+    const symbols = Studio.symbols
+      ? Studio.symbols.extract(match.text || "", "", match.path || "") : [];
+    const needle = String(query || "").toLowerCase();
+    if (exact) {
+      return symbols.find(item => item.name === query
+        || item.name.endsWith(`#${query}`)) || null;
+    }
+    return symbols.find(item => item.name.toLowerCase() === needle)
+      || symbols.find(item => item.name.toLowerCase().includes(needle)) || null;
+  }
+
+  function caretWord() {
+    const project = activeProject();
+    const tab = activeTab(project);
+    if (!project || !tab || tab.kind !== "text" || !tab.editor) {
+      return { project, tab, word: "" };
+    }
+    return { project, tab, word: String(tab.editor.wordAtCursor() || "").trim() };
+  }
+
+  function dialogOpen() {
+    return Boolean(typeof document !== "undefined" && document.querySelector
+      && document.querySelector("dialog[open]"));
+  }
+
+  function goToDefinition() {
+    const { project, tab, word } = caretWord();
+    if (!project || !tab || !word) {
+      Studio.toast("Put the caret on a symbol first.", "info");
+      return;
+    }
+    const local = outlineFor(tab).find(symbol => symbol.name === word);
+    if (local) {
+      gotoSymbol(project, tab, local);
+      return;
+    }
+    openProjectCodePicker("definition", word);
+  }
+
+  function findReferences() {
+    const { project, tab, word } = caretWord();
+    if (!project || !tab || !word) {
+      Studio.toast("Put the caret on a symbol first.", "info");
+      return;
+    }
+    openProjectCodePicker("references", word);
+  }
+
+  function openProjectCodePicker(kind = "symbols", initial = "") {
+    const project = activeProject();
+    if (!project) {
+      Studio.toast("Open a project first.", "info");
+      return;
+    }
+    const references = kind === "references";
+    const definition = kind === "definition";
+    const title = references ? "Find references" : definition
+      ? "Go to definition" : "Go to symbol in project";
+    const handle = Studio.overlay.modal({
+      key: `ide-code-${kind}`, title,
+      subtitle: "Searches saved files. Arrow keys choose; Enter opens.",
+      narrow: false,
+    });
+    if (handle.reused) return;
+    const input = h("input", {
+      type: "search", value: initial,
+      placeholder: references || definition ? "Symbol…" : "Symbol name…",
+      "aria-label": title, role: "combobox", "aria-expanded": "true",
+      "aria-controls": "ide-code-results", autocomplete: "off", spellcheck: false,
+    });
+    const list = h("div", {
+      class: "ide-quick-list", id: "ide-code-results", role: "listbox",
+      "aria-label": "Matching symbols",
+    });
+    let rows = [];
+    let selected = 0;
+    let token = 0;
+    let timer = null;
+
+    function paint(message) {
+      Studio.ui.render(list);
+      if (message) {
+        list.append(h("p", { class: "muted tiny", text: message }));
+        input.removeAttribute("aria-activedescendant");
+        return;
+      }
+      if (!rows.length) {
+        list.append(h("p", { class: "muted tiny", text: "No matches." }));
+        input.removeAttribute("aria-activedescendant");
+        return;
+      }
+      selected = Math.max(0, Math.min(selected, rows.length - 1));
+      rows.forEach((row, index) => {
+        list.append(h("button", {
+          id: `ide-code-option-${index}`,
+          class: `ide-quick-row${index === selected ? " active" : ""}`,
+          type: "button", role: "option", "aria-selected": String(index === selected),
+          onclick: () => choose(index),
+        }, h("span", { class: "ide-outline-kind", text: row.kind }),
+          h("span", { class: "grow truncate", text: row.label }),
+          h("span", { class: "muted tiny truncate", text: row.where })));
+      });
+      input.setAttribute("aria-activedescendant", `ide-code-option-${selected}`);
+    }
+
+    function choose(index) {
+      const row = rows[index];
+      if (!row) return;
+      handle.close();
+      openFile(row.path, row.line);
+    }
+
+    async function search() {
+      const query = input.value.trim();
+      const minimum = references || definition ? 1 : 2;
+      if (query.length < minimum) {
+        rows = [];
+        paint(`Type at least ${minimum} character${minimum === 1 ? "" : "s"}.`);
+        return;
+      }
+      const current = ++token;
+      paint("Searching…");
+      try {
+        const data = await api(`/api/ide/workspaces/${encodeURIComponent(project.id)}/search`, {
+          body: {
+            query: references
+              ? `(^|[^A-Za-z0-9_$])${escapeRegExp(query)}([^A-Za-z0-9_$]|$)`
+              : query,
+            regex: references,
+            max_results: 300,
+          },
+        });
+        if (current !== token) return;
+        const entries = [];
+        for (const match of data.matches || []) {
+          if (!match || !match.path) continue;
+          if (references) {
+            entries.push({
+              kind: "ref", label: oneLine(match.text || "", 110),
+              where: `${match.path}:${match.line}`, path: match.path, line: match.line,
+            });
+            continue;
+          }
+          const symbol = declarationFor(match, query, definition);
+          if (!symbol) continue;
+          entries.push({
+            kind: outlineKind(symbol), label: symbol.name,
+            where: `${match.path}:${match.line}`, path: match.path, line: match.line,
+          });
+        }
+        rows = entries;
+        selected = 0;
+        if (definition && rows.length === 1) {
+          choose(0);
+          return;
+        }
+        paint();
+        if (!rows.length) {
+          paint(definition ? `No definition found for “${query}”.`
+            : `No symbol matches “${query}”.`);
+        }
+      } catch (error) {
+        if (current !== token) return;
+        rows = [];
+        paint(error.message);
+      }
+    }
+
+    input.addEventListener("input", () => {
+      token += 1;
+      clearTimeout(timer);
+      timer = setTimeout(search, 180);
+    });
+    input.addEventListener("keydown", event => {
+      if (event.key === "ArrowDown") selected = Math.min(Math.max(0, rows.length - 1), selected + 1);
+      else if (event.key === "ArrowUp") selected = Math.max(0, selected - 1);
+      else if (event.key === "Home") selected = 0;
+      else if (event.key === "End") selected = Math.max(0, rows.length - 1);
+      else if (event.key === "Enter") { event.preventDefault(); choose(selected); return; }
+      else return;
+      event.preventDefault();
+      paint();
+      const active = list.children[selected];
+      if (active && active.scrollIntoView) active.scrollIntoView({ block: "nearest" });
+    });
+    Studio.ui.render(handle.body, input, list);
+    if (initial) void search();
+    else paint("Type a symbol name to search the whole project.");
+    input.focus();
+  }
+
   function closeMention(project) {
     if (!project || !project.mention) return;
     project.mention.handle.close();
@@ -5286,15 +8936,53 @@
     input.focus();
   }
 
+  function addImageFiles(project, files) {
+    const source = Array.from(files || []);
+    const list = source.filter(file => file && /^image\/(png|jpeg|webp|gif)$/.test(file.type));
+    if (source.length > list.length) {
+      Studio.toast("Only PNG, JPEG, WebP and GIF images can be attached.", "info");
+    }
+    const room = Math.max(0, 4 - (project.attachments || []).length);
+    for (const file of list.slice(0, room)) {
+      if (file.size > 4_000_000) {
+        Studio.toast(`${file.name} is larger than 4 MB.`, "error");
+        continue;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        project.attachments.push({
+          id: `image-${Date.now()}-${project.attachments.length}`,
+          name: file.name || "image", kind: "image", mime: file.type,
+          size: file.size, data_url: String(reader.result || ""),
+        });
+        renderAttachments(project);
+      };
+      reader.readAsDataURL(file);
+    }
+    if (list.length > room) Studio.toast("Attach at most four images per message.", "info");
+  }
+
+  function chooseImages(project) {
+    const input = h("input", { type: "file", accept: "image/png,image/jpeg,image/webp,image/gif",
+      multiple: true, class: "hidden" });
+    input.addEventListener("change", () => {
+      addImageFiles(project, input.files);
+      input.remove();
+    });
+    document.body.append(input);
+    input.click();
+  }
+
   function onComposerInput() {
     const project = activeProject();
     const input = $("ide-message");
     if (!project || !input) return;
     input.style.height = "auto";
-    input.style.height = `${Math.min(220, Math.max(64, input.scrollHeight))}px`;
+    input.style.height = `${Math.min(COMPOSER_MAX, Math.max(COMPOSER_MIN, input.scrollHeight))}px`;
     project.draft = input.value;
     project.budgetLocked = false;
     updateBudgetMeter(project, input.value);
+    updateSendButton(project);
     const caret = input.selectionStart || 0;
     const before = input.value.slice(0, caret);
     const match = /(^|\s)@([^\s@]*)$/.exec(before);
@@ -5308,71 +8996,149 @@
     }
   }
 
-  /* -- sending, stopping and reverting ------------------------------------- */
-  async function sendMessage() {
-    const project = activeProject();
+  /* Put a preset in the composer so the user can edit before sending. */
+  function applyPrompt(text, promptMode) {
     const input = $("ide-message");
-    if (!project || !input) return;
-    const content = input.value.trim();
-    if (!content || project.running) return;
-    if (project.voice) stopDictation(project, true);
-    try {
-      if (project.open.some(tab => tab.dirty && !tab.readonly && !tab.partial)) {
-        setStatus(project, "Saving open files before the agent reads them…");
-        await saveAllDirty(project);
-      }
-    } catch (error) {
-      Studio.toast(`Open files could not be saved: ${error.message}`, "error");
-      setStatus(project, "Save or reload the open files before asking the agent.");
-      return;
+    input.value = text;
+    if (promptMode && promptMode !== state.mode && modeControl) {
+      state.mode = promptMode;
+      Studio.store.set("ide-mode", promptMode);
+      modeControl.select(promptMode, false);
+      updateModeBadge();
     }
-    const body = {
-      message: content,
-      mode: state.mode,
-      model: $("ide-model").value || state.model || "",
-      active_file: project.activePath || "",
-      context_files: project.open.map(tab => tab.path)
-        .filter(path => path !== project.activePath).slice(0, 4),
-      context: sessionContext(project),
-      max_steps: 40,
-      max_seconds: 3600,
-    };
-    if (project.session && project.session.id) body.session_id = project.session.id;
-    project.lastPrompt = content;
-    project.followOutput = true;
-    $("ide-send").disabled = true;
-    try {
-      const result = await api(`/api/ide/workspaces/${encodeURIComponent(project.id)}/runs`, { body });
-      if (!state.data.has(project.id)) return;
-      if (!project.session || !project.session.id) {
-        project.session = { id: result.session.id, title: result.session.title, transcript: [], changes: {} };
+    onComposerInput();
+    input.focus();
+  }
+
+  /* -- sending, stopping and reverting ------------------------------------- */
+  async function sendMessage(options = {}) {
+    const project = options.project || activeProject();
+    if (!project) return;
+    const input = isActive(project) ? $("ide-message") : null;
+    const content = String(options.message !== undefined
+      ? options.message : (input ? input.value : "")).trim();
+    if (!content) return false;
+    const attachments = Array.isArray(options.attachments)
+      ? options.attachments : (project.attachments || []).slice();
+    if (project.running && !options.force) {
+      project.queue.push({ message: content, attachments, steering: false });
+      if (input && options.message === undefined) {
+        input.value = "";
+        input.style.height = "";
+        project.draft = "";
+        project.attachments = [];
       }
-      project.session.id = result.session.id;
-      project.sessionId = result.session.id;
-      updateSessionSummary(project, result.session);
-      if (isActive(project)) {
-        $("ide-session-title").textContent = result.session.title || "Session";
-        appendEntry(project, { role: "user", text: content });
-        if ($("ide-message").value.trim() === content) {
-          input.value = "";
-          input.style.height = "";
+      renderCompose(project);
+      return true;
+    }
+    if (project.sending) return false;
+    project.sending = true;
+    if (isActive(project)) updateSendButton(project);
+    try {
+      if (project.voice) stopDictation(project, true);
+      try {
+        if (project.open.some(tab => tab.dirty && !tab.readonly && !tab.partial)) {
+          setStatus(project, "Saving open files before the agent reads them…");
+          await saveAllDirty(project);
         }
-        // Keep a draft the reader typed while the request was in flight.
-        if (project.draft.trim() === content) project.draft = "";
-        renderPlan(project);
-        renderSessions(project);
-        renderContext(project);
-      } else if (project.session) {
-        if (project.draft.trim() === content) project.draft = "";
-        project.session.transcript.push({ role: "user", text: content });
+      } catch (error) {
+        Studio.toast(`Open files could not be saved: ${error.message}`, "error");
+        setStatus(project, "Save or reload the open files before asking the agent.");
+        return false;
       }
-      rememberProject(project);
-      followRun(project, result.run.id, 0);
-      setStatus(project, "The agent is inspecting the project…");
-    } catch (error) {
-      Studio.toast(error.message, "error");
-      updateWorkspaceState();
+      const body = {
+        message: content,
+        mode: state.mode,
+        model: (isActive(project) ? $("ide-model").value : project.model) || state.model || "",
+        profile: project.profile || "",
+        active_file: project.activePath || "",
+        context_files: project.open.map(tab => tab.path)
+          .filter(path => path !== project.activePath).slice(0, 4),
+        context: sessionContext(project),
+        max_steps: 40,
+        max_seconds: 3600,
+        auto_continue: true,
+        effort: project.effort || "",
+        fast: Boolean(project.fast),
+        attachments,
+      };
+      if (options.rewindTo !== undefined && options.rewindTo !== null) {
+        body.rewind_to = options.rewindTo;
+      }
+      if (project.session && project.session.id) body.session_id = project.session.id;
+      project.lastPrompt = content;
+      project.followOutput = true;
+      try {
+        const result = await api(`/api/ide/workspaces/${encodeURIComponent(project.id)}/runs`, { body });
+        if (!state.data.has(project.id)) return;
+        if (!project.session || !project.session.id) {
+          project.session = { id: result.session.id, title: result.session.title, transcript: [], changes: {} };
+          project.renderLimit = MAX_RENDERED_ENTRIES;
+        }
+        project.session.id = result.session.id;
+        project.sessionId = result.session.id;
+        updateSessionSummary(project, result.session);
+        project.attachments = [];
+        if (isActive(project)) {
+          $("ide-session-title").textContent = result.session.title || "Conversation";
+          const entry = { role: "user", text: content };
+          if (attachments.length) entry.attachments = attachments;
+          appendEntry(project, entry);
+          if (input && input.value.trim() === content) {
+            input.value = "";
+            input.style.height = "";
+          }
+          // Keep a draft the reader typed while the request was in flight.
+          if (project.draft.trim() === content) project.draft = "";
+          renderPlan(project);
+          renderSessions(project);
+          renderContext(project);
+          renderCompose(project);
+        } else if (project.session) {
+          if (project.draft.trim() === content) project.draft = "";
+          project.session.transcript.push({ role: "user", text: content, attachments });
+        }
+        rememberProject(project);
+        followRun(project, result.run.id, 0);
+        setStatus(project, "The agent is inspecting the project…");
+        return true;
+      } catch (error) {
+        Studio.toast(error.message, "error");
+        if (isActive(project)) updateWorkspaceState();
+        return false;
+      }
+    } finally {
+      project.sending = false;
+      if (state.data.has(project.id) && isActive(project)) updateSendButton(project);
     }
+  }
+
+  async function drainQueue(project) {
+    if (!project || project.running || !(project.queue || []).length) return;
+    const item = project.queue.shift();
+    renderQueue(project);
+    const sent = await sendMessage({ project, message: item.message,
+      attachments: item.attachments, force: true, queued: true });
+    if (!sent) {
+      project.queue.unshift(item);
+      renderQueue(project);
+    }
+  }
+
+  async function editMessage(project, entry) {
+    if (!project || !project.session || project.running) return;
+    const transcript = project.session.transcript || [];
+    const index = transcript.indexOf(entry);
+    if (index < 0) return;
+    const message = await Studio.prompt({
+      title: "Edit and resend", label: "Your message", value: entry.text || "",
+      confirmLabel: "Resend", multiline: true,
+    });
+    if (message === null || !String(message).trim() || message === entry.text) return;
+    await sendMessage({
+      project, message: String(message), rewindTo: index,
+      attachments: entry.attachments || [], force: true,
+    });
   }
 
   async function stopRun(project) {
@@ -5403,8 +9169,10 @@
     if (!result) return;
     const skipped = result.skipped
       ? ` ${result.skipped} file(s) changed after the agent and were left untouched.` : "";
-    Studio.toast(`Restored ${result.restored} file(s) and removed ${result.deleted} created file(s).${skipped}`,
-      result.skipped ? "info" : "success");
+    if (isActive(project)) {
+      Studio.toast(`Restored ${result.restored} file(s) and removed ${result.deleted} created file(s).${skipped}`,
+        result.skipped ? "info" : "success");
+    }
     for (const tab of [...project.open]) {
       if (tab.dirty) {
         tab.stale = true;
@@ -5412,7 +9180,7 @@
       }
       await reloadOpenFile(project, tab.path);
     }
-    renderTabs(project);
+    if (isActive(project)) renderTabs(project);
     await refreshTree(project, { deep: true });
     await loadSession(project, project.session.id, { quiet: true });
   }
@@ -5431,20 +9199,25 @@
     }
     const sidebarOpen = !view.sidebar.collapsed;
     const agentOpen = !view.agent.collapsed;
-    $("ide-sidebar-toggle").setAttribute("aria-pressed", String(sidebarOpen));
-    $("ide-agent-toggle").setAttribute("aria-pressed", String(agentOpen));
-    $("ide-sidebar-toggle").title = view.sidebar.visible ? "Hide explorer (Ctrl+B)"
-      : sidebarOpen ? "Explorer folded for space (Ctrl+B)" : "Show explorer (Ctrl+B)";
+    const focused = Boolean(state.focusMode);
+    $("ide-sidebar-toggle").setAttribute("aria-pressed", String(sidebarOpen && !focused));
+    $("ide-agent-toggle").setAttribute("aria-pressed", String(agentOpen && !focused));
+    $("ide-sidebar-toggle").title = focused
+      ? "Exit focus mode and show explorer (Ctrl+B)"
+      : view.sidebar.visible ? "Hide explorer (Ctrl+B)"
+        : sidebarOpen ? "Explorer folded for space (Ctrl+B)" : "Show explorer (Ctrl+B)";
     $("ide-sidebar-toggle").setAttribute("aria-label", $("ide-sidebar-toggle").title);
-    $("ide-agent-toggle").title = view.agent.visible ? "Hide agent panel (Ctrl+Shift+B)"
-      : agentOpen ? "Agent panel folded for space (Ctrl+Shift+B)" : "Show agent panel (Ctrl+Shift+B)";
+    $("ide-agent-toggle").title = focused
+      ? "Exit focus mode and show agent panel (Ctrl+Shift+B)"
+      : view.agent.visible ? "Hide agent panel (Ctrl+Shift+B)"
+        : agentOpen ? "Agent panel folded for space (Ctrl+Shift+B)" : "Show agent panel (Ctrl+Shift+B)";
     $("ide-agent-toggle").setAttribute("aria-label", $("ide-agent-toggle").title);
-    $("ide-agent-collapse").disabled = !agentOpen;
+    $("ide-agent-collapse").disabled = !agentOpen || focused;
     const mode = view.mode === "auto"
       ? `Auto layout${view.stacked ? ", stacked" : ", side by side"}`
       : view.mode === "stacked" ? "Stacked layout" : "Side-by-side layout";
-    $("ide-layout-menu").title = `Layout options — ${mode}`;
-    $("ide-layout-menu").setAttribute("aria-label", `Layout options: ${mode}`);
+    $("ide-more").title = `More IDE actions — ${mode}`;
+    $("ide-more").setAttribute("aria-label", `More IDE actions: ${mode}`);
   }
 
   function setupLayout() {
@@ -5462,11 +9235,11 @@
       fallbackHeight: 700,
       sidebar: {
         splitter: $("ide-split-sidebar"),
-        min: 190, max: Number.MAX_SAFE_INTEGER, defaultSize: 252,
+        min: 180, max: Number.MAX_SAFE_INTEGER, defaultSize: 232,
       },
       agent: {
         splitter: $("ide-split-agent"),
-        min: 300, max: Number.MAX_SAFE_INTEGER, defaultSize: 380,
+        min: 300, max: Number.MAX_SAFE_INTEGER, defaultSize: 360,
         minHeight: 220, maxHeight: Number.MAX_SAFE_INTEGER, defaultHeight: 340,
       },
       onChange: updateLayoutControls,
@@ -5499,16 +9272,149 @@
       { label: sidebarAuto ? "Explorer folded for space" : view.sidebar.collapsed ? "Show explorer" : "Hide explorer",
         icon: "sidebar", hint: sidebarAuto ? null : "Ctrl+B", disabled: sidebarAuto,
         title: sidebarAuto ? "Widen the window or reset the layout to make room" : null,
-        onSelect: () => layout.toggle("sidebar") },
+        onSelect: () => togglePane("sidebar") },
       { label: agentAuto ? "Agent panel folded for space" : view.agent.collapsed ? "Show agent panel" : "Hide agent panel",
         icon: "chat", hint: agentAuto ? null : "Ctrl+Shift+B", disabled: agentAuto,
         title: agentAuto ? "Widen the window, stack the panes or reset the layout to make room" : null,
-        onSelect: () => layout.toggle("agent") },
-      { label: view.sidebar.collapsed && view.agent.collapsed ? "Show side panels" : "Focus editor only",
-        icon: "fit", onSelect: toggleFocusMode },
+        onSelect: () => togglePane("agent") },
+      { label: state.focusMode ? "Exit focus mode" : "Focus mode",
+        icon: "fit", hint: state.focusMode ? "On" : "Ctrl+Alt+Z",
+        onSelect: toggleFocusMode },
       "separator",
       { label: "Reset panel sizes", icon: "refresh", onSelect: () => layout.reset() },
     ], { label: "Layout options", align: "end" });
+  }
+
+  /* Secondary toolbar actions live here so the default bar stays short. */
+  function chooseAgentProfile(anchor, project) {
+    const profiles = (state.info && state.info.profiles) || [];
+    const items = [{
+      label: "No profile (use the mode defaults)", icon: "check",
+      hint: project.profile ? null : "Current",
+      onSelect: () => {
+        project.profile = "";
+        Studio.toast("Agent profile cleared.", "info");
+      },
+    }];
+    if (profiles.length) items.push("separator");
+    for (const profile of profiles) {
+      items.push({
+        label: profile.id, icon: "hand",
+        hint: profile.description || (project.profile === profile.id ? "Current" : null),
+        onSelect: () => {
+          project.profile = profile.id;
+          Studio.toast(`Agent profile: ${profile.id}`, "success");
+        },
+      });
+    }
+    if (!profiles.length) {
+      items.push({ label: "Define profiles in Settings → agent_profiles", disabled: true });
+    }
+    Studio.overlay.menu(anchor, items, { label: "Agent profile", align: "end" });
+  }
+
+  function openIdeMenu(anchor) {
+    const project = activeProject();
+    const tab = activeTab(project);
+    const running = Boolean(project && project.running);
+    Studio.overlay.menu(anchor, [
+      { heading: "Project" },
+      { label: "Refresh files", icon: "refresh", disabled: !project,
+        onSelect: () => {
+          const current = activeProject();
+          if (current) Studio.run(() => refreshTree(current, { deep: true }));
+        } },
+      { label: "Check project", icon: "check", disabled: !project, onSelect: checkProject },
+      { label: "3D Agents graph", icon: "graph", disabled: !project,
+        hint: project && graphModeOn(project) ? "On" : "Off",
+        onSelect: () => toggleGraphMode(project) },
+      { label: "Revert session edits…", icon: "undo", danger: true,
+        disabled: !project || running || !hasRevertableChanges(project),
+        onSelect: revertSession },
+      { label: "Close project", icon: "x", disabled: !project,
+        onSelect: () => closeProject(project.id) },
+      "separator",
+      { heading: "View" },
+      { label: "Layout options…", icon: "layout", onSelect: () => openLayoutMenu(anchor) },
+      { label: "Terminal", icon: "terminal", hint: "Ctrl+`", disabled: !project,
+        onSelect: () => toggleTerminal(project) },
+      { label: state.focusMode ? "Exit focus mode" : "Focus mode", icon: "fit",
+        hint: state.focusMode ? "On" : "Ctrl+Alt+Z", onSelect: toggleFocusMode },
+      { label: "Problems in this file", icon: "alert", disabled: !tab,
+        onSelect: () => openFileProblems(project) },
+      { label: "Keyboard shortcuts", icon: "info", hint: "Ctrl+Shift+?", onSelect: showIdeShortcuts },
+      "separator",
+      { heading: "Navigate" },
+      { label: "Go to symbol in project…", icon: "search", hint: "Ctrl+T", disabled: !project,
+        onSelect: () => openProjectCodePicker("symbols") },
+      { label: "Go to definition", icon: "file", hint: "F12", disabled: !tab,
+        onSelect: goToDefinition },
+      { label: "Find references", icon: "search", hint: "Shift+F12", disabled: !tab,
+        onSelect: findReferences },
+      "separator",
+      { heading: "Notifications and focus" },
+      { label: "Notify when a run finishes", icon: "monitor",
+        hint: pref("ide-notify-done", true)
+          ? (notificationSupported() && Notification.permission === "granted" ? "On" : "Allow")
+          : null,
+        onSelect: () => { void toggleDoneNotifications(); } },
+      { label: "Play a sound when done", icon: "volume",
+        hint: pref("ide-sound-done", false) ? "On" : null,
+        onSelect: toggleDoneSound },
+      { label: "Keep this computer awake", icon: "bolt",
+        hint: pref("ide-keep-awake", true) ? "On" : null,
+        onSelect: toggleKeepAwake },
+      "separator",
+      { heading: "Agent" },
+      { label: "Profile", icon: "hand", disabled: !project,
+        hint: (project && project.profile) || "default",
+        onSelect: () => chooseAgentProfile(anchor, project) },
+      "separator",
+      { heading: "Models" },
+      { label: "Model providers…", icon: "globe", onSelect: () => Studio.providers.menu(anchor) },
+    ], { label: "More IDE actions", align: "end" });
+  }
+
+  function renderHiddenPanes(project) {
+    if (!project || !isActive(project)) return;
+    project.hiddenDirty = false;
+    renderTree(project);
+    renderSessions(project);
+    renderTranscript(project);
+    renderPlan(project);
+    renderContext(project);
+    renderCompose(project);
+    renderChangeReview(project);
+    renderSelectionBar(project);
+    renderOutline(project);
+    updateBusy(project);
+    updateWorkspaceState();
+    updateJumpButton(project);
+    markOutlineCursor(activeTab(project));
+    if (!project.live && (project.liveText.trim() || project.liveReasoning.trim())) {
+      showLive(project);
+    }
+    if (project.reviewExpanded && project.reviewExpanded.size && !project.reviewData) {
+      scheduleChangeReview(project);
+    }
+  }
+
+  function clearAgentPanel() {
+    const status = "Open a project to give the agent a workspace.";
+    $("ide-agent-status").textContent = status;
+    $("ide-agent-status").title = status;
+    $("ide-run-badge").classList.add("hidden");
+    $("ide-stop").classList.add("hidden");
+    for (const id of ["ide-queue", "ide-attachments", "ide-plan"]) {
+      const node = $(id);
+      node.classList.add("hidden");
+      Studio.ui.render(node);
+    }
+    Studio.ui.render($("ide-transcript"), Studio.ui.empty({
+      compact: true, icon: "folder", title: "No project open",
+      text: "Open a project to give the agent a workspace.",
+    }));
+    updateSendButton(null);
   }
 
   function renderAll(project) {
@@ -5520,42 +9426,58 @@
     $("ide-session-search").value = project ? project.sessionSearch : "";
     $("ide-message").value = project ? project.draft : "";
     $("ide-message").style.height = "auto";
-    $("ide-message").style.height = `${Math.min(220, Math.max(64, $("ide-message").scrollHeight || 64))}px`;
+    $("ide-message").style.height = `${Math.min(COMPOSER_MAX,
+      Math.max(COMPOSER_MIN, $("ide-message").scrollHeight || COMPOSER_MIN))}px`;
     if (project) {
       renderTree(project);
       renderSessions(project);
       renderTranscript(project);
       renderPlan(project);
       renderContext(project);
+      renderCompose(project);
       if (!project.preview) $("ide-context").textContent = "Estimating context…";
       mountEditor(project);
+      refreshChangeViews(project);
       updateBusy(project);
-      if (project.session) $("ide-session-title").textContent = project.session.title || "Session";
-      else $("ide-session-title").textContent = project.id ? "New session" : "No project";
+      if (project.session) $("ide-session-title").textContent = project.session.title || "Conversation";
+      else $("ide-session-title").textContent = project.id ? "New conversation" : "No project";
     } else {
+      stopWorkspaceWatch();
+      clearAgentPanel();
       Studio.ui.render($("ide-file-tabs"));
       renderViewBar(null);
       $("ide-file-notice").classList.add("hidden");
       Studio.clear($("ide-file-notice"));
       Studio.ui.render($("ide-tree"), Studio.ui.empty({
         compact: true, icon: "folder", title: "No project open",
-        text: "Open a project from the toolbar, or import a folder.",
-        actions: [Studio.ui.button("New workspace", { small: true, kind: "primary", onclick: newWorkspace })],
+        text: "Open a folder, or create a blank project.",
+        actions: [
+          Studio.ui.button("Open folder", { small: true, kind: "primary", onclick: openFolder }),
+          Studio.ui.button("New project", { small: true, onclick: newWorkspace }),
+        ],
       }));
       Studio.ui.render($("ide-sessions"));
-      Studio.ui.render($("ide-transcript"));
       $("ide-scroll-latest").classList.add("hidden");
-      Studio.ui.render($("ide-plan"));
+      $("ide-change-review").classList.add("hidden");
+      Studio.ui.render($("ide-change-review"));
+      $("ide-selection-bar").classList.add("hidden");
+      Studio.ui.render($("ide-selection-bar"));
       Studio.ui.render($("ide-context-chips"));
       $("ide-context").textContent = "Open a project to define agent context.";
       Studio.ui.render($("ide-editor-host"), Studio.ui.empty({
         compact: true, icon: "file", title: "No project open",
-        text: "Create a workspace or open a project to begin.",
+        text: "Open a folder to give the agent a workspace.",
+        actions: [
+          Studio.ui.button("Open folder", { small: true, kind: "primary", onclick: openFolder }),
+          Studio.ui.button("New project", { small: true, onclick: newWorkspace }),
+        ],
       }));
       $("ide-session-title").textContent = "No project";
     }
     renderOutline(project || null);
+    renderTerminal(project || null);
     updateWorkspaceState();
+    syncGraphPanel(project || null);
   }
 
   /* -- wiring --------------------------------------------------------------- */
@@ -5568,20 +9490,31 @@
         Studio.store.set("ide-voice-auto", false);
       }
       for (const [id, name] of Object.entries({
-        "ide-sidebar-toggle": "sidebar", "ide-layout-menu": "layout", "ide-agent-toggle": "chat",
+        "ide-sidebar-toggle": "sidebar", "ide-agent-toggle": "chat",
+        "ide-terminal-toggle": "terminal", "ide-terminal-close": "x",
+        "ide-focus-toggle": "fit",
         "ide-agent-collapse": "chevron-right", "ide-voice": "mic", "ide-voice-auto": "volume",
-        "ide-refresh": "refresh", "ide-new-file": "plus",
-        "ide-new-folder": "folder", "ide-provider-menu": "globe", "ide-quick-open": "search",
-        "ide-session-menu": "more", "ide-context-add": "pin", "ide-context-manage": "settings",
+        "ide-follow-agent": "eye", "ide-new-file": "plus", "ide-more": "more",
+        "ide-new-workspace": "plus", "ide-open-folder": "folder",
+        "ide-new-folder": "folder", "ide-tree-refresh": "refresh", "ide-quick-open": "search",
+        "ide-session-menu": "more", "ide-context-add": "pin",
         "ide-prompt-menu": "sparkle", "ide-delete-session": "trash", "ide-search-run": "search",
-        "ide-use-selection": "edit",
+        "ide-use-selection": "edit", "ide-image": "paperclip", "ide-fast": "bolt",
+        "ide-3d-close": "x",
       })) putIcon(id, name);
+      const graphToggle = $("ide-3d-toggle");
+      if (graphToggle && !graphToggle.children.length) {
+        graphToggle.append(icon("graph", "small"), h("span", { text: "3D" }));
+      }
+      if (graphToggle) graphToggle.addEventListener("click", () => toggleGraphMode());
+      const graphClose = $("ide-3d-close");
+      if (graphClose) graphClose.addEventListener("click", () => toggleGraphMode());
 
       sidebarTabs = Studio.ui.tabs($("ide-files-panel").parentElement.querySelector(".ide-sidebar-tabs"), name => {
         if (name === "outline") renderOutline(activeProject());
       });
       sidebarTabs.select("files", false);
-      const mode = Studio.ui.segmented($("ide-mode"), value => {
+      modeControl = Studio.ui.segmented($("ide-mode"), value => {
         state.mode = value;
         Studio.store.set("ide-mode", value);
         updateModeBadge();
@@ -5589,8 +9522,9 @@
         if (project) refreshContextPreview(project);
       });
       if (!["ask", "edit", "auto"].includes(state.mode)) state.mode = "edit";
-      mode.select(state.mode, false);
+      modeControl.select(state.mode, false);
       updateModeBadge();
+      updateFollowControl();
 
       const hidden = Studio.store.get("ide-hidden-workspaces", []);
       state.hiddenProjects = new Set(Array.isArray(hidden) ? hidden : []);
@@ -5614,25 +9548,27 @@
           refreshContextPreview(project);
         }
       });
-      $("ide-provider-menu").addEventListener("click", event => Studio.providers.menu(event.currentTarget));
       $("ide-quick-open").addEventListener("click", openQuickOpen);
+      $("ide-more").addEventListener("click", event => openIdeMenu(event.currentTarget));
       $("ide-outline-filter").addEventListener("input", () => renderOutline(activeProject()));
       $("ide-new-workspace").addEventListener("click", newWorkspace);
       $("ide-open-folder").addEventListener("click", openFolder);
-      $("ide-refresh").addEventListener("click", () => {
-        const project = activeProject();
-        if (project) Studio.run(() => refreshTree(project, { deep: true }));
+      $("ide-sidebar-toggle").addEventListener("click", () => togglePane("sidebar"));
+      $("ide-agent-toggle").addEventListener("click", () => togglePane("agent"));
+      $("ide-agent-collapse").addEventListener("click", () => togglePane("agent"));
+      $("ide-terminal-toggle").addEventListener("click", () => toggleTerminal(activeProject()));
+      $("ide-terminal-close").addEventListener("click", () => toggleTerminal(activeProject(), false));
+      $("ide-terminal-clear").addEventListener("click", () => clearTerminal(activeProject()));
+      $("ide-terminal-form").addEventListener("submit", event => {
+        event.preventDefault();
+        void runTerminal(activeProject());
       });
-      $("ide-sidebar-toggle").addEventListener("click", () => {
-        if (layout) layout.toggle("sidebar");
+      $("ide-terminal-stop").addEventListener("click", () => stopTerminal(activeProject()));
+      $("ide-terminal-input").addEventListener("keydown", event => {
+        terminalHistoryKey(activeProject(), event);
       });
-      $("ide-agent-toggle").addEventListener("click", () => {
-        if (layout) layout.toggle("agent");
-      });
-      $("ide-agent-collapse").addEventListener("click", () => {
-        if (layout) layout.toggle("agent");
-      });
-      $("ide-layout-menu").addEventListener("click", event => openLayoutMenu(event.currentTarget));
+      $("ide-focus-toggle").addEventListener("click", toggleFocusMode);
+      applyFocusMode();
       $("ide-file-tabs").addEventListener("wheel", event => {
         if (Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
         event.preventDefault();
@@ -5641,6 +9577,10 @@
       $("ide-file-filter").addEventListener("input", onFilterInput);
       $("ide-new-file").addEventListener("click", () => newFile(activeProject(), ""));
       $("ide-new-folder").addEventListener("click", () => newFolder(activeProject(), ""));
+      $("ide-tree-refresh").addEventListener("click", () => {
+        const project = activeProject();
+        if (project) void refreshTree(project, { deep: true });
+      });
       $("ide-search-run").addEventListener("click", runSearch);
       $("ide-search-query").addEventListener("keydown", event => {
         if (event.key === "Enter") { event.preventDefault(); runSearch(); }
@@ -5665,7 +9605,7 @@
       $("ide-session-menu").addEventListener("click", event => {
         const project = activeProject();
         if (!project) return;
-        const session = project.session || { id: "", title: "New session", pinned: false };
+        const session = project.session || { id: "", title: "New conversation", pinned: false };
         Studio.overlay.menu(event.currentTarget, [
           { label: "New conversation", icon: "plus", onSelect: () => newSession(project) },
           { label: "Rename…", icon: "edit", disabled: !session.id, onSelect: () => renameSession(project, session) },
@@ -5687,12 +9627,46 @@
         else Studio.toast("Open a project first.", "info");
       });
       $("ide-use-selection").addEventListener("click", insertEditorSelection);
-      $("ide-context-manage").addEventListener("click", () => {
+      $("ide-image").addEventListener("click", () => {
         const project = activeProject();
-        if (project) openContextDialog(project);
-        else Studio.toast("Open a project first.", "info");
+        if (project) chooseImages(project);
+      });
+      $("ide-effort").addEventListener("change", event => {
+        const project = activeProject();
+        if (!project) return;
+        project.effort = event.target.value;
+        Studio.store.set(`ide-effort-${project.id}`, project.effort);
+      });
+      $("ide-fast").addEventListener("click", () => {
+        const project = activeProject();
+        if (!project) return;
+        project.fast = !project.fast;
+        Studio.store.set(`ide-fast-${project.id}`, project.fast);
+        renderCompose(project);
+      });
+      $("ide-message").addEventListener("paste", event => {
+        const project = activeProject();
+        const files = Array.from(event.clipboardData && event.clipboardData.files || [])
+          .filter(file => /^image\//.test(file.type));
+        if (!project || !files.length) return;
+        event.preventDefault();
+        addImageFiles(project, files);
+      });
+      $("ide-agent").addEventListener("dragover", event => {
+        if (event.dataTransfer && Array.from(event.dataTransfer.types || []).includes("Files")) {
+          event.preventDefault();
+        }
+      });
+      $("ide-agent").addEventListener("drop", event => {
+        const project = activeProject();
+        const files = Array.from(event.dataTransfer && event.dataTransfer.files || [])
+          .filter(file => /^image\//.test(file.type));
+        if (!project || !files.length) return;
+        event.preventDefault();
+        addImageFiles(project, files);
       });
       $("ide-voice").addEventListener("click", () => toggleDictation(activeProject()));
+      $("ide-follow-agent").addEventListener("click", toggleFollowAgent);
       $("ide-voice-auto").addEventListener("click", () => {
         if (!Studio.voice || !Studio.voice.synthesisSupported()) {
           Studio.toast("This browser cannot read replies aloud.", "info");
@@ -5713,25 +9687,14 @@
         Studio.overlay.menu(event.currentTarget, [
           ...PROMPTS.map(([label, text, promptMode]) => ({
             label, icon: "sparkle",
-            onSelect: () => {
-              $("ide-message").value = text;
-              if (promptMode && promptMode !== state.mode) {
-                state.mode = promptMode;
-                Studio.store.set("ide-mode", promptMode);
-                mode.select(promptMode, false);
-                updateModeBadge();
-              }
-              onComposerInput();
-              $("ide-message").focus();
-            },
+            onSelect: () => applyPrompt(text, promptMode),
           })),
           "separator",
           { label: "Coding skills…", icon: "sparkle", onSelect: () => openSkills(activeProject()) },
         ], { label: "Prompt presets", align: "end" });
       });
       $("ide-save").addEventListener("click", saveActive);
-      $("ide-revert").addEventListener("click", revertSession);
-      $("ide-check").addEventListener("click", checkProject);
+      $("ide-status-problems").addEventListener("click", () => openFileProblems(activeProject()));
       $("ide-send").addEventListener("click", sendMessage);
       $("ide-stop").addEventListener("click", () => stopRun(activeProject()));
       $("ide-message").addEventListener("input", onComposerInput);
@@ -5756,16 +9719,69 @@
           paintTreeWindow(activeProject());
         });
       }, { passive: true });
+      $("ide-tree").addEventListener("click", event => {
+        if (event.target.closest(".ide-tree-row")) return;
+        const project = activeProject();
+        if (project) clearTreeSelection(project);
+      });
       $("ide-tree").addEventListener("keydown", event => {
         const project = activeProject();
         if (!project) return;
+        if (event.key === "Escape") {
+          event.preventDefault();
+          clearTreeSelection(project);
+          return;
+        }
+        if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "a") {
+          event.preventDefault();
+          selectAllVisible(project);
+          return;
+        }
         const target = event.target.closest(".ide-tree-row");
         if (!target || !target.dataset.path) return;
         const index = project.rows.findIndex(row => row.node.path === target.dataset.path);
         if (index < 0) return;
         const row = project.rows[index];
-        if (event.key === "ArrowDown") { event.preventDefault(); focusTreeIndex(project, index + 1); return; }
-        if (event.key === "ArrowUp") { event.preventDefault(); focusTreeIndex(project, index - 1); return; }
+        if (event.key === "Enter") {
+          event.preventDefault();
+          setTreeSelection(project, [row.node.path], row.node.path);
+          if (row.node.type === "dir") {
+            if (flat) revealPath(project, row.node.path);
+            else toggleFolder(project, row.node);
+          } else openFile(row.node.path);
+          return;
+        }
+        if (event.key === "F5") {
+          event.preventDefault();
+          void refreshTree(project, { deep: true });
+          return;
+        }
+        if (event.key === "F2") {
+          event.preventDefault();
+          renameEntry(project, row.node);
+          return;
+        }
+        if (event.key === "Delete" || event.key === "Backspace") {
+          event.preventDefault();
+          deleteEntry(project, row.node);
+          return;
+        }
+        if (event.key === " " || event.key === "Spacebar") {
+          event.preventDefault();
+          toggleTreeSelection(project, row.node.path);
+          return;
+        }
+        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+          event.preventDefault();
+          const next = Math.max(0, Math.min(project.rows.length - 1,
+            index + (event.key === "ArrowDown" ? 1 : -1)));
+          if (event.shiftKey) {
+            if (!project.selectionAnchor) project.selectionAnchor = row.node.path;
+            selectTreeRange(project, project.rows[next].node.path);
+          }
+          focusTreeIndex(project, next);
+          return;
+        }
         if (event.key === "Home") { event.preventDefault(); focusTreeIndex(project, 0); return; }
         if (event.key === "End") { event.preventDefault(); focusTreeIndex(project, project.rows.length - 1); return; }
         if (row.flat) return;
@@ -5794,6 +9810,16 @@
         if (!project) return;
         event.preventDefault();
         Studio.overlay.menu({ x: event.clientX, y: event.clientY }, [
+          { label: "Select all visible", icon: "check", onSelect: () => selectAllVisible(project) },
+          { label: "Select changed files", icon: "file",
+            disabled: !(project.changePaths && project.changePaths.size),
+            onSelect: () => selectChangedFiles(project) },
+          { label: "Expand changed folders", icon: "chevron-down",
+            disabled: !(project.changedDirs && project.changedDirs.size),
+            onSelect: () => expandChangedFolders(project) },
+          { label: "Collapse all folders", icon: "chevron-left",
+            onSelect: () => collapseAllFolders(project) },
+          "separator",
           { label: "New file…", icon: "plus", onSelect: () => newFile(project, "") },
           { label: "New folder…", icon: "folder", onSelect: () => newFolder(project, "") },
           "separator",
@@ -5810,6 +9836,11 @@
         if (Studio.views.current !== "ide") return false;
         openQuickOpen();
       });
+      Studio.shortcut("f5", () => {
+        if (Studio.views.current !== "ide") return false;
+        const project = activeProject();
+        if (project) void refreshTree(project, { deep: true });
+      });
       Studio.shortcut("mod+w", () => {
         if (Studio.views.current !== "ide") return false;
         const project = activeProject();
@@ -5818,11 +9849,48 @@
       });
       Studio.shortcut("mod+b", () => {
         if (Studio.views.current !== "ide" || !layout) return false;
-        layout.toggle("sidebar");
+        togglePane("sidebar");
       });
       Studio.shortcut("mod+shift+b", () => {
         if (Studio.views.current !== "ide" || !layout) return false;
-        layout.toggle("agent");
+        togglePane("agent");
+      });
+      Studio.shortcut("mod+`", () => {
+        if (Studio.views.current !== "ide" || dialogOpen()) return false;
+        toggleTerminal(activeProject());
+      });
+      Studio.shortcut("mod+alt+z", () => {
+        if (Studio.views.current !== "ide") return false;
+        toggleFocusMode();
+      });
+      Studio.shortcut("alt+up", event => {
+        if (Studio.views.current !== "ide") return false;
+        if (dialogOpen() || Studio.isTyping(event.target)) return false;
+        jumpMessage(activeProject(), -1);
+      });
+      Studio.shortcut("alt+down", event => {
+        if (Studio.views.current !== "ide") return false;
+        if (dialogOpen() || Studio.isTyping(event.target)) return false;
+        jumpMessage(activeProject(), 1);
+      });
+      Studio.shortcut("mod+alt+j", () => {
+        if (Studio.views.current !== "ide") return false;
+        openThreads();
+      });
+      Studio.shortcut("mod+shift+m", () => {
+        if (Studio.views.current !== "ide") return false;
+        openFileProblems(activeProject());
+      });
+      Studio.shortcut("mod+t", () => {
+        if (Studio.views.current !== "ide") return false;
+        if (dialogOpen()) return;
+        openProjectCodePicker("symbols");
+      });
+      Studio.shortcut("f12", event => {
+        if (Studio.views.current !== "ide") return false;
+        if (dialogOpen()) return;
+        if (event.shiftKey) findReferences();
+        else goToDefinition();
       });
       Studio.shortcut("mod+shift+p", () => {
         if (Studio.views.current !== "ide" || !Studio.palette) return false;
@@ -5886,6 +9954,22 @@
           event.returnValue = "";
         }
       });
+      if (!visibilityWired) {
+        visibilityWired = true;
+        document.addEventListener("visibilitychange", () => {
+          if (Studio.views.current !== "ide") return;
+          if (document.hidden) {
+            stopWorkspaceWatch();
+            for (const item of state.data.values()) releaseWakeLock(item);
+            return;
+          }
+          const project = activeProject();
+          if (project) {
+            startWorkspaceWatch(project);
+            if (project.running) acquireWakeLock(project);
+          }
+        });
+      }
       $("ide-transcript").addEventListener("scroll", () => {
         const project = activeProject();
         if (!project) return;
@@ -5913,6 +9997,7 @@
 
     async activate(parameters) {
       state.viewActive = true;
+      applyFocusMode();
       if (layout) layout.apply();
       try {
         if (!state.loaded) await loadOverview();
@@ -5934,14 +10019,18 @@
       if (project && project.running && project.runId && !project.feed) {
         followRun(project, project.runId, project.lastSeq);
       }
+      if (project) startWorkspaceWatch(project);
     },
 
     deactivate() {
       state.viewActive = false;
+      stopWorkspaceWatch();
+      document.body.classList.remove("ide-focus");
       for (const project of state.data.values()) {
         closeFeed(project);
         closeMention(project);
         stopDictation(project, true);
+        cancelScheduledChangeViews(project);
       }
       if (Studio.voice) Studio.voice.stopSpeaking();
     },

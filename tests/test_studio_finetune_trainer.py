@@ -11,7 +11,17 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from mariana.studio.finetune.trainer import TrainerError, compute_loss, load_config
+from mariana.studio.finetune.trainer import (
+    TrainerError,
+    base_parameter_count,
+    compute_loss,
+    load_config,
+    microbatch_sum,
+    model_context_limit,
+    normalise_accumulated_grads,
+    prepare_output,
+    rebuild_for_context_limit,
+)
 from tests.helpers import ROOT, make_tiny_transformer
 
 pytest.importorskip("transformers")
@@ -129,6 +139,125 @@ def test_job_config_accepts_low_vram_settings(tmp_path):
                                "quantization": "8bit"}), encoding="utf-8")
     with pytest.raises(TrainerError, match="LoRA"):
         load_config(str(job))
+
+
+def test_job_config_rejects_invalid_training_bounds(tmp_path):
+    job = tmp_path / "job.json"
+    base = {"base": "b", "output": "o"}
+    cases = [
+        ({"eval_every": 0}, "eval_every"),
+        ({"eval_batches": 0}, "eval_batches"),
+        ({"warmup": -1}, "warmup"),
+        ({"log_every": -1}, "log_every"),
+        ({"trainable_layers": 0}, "trainable_layers"),
+        ({"lora": {"r": 0}}, "rank"),
+        ({"lora": {"alpha": 0}}, "alpha"),
+        ({"lora": {"dropout": 1.5}}, "dropout"),
+        ({"lora": "flat"}, "lora must be"),
+        ({"data": "flat"}, "data must be"),
+        ({"data": {"chat_files": "file"}}, "chat_files must be a list"),
+        ({"weight_decay": -0.1}, "weight_decay"),
+        ({"lr": "nan"}, "lr"),
+        ({"lr": "inf"}, "lr"),
+        ({"lora": {"alpha": "nan"}}, "alpha"),
+        ({"lora": {"dropout": "nan"}}, "dropout"),
+    ]
+    for extra, message in cases:
+        job.write_text(json.dumps({**base, **extra}), encoding="utf-8")
+        with pytest.raises(TrainerError, match=message):
+            load_config(str(job))
+
+
+def test_base_parameter_count_reads_safetensors_headers(base):
+    assert base_parameter_count(str(base)) > 0
+
+
+def test_gradient_accumulation_is_token_weighted():
+    losses = [(2.0, 3), (4.0, 1)]
+    total = sum(float(microbatch_sum(torch.tensor(loss), count)) for loss, count in losses)
+    supervised = sum(count for _, count in losses)
+    assert total / supervised == 2.5  # (2*3 + 4*1) / 4, not (2 + 4) / 2
+
+    first = torch.nn.Parameter(torch.zeros(()))
+    second = torch.nn.Parameter(torch.zeros(()))
+    first.grad = torch.tensor(1.0)
+    second.grad = torch.tensor(3.0)
+    normalise_accumulated_grads([first, second], supervised, scale=8.0)
+    assert first.grad.item() == 2.0
+    assert second.grad.item() == 6.0
+
+
+def test_context_limit_rebuilds_prebuilt_examples(monkeypatch):
+    from mariana.studio.finetune import trainer
+
+    config = {"block_size": 64, "seed": 7}
+    built = []
+
+    def fake_build(_tokenizer, values):
+        built.append(values["block_size"])
+        return ["example"], {"tokens": 1}
+
+    monkeypatch.setattr(trainer, "build_examples", fake_build)
+    monkeypatch.setattr(
+        trainer, "split_examples", lambda examples, seed: (["train"], ["validation"])
+    )
+    rebuilt = rebuild_for_context_limit(config, object(), 16)
+    assert built == [16] and config["block_size"] == 16
+    assert rebuilt == ({"tokens": 1}, ["train"], ["validation"])
+    assert rebuild_for_context_limit(config, object(), 32) is None
+
+
+def test_validation_oom_retry_covers_each_example_once(monkeypatch):
+    from mariana.studio.finetune import trainer
+
+    examples = list(range(24))
+    config = {"batch": 4, "eval_batches": 10, "loss_chunk": 256}
+    evaluated = []
+    calls = {"count": 0}
+
+    def fake_collate(chunk, _pad_id):
+        indices = torch.tensor([chunk], dtype=torch.long)
+        return {
+            "input_ids": indices,
+            "attention_mask": torch.ones_like(indices),
+            "labels": torch.ones_like(indices),
+        }
+
+    def fake_loss(_model, batch, *_args):
+        calls["count"] += 1
+        if calls["count"] == 3:
+            raise torch.cuda.OutOfMemoryError("synthetic")
+        evaluated.extend(batch["input_ids"].flatten().tolist())
+        return torch.tensor(1.0), 1
+
+    monkeypatch.setattr(trainer, "collate", fake_collate)
+    monkeypatch.setattr(trainer, "compute_loss", fake_loss)
+    monkeypatch.setattr(trainer.torch.cuda, "empty_cache", lambda: None)
+    value = trainer.evaluate(
+        torch.nn.Linear(1, 1), examples, config, 0, False, torch.device("cpu")
+    )
+    assert value == 1.0
+    assert sorted(evaluated) == list(range(24))
+
+
+def test_model_context_limit_handles_malformed_configs(tmp_path):
+    folder = tmp_path / "bad"
+    folder.mkdir()
+    (folder / "config.json").write_text(
+        json.dumps({"max_position_embeddings": "auto"}), encoding="utf-8",
+    )
+    assert model_context_limit(str(folder)) == 0
+    (folder / "config.json").write_text("not json", encoding="utf-8")
+    assert model_context_limit(str(folder)) == 0
+
+
+def test_prepare_output_cleans_stale_staging_folders(tmp_path):
+    output = tmp_path / "models" / "tuned"
+    stale = output.parent / ".tuned.999.tmp"
+    stale.mkdir(parents=True)
+    staging = prepare_output(output)
+    assert staging.is_dir() and not stale.exists()
+    staging.rmdir()
 
 
 def test_full_and_last_layer_methods(tmp_path, base, corpus):

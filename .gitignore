@@ -1,5 +1,6 @@
 # Virtual environments created by `python mariana.py setup` or by hand.
 .venv/
+.venv-nogil/
 venv/
 
 # Python caches: __pycache__ folders and CPython bytecode (.pyc/.pyo/.pyd).

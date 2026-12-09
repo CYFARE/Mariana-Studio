@@ -228,7 +228,9 @@ def _training_demo(args):
 def cmd_train_all(args):
     overrides = {
         name: None for name in (
-            "dim", "heads", "generator_layers", "dropout", "corruption", "self_condition"
+            "dim", "heads", "generator_layers", "dropout", "corruption",
+            "self_condition", "prefix_noise", "prefix_dropout", "byte_weight",
+            "free_byte_weight",
         )
     }
     generator_args = _derived_args(

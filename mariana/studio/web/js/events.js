@@ -35,9 +35,12 @@
 
   document.addEventListener("keydown", event => {
     const modifier = event.ctrlKey || event.metaKey;
-    if (!modifier && (event.altKey || isTyping(event.target))) return;
     const key = event.key.toLowerCase();
-    const combo = `${modifier ? "mod+" : ""}${event.shiftKey && modifier ? "shift+" : ""}${key}`;
+    // F12 is a navigation key, not text: it should reach the IDE even while the
+    // code editor has focus.  Other function keys keep the typing guard.
+    const navigationKey = key === "f12";
+    if (!modifier && (event.altKey || (isTyping(event.target) && !navigationKey))) return;
+    const combo = `${modifier ? "mod+" : ""}${event.altKey ? "alt+" : ""}${event.shiftKey && modifier ? "shift+" : ""}${key}`;
     const handlers = shortcuts.get(combo);
     if (!handlers) return;
     let handled = false;

@@ -152,6 +152,7 @@
     let rendered = { first: -1, last: -1, content: -1, decor: -1, language: "", scrollLeft: -1, scrollTop: -1 };
     let currentLine = 0;
     let brackets = [];
+    const review = { added: new Set(), removed: new Set() };
     // Scrolling repaints the visible range; bracket matching only changes with
     // the text, grammar or selection, so those three values key the cache.
     let bracketKey = "";
@@ -203,20 +204,46 @@
 
     /* -- line index and lexer checkpoints ------------------------------------ */
 
-    function rebuildIndex(previous = input.value) {
+    function rebuildIndex(previous = null) {
       const value = input.value;
-      const result = [0];
-      let firstDiff = -1;
-      const maximum = Math.min(previous.length, value.length);
-      for (let index = 0; index < value.length; index += 1) {
-        if (firstDiff < 0 && index < maximum && value.charCodeAt(index) !== previous.charCodeAt(index)) {
-          firstDiff = index;
+      if (previous === null) {
+        const result = [0];
+        for (let index = 0; index < value.length; index += 1) {
+          if (value.charCodeAt(index) === 10) result.push(index + 1);
         }
+        starts = result;
+        return 0;
+      }
+      const maximum = Math.min(previous.length, value.length);
+      let first = 0;
+      while (first < maximum
+             && value.charCodeAt(first) === previous.charCodeAt(first)) first += 1;
+      if (first === maximum && previous.length === value.length) return -1;
+      let tail = 0;
+      const maximumTail = Math.min(previous.length - first, value.length - first);
+      while (tail < maximumTail
+             && value.charCodeAt(value.length - 1 - tail)
+                === previous.charCodeAt(previous.length - 1 - tail)) tail += 1;
+      const removed = previous.slice(first, previous.length - tail);
+      const inserted = value.slice(first, value.length - tail);
+      if (!removed.includes("\n") && !inserted.includes("\n")) {
+        // Ordinary typing keeps every line boundary; only offsets after the
+        // edit shift. This is O(lines), not O(characters), for large files.
+        const delta = value.length - previous.length;
+        if (delta) {
+          for (let index = starts.length - 1; index >= 0; index -= 1) {
+            if (starts[index] <= first) break;
+            starts[index] += delta;
+          }
+        }
+        return first;
+      }
+      const result = [0];
+      for (let index = 0; index < value.length; index += 1) {
         if (value.charCodeAt(index) === 10) result.push(index + 1);
       }
-      if (firstDiff < 0 && previous.length !== value.length) firstDiff = maximum;
       starts = result;
-      return firstDiff;
+      return first;
     }
 
     function lineCount() {
@@ -241,6 +268,16 @@
 
     function lineText(index) {
       return input.value.slice(starts[index], lineEnd(index));
+    }
+
+    function wordAt(value, offset) {
+      const token = /[A-Za-z_$][\w$]*/g;
+      let match;
+      while ((match = token.exec(value))) {
+        if (offset < match.index) break;
+        if (offset <= match.index + match[0].length) return match[0];
+      }
+      return "";
     }
 
     function resetCheckpoints() {
@@ -335,6 +372,8 @@
 
     function decorationsForLine(line, length) {
       const ranges = [];
+      if (review.added.has(line)) ranges.push({ start: 0, end: length, type: "review-add" });
+      if (review.removed.has(line)) ranges.push({ start: 0, end: length, type: "review-del" });
       const found = find.byLine && find.byLine.get(line);
       if (found) ranges.push(...found);
       for (const bracket of brackets) {
@@ -1495,6 +1534,18 @@
       setEol(eol) {
         eolInfo.textContent = eol === "\r\n" ? "CRLF" : "LF";
       },
+      setReview(addedLines, removedAnchors) {
+        review.added = new Set((addedLines || []).map(line => Math.max(0, (Number(line) || 1) - 1)));
+        review.removed = new Set((removedAnchors || []).map(line => Math.max(0, (Number(line) || 1) - 1)));
+        decorVersion += 1;
+        paint(false);
+      },
+      clearReview() {
+        review.added.clear();
+        review.removed.clear();
+        decorVersion += 1;
+        paint(false);
+      },
       setValue(value, settings = {}) {
         const top = settings.keepScroll === false ? 0 : input.scrollTop;
         const left = settings.keepScroll === false ? 0 : input.scrollLeft;
@@ -1519,6 +1570,24 @@
         paint(true);
       },
       focus() { input.focus(); },
+      wordAtCursor() {
+        const start = input.selectionStart || 0;
+        const end = input.selectionEnd || 0;
+        const selected = end > start ? input.value.slice(start, end).trim() : "";
+        return (selected || wordAt(input.value, start)).slice(0, 120);
+      },
+      cursorLine() {
+        return lineOf(input.selectionStart).index + 1;
+      },
+      selectedRange() {
+        const range = selectedLineRange();
+        return {
+          start_line: range.first + 1,
+          end_line: range.last + 1,
+          empty: range.start === range.end,
+          text: input.value.slice(range.start, range.end),
+        };
+      },
       refreshMetrics,
       openFind(replace) { openFind(Boolean(replace)); },
       goToLineDialog: goToLinePrompt,

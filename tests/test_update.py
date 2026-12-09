@@ -16,6 +16,7 @@ from mariana.update import (
     check_for_update,
     is_newer,
     local_version,
+    preflight_update,
     version_tuple,
 )
 
@@ -166,6 +167,35 @@ def test_apply_update_refuses_uncommitted_changes(tmp_path):
 
     with pytest.raises(UpdateError, match="uncommitted changes"):
         apply_update(tmp_path, runner=dirty)
+
+
+def test_preflight_reports_clean_dirty_and_detached_checkouts(tmp_path):
+    (tmp_path / ".git").mkdir()
+
+    def clean(command, on_line=None):
+        if "--porcelain" in command:
+            return 0, ""
+        return 0, "main\n"
+
+    result = preflight_update(tmp_path, runner=clean)
+    assert result["ok"] is True and result["branch"] == "main"
+    assert result["dirty"] == [] and result["detached"] is False
+
+    def dirty(command, on_line=None):
+        if "--porcelain" in command:
+            return 0, " M mariana/cli.py\n?? notes.txt\n"
+        return 0, "main\n"
+
+    result = preflight_update(tmp_path, runner=dirty)
+    assert result["ok"] is False and result["dirty"] == ["mariana/cli.py"]
+    assert result["dirty_count"] == 1 and "uncommitted" in result["reasons"][0]
+
+    def detached(command, on_line=None):
+        return 0, "" if "--porcelain" in command else "HEAD\n"
+
+    result = preflight_update(tmp_path, runner=detached)
+    assert result["ok"] is False and result["detached"] is True
+    assert "detached HEAD" in result["reasons"]
 
 
 def test_apply_update_refuses_a_detached_head(tmp_path):

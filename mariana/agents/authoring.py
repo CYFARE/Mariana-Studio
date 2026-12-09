@@ -17,6 +17,8 @@ MAX_REPAIRS = 2
 EXAMPLE = {
     "aml": aml.AML_VERSION, "kind": "agent", "id": "summarise-page", "name": "Summarise a page",
     "description": "Fetch a URL and summarise it.",
+    "input_schema": {"type": "object", "required": ["url"],
+                     "properties": {"url": {"type": "string"}}},
     "abilities": [{"id": "fetch", "type": "http.fetch", "config": {"method": "GET"}}],
     "nodes": [
         {"id": "start", "type": "start", "label": "Start"},
@@ -58,7 +60,10 @@ def system_prompt() -> str:
         "edges with \"when\": \"true\" and \"when\": \"false\". Every other node has one "
         "outgoing edge.\n"
         "- A tool node names an ability by the id declared in \"abilities\".\n"
-        "- Optional top-level \"vars\" seeds flow variables available as {{ vars.<name> }}.\n"
+        "- Optional top-level \"vars\" seeds flow variables available as {{ vars.<name> }}. "
+        "Optional \"input_schema\" declares the run-input contract with the same bounded "
+        "schema keywords as a validate node (type, required, properties, enum and so on); "
+        "omit it when the agent accepts free-form input.\n"
         "- Set an llm node's \"format\" to \"json\" when a later node needs structured fields. "
         "Add a validate node before a tool or subagent that trusts those fields, and use "
         "an assert node when the run must stop with a clear message unless a condition holds.\n"

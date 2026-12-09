@@ -7,6 +7,7 @@ import re
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 
@@ -14,6 +15,8 @@ from ..workspace import ensure_workspace
 
 MAX_RUNS_PER_AGENT = 60
 ACTIVE_STATUSES = frozenset({"queued", "running", "paused"})
+AGENT_CACHE_ENTRIES = 512
+RUN_CACHE_ENTRIES = 4096
 
 
 def _number(value) -> float:
@@ -33,6 +36,35 @@ class AgentStore:
         self._schedule_lock = threading.RLock()
         self.agents_dir.mkdir(parents=True, exist_ok=True)
         self.runs_dir.mkdir(parents=True, exist_ok=True)
+        self._cache_lock = threading.Lock()
+        self._agents_cache: OrderedDict[Path, tuple[tuple[int, int], dict | None]] = OrderedDict()
+        self._runs_cache: OrderedDict[Path, tuple[tuple[int, int], dict | None]] = OrderedDict()
+
+    @staticmethod
+    def _signature(path: Path) -> tuple[int, int] | None:
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        return stat.st_mtime_ns, stat.st_size
+
+    def _cached(self, cache, path: Path, signature, factory, limit: int):
+        with self._cache_lock:
+            cached = cache.get(path)
+            if cached is not None and cached[0] == signature:
+                cache.move_to_end(path)
+                return cached[1]
+        value = factory()
+        with self._cache_lock:
+            cache[path] = (signature, value)
+            cache.move_to_end(path)
+            while len(cache) > limit:
+                cache.popitem(last=False)
+        return value
+
+    def _invalidate(self, cache, path: Path) -> None:
+        with self._cache_lock:
+            cache.pop(path, None)
 
     # -- agents ----------------------------------------------------------
     def _agent_path(self, agent_id: str) -> Path:
@@ -43,12 +75,23 @@ class AgentStore:
     def list_agents(self) -> list[dict]:
         agents = []
         for path in sorted(self.agents_dir.glob("*.json")):
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+            signature = self._signature(path)
+            if signature is None:
                 continue
-            if isinstance(data, dict) and isinstance(data.get("id"), str) and data["id"]:
-                agents.append(data)
+
+            def read():
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    return None
+                if isinstance(data, dict) and isinstance(data.get("id"), str) and data["id"]:
+                    return data
+                return None
+
+            data = self._cached(self._agents_cache, path, signature, read,
+                                AGENT_CACHE_ENTRIES)
+            if data is not None:
+                agents.append(dict(data))
         agents.sort(key=lambda item: str(item.get("updated") or ""), reverse=True)
         return agents
 
@@ -67,6 +110,7 @@ class AgentStore:
     def save_agent(self, agent: dict) -> dict:
         path = self._agent_path(agent["id"])
         self._write_atomic(path, json.dumps(agent, indent=2, ensure_ascii=False))
+        self._invalidate(self._agents_cache, path)
         return agent
 
     def _write_atomic(self, path: Path, text: str) -> None:
@@ -83,8 +127,11 @@ class AgentStore:
         if not path.exists():
             return False
         path.unlink()
+        self._invalidate(self._agents_cache, path)
         for run in self.list_runs(agent_id, limit=10_000):
-            self._run_path(run["id"]).unlink(missing_ok=True)
+            run_path = self._run_path(run["id"])
+            run_path.unlink(missing_ok=True)
+            self._invalidate(self._runs_cache, run_path)
         self.clear_schedule(agent_id)
         return True
 
@@ -98,6 +145,7 @@ class AgentStore:
         run_id = snapshot["id"]
         path = self._run_path(run_id)
         self._write_atomic(path, json.dumps(snapshot, ensure_ascii=False, default=str))
+        self._invalidate(self._runs_cache, path)
 
     def get_run(self, run_id: str) -> dict:
         path = self._run_path(run_id)
@@ -114,37 +162,50 @@ class AgentStore:
     def list_runs(self, agent_id: str | None = None, limit: int = 30) -> list[dict]:
         runs = []
         for path in self.runs_dir.glob("run-*.json"):
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+            signature = self._signature(path)
+            if signature is None:
                 continue
-            if not isinstance(data, dict) or not isinstance(data.get("id"), str):
+
+            def read():
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    return None
+                if not isinstance(data, dict) or not isinstance(data.get("id"), str):
+                    return None
+                return {
+                    "id": data.get("id"),
+                    "agent_id": data.get("agent_id"),
+                    "agent_name": data.get("agent_name"),
+                    "status": data.get("status"),
+                    "trigger": data.get("trigger"),
+                    "dry_run": data.get("dry_run"),
+                    "debug": data.get("debug"),
+                    "steps": data.get("steps"),
+                    "error": data.get("error"),
+                    "created": data.get("created"),
+                    "started": data.get("started"),
+                    "ended": data.get("ended"),
+                    "elapsed": data.get("elapsed"),
+                    "parent_run_id": data.get("parent_run_id"),
+                }
+
+            data = self._cached(self._runs_cache, path, signature, read,
+                                RUN_CACHE_ENTRIES)
+            if data is None:
                 continue
             if agent_id and data.get("agent_id") != agent_id:
                 continue
-            runs.append({
-                "id": data.get("id"),
-                "agent_id": data.get("agent_id"),
-                "agent_name": data.get("agent_name"),
-                "status": data.get("status"),
-                "trigger": data.get("trigger"),
-                "dry_run": data.get("dry_run"),
-                "debug": data.get("debug"),
-                "steps": data.get("steps"),
-                "error": data.get("error"),
-                "created": data.get("created"),
-                "started": data.get("started"),
-                "ended": data.get("ended"),
-                "elapsed": data.get("elapsed"),
-                "parent_run_id": data.get("parent_run_id"),
-            })
+            runs.append(dict(data))
         runs.sort(key=lambda item: _number(item.get("created")), reverse=True)
         return runs[:max(1, limit)]
 
     def trim_runs(self, agent_id: str) -> None:
         runs = [item for item in self.list_runs(agent_id, limit=10_000)]
         for item in runs[MAX_RUNS_PER_AGENT:]:
-            self._run_path(item["id"]).unlink(missing_ok=True)
+            path = self._run_path(item["id"])
+            path.unlink(missing_ok=True)
+            self._invalidate(self._runs_cache, path)
 
     def settle_interrupted_runs(self) -> int:
         """Fail runs left active by a previous Studio process.

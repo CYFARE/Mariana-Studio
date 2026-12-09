@@ -10,7 +10,39 @@
   const { h } = Studio;
 
   function create(extra) {
-    return { agents: [], meta: { ...(extra || {}) }, reviews: [], messages: [], memory: [] };
+    return {
+      agents: [], meta: { ...(extra || {}) }, reviews: [], messages: [], memory: [],
+      todos: [], graph: { nodes: [], edges: [], counts: {}, frontier: [], criteria: [] },
+      trace: {}, traceAgents: [], timeline: [], criteria: [], progress: {},
+    };
+  }
+
+  function timelineEntries(value) {
+    if (Array.isArray(value)) return value;
+    if (value && Array.isArray(value.entries)) return value.entries;
+    return [];
+  }
+
+  function applyMission(swarm, source) {
+    if (!source || typeof source !== "object") return;
+    if (source.todos && Array.isArray(source.todos.steps)) {
+      swarm.todos = source.todos.steps;
+      if (source.todos.progress && typeof source.todos.progress === "object") {
+        swarm.progress = source.todos.progress;
+      }
+    }
+    if (source.progress && typeof source.progress === "object") swarm.progress = source.progress;
+    if (source.graph && typeof source.graph === "object") {
+      swarm.graph = source.graph;
+      if (Array.isArray(source.graph.criteria)) swarm.criteria = source.graph.criteria;
+    }
+    if (Array.isArray(source.criteria)) swarm.criteria = source.criteria;
+    if (source.timeline !== undefined) swarm.timeline = timelineEntries(source.timeline);
+    if (Array.isArray(source.trace_agents)) swarm.traceAgents = source.trace_agents;
+    if (source.trace && typeof source.trace === "object") swarm.trace = source.trace;
+    if (source.mission && typeof source.mission === "object" && source.mission.report) {
+      swarm.meta.missionReport = String(source.mission.report).slice(0, 6000);
+    }
   }
 
   function normalize(value) {
@@ -19,6 +51,40 @@
     if (!Array.isArray(swarm.reviews)) swarm.reviews = [];
     if (!Array.isArray(swarm.messages)) swarm.messages = [];
     if (!Array.isArray(swarm.memory)) swarm.memory = [];
+    if (!Array.isArray(swarm.todos)) {
+      /* ChatStore persists a bounded mission object ({steps, total, done,
+         counts}); an older live card may still hold the step array. */
+      const stored = swarm.todos;
+      if (stored && typeof stored === "object" && Array.isArray(stored.steps)) {
+        swarm.todos = stored.steps;
+        if (!swarm.progress || typeof swarm.progress !== "object"
+            || !Object.keys(swarm.progress).length) {
+          swarm.progress = {
+            ...(stored.progress && typeof stored.progress === "object"
+              ? stored.progress : {}),
+            ...(stored.total !== undefined ? { total: stored.total } : {}),
+            ...(stored.done !== undefined ? { done: stored.done } : {}),
+            ...(stored.counts && typeof stored.counts === "object"
+              ? { counts: stored.counts } : {}),
+          };
+        }
+      } else {
+        swarm.todos = [];
+      }
+    }
+    if (!swarm.graph || typeof swarm.graph !== "object") {
+      swarm.graph = { nodes: [], edges: [], counts: {}, frontier: [], criteria: [] };
+    }
+    if (!Array.isArray(swarm.graph.nodes)) swarm.graph.nodes = [];
+    if (!Array.isArray(swarm.graph.edges)) swarm.graph.edges = [];
+    if (!swarm.graph.counts || typeof swarm.graph.counts !== "object") swarm.graph.counts = {};
+    if (!swarm.trace || typeof swarm.trace !== "object") swarm.trace = {};
+    if (!Array.isArray(swarm.traceAgents)) {
+      swarm.traceAgents = Array.isArray(swarm.trace_agents) ? swarm.trace_agents : [];
+    }
+    if (!Array.isArray(swarm.timeline)) swarm.timeline = timelineEntries(swarm.timeline);
+    if (!Array.isArray(swarm.criteria)) swarm.criteria = [];
+    if (!swarm.progress || typeof swarm.progress !== "object") swarm.progress = {};
     if (!swarm.meta || typeof swarm.meta !== "object") swarm.meta = {};
     if (swarm.meta.tools !== undefined && !Array.isArray(swarm.meta.tools)) {
       delete swarm.meta.tools;
@@ -34,11 +100,86 @@
     return swarm.agents.find(agent => agentId(agent) === id);
   }
 
+  /* Group members into two-level teams.  ``lead`` is a grouping key, never a
+     dependency edge; an agent that leads anyone is rendered once as its team's
+     header, independent agents form the root group, duplicate ids are dropped
+     and a lead cycle is broken at the agent that closes it. */
+  function teamGroups(agents) {
+    const list = [];
+    const byId = new Map();
+    for (const agent of Array.isArray(agents) ? agents : []) {
+      if (!agent) continue;
+      const id = agentId(agent);
+      if (id && byId.has(id)) continue;
+      if (id) byId.set(id, agent);
+      list.push(agent);
+    }
+    const directLead = agent => {
+      const id = String(agent.lead || agent.team_lead || agent.parent || "");
+      return id && id !== agentId(agent) && byId.has(id) ? id : "";
+    };
+    // Mark every member whose lead chain loops back on itself as a root.  The
+    // panel renders a hierarchy one level deep, so a cycle must not duplicate.
+    const cyclic = new Set();
+    for (const agent of list) {
+      const seen = new Set([agentId(agent)]);
+      let lead = directLead(agent);
+      while (lead) {
+        if (seen.has(lead)) {
+          if (lead === agentId(agent)) cyclic.add(agentId(agent));
+          break;
+        }
+        seen.add(lead);
+        lead = directLead(byId.get(lead));
+      }
+    }
+    const leadOf = agent => cyclic.has(agentId(agent)) ? "" : directLead(agent);
+    const leadIds = new Set();
+    for (const agent of list) {
+      const lead = leadOf(agent);
+      if (lead) leadIds.add(lead);
+    }
+    const groups = new Map();
+    const ensure = key => {
+      if (!groups.has(key)) groups.set(key, []);
+      return groups.get(key);
+    };
+    for (const agent of list) {
+      const id = agentId(agent);
+      if (id && leadIds.has(id)) {
+        ensure(id);  // a lead is its team's header, never a member of another team
+        continue;
+      }
+      ensure(leadOf(agent)).push(agent);
+    }
+    return [...groups].map(([leadId, members]) => ({
+      leadId, lead: leadId ? byId.get(leadId) : null, agents: members,
+    }));
+  }
+
   function agentState(agent) {
     if (agent && agent.status) return String(agent.status);
     if (agent && agent.ok === false) return "failed";
     if (agent && agent.ok) return "done";
     return "queued";
+  }
+
+  function outcome(meta, entryOk, agents) {
+    const state = meta && typeof meta === "object" ? meta : {};
+    const list = Array.isArray(agents) ? agents : [];
+    const finishedCount = list.filter(agent => ["done", "failed"]
+      .includes(agentState(agent))).length;
+    const agentFailed = list.filter(agent => agentState(agent) === "failed").length;
+    return {
+      finished: Boolean(state.finished)
+        || ["completed", "failed", "cancelled"].includes(state.status),
+      finishedCount,
+      agentFailed,
+      cancelled: state.status === "cancelled" || state.cancelled === true,
+      failed: state.ok === false || entryOk === false,
+      timedOut: Boolean(state.timedOut),
+      assembled: Boolean(state.assembled),
+    };
   }
 
   function compactChars(value) {
@@ -104,9 +245,11 @@
     const id = String(event.agent || "leader");
     let agent = findAgent(swarm, id);
     if (!agent) {
-      agent = { agent: id, label: event.label || id, task: event.task || "", status: "queued" };
+      agent = { agent: id, label: event.label || id, task: event.task || "",
+        lead: event.lead || "", status: "queued" };
       swarm.agents.push(agent);
     }
+    if (event.lead) agent.lead = event.lead;
     return agent;
   }
 
@@ -117,6 +260,7 @@
     if (Array.isArray(snapshot.reviews)) swarm.reviews = snapshot.reviews;
     if (Array.isArray(snapshot.messages)) swarm.messages = snapshot.messages;
     if (Array.isArray(snapshot.blackboard)) swarm.memory = snapshot.blackboard;
+    applyMission(swarm, snapshot);
     const meta = swarm.meta;
     if (snapshot.id) meta.id = snapshot.id;
     if (snapshot.strategy) meta.strategy = snapshot.strategy;
@@ -136,7 +280,11 @@
     if (snapshot.context && typeof snapshot.context === "object") meta.context = snapshot.context;
     if (snapshot.cache && typeof snapshot.cache === "object") meta.cache = snapshot.cache;
     if (snapshot.timed_out) meta.timedOut = true;
-    if (Array.isArray(snapshot.warnings) && snapshot.warnings.length) meta.warnings = snapshot.warnings;
+    if (snapshot.warnings && Array.isArray(snapshot.warnings)
+        && snapshot.warnings.length) meta.warnings = snapshot.warnings;
+    if (Array.isArray(snapshot.changed_files)) {
+      meta.changedFiles = snapshot.changed_files.slice(0, 20);
+    }
     meta.messageCount = Math.max(swarm.messages.length, Number(meta.messageCount) || 0);
     meta.reviewCount = Math.max(swarm.reviews.length, Number(meta.reviewCount) || 0);
     meta.memoryCount = Math.max(swarm.memory.length, Number(meta.memoryCount) || 0);
@@ -167,7 +315,14 @@
         if (event.rounds !== undefined) meta.rounds = event.rounds;
         if (Array.isArray(event.success_criteria)) meta.criteria = event.success_criteria;
         if (event.notes) meta.leaderNote = event.notes;
+        applyMission(swarm, event);
         meta.phase = "work";
+        break;
+      }
+      case "swarm_mission": {
+        applyMission(swarm, event);
+        if (!meta.leaderNote && event.message) meta.leaderNote = event.message;
+        if (event.round !== undefined) meta.round = event.round;
         break;
       }
       case "swarm_leader": {
@@ -188,6 +343,21 @@
       case "swarm_round": {
         if (event.round !== undefined) meta.round = event.round;
         if (event.phase && event.phase !== "stop") meta.phase = event.phase;
+        break;
+      }
+      case "swarm_verify": {
+        meta.phase = "verify";
+        if (event.message) meta.leaderNote = event.message;
+        if (!Array.isArray(meta.verification)) meta.verification = [];
+        meta.verification.push({ command: event.command, kind: event.check_kind,
+          ok: event.ok !== false, output: event.output || "" });
+        if (meta.verification.length > 12) meta.verification.shift();
+        break;
+      }
+      case "swarm_conflict": {
+        if (!Array.isArray(meta.conflicts)) meta.conflicts = [];
+        meta.conflicts.push({ path: event.path, first: event.first, second: event.second });
+        if (event.message) meta.leaderNote = event.message;
         break;
       }
       case "swarm_agent_start": {
@@ -300,6 +470,9 @@
         if (event.reviews !== undefined) meta.reviewCount = event.reviews;
         if (event.blackboard !== undefined) meta.memoryCount = event.blackboard;
         if (Array.isArray(event.changed_files)) meta.changedFiles = event.changed_files.slice(0, 20);
+        if (Array.isArray(event.verification)) meta.verification = event.verification;
+        if (Array.isArray(event.conflicts)) meta.conflicts = event.conflicts;
+        applyMission(swarm, event);
         if (event.cache && typeof event.cache === "object") meta.cache = event.cache;
         if (event.timed_out) meta.timedOut = true;
         if (event.assembled) meta.assembled = true;
@@ -338,6 +511,7 @@
     if (Array.isArray(summary.warnings) && summary.warnings.length) meta.warnings = summary.warnings;
     if (Array.isArray(summary.tools)) meta.tools = summary.tools.slice(0, 24).map(String);
     if (Array.isArray(summary.changed_files)) meta.changedFiles = summary.changed_files.slice(0, 20);
+    applyMission(swarm, summary);
     if (summary.messages !== undefined) meta.messageCount = summary.messages;
     if (summary.review_count !== undefined) meta.reviewCount = summary.review_count;
     if (summary.memory_count !== undefined) meta.memoryCount = summary.memory_count;
@@ -360,6 +534,174 @@
       else closed.add(key);
     }
     return { open, closed };
+  }
+
+  function missionStats(todos, progress) {
+    const steps = Array.isArray(todos) ? todos : [];
+    const state = progress && typeof progress === "object" ? progress : {};
+    const counts = state.counts && typeof state.counts === "object" ? state.counts : {};
+    const finite = value => value !== null && value !== undefined
+      && Number.isFinite(Number(value));
+    const total = finite(state.total) ? Number(state.total) : steps.length;
+    const done = finite(state.done)
+      ? Number(state.done) : steps.filter(step => step.status === "done").length;
+    const frontier = Array.isArray(state.frontier) ? [...state.frontier] : [];
+    let next = state.next && typeof state.next === "object" ? state.next : null;
+    if (!next && steps.length) {
+      const doneIds = new Set(steps.filter(step => step.status === "done")
+        .map(step => step.id));
+      const ready = steps.filter(step => ["pending", "active"].includes(step.status)
+        && (Array.isArray(step.depends_on) ? step.depends_on : [])
+          .every(dep => doneIds.has(dep)));
+      const priority = step => step.priority !== null && step.priority !== undefined
+        && Number.isFinite(Number(step.priority)) ? Number(step.priority) : 5;
+      ready.sort((left, right) => priority(right) - priority(left));
+      next = ready[0] || null;
+      if (!frontier.length) frontier.push(...ready.map(step => step.id));
+    }
+    let owners = Array.isArray(state.owners) ? state.owners : [];
+    if (!owners.length && steps.length) {
+      const byOwner = new Map();
+      for (const step of steps) {
+        const owner = step.owner || "(unassigned)";
+        const row = byOwner.get(owner) || { owner, total: 0, done: 0 };
+        row.total += 1;
+        if (step.status === "done") row.done += 1;
+        byOwner.set(owner, row);
+      }
+      owners = [...byOwner.values()];
+    }
+    return {
+      total,
+      done,
+      percent: finite(state.percent)
+        ? Number(state.percent) : (total ? Math.round((done / total) * 100) : 0),
+      active: Number(counts.active) || steps.filter(step => step.status === "active").length,
+      blocked: Number(counts.blocked) || steps.filter(step => step.status === "blocked").length,
+      pending: Number(counts.pending) || Math.max(0, total - done),
+      frontier,
+      next,
+      owners,
+    };
+  }
+
+  function missionProgress(todos, progress) {
+    const stats = missionStats(todos, progress);
+    if (!stats.total) return null;
+    return h("div", { class: "swarm-mission-progress" },
+      h("progress", { class: "swarm-progress", max: String(stats.total),
+        value: String(stats.done),
+        "aria-label": `Mission ${stats.done} of ${stats.total} steps done` }),
+      h("span", { class: "muted tiny", text: `${stats.done}/${stats.total} · ${stats.percent}%` }),
+      stats.active ? Studio.ui.badge(`${stats.active} active`, "running") : null,
+      stats.blocked ? Studio.ui.badge(`${stats.blocked} blocked`, "failed") : null,
+      ...stats.owners.slice(0, 4).map(owner => Studio.ui.badge(
+        `${owner.owner === "(unassigned)" ? "open" : owner.owner} `
+        + `${Number(owner.done) || 0}/${Number(owner.total) || 0}`,
+        owner.done === owner.total ? "completed" : "muted")),
+      stats.next
+        ? h("span", { class: "muted tiny truncate",
+          text: `Next: ${stats.next.text || stats.next.id || ""}` })
+        : null);
+  }
+
+  function missionStepRow(step) {
+    const state = ["pending", "active", "done", "blocked"].includes(step.status)
+      ? step.status : "pending";
+    const deps = Array.isArray(step.depends_on) ? step.depends_on : [];
+    const priority = Number(step.priority) || 0;
+    return h("div", { class: `swarm-mission-step ${state}` },
+      h("span", { class: "swarm-mission-marker",
+        text: state === "done" ? "✓" : state === "active" ? "▸" : state === "blocked" ? "!" : "○" }),
+      h("span", { class: "grow" },
+        h("span", { class: "swarm-mission-text", text: step.text || "" }),
+        deps.length
+          ? h("span", { class: "swarm-mission-detail", text: `after ${deps.join(", ")}` })
+          : null,
+        state === "blocked" && step.blocked_reason
+          ? h("span", { class: "swarm-mission-detail swarm-mission-reason",
+            text: `Blocked: ${step.blocked_reason}` }) : null,
+        step.evidence
+          ? h("span", { class: "swarm-mission-detail", text: `Evidence: ${step.evidence}` })
+          : null),
+      priority >= 7 ? Studio.ui.badge(`P${priority}`, "warning") : null,
+      step.owner ? h("span", { class: "muted tiny", text: step.owner }) : null);
+  }
+
+  function missionRows(todos, progress, limit = 16) {
+    const rows = h("div", { class: "swarm-mission" });
+    for (const step of (Array.isArray(todos) ? todos : []).slice(0, limit)) {
+      rows.append(missionStepRow(step));
+    }
+    return rows;
+  }
+
+  function criterionNodes(swarm) {
+    const explicit = Array.isArray(swarm.criteria) ? swarm.criteria : [];
+    const fromGraph = swarm.graph && Array.isArray(swarm.graph.nodes)
+      ? swarm.graph.nodes.filter(node => node.kind === "criterion") : [];
+    const byId = new Map();
+    for (const node of [...explicit, ...fromGraph]) {
+      if (node && typeof node === "object") {
+        byId.set(node.id || node.label || JSON.stringify(node), node);
+      }
+    }
+    return [...byId.values()];
+  }
+
+  function criteriaRows(criteria, fallback) {
+    const list = h("ul", { class: "swarm-criteria" });
+    const nodes = Array.isArray(criteria) ? criteria : [];
+    if (nodes.length) {
+      for (const node of nodes) {
+        const state = node.status === "done" ? "done"
+          : node.status === "blocked" ? "blocked" : "open";
+        list.append(h("li", { class: `swarm-criterion ${state}` },
+          h("span", { class: "swarm-criterion-marker",
+            text: state === "done" ? "✓" : state === "blocked" ? "!" : "○" }),
+          h("span", { class: "grow", text: node.label || "" }),
+          Array.isArray(node.anchors) && node.anchors.length
+            ? h("span", { class: "muted tiny", text: `${node.anchors.length} anchor`
+              + (node.anchors.length === 1 ? "" : "s") }) : null));
+      }
+    } else {
+      for (const item of (Array.isArray(fallback) ? fallback : [])) {
+        list.append(h("li", { text: String(item) }));
+      }
+    }
+    return list.children.length ? list : null;
+  }
+
+  function timelineRows(value, limit = 10) {
+    const entries = timelineEntries(value);
+    if (!entries.length) return null;
+    const rows = h("div", { class: "swarm-timeline" });
+    for (const entry of entries.slice(-limit)) {
+      rows.append(h("div", { class: `swarm-timeline-entry ${entry.kind || "note"}` },
+        h("span", { class: "swarm-timeline-kind", text: entry.kind || "note" }),
+        h("span", { class: "grow", text: entry.text || "" }),
+        entry.actor ? h("span", { class: "muted tiny", text: entry.actor }) : null,
+        entry.at ? h("span", { class: "muted tiny", text: Studio.format.ago(entry.at) }) : null));
+    }
+    return rows;
+  }
+
+  function graphRows(nodes) {
+    const rows = h("div", { class: "swarm-graph" });
+    for (const node of (Array.isArray(nodes) ? nodes : [])) {
+      const anchors = Array.isArray(node.anchors) ? node.anchors.length : 0;
+      rows.append(h("div", { class: "swarm-graph-row" },
+        h("span", { class: `swarm-graph-kind ${node.kind || "fact"}`,
+          text: node.kind || "fact" }),
+        h("span", { class: "grow truncate",
+          text: `${node.label || node.id || ""}${node.text ? ` · ${oneLine(node.text, 120)}` : ""}` }),
+        anchors
+          ? h("span", { class: "muted tiny",
+            text: `${anchors} anchor${anchors === 1 ? "" : "s"}` }) : null,
+        node.author ? h("span", { class: "muted tiny", text: node.author }) : null,
+        h("span", { class: "muted tiny", text: node.status || "" })));
+    }
+    return rows;
   }
 
   function render(container, value, options = {}) {
@@ -395,11 +737,23 @@
     const cache = meta.cache && typeof meta.cache === "object" ? meta.cache : null;
     const cacheHits = cache ? Math.max(0, Number(cache.hits) || 0) : 0;
     const cacheSaved = cache ? Math.max(0, Number(cache.saved_seconds) || 0) : 0;
+    const reuseHits = cache ? Math.max(0, Number(cache.reuse_hits) || 0) : 0;
+    const reuseSaved = cache ? Math.max(0, Number(cache.reuse_saved_seconds) || 0) : 0;
     const hotHits = cache ? Math.max(0, Number(cache.hot_hits) || 0) : 0;
     const hotFiles = cache ? Math.max(0, Number(cache.hot_entries) || 0) : 0;
     const promptRate = cache ? Math.max(0, Math.min(1, Number(cache.prompt_cache_hit_rate) || 0)) : 0;
     const evidenceAnchors = cache ? Math.max(0, Number(cache.evidence_anchors) || 0) : 0;
     const contextEpisodes = cache ? Math.max(0, Number(cache.context_episodes) || 0) : 0;
+    const todos = Array.isArray(swarm.todos) ? swarm.todos : [];
+    const mission = missionStats(todos, swarm.progress);
+    const todoDone = mission.done;
+    const criteria = criterionNodes(swarm);
+    const criteriaMet = criteria.filter(node => node.status === "done").length;
+    const criteriaCount = criteria.length
+      || (Array.isArray(meta.criteria) ? meta.criteria.length : 0);
+    const graphCounts = (swarm.graph && swarm.graph.counts) || {};
+    const graphNodes = Number(graphCounts.nodes) || 0;
+    const traceEntries = Math.max(0, Number(swarm.trace && swarm.trace.entries) || 0);
     const root = Studio.ui.render(container);
     const card = h("article", { class: `swarm-card${failed && !ok ? " failed" : ""}` });
     root.append(card);
@@ -438,6 +792,26 @@
           ? `${meta.tools.length} tool${meta.tools.length === 1 ? "" : "s"}`
           : "no tools", "muted")
         : null,
+      todos.length
+        ? Studio.ui.badge(`Mission ${mission.done}/${mission.total} · ${mission.percent}%`,
+          mission.percent === 100 ? "completed" : "running",
+          { title: "Planner todolist shared across review rounds." }) : null,
+      criteriaCount
+        ? Studio.ui.badge(`Criteria ${criteriaMet}/${criteriaCount}`,
+          criteriaCount && criteriaMet === criteriaCount ? "completed" : "muted",
+          { title: "Success criteria seeded from the leader plan and checked at synthesis." })
+        : null,
+      mission.blocked
+        ? Studio.ui.badge(`${mission.blocked} blocked`, "failed",
+          { title: "Mission steps that cannot proceed; see the todolist for the reason." })
+        : null,
+      graphNodes
+        ? Studio.ui.badge(`${graphNodes} graph node${graphNodes === 1 ? "" : "s"}`, "muted",
+          { title: (graphCounts.anchors || 0)
+            + " artifact anchor(s); intents, facts, findings and open hints with lineage." }) : null,
+      traceEntries
+        ? Studio.ui.badge(`${traceEntries} trace${traceEntries === 1 ? "" : "s"}`, "muted",
+          { title: "Process steps other members can search without repeating them." }) : null,
       cacheHits
         ? Studio.ui.badge(`${cacheHits} cache hit${cacheHits === 1 ? "" : "s"}`, "completed",
           { title: (cacheSaved >= 1
@@ -445,6 +819,12 @@
             : "Repeated read-only tool results were reused within this run.")
             + (hotFiles ? ` ${hotFiles} file${hotFiles === 1 ? "" : "s"} in the RAM hot cache`
               + (hotHits ? ` (${hotHits} hit${hotHits === 1 ? "" : "s"}).` : ".") : "") })
+        : null,
+      reuseHits
+        ? Studio.ui.badge(`${reuseHits} warm hit${reuseHits === 1 ? "" : "s"}`, "muted",
+          { title: (reuseSaved >= 1
+            ? `Read-only evidence was reused from an earlier run; about ${reuseSaved.toFixed(1)} s saved.`
+            : "Read-only evidence was reused from an earlier run in this workspace.") })
         : null,
       promptRate > 0
         ? Studio.ui.badge(`${Math.round(promptRate * 100)}% prompt cache`, "muted",
@@ -465,12 +845,37 @@
     if (meta.leaderNote) {
       card.append(h("p", { class: "swarm-note", text: meta.leaderNote }));
     }
-    if (Array.isArray(meta.criteria) && meta.criteria.length) {
-      const rows = h("ul", { class: "swarm-criteria" });
-      for (const item of meta.criteria) rows.append(h("li", { text: item }));
-      card.append(h("details", { class: "swarm-section", "data-swarm-key": "criteria",
-        open: isOpen("criteria", false) },
-        h("summary", { text: `Success criteria · ${meta.criteria.length}` }), rows));
+    if (criteriaCount) {
+      const criteriaView = criteriaRows(criteria, meta.criteria);
+      if (criteriaView) {
+        card.append(h("details", { class: "swarm-section", "data-swarm-key": "criteria",
+          open: isOpen("criteria", false) },
+          h("summary", { text: `Success criteria · ${criteriaMet}/${criteriaCount} met` }),
+          criteriaView));
+      }
+    }
+    if (todos.length) {
+      card.append(h("details", { class: "swarm-section", "data-swarm-key": "mission",
+        open: isOpen("mission", !finished) },
+        h("summary", { text: `Mission todolist · ${mission.done}/${mission.total}` }),
+        missionProgress(todos, swarm.progress), missionRows(todos, swarm.progress),
+        todos.length > 16
+          ? h("p", { class: "muted tiny", text: `+${todos.length - 16} more mission steps.` })
+          : null));
+    }
+    const activity = timelineRows(swarm.timeline, 10);
+    if (activity) {
+      card.append(h("details", { class: "swarm-section", "data-swarm-key": "activity",
+        open: isOpen("activity", false) },
+        h("summary", { text: `Mission activity · ${swarm.timeline.length}` }), activity));
+    }
+    const graphNodesList = swarm.graph && Array.isArray(swarm.graph.nodes)
+      ? swarm.graph.nodes : [];
+    if (graphNodesList.length) {
+      card.append(h("details", { class: "swarm-section", "data-swarm-key": "graph",
+        open: isOpen("graph", false) },
+        h("summary", { text: `Exploration graph · ${graphNodesList.length} node${graphNodesList.length === 1 ? "" : "s"}` }),
+        graphRows(graphNodesList)));
     }
     const openGaps = [...(meta.gaps || []), ...(meta.unmetCriteria || [])];
     if (openGaps.length) {
@@ -483,7 +888,7 @@
     }
 
     const list = h("div", { class: "swarm-agents" });
-    for (const agent of swarm.agents) {
+    const renderAgent = (agent, isLead) => {
       const state = agentState(agent);
       const running = active && ["running", "thinking", "writing", "tool", "reviewing",
         "revising", "queued"].includes(state);
@@ -496,6 +901,10 @@
       const planDone = plan.filter(step => step.status === "done").length;
       const facts = [];
       if (agent.role) facts.push(agent.role);
+      if (isLead) facts.push("team lead");
+      if (agent.model) facts.push(agent.model);
+      if (agent.effort) facts.push(`${agent.effort} effort`);
+      if (agent.fast) facts.push("fast");
       if (plan.length) facts.push(`plan ${planDone}/${plan.length}`);
       if (agent.score !== undefined && agent.score !== null) facts.push(`${agent.score}/5`);
       if (agent.version && agent.version > 1) facts.push(`v${agent.version}`);
@@ -525,7 +934,8 @@
       if (agent.note && !agent.output) detail.append(h("p", { class: "muted tiny", text: agent.note }));
       if (agent.error) {
         detail.append(Studio.ui.callout("danger", h("span", { text: agent.error })));
-      } else if (agent.output) {
+      }
+      if (agent.output) {
         const output = h("div", { class: "swarm-output", "data-swarm-output": agentId(agent) });
         Studio.markdown.into(output, agent.output);
         detail.append(output);
@@ -533,8 +943,9 @@
         detail.append(h("pre", { class: "swarm-preview live", "data-swarm-output": agentId(agent),
           text: liveAgentText(agent.text) }));
       }
-      list.append(h("details", {
-        class: `swarm-agent ${state}`, "data-swarm-key": `agent:${agentId(agent)}`,
+      return h("details", {
+        class: `swarm-agent ${state}${isLead ? " team-lead" : ""}`,
+        "data-swarm-key": `agent:${agentId(agent)}`,
         open: isOpen(`agent:${agentId(agent)}`, running || state === "failed"),
       },
         h("summary", {},
@@ -551,7 +962,21 @@
           Studio.ui.badge(statusLabel(state),
             state === "done" ? "completed" : state === "failed" ? "failed"
               : state === "queued" ? "muted" : "running")),
-        detail));
+        detail);
+    };
+    for (const group of teamGroups(swarm.agents)) {
+      if (group.lead) {
+        const team = h("div", { class: "swarm-team" });
+        team.append(renderAgent(group.lead, true));
+        if (group.agents.length) {
+          const members = h("div", { class: "swarm-team-members" });
+          for (const agent of group.agents) members.append(renderAgent(agent, false));
+          team.append(members);
+        }
+        list.append(team);
+      } else {
+        for (const agent of group.agents) list.append(renderAgent(agent, false));
+      }
     }
     card.append(list);
 
@@ -615,11 +1040,20 @@
         open: isOpen("final", false) },
         h("summary", { text: "Synthesised result" }), summary));
     }
+    if (meta.missionReport) {
+      const report = h("div", { class: "swarm-final" });
+      Studio.markdown.into(report, meta.missionReport);
+      card.append(h("details", { class: "swarm-section", "data-swarm-key": "report",
+        open: isOpen("report", false) },
+        h("summary", { text: "Mission report" }), report));
+    }
     return root;
   }
 
   Studio.swarm = {
-    create, agentState, phaseLabel, statusLabel, detailsState,
-    applySnapshot, applyEvent, finish, render,
+    create, agentState, outcome, phaseLabel, statusLabel, detailsState,
+    applySnapshot, applyEvent, finish, render, teamGroups,
+    timelineEntries, missionStats, missionProgress, missionStepRow, missionRows,
+    criterionNodes, criteriaRows, timelineRows, graphRows,
   };
 })();

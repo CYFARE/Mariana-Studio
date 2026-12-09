@@ -21,11 +21,46 @@ python -m mariana train --fast \
 ```
 
 Fast mode disables full-sequence `L_align`; `--legacy` restores it and can
-resume the same checkpoint. Compilation has startup cost, so omit `--compile`
-for very short runs. See `docs/fast-training.md` before comparing fast and
-legacy validation losses. On supported PyTorch builds, `--flex` evaluates the
-same block mask with FlexAttention; the early-training causal-only annealing
-now applies to that path as well.
+resume the same checkpoint. Dense and latent/SAINT CUDA runs of 1000+ steps
+enable `torch.compile` automatically; use `--no-compile` for a short eager run
+or `--compile` to force it earlier. Sparse-MoE runs (with or without SAINT)
+stay eager by default because the grouped FFN is graph-broken; explicit
+compilation is architecture-dependent, so benchmark it before enabling. See
+`docs/fast-training.md` before comparing fast and legacy validation losses, and
+`docs/cuda-training.md` for the CUDA kernel/compile audit. On supported PyTorch
+builds, `--flex` evaluates the same block mask with FlexAttention, but only
+together with `--compile`; the eager fallback is slower than SDPA and is not
+selected.
+
+## CF-LoopT: cross-frequency loop training
+
+`--cf-loopt` strengthens the recurrent core without adding transformer blocks.
+It adds a zero-initialised depth FiLM and loop-index embedding, gated
+re-injection of the byte embedding, a fast working state coupled to a slow
+depth-frequency state, a depth curriculum with a full-depth floor, any-depth
+loop probes with a target CE, entropy, and self-distillation KL, and a
+prior-regularised exit policy: an auxiliary head trained by agreement BCE, an
+expected-depth ponder cost, and a geometric halting-prior KL. Every main-path
+output is zero-gated, so a fresh
+CF-LoopT run starts numerically identical to the baseline recurrence, and
+`--init-from` can warm-start it from an existing checkpoint:
+
+```bash
+python -m mariana train --fast --cf-loopt \
+    --data trained-model/teacher-corpus.txt \
+    --checkpoint trained-model/mariana-cf-loopt.pt \
+    --batch 16 --ctx 256 --steps 5000 --eval-every 250 \
+    --no-gen --device cuda
+```
+
+Watch `cf_depth`, `cf_entropy`, `cf_consistency`, `cf_exit`, `cf_ponder`, and
+`cf_prior` in the step log. `--loops N` sets the recurrent depth (2+ enables
+any-depth supervision); the Studio Train view defaults to 3 and Smart Options
+preserves the depth you requested. The exit head enables cache-free evaluation
+halting through `cfg.cf_halt_threshold` (0 by default); cached generation always
+uses the canonical depth. GGUF/LLaMA export is refused for CF checkpoints; use
+ONNX or raw safetensors (also for MoE and MoE+CF). See `docs/cf-loopt.md` for
+flags, warm starts, depth changes, halting and ablations.
 
 ## SAINT latent training
 
@@ -161,7 +196,8 @@ output. Parquet support requires `pyarrow`
 (`pip install pyarrow`, or install `requirements-data.txt`). Scans include per-file
 reasons for unsupported or unreadable inputs.
 
-For Sprint/Legacy DRV, **Advanced settings** includes sparse MoE and an
+For Sprint/Legacy DRV, **Advanced settings** includes sparse MoE, CF-LoopT
+(cross-frequency loop state and any-depth supervision), and an
 Off/SAINT/Legacy latent selector. SAINT exposes maximum/minimum thoughts, parent
 block size, continuous slots and refinements, grammar probability, and RL weight;
 legacy latent exposes the shared alphabet, thought count, and local window. These

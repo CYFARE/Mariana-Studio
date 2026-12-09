@@ -21,6 +21,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .runtime import (NOGIL_ACTIVE, NOGIL_ENV, accelerator, nogil_python,
+                      torch_capabilities)
+
 MIN_PYTHON = (3, 10)
 KNOWN_GOOD_MAX = (3, 15)
 FALLBACK_PYTHON = "3.12"
@@ -155,18 +158,116 @@ def project_venv_python(root: Path | None = None) -> Path | None:
     return None
 
 
-def reexec_in_venv(module: bool = False, argv: list[str] | None = None) -> None:
+def _nogil_preference(explicit: bool | None) -> bool | None:
+    """``True``/``False`` when forced, ``None`` for the default preference."""
+    if explicit is not None:
+        return explicit
+    value = str(os.environ.get(NOGIL_ENV, "")).strip().lower()
+    if not value or value == "auto":
+        return None
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    if value in {"0", "false", "no", "off"}:
+        return False
+    return None
+
+
+def _exec_python(python: Path, module: bool, argv: list[str] | None,
+                 nogil: bool) -> None:
+    arguments = [str(python)]
+    if module:
+        arguments += ["-m", "mariana"]
+    else:
+        arguments.append(sys.argv[0])
+    arguments += list(sys.argv[1:] if argv is None else argv)
+    environment = {**os.environ, "MARIANA_VENV_ACTIVE": "1"}
+    if nogil:
+        environment[NOGIL_ACTIVE] = "1"
+        environment["PYTHON_GIL"] = "0"
+    os.execve(str(python), arguments, environment)
+
+
+def _requested_device(argv: list[str] | None) -> str:
+    """The explicit ``--device`` value, if the child command carries one."""
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    for index, argument in enumerate(arguments):
+        if argument == "--device" and index + 1 < len(arguments):
+            return str(arguments[index + 1]).lower()
+        if argument.startswith("--device="):
+            return argument.split("=", 1)[1].lower()
+    return ""
+
+
+def _warn_missing_gpu_lane(target: Path, argv: list[str] | None) -> None:
+    """Warn once when an explicit GPU request lands in a CPU-only lane."""
+    requested = _requested_device(argv)
+    if requested not in {"cuda", "xpu", "mps"}:
+        return
+    capabilities = torch_capabilities(target)
+    if capabilities is None or not capabilities.get("torch"):
+        return
+    if accelerator(capabilities):
+        return
+    profile = requested if requested in {"cuda", "xpu"} else "auto"
+    print(f"The free-threaded lane has torch {capabilities.get('version')} without "
+          f"{requested.upper()} support, so `--device {requested}` would fall back "
+          f"to the CPU. Install a matching build with "
+          f"`python scripts/venv_matrix.py create --install --profile {profile} "
+          f"--reinstall`, or use `--gil` to train in the GIL lane. "
+          f"Continuing in the free-threaded lane.")
+
+
+def reexec_in_venv(module: bool = False, argv: list[str] | None = None,
+                   nogil: bool | None = None) -> None:
     """Replace this process with the project venv interpreter when appropriate.
 
     ``python mariana.py ...`` from the system Python would otherwise make Studio's
     dependency installer call the system pip, which PEP 668 distributions reject.
     The child is marked with ``MARIANA_VENV_ACTIVE`` so this never loops, and
     ``MARIANA_NO_VENV=1`` keeps the current interpreter.
+
+    The verified free-threaded lane is preferred by default.  ``--gil`` or
+    ``MARIANA_NOGIL=0`` forces the GIL environment; ``--nogil`` makes a missing
+    lane explicit with one hint.  An unavailable lane falls back silently in the
+    default mode rather than failing a command that would otherwise work.
     """
-    if os.environ.get("MARIANA_VENV_ACTIVE") == "1":
-        return
+    preference = _nogil_preference(nogil)
     disabled = os.environ.get("MARIANA_NO_VENV", "").strip().lower()
     if disabled in {"1", "true", "yes", "on"}:
+        return
+    venv_active = os.environ.get("MARIANA_VENV_ACTIVE") == "1"
+    nogil_active = os.environ.get(NOGIL_ACTIVE, "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+    if preference is not False and not nogil_active:
+        if not venv_active or preference is True:
+            target = nogil_python(root=repository_root())
+            if target is None:
+                if preference is True:
+                    print("Free-threaded Python was requested, but .venv-nogil is "
+                          "missing or not usable; run "
+                          "`python scripts/venv_matrix.py create --install`. "
+                          "Continuing with the GIL interpreter.")
+                os.environ[NOGIL_ENV] = "0"
+            elif Path(sys.executable).resolve() == target.resolve():
+                # Already inside the lane, but a shell-level PYTHON_GIL=1 may
+                # have re-enabled the GIL; relaunch once with it disabled.
+                checker = getattr(sys, "_is_gil_enabled", None)
+                if checker is not None and checker():
+                    try:
+                        _exec_python(target, module, argv, nogil=True)
+                    except OSError:
+                        pass
+                return
+            else:
+                _warn_missing_gpu_lane(target, argv)
+                try:
+                    _exec_python(target, module, argv, nogil=True)
+                except OSError as error:
+                    print(f"Could not start the free-threaded interpreter ({error}); "
+                          f"continuing with {sys.executable}.")
+                    os.environ[NOGIL_ENV] = "0"
+    if venv_active:
         return
     if sys.prefix != getattr(sys, "base_prefix", sys.prefix):
         return  # already inside a virtual environment; respect it
@@ -177,15 +278,8 @@ def reexec_in_venv(module: bool = False, argv: list[str] | None = None) -> None:
     if Path(sys.executable).resolve() == python.resolve():
         return
 
-    arguments = [str(python)]
-    if module:
-        arguments += ["-m", "mariana"]
-    else:
-        arguments.append(sys.argv[0])
-    arguments += list(sys.argv[1:] if argv is None else argv)
-    environment = {**os.environ, "MARIANA_VENV_ACTIVE": "1"}
     try:
-        os.execve(str(python), arguments, environment)
+        _exec_python(python, module, argv, nogil=False)
     except OSError as error:
         print(f"Could not start the project virtual environment ({error}); "
               f"continuing with {sys.executable}.")
@@ -251,7 +345,8 @@ def _capture(command: list[str]) -> tuple[int, str]:
     """Run a short command and return ``(exit_code, combined_output)``."""
     try:
         result = subprocess.run(
-            command, capture_output=True, text=True, timeout=COMMAND_TIMEOUT
+            command, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=COMMAND_TIMEOUT,
         )
     except FileNotFoundError:
         raise SetupError(

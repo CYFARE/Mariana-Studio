@@ -10,30 +10,42 @@ from __future__ import annotations
 import base64
 import csv
 import difflib
+import hashlib
 import http.client
 import io
 import ipaddress
 import json
+import math
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
 import sqlite3
 import subprocess
+import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+
+from . import coding
+from . import transfer
+from .coding import IGNORED_DIRS
+from .toolcalls import clean_tool_text, clean_tool_value
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
+from collections import OrderedDict, deque
 from pathlib import Path
 
 from .aml import ABILITY_TYPES, evaluate_expression
-from .hotcache import HOT_CACHE, read_cached
+from .hotcache import HOT_CACHE, read_cached, read_text_cached
+from .permissions import CONFIRM, DENY, check_permission
 from ..workspace import ensure_workspace
 
 PRIVATE_BLOCKLIST = {"169.254.169.254", "metadata.google.internal"}
@@ -44,6 +56,7 @@ BROWSER_USER_AGENT = (
 MAX_HTTP_BYTES = 1_000_000
 MAX_FILE_BYTES = 2_000_000
 MAX_OUTPUT_CHARS = 64_000
+MAX_PROCESS_CAPTURE_CHARS = 4_000_000
 DEFAULT_TEXT_CHARS = 20_000
 MAX_SEARCH_RESULTS = 500
 # A real project is larger than the old 2,000-file ceiling (Shotcut is ~3.5k
@@ -59,9 +72,33 @@ READ_CHUNK_LINES = 200
 READ_CHUNK_CHARS = 3_600
 MAX_DIAGNOSTIC_FILES = 200
 MAX_DIAGNOSTIC_ISSUES = 1000
-IGNORED_DIRS = frozenset({
-    ".git", ".hg", ".svn", "__pycache__", "node_modules", ".venv", "venv", "env",
-    "dist", "build", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".idea", ".vscode",
+# A file that did not change cannot produce different issues.  Keep a bounded
+# content-addressed cache so the IDE's repeated checks are CPU-free on a hit.
+DIAGNOSTIC_CACHE_ENTRIES = 256
+# The checker is deliberately narrow: it must never claim a pass for a language
+# it cannot parse. Keep this set and the IDE auto-verification in sync.
+DIAGNOSTIC_SUFFIXES = frozenset({".py", ".pyw", ".json"})
+MAX_VERIFY_COMMANDS = 5
+MAX_VERIFY_OUTPUT = 4_000
+MAX_VERIFY_FAILURES = 8
+MAX_VERIFY_COMMAND_CHARS = 500
+# A real test suite, install or data build can exceed two minutes.  The process
+# is cancellable and its whole tree is stopped at the deadline, so a longer cap
+# does not leave a stray child behind.  Exports showed models requesting 900 s
+# and being silently cut to 120 s, then resorting to untracked background jobs.
+MAX_PROJECT_COMMAND_SECONDS = 600.0
+MAX_BROWSER_ACTIONS = 20
+MAX_BROWSER_ACTION_CHARS = 40_000
+MAX_BROWSER_LINKS = 50
+MAX_BROWSER_FORM_FIELDS = 40
+MAX_SCREENSHOT_BYTES = 12_000_000
+MAX_VISION_IMAGE_BYTES = 8_000_000
+MAX_VISION_ANSWER_CHARS = 20_000
+SCREENSHOT_SUFFIXES = frozenset({".png", ".jpg", ".jpeg"})
+BROWSER_ACTIONS = frozenset({
+    "wait", "wait_for", "click", "fill", "press", "select", "check", "uncheck",
+    "hover", "scroll", "goto", "upload", "focus", "blur", "reload", "back",
+    "forward",
 })
 _SKIPPED_TAGS = frozenset({"script", "style", "noscript", "svg", "head", "template", "iframe"})
 _BLOCK_TAGS = frozenset({
@@ -76,7 +113,10 @@ class ToolError(ValueError):
 
 # Tools that change state.  They are never retried automatically: a timeout after
 # a write may still have applied the change, and repeating it could duplicate it.
-WRITE_ABILITY_TYPES = frozenset({"file.write", "file.edit", "file.delete", "shell.exec"})
+WRITE_ABILITY_TYPES = frozenset({
+    "file.write", "file.edit", "file.delete", "shell.exec", "env.create", "env.run",
+    "browser.act", "browser.screenshot", "code.verify", "download.fetch",
+})
 TOOL_ATTEMPTS = 2
 _RETRYABLE_MARKERS = (
     "timed out", "timeout", "temporar", "try again", "rate limit", "too many requests",
@@ -101,6 +141,18 @@ def tool_failure_hint(tool_id: str, error) -> str:
     text = str(error or "").lower()
     if not text:
         return ""
+    if "built-in safety" in text:
+        return ("The built-in safety rule blocked this call. Do not retry it; "
+                "choose a safe alternative or ask the user to run it manually.")
+    if "cannot ask for permission" in text:
+        return ("This client cannot prompt for permission. Do not retry it; use an "
+                "allowed tool or ask the user to enable it.")
+    if "tool_permissions" in text or "permission policy" in text:
+        return ("The tool permission policy blocked this call. Do not retry it; "
+                "explain the limitation or ask the user to approve or widen the rule.")
+    if "command timed out" in text or "timed out after" in text:
+        return ("The command exceeded its time budget. Narrow the target or use "
+                "file.search/git.inspect for a repository-wide lookup, then retry once.")
     if "not found" in text or "no such file" in text or "does not exist" in text:
         return "List the directory or project tree, then retry with an exact existing path."
     if "outside" in text or "denied" in text or "permission" in text or "read-only" in text:
@@ -118,7 +170,7 @@ def nearest_tool_id(value: str, known) -> str:
     """The closest available tool id, for an actionable unknown-tool message."""
     import difflib
 
-    wanted = str(value or "").strip().lower()
+    wanted = clean_tool_text(value).strip().lower()
     candidates = [str(item) for item in known]
     if not wanted or not candidates:
         return ""
@@ -138,7 +190,7 @@ def resolve_tool_id(value: str, known) -> str:
     less certain is left untouched so the model gets a suggestion instead of an
     unintended tool running.
     """
-    wanted = str(value or "").strip()
+    wanted = clean_tool_text(value).strip()
     candidates = [str(item) for item in known]
     if wanted in candidates:
         return wanted
@@ -183,16 +235,81 @@ _TOOL_ALIASES = {
         "timeout": {"timeout", "timeout_seconds", "seconds"},
         "max_chars": {"maxchars", "max_chars", "maxlength", "max_length"},
     },
-    "file.read": {
+    "browser.act": {
+        "url": {"url", "uri", "link", "href", "endpoint", "address"},
+        "actions": {"actions", "steps", "script", "interactions"},
+        "timeout": {"timeout", "timeout_seconds", "seconds"},
+        "max_chars": {"maxchars", "max_chars", "maxlength", "max_length"},
+        "screenshot_path": {"screenshot_path", "screenshotpath", "image_path", "save_to"},
+        "full_page": {"full_page", "fullpage", "full"},
+    },
+    "browser.screenshot": {
+        "url": {"url", "uri", "link", "href", "endpoint", "address"},
         "path": _PATH_ALIASES,
-        "start_line": {"start", "startline", "start_line", "from", "firstline",
-                       "first_line", "begin", "offset"},
-        "end_line": {"end", "endline", "end_line", "to", "lastline", "last_line", "stop"},
-        "limit": {"limit", "count", "lines", "num_lines"},
+        "screenshot_path": {"screenshot_path", "screenshotpath", "image_path", "save_to"},
+        "actions": {"actions", "steps", "script", "interactions"},
+        "timeout": {"timeout", "timeout_seconds", "seconds"},
+        "full_page": {"full_page", "fullpage", "full"},
+        "width": {"width", "viewport_width"},
+        "height": {"height", "viewport_height"},
+    },
+    "vision.analyze": {
+        "path": _PATH_ALIASES,
+        "question": {"question", "prompt", "ask", "query", "instruction"},
+        "endpoint": {"endpoint", "url", "api_url"},
+        "model": {"model", "model_id", "name"},
+        "api_key_env": {"api_key_env", "key_env", "token_env"},
+        "max_tokens": {"max_tokens", "maxtokens", "budget"},
+        "timeout": {"timeout", "timeout_seconds", "seconds"},
+    },
+    "download.fetch": {
+        "url": {"url", "uri", "link", "href", "endpoint", "address", "source"},
+        "path": _PATH_ALIASES,
+        "connections": {"connections", "parallel", "threads", "segments", "split"},
+        "tool": {"tool", "accelerator", "engine", "downloader"},
+        "expected_bytes": {"expected_bytes", "size", "bytes", "length"},
+        "sha256": {"sha256", "checksum", "digest", "hash"},
+        "resume": {"resume", "continue", "cont"},
+        "overwrite": {"overwrite", "replace"},
+        "headers": {"headers", "header"},
+        "timeout": {"timeout", "timeout_seconds", "seconds"},
+        "probe": {"probe", "probe_only", "check"},
+    },
+    "env.inspect": {
+        "path": _PATH_ALIASES,
+        "max_files": {"max_files", "maxfiles", "limit", "count"},
+    },
+    "env.create": {
+        "kind": {"kind", "type", "runtime", "ecosystem"},
+        "path": _PATH_ALIASES,
+        "python": {"python", "interpreter", "executable"},
+        "timeout": {"timeout", "timeout_seconds", "seconds"},
+        "install": {"install", "dependencies", "deps"},
+        "upgrade_pip": {"upgrade_pip", "upgradepip", "upgrade"},
+    },
+    "env.run": {
+        "command": {"command", "cmd", "script", "line", "args"},
+        "venv": {"venv", "environment", "env_path", "virtualenv"},
+        "timeout": {"timeout", "timeout_seconds", "seconds"},
+        "shell": {"shell", "use_shell", "useshell"},
+    },
+    "code.outline": {
+        "path": _PATH_ALIASES,
+        "max_symbols": {"max_symbols", "maxsymbols", "limit", "count", "max"},
+    },
+    "code.verify": {
+        "commands": {"commands", "checks", "tests", "cmd", "command"},
+        "path": _PATH_ALIASES,
+        "venv": {"venv", "environment", "env_path"},
+        "timeout": {"timeout", "timeout_seconds", "seconds"},
+        "max_commands": {"max_commands", "maxcommands", "limit", "count", "max"},
+        "fail_fast": {"fail_fast", "failfast", "stop_on_failure"},
     },
     "file.write": {
         "path": _PATH_ALIASES,
         "content": {"content", "text", "body", "data", "value", "contents", "file_content"},
+        "expected_sha256": {"expected_sha256", "expectedsha256", "sha256", "hash",
+                            "expected_hash"},
     },
     "file.edit": {
         "path": _PATH_ALIASES,
@@ -201,7 +318,21 @@ _TOOL_ALIASES = {
         "new": {"new", "newstring", "new_string", "newtext", "new_text",
                 "replace", "replacement", "after", "with"},
         "replace_all": {"replaceall", "replace_all", "all"},
+        "expected_sha256": {"expected_sha256", "expectedsha256", "sha256", "hash",
+                            "expected_hash"},
     },
+    "image.inspect": {
+        "path": _PATH_ALIASES,
+        "ocr": {"ocr", "read_text", "text"},
+    },
+    "file.read": {
+        "path": _PATH_ALIASES,
+        "start_line": {"start", "startline", "start_line", "from", "firstline",
+                       "first_line", "begin", "offset"},
+        "end_line": {"end", "endline", "end_line", "to", "lastline", "last_line", "stop"},
+        "limit": {"limit", "count", "lines", "num_lines"},
+    },
+
     "file.delete": {"path": _PATH_ALIASES},
     "file.list": {
         "path": _PATH_ALIASES,
@@ -243,6 +374,7 @@ _TOOL_ALIASES = {
     },
     "shell.exec": {
         "command": {"command", "cmd", "shell", "script", "line"},
+        "cwd": {"cwd", "working_directory", "workingdirectory", "workdir", "dir"},
         "timeout": {"timeout", "timeout_seconds", "seconds"},
     },
     "math.eval": {"expression": {"expression", "expr", "formula", "math", "input"}},
@@ -251,47 +383,197 @@ _TOOL_ALIASES = {
         "key": {"key", "name", "id"},
         "value": {"value", "content", "text", "data"},
     },
-    "skill.read": {"name": {"name", "id", "skill", "skill_id", "skillid"}},
-    "file.inspect": {"path": _PATH_ALIASES},
+    "skill.read": {
+        "name": {"name", "id", "skill", "skill_id", "skillid"},
+        "start": {"start", "offset", "from", "first_char"},
+        "max_chars": {"max_chars", "maxchars", "limit", "chars", "length"},
+    },
+    "file.inspect": {
+        "path": _PATH_ALIASES,
+        "preview_chars": {"preview_chars", "previewchars", "max_chars", "chars"},
+        "max_entries": {"max_entries", "maxentries", "limit", "count"},
+        "ocr": {"ocr", "read_text"},
+    },
+    "go_to_definition": {
+        "path": _PATH_ALIASES,
+        "symbol": {"symbol", "name", "query", "identifier", "definition"},
+    },
+    "find_references": {
+        "path": _PATH_ALIASES,
+        "symbol": {"symbol", "name", "query", "identifier"},
+        "max_results": {"maxresults", "max_results", "limit", "count", "max"},
+    },
+    "get_code_actions": {
+        "path": _PATH_ALIASES,
+        "line": {"line", "start_line", "lineno", "row"},
+    },
+    "apply_code_action": {
+        "path": _PATH_ALIASES,
+        "action": {"action", "id", "action_id", "actionid", "title", "kind"},
+    },
+    "agent.delegate": {
+        "task": {"task", "message", "prompt", "goal", "instruction", "request"},
+        "label": {"label", "name", "title"},
+        "model": {"model", "model_id"},
+        "session_id": {"session_id", "session", "thread", "conversation_id"},
+    },
 }
 
 # The key a bare string argument means for each tool ({"tool": "file.read",
 # "input": "src/main.py"} is a common model shortcut).
 _TOOL_PRIMARY_ARGUMENT = {
     "http.fetch": "url", "news.headlines": "query", "browser.fetch": "url",
+    "download.fetch": "url",
+    "code.outline": "path", "code.verify": "commands",
+    "browser.act": "url", "browser.screenshot": "url",
     "file.read": "path", "file.write": "path", "file.edit": "path",
     "file.delete": "path", "file.list": "path", "file.tree": "path",
     "file.search": "query", "code.diagnostics": "path", "git.inspect": "path",
     "csv.read": "path", "sqlite.query": "sql", "shell.exec": "command",
     "math.eval": "expression", "skill.read": "name", "file.inspect": "path",
+    "image.inspect": "path", "vision.analyze": "path",
+    "env.inspect": "path", "env.create": "path", "env.run": "command",
+    "agent.swarm": "task", "ask_user": "question",
+    "agent.delegate": "task",
+    "go_to_definition": "symbol", "find_references": "symbol",
+    "get_code_actions": "path", "apply_code_action": "path",
 }
 
 # Keys every call to the tool needs before it can do useful work.  Catching a
 # missing one here produces a precise correction prompt instead of a failed
 # execution that the model has to diagnose from an error string.
 _REQUIRED_TOOL_INPUTS = {
-    "http.fetch": ("url",), "browser.fetch": ("url",),
+    "http.fetch": ("url",), "browser.fetch": ("url",), "download.fetch": ("url",),
+    "code.outline": ("path",), "code.verify": (),
+    "browser.act": ("url",), "browser.screenshot": ("url",),
     "file.read": ("path",), "file.write": ("path", "content"),
     "file.edit": ("path", "old", "new"), "file.delete": ("path",),
     "file.search": ("query",), "sqlite.query": ("sql",),
     "shell.exec": ("command",), "math.eval": ("expression",),
     "csv.read": ("path",), "skill.read": ("name",), "file.inspect": ("path",),
+    "image.inspect": ("path",), "vision.analyze": ("path", "question"),
+    "env.run": ("command",),
+    "ask_user": ("question",),
+    "agent.delegate": ("task",),
+    "go_to_definition": ("symbol",), "find_references": ("symbol",),
+    "get_code_actions": ("path",), "apply_code_action": ("path", "action"),
 }
+# Empty is a meaningful value for these keys: an empty file is intentional, and
+# an empty replacement deletes the matched block.  The key must still be present.
+_EMPTY_ALLOWED_TOOL_INPUTS = frozenset({"content", "new", "question"})
 
 _TOOL_INT_ARGUMENTS = frozenset({
     "start_line", "end_line", "limit", "max_results", "max_entries", "depth",
     "timeout", "max_chars", "max_rows", "max_agents", "max_steps", "max_seconds",
-    "rounds", "max_tokens", "rows", "count",
+    "rounds", "max_tokens", "rows", "count", "max_files", "preview_chars",
+    "width", "height", "ms", "max_symbols", "max_commands",
 })
 _TOOL_FLAG_ARGUMENTS = frozenset({
     "regex", "case_sensitive", "recursive", "replace_all", "staged", "header",
-    "include_summary", "write", "memory", "ipc", "translate",
+    "include_summary", "write", "memory", "ipc", "translate", "allow_free_text",
+    "ocr", "full_page", "include_links", "include_forms", "include_aria",
+    "install", "upgrade_pip", "shell", "screenshot", "fail_fast",
 })
-_TOOL_LIST_ARGUMENTS = frozenset({"tasks", "agents", "tools", "writes", "headers", "params"})
+_TOOL_LIST_ARGUMENTS = frozenset({"tasks", "agents", "tools", "writes", "headers", "params",
+                                  "options", "actions", "commands"})
 _STRIPPED_STRING_ARGUMENTS = frozenset({
     "path", "query", "include", "pattern", "command", "url", "sql", "expression",
-    "name", "old", "new", "action",
+    "name", "action", "question", "endpoint", "model", "api_key_env", "venv",
+    "kind", "screenshot_path", "expected_sha256", "cwd",
 })
+
+
+def _lexical_path(value) -> str:
+    """An absolute path without following symlinks, for PATH comparisons."""
+    return os.path.normcase(os.path.abspath(os.path.expanduser(str(value))))
+
+
+def _requested_seconds(value) -> float | None:
+    """The timeout a model asked for before capping, for an honest result."""
+    if value in (None, ""):
+        return None
+    match = re.match(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?",
+                     clean_tool_text(str(value)).strip())
+    if not match:
+        return None
+    try:
+        seconds = float(match.group(0))
+    except (TypeError, ValueError):
+        return None
+    return seconds if math.isfinite(seconds) else None
+
+
+def _seconds_argument(value, default: float, maximum: float, label: str) -> float:
+    """A finite timeout from a model-supplied value, or an actionable ToolError."""
+    raw = default if value in (None, "") else value
+    if isinstance(raw, str):
+        text = clean_tool_text(raw).strip()
+        # A leaked sentinel or a unit suffix must not turn a valid number into a
+        # failed call: accept the leading numeric token (``30``, ``30s``).
+        match = re.match(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", text)
+        if match:
+            raw = match.group(0)
+    try:
+        seconds = float(raw)
+    except (TypeError, ValueError) as error:
+        raise ToolError(f"{label} must be a number of seconds") from error
+    if not math.isfinite(seconds):
+        raise ToolError(f"{label} must be a finite number of seconds")
+    return max(1.0, min(maximum, seconds))
+
+
+def _capture_stream(stream, captured: list,
+                    limit: int = MAX_PROCESS_CAPTURE_CHARS,
+                    on_chunk=None) -> None:
+    """Drain a child pipe while retaining only its bounded tail.
+
+    With ``on_chunk`` the stream is read line by line so a build or install can
+    be shown while it runs.  Without it, large blocks are read at once for the
+    cheapest possible capture.
+    """
+    kept: deque[str] = deque()
+    received = 0
+    kept_chars = 0
+    try:
+        while True:
+            chunk = stream.readline() if on_chunk is not None else stream.read(65_536)
+            if not chunk:
+                break
+            kept.append(chunk)
+            received += len(chunk)
+            kept_chars += len(chunk)
+            while kept_chars > limit and kept:
+                first = kept[0]
+                excess = kept_chars - limit
+                if len(first) <= excess:
+                    kept.popleft()
+                    kept_chars -= len(first)
+                else:
+                    kept[0] = first[excess:]
+                    kept_chars -= excess
+                    break
+            if on_chunk is not None:
+                try:
+                    on_chunk(chunk)
+                except Exception:  # noqa: BLE001 - a display callback must not stop capture
+                    on_chunk = None
+    except (OSError, ValueError):
+        pass
+    text = "".join(kept)
+    if received > len(text):
+        text = f"\n…[{received - len(text)} characters omitted]…\n" + text
+    captured[:] = [text, received]
+
+
+def _bounded_output(text: str, limit: int = MAX_OUTPUT_CHARS):
+    """Keep both ends of long command output and say how much was dropped."""
+    value = str(text or "")
+    if len(value) <= limit:
+        return value, False
+    marker = f"\n…[{len(value) - limit} characters omitted]…\n"
+    head = max(0, limit // 4)
+    tail = max(0, limit - head - len(marker))
+    return value[:head] + marker + (value[-tail:] if tail else ""), True
 
 
 def normalise_tool_arguments(tool_id: str, arguments) -> dict:
@@ -303,7 +585,7 @@ def normalise_tool_arguments(tool_id: str, arguments) -> dict:
     the flow runtime and the swarm behave the same way.
     """
     if isinstance(arguments, str):
-        text = arguments.strip()
+        text = clean_tool_text(arguments).strip()
         try:
             parsed = json.loads(text) if text[:1] in {"{", "["} else None
         except (TypeError, ValueError):
@@ -314,10 +596,10 @@ def normalise_tool_arguments(tool_id: str, arguments) -> dict:
             arguments = parsed[0]
         else:
             primary = _TOOL_PRIMARY_ARGUMENT.get(tool_id)
-            arguments = {primary: arguments} if primary else {"input": arguments}
+            arguments = {primary: text} if primary else {"input": text}
     if not isinstance(arguments, dict):
         arguments = {"input": arguments}
-    result = dict(arguments)
+    result = clean_tool_value(dict(arguments))
     key_lookup = {re.sub(r"[-_\s]", "", str(key)).lower(): key for key in result}
     for canonical, spellings in _TOOL_ALIASES.get(tool_id, {}).items():
         if canonical in result:
@@ -356,7 +638,7 @@ def normalise_tool_arguments(tool_id: str, arguments) -> dict:
         if key in result and not isinstance(result[key], (int, float)):
             try:
                 result[key] = int(float(str(result[key]).strip()))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 pass
     for key in _TOOL_FLAG_ARGUMENTS:
         if key in result and not isinstance(result[key], bool):
@@ -366,26 +648,46 @@ def normalise_tool_arguments(tool_id: str, arguments) -> dict:
             elif text in {"0", "false", "no", "off"}:
                 result[key] = False
     if tool_id == "file.read" and "limit" in result and "end_line" not in result:
-        start = result.get("start_line")
+        start = result.get("start_line", 1)
+        if not isinstance(start, int) or start < 1:
+            start = 1
         count = result.get("limit")
-        if isinstance(start, int) and isinstance(count, int) and count > 0:
+        if isinstance(count, int) and count > 0:
             result["end_line"] = start + count - 1
             result.pop("limit", None)
     return result
 
 
-def missing_required_arguments(tool_id: str, arguments) -> list[str]:
-    """Required input keys the call omitted or left blank."""
+def missing_required_arguments(tool_id: str, arguments, config=None) -> list[str]:
+    """Required input keys the call omitted or left blank.
+
+    Ability configuration counts as input: a tool whose ``url`` or ``path`` is
+    fixed in its grant does not need the model to repeat it.  An empty
+    ``content`` or replacement ``new`` is intentional; those keys only need to
+    be present.
+    """
     required = _REQUIRED_TOOL_INPUTS.get(tool_id, ())
     if not required:
         return []
-    values = arguments if isinstance(arguments, dict) else {}
+    values = {}
+    if isinstance(config, dict):
+        values.update(config)
+    if isinstance(arguments, dict):
+        values.update(arguments)
     missing = []
     for key in required:
-        value = values.get(key)
-        if value is None or (isinstance(value, str) and not value.strip()):
+        if key not in values or values[key] is None:
+            missing.append(key)
+        elif (isinstance(values[key], str) and not values[key].strip()
+              and key not in _EMPTY_ALLOWED_TOOL_INPUTS):
             missing.append(key)
     return missing
+
+
+def missing_required_message(tool_id: str, missing) -> str:
+    """One consistent correction message for every agent loop."""
+    return (f"{tool_id} is missing {', '.join(missing)}. Required input keys: "
+            f"{', '.join(required_arguments(tool_id))}")
 
 
 def required_arguments(tool_id: str) -> tuple[str, ...]:
@@ -506,7 +808,8 @@ def _feed_title(root) -> str:
 def execute_ability(ability: dict, node_input, context: dict, root: Path,
                     dry_run: bool = False, files_root: Path | None = None,
                     cancelled=None, deny: list[str | Path] | None = None,
-                    os_access: bool = False) -> dict:
+                    os_access: bool = False, permissions: dict | None = None,
+                    confirm=None, on_output=None) -> dict:
     """Run one granted ability.
 
     ``root`` is the Studio root; files, memory and the shell are confined to
@@ -517,7 +820,11 @@ def execute_ability(ability: dict, node_input, context: dict, root: Path,
     touch (Studio's private runtime folder).  ``cancelled`` is an optional
     event that long-running abilities poll.  ``os_access`` is a server-level
     opt-in that lets ``shell.exec`` run and lets HTTP reach private addresses;
-    it is never read from model input or ability configuration.
+    it is never read from model input or ability configuration.  ``permissions``
+    is a tool permission policy; ``confirm`` is called for a ``confirm`` decision
+    and must return true to run the ability.  A missing callback denies it.
+    ``on_output`` receives ``(stream, chunk)`` for a long-running local command
+    so a caller can show live output before the ability returns.
     """
     ability_type = ability.get("type")
     if ability_type not in ABILITY_TYPES:
@@ -532,30 +839,58 @@ def execute_ability(ability: dict, node_input, context: dict, root: Path,
             params.setdefault("query", node_input)
         else:
             params["input"] = node_input
-            if ability_type in {"http.fetch", "browser.fetch", "file.read", "file.write",
-                                "file.edit", "file.delete", "shell.exec", "math.eval",
-                                "sqlite.query", "csv.read", "git.inspect"}:
-                params.setdefault(
-                    {"http.fetch": "url", "browser.fetch": "url", "file.read": "path",
-                     "file.write": "path", "file.edit": "path", "file.delete": "path",
-                     "shell.exec": "command", "math.eval": "expression",
-                     "sqlite.query": "sql", "csv.read": "path", "git.inspect": "path"}
-                    [ability_type],
-                    node_input,
-                )
-    if ability_type in {"http.fetch", "news.headlines", "browser.fetch"}:
+            primary = _TOOL_PRIMARY_ARGUMENT.get(ability_type)
+            if primary:
+                params.setdefault(primary, node_input)
+    if ability_type in {"http.fetch", "news.headlines", "browser.fetch", "browser.act",
+                       "browser.screenshot", "vision.analyze", "download.fetch"}:
         # Network reach is an author decision, never something a model can widen per call.
         params["allow_private"] = (
             _truthy((ability.get("config") or {}).get("allow_private"), False) or os_access
         )
+    missing = missing_required_arguments(ability_type, params)
+    if missing:
+        raise ToolError(missing_required_message(ability_type, missing))
     if ability_type == "sqlite.query":
         # A model cannot turn a read-only database ability into a write one.
         params["write"] = _truthy((ability.get("config") or {}).get("write"), False)
+    if ability_type == "vision.analyze":
+        # The destination and the key variable are the author's decision; a model
+        # must not redirect an image to an endpoint of its choosing.  Remove any
+        # model-supplied value first, then accept only the ability config (or the
+        # server's environment fallback documented in the spec).
+        configured = ability.get("config") or {}
+        for key in ("endpoint", "model", "api_key_env"):
+            params.pop(key, None)
+            if configured.get(key):
+                params[key] = configured[key]
+    decision, reason = check_permission(ability_type, params, permissions)
+    if decision == DENY:
+        return {"ok": False,
+                "error": reason or f"{ability_type} is denied by the tool permission policy",
+                "permission": DENY}
+    if decision == CONFIRM:
+        approved = False
+        if confirm is not None:
+            try:
+                approved = bool(confirm(ability_type, params, reason))
+            except Exception as failure:  # noqa: BLE001 - a broken prompt denies the call
+                return {"ok": False, "error": f"Permission prompt failed: {failure}",
+                        "permission": CONFIRM}
+        if not approved:
+            return {
+                "ok": False,
+                "error": ("This client cannot ask for permission; set the tool to allow "
+                          "or run it in the IDE." if confirm is None
+                          else reason or "The user denied this tool call."),
+                "permission": CONFIRM,
+            }
     runner = _AbilityRunner(root, dry_run, files_root=files_root, cancelled=cancelled,
-                            deny=deny, os_access=os_access)
+                            deny=deny, os_access=os_access, on_output=on_output)
     result = getattr(runner, ability_type.replace(".", "_"))(params, context)
     result.setdefault("ability", ability.get("id"))
     result.setdefault("type", ability_type)
+    result.setdefault("permission", decision)
     return result
 
 
@@ -591,6 +926,36 @@ def _shell_may_write(command: str) -> bool:
     return True
 
 
+_CHANGE_DIRECTORY_FAILURE = re.compile(
+    r"(?mi)^(?:[^\n:]*:\s*)?(?:(?:line\s+)?\d+:\s*)?cd:\s+"
+    r".*(?:no such file or directory|not a directory).*$")
+
+
+def _shell_change_directory_failed(stderr: str) -> bool:
+    """Whether a shell's ``cd`` failed even though a later command exited 0.
+
+    ``cd /missing && task & echo started`` returns 0: the background list and
+    the echo are independent shell commands.  Without this check the model sees
+    ``ok: true`` and believes the task started when it never ran.
+    """
+    return bool(_CHANGE_DIRECTORY_FAILURE.search(str(stderr or "")))
+
+
+def _git_regex_compatible(query: str) -> bool:
+    """Whether a Python regular expression is safe to hand to ``git grep -E``.
+
+    POSIX ERE treats escapes such as ``\\d`` and ``\\b`` literally.  Git then
+    exits 1, which looks like "no matches" and prevents the Python walker from
+    running, so unsupported constructs must skip Git entirely.
+    """
+    if "(?" in query:
+        return False
+    for match in re.finditer(r"\\(.)", query):
+        if match.group(1) not in r".[](){}*+?|^$\\-":
+            return False
+    return True
+
+
 def _text_bytes(path: Path, max_bytes: int = MAX_SEARCH_FILE_BYTES) -> bytes | None:
     """Read a small textual file through the process-wide hot cache."""
     data, _ = read_cached(
@@ -598,12 +963,12 @@ def _text_bytes(path: Path, max_bytes: int = MAX_SEARCH_FILE_BYTES) -> bytes | N
     return data
 
 
-def _write_text_atomic(path: Path, text: str) -> None:
+def _write_text_atomic(path: Path, text: str, encoding: str = "utf-8") -> None:
     """A crash leaves either the old file or the complete new one."""
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
     try:
-        temporary.write_bytes(text.encode("utf-8"))
+        temporary.write_bytes(text.encode(encoding))
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -649,6 +1014,51 @@ def _pyflakes_issues(text: str, relative: str) -> list[dict]:
     except Exception:  # noqa: BLE001 - diagnostics must never break a run
         pass
     return reporter.issues
+
+
+_DIAGNOSTIC_CACHE: "OrderedDict[tuple[str, str], tuple[dict, ...]]" = OrderedDict()
+_DIAGNOSTIC_LOCK = threading.Lock()
+
+
+def _diagnose_text(text: str, relative: str, suffix: str) -> list[dict]:
+    """Syntax/JSON/pyflakes issues for one decoded file."""
+    issues: list[dict] = []
+    if suffix == ".json":
+        try:
+            json.loads(text)
+        except json.JSONDecodeError as error:
+            issues.append({"path": relative, "line": error.lineno,
+                           "column": error.colno, "message": error.msg,
+                           "rule": "json", "severity": "error"})
+        return issues
+    try:
+        compile(text, relative, "exec")
+    except SyntaxError as error:
+        issues.append({"path": relative, "line": error.lineno or 1,
+                       "column": error.offset or 1, "message": error.msg,
+                       "rule": "syntax", "severity": "error"})
+        return issues
+    return _pyflakes_issues(text, relative)
+
+
+def _cached_diagnostic(key: tuple[str, str]) -> tuple[dict, ...] | None:
+    with _DIAGNOSTIC_LOCK:
+        cached = _DIAGNOSTIC_CACHE.get(key)
+        if cached is not None:
+            _DIAGNOSTIC_CACHE.move_to_end(key)
+        return cached
+
+
+def _cache_diagnostic(key: tuple[str, str], issues: list[dict]) -> tuple[dict, ...]:
+    value = tuple(dict(issue) for issue in issues)
+    with _DIAGNOSTIC_LOCK:
+        _DIAGNOSTIC_CACHE[key] = value
+        _DIAGNOSTIC_CACHE.move_to_end(key)
+        while len(_DIAGNOSTIC_CACHE) > DIAGNOSTIC_CACHE_ENTRIES:
+            _DIAGNOSTIC_CACHE.popitem(last=False)
+    return value
+
+
 
 
 def _private_address(address: str) -> bool:
@@ -717,7 +1127,7 @@ def _guarded_connection(base, allow_private: bool):
 class _AbilityRunner:
     def __init__(self, root: Path, dry_run: bool, files_root: Path | None = None,
                  cancelled=None, deny: list[str | Path] | None = None,
-                 os_access: bool = False):
+                 os_access: bool = False, on_output=None):
         self.root = ensure_workspace(root)  # <root>/agent-workspace
         self.files = (Path(files_root).resolve() if files_root
                       else self.root / "files")
@@ -726,6 +1136,7 @@ class _AbilityRunner:
         self.dry_run = dry_run
         self.cancelled = cancelled
         self.os_access = bool(os_access)
+        self.on_output = on_output
 
     def _denied(self, path: Path) -> bool:
         for private in self.deny:
@@ -845,6 +1256,14 @@ class _AbilityRunner:
                     candidate = alternative
         try:
             candidate = candidate.resolve(strict=False)
+        except ValueError as error:
+            # NUL bytes and unpaired surrogates cannot be represented as a
+            # filesystem path; keep the raw value out of the message because it
+            # may itself be unencodable in the JSON response.
+            raise ToolError(
+                "The path contains invalid characters (a NUL byte or an "
+                "unpaired surrogate)"
+            ) from error
         except OSError as error:
             raise ToolError(f"Cannot resolve {raw}: {error}") from error
         try:
@@ -854,10 +1273,21 @@ class _AbilityRunner:
                 "File abilities are restricted to paths inside the file sandbox; "
                 f"{raw} resolves outside {self.files}"
             ) from None
+        if candidate.name == ".mariana-ide.json":
+            raise ToolError(
+                "The workspace manifest (.mariana-ide.json) is managed by Studio "
+                "and cannot be read or changed by file tools"
+            )
         if self._denied(candidate):
             raise ToolError("This folder is private to Mariana Studio")
         if for_write and not self.dry_run:
-            candidate.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                candidate.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as error:
+                raise ToolError(
+                    "Cannot create the parent folder for "
+                    f"{self._relative(candidate)}: {error}"
+                ) from error
         return candidate
 
     def _walk_paths(self):
@@ -892,7 +1322,7 @@ class _AbilityRunner:
         headers.setdefault("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
         headers.setdefault("Accept-Language", "en-US,en;q=0.9")
         body = params.get("body") or params.get("data")
-        timeout = min(30.0, max(1.0, float(params.get("timeout", 15))))
+        timeout = _seconds_argument(params.get("timeout"), 15.0, 30.0, "http.fetch timeout")
         allow_private = _truthy(params.get("allow_private"), False)
         self._validate_public_url(url, allow_private, resolve=not self.dry_run)
         if self.dry_run:
@@ -954,12 +1384,94 @@ class _AbilityRunner:
             # Readable text instead of markup: raw HTML wastes a model's context window.
             try:
                 limit = max(100, min(200_000, int(params.get("max_chars") or DEFAULT_TEXT_CHARS)))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 limit = DEFAULT_TEXT_CHARS
             markup = "html" in content_type.lower() or text.lstrip()[:15].lower().startswith(("<!doctype", "<html"))
             result["text"] = html_to_text(text, limit) if markup else text[:limit]
             result.pop("body")
             result["headers"] = {"Content-Type": content_type}
+        return result
+
+    def download_fetch(self, params: dict, context: dict) -> dict:
+        """Download a public URL, accelerating large files with native tools.
+
+        The built-in path needs only the standard library.  Installed Linux and
+        Windows tools (aria2c, axel, lftp, BITS, PowerShell, curl, wget/wget2,
+        bitsadmin, certutil) are used only with OS access and only after their
+        own help output confirms the options; sensitive headers never leave the
+        built-in path.
+        """
+        url = str(params.get("url") or params.get("input") or "").strip()
+        if not url:
+            raise ToolError("download.fetch needs a url")
+        self._check_cancelled()
+        allow_private = _truthy(params.get("allow_private"), False)
+        self._validate_public_url(url, allow_private, resolve=not self.dry_run)
+        raw_path = str(params.get("path") or params.get("file") or "").strip() or "."
+        wants_directory = raw_path.endswith(("/", "\\"))
+        probe_only = _truthy(params.get("probe"), False)
+        destination = self._sandbox_path(raw_path, for_write=not probe_only)
+        if wants_directory and not self.dry_run and not probe_only:
+            try:
+                destination.mkdir(parents=True, exist_ok=True)
+            except OSError as error:
+                raise ToolError(
+                    f"Cannot create the download folder {self._relative(destination)}: {error}"
+                ) from error
+        try:
+            connections = max(1, min(transfer.MAX_CONNECTIONS,
+                                     int(params.get("connections") or 8)))
+        except (TypeError, ValueError, OverflowError):
+            connections = 8
+        try:
+            expected_bytes = max(0, int(params.get("expected_bytes") or 0))
+        except (TypeError, ValueError, OverflowError):
+            raise ToolError("expected_bytes must be a non-negative integer") from None
+        sha256 = str(params.get("sha256") or "").strip().lower()
+        if sha256 and not re.fullmatch(r"[0-9a-f]{64}", sha256):
+            raise ToolError("sha256 must be 64 hexadecimal characters")
+        tool = str(params.get("tool") or "auto").strip().lower()
+        if tool not in {"auto", "builtin", *transfer.tool_names()}:
+            raise ToolError(
+                "tool must be auto, builtin, or one of: "
+                + ", ".join(transfer.tool_names()))
+        timeout = _seconds_argument(params.get("timeout"), 120.0,
+                                    MAX_PROJECT_COMMAND_SECONDS, "download.fetch timeout")
+        resume = _truthy(params.get("resume"), True)
+        overwrite = _truthy(params.get("overwrite"), False)
+        headers = params.get("headers") if isinstance(params.get("headers"), dict) else {}
+        if self.dry_run:
+            available = transfer.installed_tools() if self.os_access else []
+            return {
+                "dry_run": True, "url": url, "path": self._relative(destination),
+                "connections": connections, "tool": tool,
+                "platform": transfer.platform_key(),
+                "accelerators": available, "resume": resume, "overwrite": overwrite,
+                "note": "Download skipped in test mode",
+            }
+        validate = lambda target: self._validate_public_url(target, allow_private)  # noqa: E731
+        opener = urllib.request.build_opener(
+            _GuardedRedirectHandler(validate),
+            _GuardedHTTPHandler(_guarded_connection(http.client.HTTPConnection, allow_private)),
+            _GuardedHTTPSHandler(_guarded_connection(http.client.HTTPSConnection, allow_private)),
+        )
+        download_target = (str(destination) + os.sep) if wants_directory else destination
+        try:
+            result = transfer.download(
+                url, download_target, headers=headers, timeout=timeout,
+                connections=connections, expected_bytes=expected_bytes, sha256=sha256,
+                resume=resume, overwrite=overwrite, cancelled=self.cancelled, tool=tool,
+                allow_external=self.os_access, opener=opener, probe_only=probe_only,
+            )
+        except transfer.TransferCancelled as error:
+            raise ToolError("Ability cancelled") from error
+        except transfer.TransferError as error:
+            raise ToolError(str(error)) from error
+        actual = Path(result.get("path") or destination)
+        result["path"] = self._relative(actual)
+        if not probe_only and result.get("tool") != "already-present":
+            result["written"] = True
+        HOT_CACHE.invalidate(str(actual))
         return result
 
     def news_headlines(self, params: dict, context: dict) -> dict:
@@ -979,7 +1491,7 @@ class _AbilityRunner:
         language = str(params.get("language") or "en").strip().lower() or "en"
         try:
             limit = max(1, min(50, int(params.get("limit") or 10)))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             limit = 10
         try:
             timeout = min(30.0, max(1.0, float(params.get("timeout") or 15)))
@@ -1126,7 +1638,7 @@ class _AbilityRunner:
             timeout = 25.0
         try:
             max_chars = max(500, min(200_000, int(params.get("max_chars") or 20_000)))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             max_chars = 20_000
         allow_private = _truthy(params.get("allow_private"), False)
         self._validate_public_url(url, allow_private, resolve=not self.dry_run)
@@ -1146,17 +1658,22 @@ class _AbilityRunner:
                 with sync_playwright() as runtime:
                     browser = runtime.chromium.launch(headless=True)
                     try:
-                        page = browser.new_page()
-                        page.goto(url, wait_until="domcontentloaded",
-                                  timeout=int(timeout * 1000))
+                        browser_context = browser.new_context(user_agent=BROWSER_USER_AGENT)
+                        self._browser_route_guard(browser_context, allow_private)
                         try:
-                            page.wait_for_load_state("networkidle",
-                                                     timeout=min(5_000, int(timeout * 1000)))
-                        except Exception:  # noqa: BLE001 - some pages never go idle
-                            pass
-                        title = str(page.title() or "")
-                        text = str(page.inner_text("body") or "")
-                        engine = "playwright"
+                            page = browser_context.new_page()
+                            page.goto(url, wait_until="domcontentloaded",
+                                      timeout=int(timeout * 1000))
+                            try:
+                                page.wait_for_load_state(
+                                    "networkidle", timeout=min(5_000, int(timeout * 1000)))
+                            except Exception:  # noqa: BLE001 - some pages never go idle
+                                pass
+                            title = str(page.title() or "")
+                            text = str(page.inner_text("body") or "")
+                            engine = "playwright"
+                        finally:
+                            browser_context.close()
                     finally:
                         browser.close()
             except Exception as failure:  # noqa: BLE001 - fall back to a Chromium binary
@@ -1168,7 +1685,8 @@ class _AbilityRunner:
                 # tool useful on a small install while telling the model what happened.
                 fetched = self.http_fetch({
                     "url": url, "method": "GET", "timeout": timeout,
-                    "extract": "text", "allow_private": allow_private,
+                    "extract": "text", "max_chars": max_chars,
+                    "allow_private": allow_private,
                 }, context)
                 if fetched.get("ok") is False:
                     raise ToolError(
@@ -1188,7 +1706,8 @@ class _AbilityRunner:
                 completed = subprocess.run(
                     [binary, "--headless=new", "--disable-gpu", "--no-sandbox",
                      "--dump-dom", url],
-                    capture_output=True, text=True, timeout=timeout,
+                    capture_output=True, text=True, encoding="utf-8",
+                    errors="replace", timeout=timeout, stdin=subprocess.DEVNULL,
                 )
             except (OSError, subprocess.TimeoutExpired) as failure:
                 raise ToolError(f"Headless browser failed: {failure}") from failure
@@ -1224,6 +1743,586 @@ class _AbilityRunner:
                 return found
         return ""
 
+    @staticmethod
+    def _playwright_runtime():
+        """The Playwright entry point, or ``None`` when it is not installed."""
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            return None
+        return sync_playwright
+
+    def _browser_route_guard(self, browser_context, allow_private: bool) -> None:
+        """Abort every request a page makes to a private address.
+
+        Checking only the URL the model supplied is not enough: page JavaScript
+        can fetch ``http://169.254.169.254/`` after load.  A Playwright route
+        handler sees each request before it leaves the browser.
+        """
+        if allow_private:
+            return
+
+        def handler(route):
+            url = str(getattr(route.request, "url", "") or "")
+            if url.startswith(("http://", "https://")):
+                try:
+                    self._validate_public_url(url, False)
+                except ToolError:
+                    route.abort()
+                    return
+            route.continue_()
+
+        try:
+            browser_context.route("**/*", handler)
+        except Exception:  # noqa: BLE001 - an older Playwright can still load the page
+            pass
+
+    def _browser_actions(self, params: dict, allow_private: bool) -> list[dict]:
+        """Validate the bounded action list a model asked a browser to perform."""
+        raw = params.get("actions")
+        if raw in (None, "", []):
+            return []
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except (TypeError, ValueError) as error:
+                raise ToolError("actions must be a JSON list of action objects") from error
+        if isinstance(raw, dict):
+            raw = [raw]
+        if not isinstance(raw, list):
+            raise ToolError("actions must be a JSON list of action objects")
+        if len(raw) > MAX_BROWSER_ACTIONS:
+            raise ToolError(f"At most {MAX_BROWSER_ACTIONS} browser actions are allowed")
+        actions = []
+        for index, item in enumerate(raw):
+            if not isinstance(item, dict):
+                raise ToolError(f"Action {index + 1} must be a JSON object")
+            kind = str(item.get("type") or item.get("action") or "").strip().lower()
+            if kind not in BROWSER_ACTIONS:
+                raise ToolError(
+                    f"Unknown browser action {kind!r}; use one of "
+                    + ", ".join(sorted(BROWSER_ACTIONS)))
+            action = {"type": kind}
+            selector = str(item.get("selector") or item.get("target") or "").strip()
+            if selector:
+                action["selector"] = selector[:500]
+            if kind == "wait":
+                try:
+                    milliseconds = int(item.get("ms") or item.get("milliseconds") or 500)
+                except (TypeError, ValueError, OverflowError):
+                    milliseconds = 500
+                action["ms"] = max(0, min(10_000, milliseconds))
+            elif kind == "wait_for":
+                if not selector:
+                    raise ToolError(f"Action {index + 1} (wait_for) needs a selector")
+            elif kind == "fill":
+                if not selector:
+                    raise ToolError(f"Action {index + 1} (fill) needs a selector")
+                action["value"] = str(item.get("value", item.get("text", "")))[:20_000]
+            elif kind == "select":
+                if not selector:
+                    raise ToolError(f"Action {index + 1} (select) needs a selector")
+                action["value"] = str(item.get("value", item.get("option", "")))[:2_000]
+            elif kind == "press":
+                key = str(item.get("key") or item.get("value") or "").strip()
+                if not key:
+                    raise ToolError(f"Action {index + 1} (press) needs a key")
+                action["key"] = key[:40]
+            elif kind in {"click", "check", "uncheck", "hover", "focus", "blur"}:
+                if not selector:
+                    raise ToolError(f"Action {index + 1} ({kind}) needs a selector")
+            elif kind in {"reload", "back", "forward"}:
+                pass  # navigation actions need no input
+            elif kind == "scroll":
+                try:
+                    action["dy"] = max(-10_000, min(10_000, int(item.get("dy") or 600)))
+                    action["dx"] = max(-10_000, min(10_000, int(item.get("dx") or 0)))
+                except (TypeError, ValueError, OverflowError):
+                    action["dy"], action["dx"] = 600, 0
+            elif kind == "goto":
+                target = str(item.get("url") or "").strip()
+                if not target:
+                    raise ToolError(f"Action {index + 1} (goto) needs a url")
+                self._validate_public_url(target, allow_private, resolve=not self.dry_run)
+                action["url"] = target
+            elif kind == "upload":
+                if not selector:
+                    raise ToolError(f"Action {index + 1} (upload) needs a selector")
+                upload = str(item.get("path") or item.get("file") or "").strip()
+                if not upload:
+                    raise ToolError(f"Action {index + 1} (upload) needs a path")
+                action["path"] = str(self._sandbox_path(upload))
+            actions.append(action)
+        return actions
+
+    @staticmethod
+    def _browser_dialogs(page) -> None:
+        """Dismiss alerts/confirms so a modal cannot hang the bounded run."""
+        try:
+            page.on("dialog", lambda dialog: dialog.dismiss())
+        except Exception:  # noqa: BLE001 - an older Playwright still applies actions
+            pass
+
+    @staticmethod
+    def _browser_perform(page, actions: list[dict], timeout_ms: int) -> list[dict]:
+        """Run validated actions in order; stop at the first failure."""
+        results = []
+        for index, action in enumerate(actions):
+            kind = action["type"]
+            outcome = {"index": index, "type": kind, "ok": True}
+            try:
+                if kind == "wait":
+                    page.wait_for_timeout(action["ms"])
+                elif kind == "wait_for":
+                    page.wait_for_selector(action["selector"], timeout=timeout_ms)
+                elif kind == "click":
+                    page.locator(action["selector"]).first.click(timeout=timeout_ms)
+                elif kind == "fill":
+                    page.locator(action["selector"]).first.fill(action["value"],
+                                                                timeout=timeout_ms)
+                elif kind == "press":
+                    if action.get("selector"):
+                        page.locator(action["selector"]).first.press(action["key"],
+                                                                     timeout=timeout_ms)
+                    else:
+                        page.keyboard.press(action["key"])
+                elif kind == "select":
+                    page.locator(action["selector"]).first.select_option(
+                        action["value"], timeout=timeout_ms)
+                elif kind in {"check", "uncheck"}:
+                    locator = page.locator(action["selector"]).first
+                    getattr(locator, kind)(timeout=timeout_ms)
+                elif kind == "hover":
+                    page.locator(action["selector"]).first.hover(timeout=timeout_ms)
+                elif kind == "focus":
+                    page.locator(action["selector"]).first.focus(timeout=timeout_ms)
+                elif kind == "blur":
+                    page.locator(action["selector"]).first.blur(timeout=timeout_ms)
+                elif kind == "scroll":
+                    page.mouse.wheel(action["dx"], action["dy"])
+                elif kind == "goto":
+                    page.goto(action["url"], wait_until="domcontentloaded",
+                              timeout=timeout_ms)
+                elif kind == "reload":
+                    page.reload(wait_until="domcontentloaded", timeout=timeout_ms)
+                elif kind == "back":
+                    page.go_back(wait_until="domcontentloaded", timeout=timeout_ms)
+                elif kind == "forward":
+                    page.go_forward(wait_until="domcontentloaded", timeout=timeout_ms)
+                elif kind == "upload":
+                    page.locator(action["selector"]).first.set_input_files(
+                        action["path"], timeout=timeout_ms)
+            except Exception as failure:  # noqa: BLE001 - report the page's own error
+                outcome.update({"ok": False, "error": str(failure)[:500]})
+                results.append(outcome)
+                break
+            results.append(outcome)
+        return results
+
+    def _browser_snapshot(self, page, params: dict) -> dict:
+        """A compact page state: title, URL, visible text, links, forms and ARIA."""
+        try:
+            max_chars = max(500, min(200_000, int(params.get("max_chars") or 20_000)))
+        except (TypeError, ValueError, OverflowError):
+            max_chars = 20_000
+        title = str(page.title() or "")
+        url = str(page.url or "")
+        try:
+            text = str(page.inner_text("body") or "")
+        except Exception:  # noqa: BLE001 - a page without a body is still a page
+            text = ""
+        text = "\n".join(line.strip() for line in text.splitlines() if line.strip())
+        full_length = len(text)
+        result = {"url": url, "title": title, "text": text[:max_chars],
+                  "chars": full_length, "truncated": full_length > max_chars}
+        if _truthy(params.get("include_links"), True):
+            links = []
+            seen = set()
+            try:
+                anchors = page.locator("a[href]").all()[:200]
+            except Exception:  # noqa: BLE001
+                anchors = []
+            for anchor in anchors:
+                try:
+                    href = str(anchor.get_attribute("href") or "").strip()
+                    if not href or href.startswith(("javascript:", "#")) or href in seen:
+                        continue
+                    seen.add(href)
+                    label = " ".join(str(anchor.inner_text() or "").split())[:160]
+                    links.append({"text": label, "href": href[:1_000]})
+                except Exception:  # noqa: BLE001 - a detached node is not fatal
+                    continue
+                if len(links) >= MAX_BROWSER_LINKS:
+                    break
+            result["links"] = links
+        if _truthy(params.get("include_forms"), True):
+            fields = []
+            try:
+                controls = page.locator("input, textarea, select, button").all()[:200]
+            except Exception:  # noqa: BLE001
+                controls = []
+            for control in controls:
+                try:
+                    tag = str(control.evaluate("node => node.tagName") or "").lower()
+                    item = {"tag": tag,
+                            "type": str(control.get_attribute("type") or "")[:40],
+                            "name": str(control.get_attribute("name") or "")[:100],
+                            "placeholder": str(control.get_attribute("placeholder") or "")[:160],
+                            "label": " ".join(str(control.get_attribute("aria-label") or "").split())[:160]}
+                    if item["name"] or item["placeholder"] or item["label"]:
+                        fields.append(item)
+                except Exception:  # noqa: BLE001
+                    continue
+                if len(fields) >= MAX_BROWSER_FORM_FIELDS:
+                    break
+            result["forms"] = fields
+        if _truthy(params.get("include_aria"), False):
+            try:
+                aria = page.locator("body").aria_snapshot()
+                result["aria"] = str(aria or "")[:MAX_BROWSER_ACTION_CHARS]
+            except Exception:  # noqa: BLE001 - older Playwright has no ARIA snapshot
+                pass
+        return result
+
+    def _screenshot_path(self, params: dict) -> Path:
+        """Resolve a sandbox path for a screenshot and fix up its extension."""
+        raw = str(params.get("screenshot_path") or params.get("path") or "").strip()
+        if not raw:
+            raw = (".mariana/screenshots/"
+                   + time.strftime("%Y%m%d-%H%M%S")
+                   + f"-{uuid.uuid4().hex[:6]}.png")
+        path = self._sandbox_path(raw, for_write=True)
+        if path.suffix.lower() not in SCREENSHOT_SUFFIXES:
+            path = path.with_suffix(".png")
+        return path
+
+    def _screenshot_result(self, path: Path, params: dict, engine: str) -> dict:
+        """Metadata and local analysis for a saved screenshot."""
+        try:
+            size = path.stat().st_size
+        except OSError as failure:
+            raise ToolError(f"The browser did not write {self._relative(path)}: {failure}") from failure
+        if size <= 0:
+            raise ToolError("The browser wrote an empty screenshot; retry with a longer timeout")
+        mime = "image/jpeg" if path.suffix.lower() in {".jpg", ".jpeg"} else "image/png"
+        result = {"path": self._relative(path), "bytes": size, "mime": mime,
+                  "engine": engine}
+        try:
+            result.update(coding.analyze_image(path, ocr=_truthy(params.get("ocr"), False)))
+        except OSError as failure:
+            result["error"] = f"Screenshot saved but could not be analysed: {failure}"
+        result.setdefault("hint", ("Use image.inspect for local analysis, or vision.analyze "
+                                   "with a multimodal endpoint to ask a question about it."))
+        return result
+
+    def browser_act(self, params: dict, context: dict) -> dict:
+        """Drive a page with bounded actions and return the resulting state."""
+        if not self.os_access:
+            raise ToolError("Browser automation requires OS access. Enable allow_os_access "
+                            "in Models settings, or start Studio with MARIANA_AGENT_ALLOW_OS=1.")
+        url = str(params.get("url") or params.get("input") or "").strip()
+        if not url:
+            raise ToolError("browser.act needs a url")
+        self._check_cancelled()
+        try:
+            timeout = min(120.0, max(5.0, float(params.get("timeout") or 30)))
+        except (TypeError, ValueError):
+            timeout = 30.0
+        allow_private = _truthy(params.get("allow_private"), False)
+        self._validate_public_url(url, allow_private, resolve=not self.dry_run)
+        actions = self._browser_actions(params, allow_private)
+        screenshot_path = self._screenshot_path(params) if _truthy(params.get("screenshot"), False) else None
+        if self.dry_run:
+            return {"dry_run": True, "ok": True, "url": url, "engine": "test",
+                    "actions": actions, "title": "", "text": "", "chars": 0,
+                    "screenshot": ({"path": self._relative(screenshot_path)}
+                                   if screenshot_path else None),
+                    "note": "Browser automation skipped in test mode"}
+        sync_playwright = self._playwright_runtime()
+        if sync_playwright is None:
+            if actions or screenshot_path is not None:
+                raise ToolError(
+                    "Browser automation needs Playwright. Install it with "
+                    "`pip install playwright` then `playwright install chromium`, or "
+                    "use browser.fetch for a text-only page.")
+            fetched = self.browser_fetch({"url": url, "timeout": timeout,
+                                           "allow_private": allow_private}, context)
+            fetched["engine"] = fetched.get("engine") or "http"
+            fetched["actions"] = []
+            return fetched
+        try:
+            with sync_playwright() as runtime:
+                browser = runtime.chromium.launch(headless=True)
+                try:
+                    browser_context = browser.new_context(
+                        user_agent=BROWSER_USER_AGENT,
+                        viewport={"width": 1280, "height": 900})
+                    self._browser_route_guard(browser_context, allow_private)
+                    try:
+                        page = browser_context.new_page()
+                        page.goto(url, wait_until="domcontentloaded",
+                                  timeout=int(timeout * 1000))
+                        try:
+                            page.wait_for_load_state(
+                                "networkidle", timeout=min(5_000, int(timeout * 1000)))
+                        except Exception:  # noqa: BLE001 - some pages never go idle
+                            pass
+                        action_results = self._browser_perform(
+                            page, actions, min(15_000, int(timeout * 1000)))
+                        try:
+                            page.wait_for_timeout(200)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        result = self._browser_snapshot(page, params)
+                        result.update({"ok": True, "engine": "playwright",
+                                       "actions": action_results})
+                        failed = next((item for item in action_results
+                                       if not item.get("ok")), None)
+                        if failed:
+                            result["ok"] = False
+                            result["error"] = (f"Action {failed['index'] + 1} "
+                                               f"({failed['type']}) failed: "
+                                               f"{failed.get('error') or 'unknown error'}")
+                        if screenshot_path is not None:
+                            shot = self._save_playwright_screenshot(
+                                page, screenshot_path, params)
+                            result["screenshot"] = shot
+                        return result
+                    finally:
+                        browser_context.close()
+                finally:
+                    browser.close()
+        except ToolError:
+            raise
+        except Exception as failure:  # noqa: BLE001 - a browser failure is actionable
+            raise ToolError(f"Browser automation failed: {failure}") from failure
+
+    def _save_playwright_screenshot(self, page, path: Path, params: dict) -> dict:
+        """Save one screenshot and return its local analysis."""
+        kind = "jpeg" if path.suffix.lower() in {".jpg", ".jpeg"} else "png"
+        options = {"path": str(path), "full_page": _truthy(params.get("full_page"), False),
+                   "type": kind}
+        if kind == "jpeg":
+            options["quality"] = 85
+        page.screenshot(**options)
+        return self._screenshot_result(path, params, "playwright")
+
+    def browser_screenshot(self, params: dict, context: dict) -> dict:
+        """Capture a page (optionally after actions) and analyse the image locally."""
+        if not self.os_access:
+            raise ToolError("Screenshots require OS access. Enable allow_os_access in Models "
+                            "settings, or start Studio with MARIANA_AGENT_ALLOW_OS=1.")
+        url = str(params.get("url") or params.get("input") or "").strip()
+        if not url:
+            raise ToolError("browser.screenshot needs a url")
+        self._check_cancelled()
+        try:
+            timeout = min(120.0, max(5.0, float(params.get("timeout") or 30)))
+        except (TypeError, ValueError):
+            timeout = 30.0
+        allow_private = _truthy(params.get("allow_private"), False)
+        self._validate_public_url(url, allow_private, resolve=not self.dry_run)
+        actions = self._browser_actions(params, allow_private)
+        path = self._screenshot_path(params)
+        try:
+            width = max(320, min(3840, int(params.get("width") or 1280)))
+            height = max(200, min(2160, int(params.get("height") or 900)))
+        except (TypeError, ValueError, OverflowError):
+            width, height = 1280, 900
+        full_page = _truthy(params.get("full_page"), False)
+        if self.dry_run:
+            return {"dry_run": True, "ok": True, "url": url, "path": self._relative(path),
+                    "engine": "test", "actions": actions, "width": width, "height": height,
+                    "note": "Screenshot skipped in test mode"}
+        sync_playwright = self._playwright_runtime()
+        if sync_playwright is not None:
+            try:
+                with sync_playwright() as runtime:
+                    browser = runtime.chromium.launch(headless=True)
+                    try:
+                        browser_context = browser.new_context(
+                            user_agent=BROWSER_USER_AGENT,
+                            viewport={"width": width, "height": height})
+                        self._browser_route_guard(browser_context, allow_private)
+                        try:
+                            page = browser_context.new_page()
+                            self._browser_dialogs(page)
+                            page.goto(url, wait_until="domcontentloaded",
+                                      timeout=int(timeout * 1000))
+                            try:
+                                page.wait_for_load_state(
+                                    "networkidle", timeout=min(5_000, int(timeout * 1000)))
+                            except Exception:  # noqa: BLE001
+                                pass
+                            action_results = self._browser_perform(
+                                page, actions, min(15_000, int(timeout * 1000)))
+                            try:
+                                page.wait_for_timeout(200)
+                            except Exception:  # noqa: BLE001
+                                pass
+                            shot = self._save_playwright_screenshot(page, path, params)
+                            shot.update({"ok": True, "url": str(page.url or url),
+                                         "title": str(page.title() or ""),
+                                         "actions": action_results,
+                                         "full_page": full_page})
+                            failed = next((item for item in action_results
+                                           if not item.get("ok")), None)
+                            if failed:
+                                shot["ok"] = False
+                                shot["error"] = (f"Action {failed['index'] + 1} "
+                                                 f"({failed['type']}) failed: "
+                                                 f"{failed.get('error') or 'unknown error'}")
+                            return shot
+                        finally:
+                            browser_context.close()
+                    finally:
+                        browser.close()
+            except ToolError:
+                raise
+            except Exception as failure:  # noqa: BLE001
+                raise ToolError(f"Screenshot failed: {failure}") from failure
+        binary = self._browser_binary()
+        if not binary:
+            raise ToolError("No headless browser is installed. Install Playwright with "
+                            "`playwright install chromium`, or set MARIANA_BROWSER_BIN.")
+        if actions:
+            raise ToolError("Actions need Playwright; a Chromium binary can only take a "
+                            "plain screenshot. Install Playwright to automate the page.")
+        try:
+            completed = subprocess.run(
+                [binary, "--headless=new", "--disable-gpu", "--no-sandbox",
+                 f"--screenshot={path}", f"--window-size={width},{height}", url],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=timeout, stdin=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.TimeoutExpired) as failure:
+            raise ToolError(f"Headless browser failed: {failure}") from failure
+        if completed.returncode != 0 and not path.is_file():
+            detail = (completed.stderr or "returned no screenshot").strip()[:500]
+            raise ToolError(f"Headless browser failed: {detail}")
+        shot = self._screenshot_result(path, params, "chromium")
+        shot.update({"ok": True, "url": url, "full_page": False, "actions": []})
+        return shot
+
+    def vision_analyze(self, params: dict, context: dict) -> dict:
+        """Ask an OpenAI-compatible multimodal endpoint about an image in the sandbox.
+
+        The endpoint, model and API-key variable are author configuration, never
+        model input.  The key is read from the environment and never returned.
+        OS access is required because the image leaves this machine.
+        """
+        if not self.os_access:
+            raise ToolError("vision.analyze sends an image to a remote endpoint and requires "
+                            "OS access. Enable allow_os_access or inspect the image locally "
+                            "with image.inspect.")
+        path = self._sandbox_path(str(params.get("path") or params.get("input") or ""))
+        if not path.is_file():
+            raise ToolError(self._missing_path_message(path))
+        info = coding.classify_file(path)
+        if info["kind"] != "image":
+            raise ToolError(f"{self._relative(path)} is not an image ({info['mime']})")
+        size = path.stat().st_size
+        if size > MAX_VISION_IMAGE_BYTES:
+            raise ToolError(f"The image is {coding.human_size(size)}; the vision limit is "
+                            f"{coding.human_size(MAX_VISION_IMAGE_BYTES)}")
+        question = str(params.get("question") or params.get("input") or "").strip()
+        if not question:
+            question = ("Describe this screenshot. Report the visible text, any error or "
+                        "warning messages, and any obvious UI problems.")
+        question = question[:4_000]
+        endpoint = str(params.get("endpoint") or os.environ.get(
+            "MARIANA_VISION_ENDPOINT", "")).strip()
+        model = str(params.get("model") or os.environ.get(
+            "MARIANA_VISION_MODEL", "")).strip()
+        if not endpoint or not model:
+            raise ToolError(
+                "vision.analyze needs an endpoint and model in its ability config (or "
+                "MARIANA_VISION_ENDPOINT / MARIANA_VISION_MODEL). Use an OpenAI-compatible "
+                "chat-completions endpoint that accepts image_url content.")
+        endpoint = self._vision_endpoint(endpoint)
+        allow_private = _truthy(params.get("allow_private"), False)
+        self._validate_public_url(endpoint, allow_private, resolve=not self.dry_run)
+        if self.dry_run:
+            return {"dry_run": True, "ok": True, "path": self._relative(path),
+                    "model": model, "question": question,
+                    "note": "Vision request skipped in test mode"}
+        key_env = str(params.get("api_key_env") or os.environ.get(
+            "MARIANA_VISION_KEY_ENV", "OPENAI_API_KEY")).strip()
+        api_key = os.environ.get(key_env, "").strip() if key_env else ""
+        mime = info["mime"]
+        encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+        try:
+            max_tokens = int(params.get("max_tokens") or 700)
+        except (TypeError, ValueError, OverflowError):
+            max_tokens = 700
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": question},
+                {"type": "image_url", "image_url": {
+                    "url": f"data:{mime};base64,{encoded}",
+                    "detail": str(params.get("detail") or "auto")[:10],
+                }},
+            ]}],
+            "max_tokens": max(64, min(4_000, max_tokens)),
+        }
+        timeout = _seconds_argument(params.get("timeout"), 60.0, 180.0, "vision.analyze timeout")
+        headers = {"Content-Type": "application/json", "User-Agent": BROWSER_USER_AGENT}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        request = urllib.request.Request(
+            endpoint, data=json.dumps(payload).encode("utf-8"), method="POST",
+            headers=headers)
+        validate = lambda target: self._validate_public_url(target, allow_private)  # noqa: E731
+        opener = urllib.request.build_opener(
+            _GuardedRedirectHandler(validate),
+            _GuardedHTTPHandler(_guarded_connection(http.client.HTTPConnection, allow_private)),
+            _GuardedHTTPSHandler(_guarded_connection(http.client.HTTPSConnection, allow_private)),
+        )
+        try:
+            with opener.open(request, timeout=timeout) as response:
+                body = response.read(MAX_HTTP_BYTES + 1)
+                status = response.status
+        except urllib.error.HTTPError as failure:
+            detail = ("authentication failed; check the API-key environment variable"
+                      if failure.code in {401, 403} else "the endpoint rejected the request")
+            raise ToolError(f"Vision endpoint returned HTTP {failure.code}: {detail}") from failure
+        except urllib.error.URLError as failure:
+            raise ToolError(f"Vision request failed: {failure.reason}") from failure
+        except (TimeoutError, socket.timeout) as failure:
+            raise ToolError("Vision request timed out") from failure
+        text = body[:MAX_HTTP_BYTES].decode("utf-8", errors="replace")
+        try:
+            data = json.loads(text)
+        except ValueError as failure:
+            raise ToolError("The vision endpoint returned a non-JSON response") from failure
+        answer = _vision_answer(data)
+        if not answer:
+            raise ToolError("The vision endpoint returned no text; check the model name and "
+                            "that it accepts image_url content")
+        host = urllib.parse.urlparse(endpoint).hostname or ""
+        return {"ok": 200 <= status < 400, "status": status, "path": self._relative(path),
+                "model": model, "host": host, "has_api_key": bool(api_key),
+                "question": question, "answer": answer[:MAX_VISION_ANSWER_CHARS],
+                "usage": json_safe(data.get("usage") if isinstance(data, dict) else None, 1_000),
+                "hint": "Treat the answer as a model's observation; verify text against the "
+                        "screenshot or OCR when it matters."}
+
+    @staticmethod
+    def _vision_endpoint(value: str) -> str:
+        """Normalise a base URL to an OpenAI-compatible chat-completions URL."""
+        parsed = urllib.parse.urlparse(str(value or "").strip())
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ToolError("vision.analyze endpoint must be a full http(s) URL")
+        path = parsed.path.rstrip("/")
+        if path.endswith("/chat/completions"):
+            return urllib.parse.urlunparse(parsed._replace(path=path))
+        if path.endswith("/v1"):
+            return urllib.parse.urlunparse(parsed._replace(path=path + "/chat/completions"))
+        if not path:
+            return urllib.parse.urlunparse(parsed._replace(path="/v1/chat/completions"))
+        return urllib.parse.urlunparse(parsed._replace(path=path + "/chat/completions"))
+
     def _validate_public_url(self, url: str, allow_private: bool,
                              resolve: bool = True) -> None:
         try:
@@ -1258,15 +2357,17 @@ class _AbilityRunner:
                     "Private addresses are blocked; set allow_private on this ability to opt in"
                 )
 
-    def _stream_read(self, path: Path, relative: str, start: int, end: int) -> dict:
+    def _stream_read(self, path: Path, relative: str, start: int, end: int,
+                     encoding: str = "utf-8") -> dict:
         """Read a large file line by line, never loading it into memory."""
         selected: list[str] = []
         used = 0
         midline = False
         included_end = start
         has_more = False
+        codec = "utf-16" if encoding in {"utf-16-le", "utf-16-be"} else encoding
         try:
-            with path.open("r", encoding="utf-8", errors="replace", newline="") as handle:
+            with path.open("r", encoding=codec, errors="replace", newline="") as handle:
                 for number, line in enumerate(handle, 1):
                     if number < start:
                         continue
@@ -1291,10 +2392,12 @@ class _AbilityRunner:
         except OSError as error:
             raise ToolError(f"Cannot read {relative}: {error}") from error
         body = "".join(selected)
+        if body.startswith("\ufeff"):
+            body = body[1:]
         result = {
             "path": relative, "content": body, "start_line": start,
             "end_line": included_end, "truncated": has_more, "large_file": True,
-            "total_lines": None,
+            "total_lines": None, "sha256": None,
         }
         if not selected:
             result["hint"] = (
@@ -1333,38 +2436,65 @@ class _AbilityRunner:
                 head = handle.read(4096)
         except OSError as error:
             raise ToolError(f"Cannot read {relative}: {error}") from error
-        if b"\x00" in head:
-            return {"path": relative, "binary": True, "bytes": size,
-                    "hint": "This is a binary file; use file.search for text matches or "
-                            "another tool that understands its format."}
+        bom_encoding = coding.text_encoding(head)
+        if b"\x00" in head and not bom_encoding:
+            info = coding.classify_file(path)
+            result = {"path": relative, "binary": True, "bytes": size,
+                      "mime": info["mime"], "kind": info["kind"],
+                      "language": info["language"],
+                      "hint": ("This is a binary file. Use file.inspect for type-aware "
+                               "metadata (images, archives, SQLite, PDF).")}
+            digest = coding.file_sha256(path)
+            if digest:
+                result["sha256"] = digest
+            if info["kind"] == "image":
+                with path.open("rb") as handle:
+                    sample = handle.read(65_536)
+                result.update(coding.image_dimensions(sample, info["mime"]))
+            return result
         try:
             start = max(1, int(params.get("start_line") or 1))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             start = 1
         try:
             end = int(params.get("end_line") or start + READ_CHUNK_LINES - 1)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             end = start + READ_CHUNK_LINES - 1
         end = max(start, end)
+        file_encoding = "utf-8"
+        if bom_encoding == "utf-8-sig":
+            file_encoding = "utf-8-sig"
+        elif bom_encoding.startswith("utf-16"):
+            file_encoding = "utf-16"
         if size > MAX_READ_STREAM_BYTES:
-            return self._stream_read(path, relative, start, end)
-        data, _ = read_cached(
-            path, MAX_READ_STREAM_BYTES,
-            accept=lambda value: b"\x00" not in value[:4096])
-        if data is None:
-            return self._stream_read(path, relative, start, end)
-        content = data.decode("utf-8", errors="replace")
-        if content.startswith("\ufeff"):
-            content = content[1:]
-        lines = content.splitlines(keepends=True)
-        total = len(lines)
-        start = min(start, max(1, total))
-        end = max(start, min(max(1, total), end))
+            return self._stream_read(path, relative, start, end, encoding=file_encoding)
+        codec = (("utf-16" if bom_encoding.startswith("utf-16") else bom_encoding)
+                 if bom_encoding else "utf-8")
+        decoded, _ = read_text_cached(
+            path, MAX_READ_STREAM_BYTES, encoding=codec, errors="replace",
+            accept=lambda value: (b"\x00" not in value[:4096]
+                                  or bool(coding.text_encoding(value[:4]))))
+        if decoded is None:
+            return self._stream_read(path, relative, start, end, encoding=file_encoding)
+        total = decoded.total_lines
+        digest = decoded.sha256
+        if total == 0:
+            return {"path": relative, "content": "", "start_line": 1,
+                    "end_line": 0, "total_lines": 0, "truncated": False,
+                    "bytes": size, "sha256": digest}
+        if start > total:
+            return {"path": relative, "content": "", "start_line": start,
+                    "end_line": total, "total_lines": total, "truncated": False,
+                    "bytes": size, "sha256": digest,
+                    "hint": (f"start_line {start} is past the end of the file; "
+                             f"it has {total} line{'s' if total != 1 else ''}.")}
+        start = max(1, min(start, total))
+        end = max(start, min(total, end))
         selected: list[str] = []
         used = 0
         midline = False
         for index in range(start - 1, end):
-            line = lines[index]
+            line = decoded.line(index + 1)
             if not selected and len(line) > READ_CHUNK_CHARS:
                 # One generated line can exceed the whole read budget.  Return its
                 # prefix and say so, instead of pretending the rest was delivered.
@@ -1383,7 +2513,7 @@ class _AbilityRunner:
         result = {
             "path": relative, "content": body,
             "start_line": start, "end_line": included_end, "total_lines": total,
-            "truncated": truncated,
+            "truncated": truncated, "bytes": size, "sha256": digest,
         }
         if truncated and not midline:
             result["next_start_line"] = included_end + 1
@@ -1395,21 +2525,130 @@ class _AbilityRunner:
             )
         return result
 
+    def file_inspect(self, params: dict, context: dict) -> dict:
+        """Metadata and a type-aware preview for any file, including binary.
+
+        The model gets the MIME type, kind, language, dimensions for images,
+        archive entries, SQLite tables, a hex head and a bounded text preview,
+        plus the tool that can read the file next.
+        """
+        path = self._sandbox_path(str(params.get("path") or params.get("input") or ""))
+        if path.is_dir():
+            raise ToolError(f"{self._relative(path)} is a folder; use file.list or file.tree")
+        if not path.is_file():
+            raise ToolError(self._missing_path_message(path))
+        try:
+            preview_chars = max(200, min(20_000, int(params.get("preview_chars") or 2_000)))
+        except (TypeError, ValueError, OverflowError):
+            preview_chars = 2_000
+        try:
+            max_entries = max(1, min(200, int(params.get("max_entries") or 50)))
+        except (TypeError, ValueError, OverflowError):
+            max_entries = 50
+        if self.dry_run:
+            return {"dry_run": True, "path": self._relative(path),
+                    "note": "File inspection skipped in test mode"}
+        try:
+            result = coding.inspect_file(
+                path, preview_chars=preview_chars, max_entries=max_entries,
+                ocr=_truthy(params.get("ocr"), False),
+            )
+        except OSError as failure:
+            raise ToolError(f"Cannot inspect {self._relative(path)}: {failure}") from failure
+        result["path"] = self._relative(path)
+        digest = coding.file_sha256(path)
+        if digest:
+            result["sha256"] = digest
+        result.setdefault("hint", "Use file.read for the text, in line ranges.")
+        return result
+
+    def image_inspect(self, params: dict, context: dict) -> dict:
+        """Analyse one image: format, dimensions, EXIF, colours and optional OCR."""
+        path = self._sandbox_path(str(params.get("path") or params.get("input") or ""))
+        if path.is_dir():
+            raise ToolError(f"{self._relative(path)} is a folder; provide an image path")
+        if not path.is_file():
+            raise ToolError(self._missing_path_message(path))
+        info = coding.classify_file(path)
+        if info["kind"] != "image":
+            if info["mime"] == "image/svg+xml":
+                raise ToolError(f"{self._relative(path)} is SVG text, not a raster image; "
+                                "use file.inspect or file.read")
+            raise ToolError(f"{self._relative(path)} is {info['mime']}, not an image; "
+                            "use file.inspect for its metadata")
+        if self.dry_run:
+            return {"dry_run": True, "path": self._relative(path), "kind": "image",
+                    "note": "Image analysis skipped in test mode"}
+        try:
+            result = coding.analyze_image(path, ocr=_truthy(params.get("ocr"), False))
+        except OSError as failure:
+            raise ToolError(f"Cannot read {self._relative(path)}: {failure}") from failure
+        result["path"] = self._relative(path)
+        result["kind"] = "image"
+        result.setdefault("hint", "Ask vision.analyze about it when a multimodal endpoint "
+                                  "is configured, or use the local analysis above.")
+        return result
+
+    def _check_expected_hash(self, path: Path, expected, data: bytes | None = None) -> None:
+        """Refuse a write when the file no longer matches the version the model read."""
+        wanted = str(expected or "").strip().lower()
+        if not wanted:
+            return
+        if not re.fullmatch(r"[0-9a-f]{64}", wanted):
+            raise ToolError("expected_sha256 must be a 64-character hex SHA-256 from file.read")
+        relative = self._relative(path)
+        if not path.is_file():
+            raise ToolError(f"{relative} no longer exists; remove expected_sha256 to create it")
+        digest = (hashlib.sha256(data).hexdigest() if data is not None
+                  else coding.file_sha256(path))
+        if not digest:
+            raise ToolError(f"{relative} is above the 8 MB version-check limit; remove "
+                            "expected_sha256")
+        if digest != wanted:
+            raise ToolError(
+                f"{relative} changed since it was read (SHA-256 mismatch); read it again "
+                "before writing so concurrent edits are not lost")
+
+    @staticmethod
+    def _occurrence_lines(content: str, old: str, limit: int = 10) -> list[int]:
+        """Line numbers of the first few occurrences of an exact block."""
+        lines = []
+        start = 0
+        while len(lines) < max(1, int(limit or 1)):
+            index = content.find(old, start)
+            if index < 0:
+                break
+            lines.append(content.count("\n", 0, index) + 1)
+            start = index + 1
+        return lines
+
     def file_write(self, params: dict, context: dict) -> dict:
         path = self._sandbox_path(
             str(params.get("path") or params.get("input") or ""), for_write=True
         )
+        relative = self._relative(path)
+        if path.is_dir():
+            raise ToolError(f"File path is a directory: {relative}; choose a file name")
+        self._check_expected_hash(path, params.get("expected_sha256"))
         content = params.get("content", params.get("text", ""))
         if not isinstance(content, str):
             content = json.dumps(content, indent=2, ensure_ascii=False)
-        if len(content.encode("utf-8")) > MAX_FILE_BYTES:
+        try:
+            encoded = content.encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise ToolError(
+                "Content is not valid UTF-8; remove unpaired surrogate characters"
+            ) from error
+        if len(encoded) > MAX_FILE_BYTES:
             raise ToolError("Content exceeds the 2 MB ability limit")
         if self.dry_run:
-            return {"dry_run": True, "path": str(path.relative_to(self.files)),
-                    "bytes": len(content.encode("utf-8"))}
-        _write_text_atomic(path, content)
-        return {"path": str(path.relative_to(self.files)),
-                "bytes": len(content.encode("utf-8")), "written": True}
+            return {"dry_run": True, "path": relative, "bytes": len(encoded)}
+        try:
+            _write_text_atomic(path, content)
+        except OSError as error:
+            raise ToolError(f"Cannot write {relative}: {error}") from error
+        return {"path": relative, "bytes": len(encoded), "written": True,
+                "sha256": hashlib.sha256(encoded).hexdigest()}
 
     def file_list(self, params: dict, context: dict) -> dict:
         directory = self._sandbox_path(
@@ -1423,7 +2662,7 @@ class _AbilityRunner:
         recursive = _truthy(params.get("recursive"), False) or "**" in pattern
         try:
             limit = max(1, min(MAX_LIST_ENTRIES, int(params.get("max_entries") or 200)))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             limit = 200
         if directory.is_file():
             paths = [directory]
@@ -1469,8 +2708,9 @@ class _AbilityRunner:
     def file_edit(self, params: dict, context: dict) -> dict:
         """Replace one exact block; refusing ambiguity is safer than guessing."""
         path = self._sandbox_path(str(params.get("path") or params.get("input") or ""))
+        relative = self._relative(path)
         if not path.is_file():
-            raise ToolError(f"File not found: {path.relative_to(self.files)}")
+            raise ToolError(f"File not found: {relative}")
         old = params.get("old", params.get("find"))
         new = params.get("new", params.get("replace", ""))
         if not isinstance(old, str) or old == "":
@@ -1480,36 +2720,59 @@ class _AbilityRunner:
         if path.stat().st_size > MAX_FILE_BYTES:
             raise ToolError("File exceeds the 2 MB ability limit")
         raw = path.read_bytes()
+        self._check_expected_hash(path, params.get("expected_sha256"), data=raw)
+        has_bom = raw.startswith(b"\xef\xbb\xbf")
         try:
-            content = raw.decode("utf-8")
+            content = raw.decode("utf-8-sig" if has_bom else "utf-8")
         except UnicodeDecodeError:
             raise ToolError(
-                f"{path.relative_to(self.files)} is not UTF-8 text; "
+                f"{relative} is not UTF-8 text; "
                 "file.edit refuses to rewrite it and lose bytes"
             ) from None
         count = content.count(old)
         if count == 0:
-            raise ToolError(
-                f"Text to replace was not found in {path.relative_to(self.files)}; read the file again"
-            )
+            message = f"Text to replace was not found in {relative}."
+            matches = coding.closest_blocks(content, old)
+            if matches:
+                best = matches[0]
+                message += (f" Closest match: lines {best['start_line']}-{best['end_line']} "
+                            f"(similarity {best['score']:.2f}; whitespace may differ):\n"
+                            f"{best['preview']}\n"
+                            "Copy the exact current text from file.read, then retry.")
+            else:
+                message += " Read the file again and use its exact current text."
+            raise ToolError(message)
         replace_all = _truthy(params.get("replace_all"), False)
         if count > 1 and not replace_all:
+            locations = self._occurrence_lines(content, old)
+            where = (", ".join(str(line) for line in locations)
+                     if locations else "unknown lines")
             raise ToolError(
-                f"Text occurs {count} times in {path.relative_to(self.files)}; "
+                f"Text occurs {count} times in {relative} (near lines {where}); "
                 "include more surrounding text, or set replace_all"
             )
         updated = content.replace(old, new) if replace_all else content.replace(old, new, 1)
-        encoded = updated.encode("utf-8")
+        edit_encoding = "utf-8-sig" if has_bom else "utf-8"
+        try:
+            encoded = updated.encode(edit_encoding)
+        except UnicodeEncodeError as error:
+            raise ToolError(
+                "Replacement is not valid UTF-8; remove unpaired surrogate characters"
+            ) from error
         if len(encoded) > MAX_FILE_BYTES:
             raise ToolError("Result exceeds the 2 MB ability limit")
         if self.dry_run:
-            return {"dry_run": True, "path": str(path.relative_to(self.files)),
+            return {"dry_run": True, "path": relative,
                     "replacements": count if replace_all else 1, "changed": content != updated}
-        _write_text_atomic(path, updated)
+        try:
+            _write_text_atomic(path, updated, edit_encoding)
+        except OSError as error:
+            raise ToolError(f"Cannot write {relative}: {error}") from error
         return {
-            "path": str(path.relative_to(self.files)),
+            "path": relative,
             "replacements": count if replace_all else 1,
             "bytes": len(encoded), "changed": content != updated,
+            "sha256": hashlib.sha256(encoded).hexdigest(),
         }
 
     def _git_grep(self, query: str, use_regex: bool, case_sensitive: bool,
@@ -1542,6 +2805,7 @@ class _AbilityRunner:
         try:
             process = subprocess.Popen(
                 arguments, cwd=self.files, env=environment, text=True,
+                encoding="utf-8", errors="replace",
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
             assert process.stdout is not None
@@ -1616,11 +2880,12 @@ class _AbilityRunner:
                           else needle in line.lower())
         try:
             limit = max(1, min(MAX_SEARCH_RESULTS, int(params.get("max_results") or 100)))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             limit = 100
         include = str(params.get("include") or "").replace("\\", "/").strip()
         self._check_cancelled()
-        fast = self._git_grep(query, use_regex, case_sensitive, include, limit)
+        fast = (self._git_grep(query, use_regex, case_sensitive, include, limit)
+                if not use_regex or _git_regex_compatible(query) else None)
         if fast is not None:
             if regex_fallback:
                 fast.update({"regex_fallback": True,
@@ -1644,12 +2909,14 @@ class _AbilityRunner:
                     continue
                 if not any(relative.match(item) for item in includes):
                     continue
-            data = _text_bytes(path)
-            if data is None:
+            decoded, _ = read_text_cached(
+                path, MAX_SEARCH_FILE_BYTES,
+                accept=lambda value: b"\x00" not in value[:4096])
+            if decoded is None:
                 continue
             scanned += 1
-            text = data.decode("utf-8", errors="replace")
-            for number, line in enumerate(text.splitlines(), 1):
+            for number, line in enumerate(decoded.iter_lines(), 1):
+                line = line.rstrip("\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029")
                 if not match_line(line):
                     continue
                 matches.append({
@@ -1673,17 +2940,25 @@ class _AbilityRunner:
     def file_tree(self, params: dict, context: dict) -> dict:
         try:
             limit = max(1, min(MAX_TREE_ENTRIES, int(params.get("max_entries") or 600)))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             limit = 600
         try:
             depth = max(1, min(32, int(params.get("depth") or 12)))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             depth = 12
+        root = self.files
+        raw_path = params.get("path") or params.get("input")
+        if raw_path not in (None, ""):
+            root = self._sandbox_path(str(raw_path))
+            if not root.is_dir():
+                raise ToolError(
+                    f"Not a directory: {self._relative(root)}; file.tree needs a folder path")
         entries, truncated = [], False
-        for base, directories, names in os.walk(self.files, followlinks=False):
+        for base, directories, names in os.walk(root, followlinks=False):
             base_path = Path(base)
             try:
                 relative_base = base_path.relative_to(self.files)
+                walk_base = base_path.relative_to(root)
             except ValueError:
                 directories[:] = []
                 continue
@@ -1692,7 +2967,7 @@ class _AbilityRunner:
                 if name not in IGNORED_DIRS
                 and not (base_path / name).is_symlink()
                 and not self._denied((base_path / name).resolve()))
-            if len(relative_base.parts) >= depth:
+            if len(walk_base.parts) >= depth:
                 directories[:] = []
             for name in directories:
                 if len(entries) >= limit:
@@ -1729,16 +3004,48 @@ class _AbilityRunner:
 
     def file_delete(self, params: dict, context: dict) -> dict:
         path = self._sandbox_path(str(params.get("path") or params.get("input") or ""))
+        relative = self._relative(path)
         if not path.is_file():
-            raise ToolError(f"File not found: {path.relative_to(self.files)}")
+            raise ToolError(f"File not found: {relative}")
         if self.dry_run:
-            return {"dry_run": True, "path": str(path.relative_to(self.files)), "deleted": True}
-        path.unlink()
+            return {"dry_run": True, "path": relative, "deleted": True}
+        try:
+            path.unlink()
+        except OSError as error:
+            raise ToolError(f"Cannot delete {relative}: {error}") from error
         HOT_CACHE.invalidate(str(path))
-        return {"path": str(path.relative_to(self.files)), "deleted": True}
+        return {"path": relative, "deleted": True}
+
+    def code_outline(self, params: dict, context: dict) -> dict:
+        """Named definitions and imports in one source file, without reading it all."""
+        path = self._sandbox_path(str(params.get("path") or params.get("input") or ""))
+        if path.is_dir():
+            raise ToolError(f"{self._relative(path)} is a folder; code.outline needs a file")
+        if not path.is_file():
+            raise ToolError(self._missing_path_message(path))
+        try:
+            max_symbols = max(1, min(coding.MAX_OUTLINE_SYMBOLS,
+                                     int(params.get("max_symbols") or coding.MAX_OUTLINE_SYMBOLS)))
+        except (TypeError, ValueError, OverflowError):
+            max_symbols = coding.MAX_OUTLINE_SYMBOLS
+        if self.dry_run:
+            return {"dry_run": True, "path": self._relative(path),
+                    "note": "Outline skipped in test mode"}
+        try:
+            result = coding.outline_file(path, max_symbols=max_symbols)
+        except OSError as failure:
+            raise ToolError(f"Cannot outline {self._relative(path)}: {failure}") from failure
+        result["path"] = self._relative(path)
+        return result
 
     def code_diagnostics(self, params: dict, context: dict) -> dict:
-        """Check Python syntax and JSON validity; pyflakes adds deeper rules when installed."""
+        """Check Python syntax and JSON validity; pyflakes adds deeper rules when installed.
+
+        ``ok`` means "no issues were found in files that were actually checked".
+        A target the checker cannot parse (PHP, JavaScript, …) is reported as
+        skipped and never as a clean pass; the caller must use the project's own
+        linter through ``shell.exec`` instead.
+        """
         target = str(params.get("path") or params.get("input") or "").strip()
         if target and target not in {".", "./"}:
             candidate = self._sandbox_path(target)
@@ -1756,40 +3063,53 @@ class _AbilityRunner:
                     files.append(path)
         else:
             files = list(self._walk_files())
-        issues, checked, skipped = [], 0, 0
+        issues, checked, skipped, unsupported = [], 0, 0, 0
+        unsupported_suffixes: set[str] = set()
         truncated = len(files) > MAX_DIAGNOSTIC_FILES
         for path in files[:MAX_DIAGNOSTIC_FILES]:
             if len(issues) >= MAX_DIAGNOSTIC_ISSUES:
                 truncated = True
                 break
             suffix = path.suffix.lower()
-            if suffix not in {".py", ".json"}:
+            if suffix not in DIAGNOSTIC_SUFFIXES:
+                unsupported += 1
+                unsupported_suffixes.add(suffix or "(no extension)")
                 continue
-            data = _text_bytes(path)
-            if data is None:
+            decoded, _ = read_text_cached(
+                path, MAX_SEARCH_FILE_BYTES,
+                accept=lambda value: b"\x00" not in value[:4096])
+            if decoded is None:
                 skipped += 1
                 continue
             checked += 1
-            text = data.decode("utf-8", errors="replace")
             relative = str(path.relative_to(self.files))
-            if suffix == ".json":
-                try:
-                    json.loads(text)
-                except json.JSONDecodeError as error:
-                    issues.append({"path": relative, "line": error.lineno,
-                                   "column": error.colno, "message": error.msg,
-                                   "rule": "json", "severity": "error"})
-                continue
-            try:
-                compile(text, relative, "exec")
-            except SyntaxError as error:
-                issues.append({"path": relative, "line": error.lineno or 1,
-                               "column": error.offset or 1, "message": error.msg,
-                               "rule": "syntax", "severity": "error"})
-                continue
-            issues.extend(_pyflakes_issues(text, relative))
-        return {"files_checked": checked, "files_skipped": skipped, "issues": issues,
-                "ok": not issues, "truncated": truncated}
+            key = (relative, decoded.sha256)
+            cached = _cached_diagnostic(key)
+            if cached is None:
+                cached = _cache_diagnostic(
+                    key, _diagnose_text(decoded.text, relative, suffix))
+            issues.extend(dict(issue) for issue in cached)
+        result = {"files_checked": checked, "files_skipped": skipped + unsupported,
+                  "files_unsupported": unsupported,
+                  "unsupported_extensions": sorted(unsupported_suffixes)[:8],
+                  "issues": issues, "ok": not issues and checked > 0,
+                  "truncated": truncated,
+                  "supported_extensions": sorted(DIAGNOSTIC_SUFFIXES)}
+        if checked == 0:
+            if unsupported:
+                names = ", ".join(sorted(unsupported_suffixes)[:8])
+                result["note"] = (
+                    f"No supported files were checked ({names}); code.diagnostics "
+                    "covers Python (.py, .pyw) and JSON (.json). Use the project's "
+                    "own checker through shell.exec (for example php -l or "
+                    "node --check) for this file type.")
+            elif skipped:
+                result["note"] = (
+                    "The requested files could not be read as text; code.diagnostics "
+                    "covers UTF-8 Python (.py, .pyw) and JSON (.json).")
+            else:
+                result["note"] = "No files were found to check."
+        return result
 
     def sqlite_query(self, params: dict, context: dict) -> dict:
         """Run one bound SQL statement against a sandboxed SQLite database."""
@@ -1812,7 +3132,7 @@ class _AbilityRunner:
             raise ToolError("params must be a JSON list or object")
         try:
             limit = max(1, min(5000, int(params.get("max_rows") or 200)))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             limit = 200
         try:
             timeout = max(1.0, min(30.0, float(params.get("timeout") or 5)))
@@ -1892,10 +3212,12 @@ class _AbilityRunner:
         path = self._sandbox_path(path_value)
         if not path.is_file():
             raise ToolError(f"File not found: {path.relative_to(self.files)}")
-        data = _text_bytes(path)
-        if data is None:
+        decoded, _ = read_text_cached(
+            path, MAX_SEARCH_FILE_BYTES, encoding="utf-8-sig", errors="replace",
+            accept=lambda value: b"\x00" not in value[:4096])
+        if decoded is None:
             raise ToolError("CSV file is too large or is not text")
-        text = data.decode("utf-8-sig", errors="replace")
+        text = decoded.text
         delimiter = str(params.get("delimiter") or "")
         if not delimiter:
             delimiter = "\t" if path.suffix.lower() in {".tsv", ".tab"} else ","
@@ -1904,7 +3226,7 @@ class _AbilityRunner:
         header = _truthy(params.get("header"), True)
         try:
             limit = max(1, min(10000, int(params.get("max_rows") or 1000)))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             limit = 1000
         try:
             reader = csv.reader(io.StringIO(text), delimiter=delimiter)
@@ -1978,11 +3300,11 @@ class _AbilityRunner:
                     "hint": "Git is not installed; use file.tree or file.search instead."}
         try:
             limit = max(1, min(200, int(params.get("limit") or 30)))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             limit = 30
         try:
             max_chars = max(500, min(50000, int(params.get("max_chars") or 12000)))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             max_chars = 12000
         arguments = [
             git, "--no-pager", "-C", str(self.files),
@@ -2015,7 +3337,7 @@ class _AbilityRunner:
         try:
             completed = subprocess.run(
                 arguments, cwd=self.files, env=environment, capture_output=True,
-                text=True, timeout=10,
+                text=True, encoding="utf-8", errors="replace", timeout=10,
             )
         except subprocess.TimeoutExpired as error:
             raise ToolError("Git command timed out") from error
@@ -2023,6 +3345,11 @@ class _AbilityRunner:
             raise ToolError(f"Could not start git: {error}") from error
         if completed.returncode != 0:
             detail = (completed.stderr or completed.stdout).strip()[:1000]
+            if action == "log" and any(marker in detail.lower() for marker in (
+                    "does not have any commits", "unknown revision", "bad default revision")):
+                return {"action": "log", "repository": True, "commits": [],
+                        "truncated": False,
+                        "hint": "The repository has no commits yet."}
             raise ToolError(f"Git {action} failed: {detail or 'unknown error'}")
         output = completed.stdout
         truncated = len(output) > max_chars
@@ -2037,17 +3364,19 @@ class _AbilityRunner:
                     branch = line[3:].strip()
                 elif len(line) >= 3 and line[:2].strip():
                     files.append({"status": line[:2].strip(), "path": line[3:].strip()})
-            return {"action": "status", "branch": branch, "files": files,
-                    "clean": not files, "truncated": truncated}
+            return {"action": "status", "repository": True, "branch": branch,
+                    "files": files, "clean": not files, "truncated": truncated}
         if action == "diff":
-            return {"action": "diff", "diff": output, "staged": _truthy(params.get("staged"), False),
+            return {"action": "diff", "repository": True, "diff": output,
+                    "staged": _truthy(params.get("staged"), False),
                     "path": relative_filter, "truncated": truncated}
         commits = []
         for line in output.splitlines():
             parts = line.split("\t", 2)
             if len(parts) == 3:
                 commits.append({"hash": parts[0], "date": parts[1], "subject": parts[2]})
-        return {"action": "log", "commits": commits, "truncated": truncated}
+        return {"action": "log", "repository": True, "commits": commits,
+                "truncated": truncated}
 
     def _walk_files(self):
         """Every regular file under the sandbox, without ignored or denied folders."""
@@ -2094,7 +3423,8 @@ class _AbilityRunner:
         if action == "delete":
             if self.dry_run:
                 return {"dry_run": True, "key": key, "deleted": key in data}
-            existed = data.pop(key, None) is not None
+            sentinel = object()
+            existed = data.pop(key, sentinel) is not sentinel
             self._write_memory(context, data)
             return {"key": key, "deleted": existed}
         if action == "set":
@@ -2126,6 +3456,741 @@ class _AbilityRunner:
             "epoch": time.time(),
         }
 
+    def ask_user(self, params: dict, context: dict) -> dict:
+        raise ToolError(
+            "ask_user needs an interactive client; use the IDE agent, or a human node "
+            "in an AML flow."
+        )
+
+    @staticmethod
+    def _shell_environment() -> dict[str, str]:
+        """Environment for a shell child, without fragile interpreter-lane flags.
+
+        Studio may run in the free-threaded lane and export ``PYTHON_GIL=0``.
+        A shell command can invoke any interpreter, including a regular GIL
+        build, where that variable is fatal during pre-initialisation
+        (``config_read_gil: Disabling the GIL is not supported by this
+        build``).  Drop anything except an explicit ``1``: a free-threaded
+        interpreter already defaults to its supported mode, ``1`` keeps a
+        deliberate GIL opt-in, and CPython rejects any other spelling before
+        user code runs.
+        """
+        environment = os.environ.copy()
+        # A project script that prints progress must flush each line even when
+        # its stdout is a pipe; otherwise a long command looks silent until it
+        # exits and can hit its timeout with no output. Studio's job runner sets
+        # the same flag for the same reason.
+        environment["PYTHONUNBUFFERED"] = "1"
+        if environment.get("PYTHON_GIL") != "1":
+            environment.pop("PYTHON_GIL", None)
+        return environment
+
+    @staticmethod
+    def _host_venv_bins() -> set[Path]:
+        """The bin folders of the interpreter running Studio.
+
+        ``VIRTUAL_ENV`` is only present when the server was activated from a
+        shell.  ``sys.prefix`` covers the other common launch (running
+        ``.venv/bin/python mariana.py`` directly); both must be removed from a
+        project command's PATH.
+        """
+        bins: set[Path] = set()
+        if sys.prefix != sys.base_prefix:
+            # Do not resolve: a venv's python is usually a symlink to the system
+            # interpreter, and resolving it would remove /usr/bin from PATH.
+            bins.add(Path(sys.executable).parent)
+        host = str(os.environ.get("VIRTUAL_ENV") or "").strip()
+        if host:
+            bins.add(Path(host).expanduser() / ("Scripts" if os.name == "nt" else "bin"))
+        return bins
+
+    def _project_environment(self) -> dict[str, str]:
+        """The environment for a project command, without Studio's own venv.
+
+        ``VIRTUAL_ENV`` and its ``bin`` folder on PATH make ``python`` mean the
+        interpreter that runs Studio.  That interpreter belongs to Studio, not
+        to the project a tool is checking: it has different packages, a
+        different ABI and possibly a different lane.  Run project commands with
+        their own venv (``_venv_environment``) or with the system interpreter.
+        """
+        environment = self._shell_environment()
+        host_bins = self._host_venv_bins()
+        if not host_bins:
+            return environment
+        environment.pop("VIRTUAL_ENV", None)
+        environment.pop("PYTHONHOME", None)
+        host_bins = {_lexical_path(item) for item in host_bins}
+        entries = []
+        for entry in environment.get("PATH", "").split(os.pathsep):
+            if not entry:
+                continue
+            if _lexical_path(entry) in host_bins:
+                continue
+            entries.append(entry)
+        environment["PATH"] = os.pathsep.join(entries)
+        return environment
+
+    def env_inspect(self, params: dict, context: dict) -> dict:
+        """Survey the project's languages, manifests, checks, venvs and entry points."""
+        target = self.files
+        raw = params.get("path")
+        if raw not in (None, "", ".", "./"):
+            target = self._sandbox_path(str(raw))
+        if not target.is_dir():
+            raise ToolError(f"Not a folder: {self._relative(target)}; env.inspect surveys "
+                            "a project folder")
+        try:
+            max_files = max(100, min(coding.MAX_SCAN_FILES,
+                                     int(params.get("max_files") or coding.MAX_SCAN_FILES)))
+        except (TypeError, ValueError, OverflowError):
+            max_files = coding.MAX_SCAN_FILES
+        try:
+            scan = coding.scan_project(target, max_files=max_files)
+        except (OSError, ValueError) as failure:
+            raise ToolError(f"Cannot survey {self._relative(target)}: {failure}") from failure
+        scan["path"] = self._relative(target)
+        scan["verification"] = coding.available_verification_commands(scan, target, 4)
+        prefix = scan["path"].strip("/")
+        if prefix and prefix != ".":
+            def qualify(value):
+                relative = coding.clean_relative_path(value)
+                return f"{prefix}/{relative}" if relative else prefix
+
+            scan["files"] = [qualify(item) for item in scan.get("files") or []]
+            scan["tests"] = [qualify(item) for item in scan.get("tests") or []]
+            for item in scan.get("manifests") or []:
+                item["path"] = qualify(item.get("path"))
+            for item in scan.get("packages") or []:
+                item["path"] = qualify(item.get("path"))
+                item["manifest"] = qualify(item.get("manifest"))
+            for item in scan.get("venvs") or []:
+                item["path"] = qualify(item.get("path"))
+                if item.get("python"):
+                    item["python"] = qualify(item["python"])
+            scan["entry_points"] = [qualify(item) for item in scan.get("entry_points") or []]
+            scan["summary"] = coding.project_briefing(scan, limit=2_000)
+        total_files = len(scan.get("files") or [])
+        total_tests = len(scan.get("tests") or [])
+        scan["files"] = (scan.get("files") or [])[:200]
+        scan["tests"] = (scan.get("tests") or [])[:100]
+        if total_files > len(scan["files"]):
+            scan["files_truncated"] = total_files - len(scan["files"])
+        if total_tests > len(scan["tests"]):
+            scan["tests_truncated"] = total_tests - len(scan["tests"])
+        return scan
+
+    def env_create(self, params: dict, context: dict) -> dict:
+        """Create a Python virtual environment or install project dependencies.
+
+        Commands are fixed argument lists, never shell strings.  A model chooses
+        the kind and the target folder; the package manager and the manifest it
+        installs from are discovered from the project.
+        """
+        if not self.os_access:
+            raise ToolError("env.create runs package tools and requires OS access. Enable "
+                            "allow_os_access in Models settings or start Studio with "
+                            "MARIANA_AGENT_ALLOW_OS=1.")
+        kind = str(params.get("kind") or params.get("type") or "auto").strip().lower()
+        if kind not in {"auto", "python", "node"}:
+            raise ToolError("env.create kind must be auto, python or node")
+        project_raw = str(params.get("project") or "").strip()
+        project = self._sandbox_path(project_raw) if project_raw else self.files
+        if not project.is_dir():
+            raise ToolError(f"Not a project folder: {self._relative(project)}")
+        if kind == "auto":
+            if (project / "pyproject.toml").is_file() or (project / "setup.py").is_file() \
+                    or (project / "setup.cfg").is_file() \
+                    or (project / "requirements.txt").is_file():
+                kind = "python"
+            elif (project / "package.json").is_file():
+                kind = "node"
+            else:
+                kind = "python"
+        timeout = _seconds_argument(params.get("timeout"), 120.0, 600.0, "env.create timeout")
+        install = _truthy(params.get("install"), False)
+        commands: list[dict] = []
+        if kind == "python":
+            raw_target = str(params.get("path") or "").strip() or ".venv"
+            target = self._sandbox_path(raw_target, for_write=True)
+            interpreter, interpreter_name = self._python_interpreter(
+                str(params.get("python") or ""))
+            reused = False
+            if target.exists():
+                if not target.is_dir():
+                    raise ToolError(f"{self._relative(target)} is a file, not a venv folder")
+                if (target / "pyvenv.cfg").is_file():
+                    reused = True
+                elif any(target.iterdir()):
+                    raise ToolError(f"{self._relative(target)} is not empty; choose another "
+                                    "folder or remove it first")
+            if self.dry_run:
+                return {"dry_run": True, "ok": True, "kind": kind,
+                        "project": self._relative(project), "interpreter": interpreter,
+                        "venv": {"path": self._relative(target)}, "install": install,
+                        "install_command": self._install_command(project, kind)[1],
+                        "note": "Environment creation skipped in test mode"}
+            if not reused:
+                outcome = self._run_process(
+                    [interpreter, "-m", "venv", str(target)], shell=False,
+                    timeout=min(timeout, 180.0), cwd=project,
+                    env=self._shell_environment(), on_output=self.on_output)
+                commands.append(self._command_record(
+                    f"{interpreter_name} -m venv {self._relative(target)}", outcome))
+                if not outcome["ok"]:
+                    return {"ok": False, "kind": kind, "project": self._relative(project),
+                            "error": outcome.get("error") or "venv creation failed",
+                            "commands": commands}
+            venv_python = self._venv_python(target)
+            if venv_python is None:
+                return {"ok": False, "kind": "python",
+                        "error": f"The virtual environment at {self._relative(target)} has "
+                                 "no Python executable; recreate it.",
+                        "commands": commands}
+            version = self._python_version(venv_python)
+            if _truthy(params.get("upgrade_pip"), False):
+                outcome = self._run_process(
+                    [str(venv_python), "-m", "pip", "install", "--upgrade", "pip"],
+                    shell=False, timeout=min(timeout, 180.0), cwd=project,
+                    env=self._venv_environment(target), on_output=self.on_output)
+                commands.append(self._command_record("pip install --upgrade pip", outcome))
+            if install:
+                _, arguments = self._install_command(project, "python")
+                if arguments:
+                    outcome = self._run_process(
+                        [str(venv_python), "-m", "pip", "install", *arguments],
+                        shell=False, timeout=timeout, cwd=project,
+                        env=self._venv_environment(target), on_output=self.on_output)
+                    commands.append(self._command_record(
+                        f"pip install {' '.join(arguments)}", outcome))
+                    if not outcome["ok"]:
+                        return {"ok": False, "kind": "python",
+                                "project": self._relative(project),
+                                "venv": {"path": self._relative(target),
+                                         "python": venv_python.relative_to(target).as_posix(),
+                                         "version": version},
+                                "error": outcome.get("error") or "dependency installation failed",
+                                "commands": commands}
+                else:
+                    commands.append({"command": "pip install", "ok": False,
+                                     "note": "No requirements.txt, pyproject.toml or "
+                                             "setup.py found to install from."})
+            HOT_CACHE.clear()
+            return {"ok": True, "kind": "python", "project": self._relative(project),
+                    "venv": {"path": self._relative(target),
+                             "python": venv_python.relative_to(target).as_posix(),
+                             "version": version},
+                    "interpreter": interpreter_name, "reused": reused,
+                    "installed": install, "commands": commands,
+                    "hint": (f"Run project commands with env.run and venv={self._relative(target)!r}, "
+                             f"or use {self._relative(venv_python)} directly.")}
+        # Node: install the dependency tree with the lockfile's package manager.
+        package = project / "package.json"
+        if not package.is_file():
+            raise ToolError("env.create kind=node needs a package.json in the project folder")
+        manager, arguments = self._node_install(project)
+        if self.dry_run:
+            return {"dry_run": True, "ok": True, "kind": "node",
+                    "project": self._relative(project),
+                    "install_command": f"{manager} {' '.join(arguments)}",
+                    "note": "Dependency installation skipped in test mode"}
+        outcome = self._run_process([manager, *arguments], shell=False, timeout=timeout,
+                                    cwd=project, env=self._shell_environment(),
+                                    on_output=self.on_output)
+        commands.append(self._command_record(f"{manager} {' '.join(arguments)}", outcome))
+        HOT_CACHE.clear()
+        if not outcome["ok"]:
+            return {"ok": False, "kind": "node", "project": self._relative(project),
+                    "error": outcome.get("error") or "dependency installation failed",
+                    "commands": commands}
+        return {"ok": True, "kind": "node", "project": self._relative(project),
+                "package_manager": manager, "commands": commands,
+                "hint": "Run scripts with env.run (for example npm test)."}
+
+    def env_run(self, params: dict, context: dict) -> dict:
+        """Run one command with a project virtual environment on PATH.
+
+        A string command is split with ``shlex`` unless ``shell`` is true, so a
+        model does not silently get shell expansion.  OS access is required.
+        """
+        if not self.os_access and os.environ.get("MARIANA_AGENT_ALLOW_SHELL") != "1":
+            raise ToolError("env.run runs a local command and requires OS access. Enable "
+                            "allow_os_access or MARIANA_AGENT_ALLOW_SHELL=1.")
+        raw = params.get("command", params.get("input"))
+        use_shell = _truthy(params.get("shell"), False)
+        if isinstance(raw, list):
+            argv = [str(item) for item in raw if str(item).strip()]
+            if not argv:
+                raise ToolError("env.run needs a command")
+            use_shell = False
+            display = " ".join(shlex.quote(item) for item in argv)
+        else:
+            display = str(raw or "").strip()
+            if not display:
+                raise ToolError("env.run needs a command")
+            if len(display) > 20_000:
+                raise ToolError("env.run command is limited to 20,000 characters")
+            if use_shell:
+                argv = display
+            else:
+                try:
+                    argv = shlex.split(display)
+                except ValueError as failure:
+                    raise ToolError(f"The command cannot be split into arguments: {failure}; "
+                                    "quote values or send a JSON list") from failure
+                if not argv:
+                    raise ToolError("env.run needs a command")
+        venv_value = str(params.get("venv") or "").strip()
+        venv = self._sandbox_path(venv_value) if venv_value else self._detect_venv(self.files)
+        if venv is not None and not venv.is_dir():
+            raise ToolError(f"Virtual environment not found: {self._relative(venv)}")
+        timeout = _seconds_argument(params.get("timeout"), 60.0,
+                                    MAX_PROJECT_COMMAND_SECONDS, "env.run timeout")
+        requested_timeout = _requested_seconds(params.get("timeout"))
+        if self.dry_run:
+            return {"dry_run": True, "command": display,
+                    "venv": self._relative(venv) if venv else "", "returncode": 0,
+                    "stdout": "", "stderr": "", "ok": True, "shell": use_shell,
+                    "note": "Environment command skipped in test mode"}
+        environment = self._venv_environment(venv) if venv else self._project_environment()
+        outcome = self._run_process(argv, shell=use_shell, timeout=timeout,
+                                    cwd=self.files, env=environment,
+                                    on_output=self.on_output)
+        HOT_CACHE.clear()
+        stdout, stdout_truncated = _bounded_output(outcome["stdout"])
+        stderr, stderr_truncated = _bounded_output(outcome["stderr"])
+        result = {"command": display, "venv": self._relative(venv) if venv else "",
+                  "shell": use_shell, "returncode": outcome["returncode"],
+                  "stdout": stdout, "stderr": stderr,
+                  "ok": outcome["ok"], "timed_out": outcome["timed_out"],
+                  "timeout": timeout, **self._command_interpreter(environment)}
+        if requested_timeout is not None and requested_timeout > timeout + 0.001:
+            result["timeout_requested"] = requested_timeout
+            result["timeout_clamped"] = True
+        if outcome.get("error"):
+            result["error"] = outcome["error"]
+        if stdout_truncated:
+            result["stdout_truncated"] = True
+        if stderr_truncated:
+            result["stderr_truncated"] = True
+        return result
+
+    def code_verify(self, params: dict, context: dict) -> dict:
+        """Run project checks with a bounded budget and return structured results.
+
+        Commands are author-supplied or detected from the project.  They are
+        split with ``shlex`` and run without a shell, so a test command cannot
+        smuggle a second command through ``;`` or a pipe.  OS access is required.
+        """
+        if not self.os_access and os.environ.get("MARIANA_AGENT_ALLOW_SHELL") != "1":
+            raise ToolError("code.verify runs local checks and requires OS access. Enable "
+                            "allow_os_access or MARIANA_AGENT_ALLOW_SHELL=1.")
+        raw_path = str(params.get("path") or "").strip()
+        project = self._sandbox_path(raw_path) if raw_path not in {"", ".", "./"} else self.files
+        if not project.is_dir():
+            raise ToolError(f"Not a project folder: {self._relative(project)}")
+        commands = self._verify_commands(params, project)
+        try:
+            max_commands = max(1, min(MAX_VERIFY_COMMANDS,
+                                      int(params.get("max_commands") or MAX_VERIFY_COMMANDS)))
+        except (TypeError, ValueError, OverflowError):
+            max_commands = MAX_VERIFY_COMMANDS
+        commands = commands[:max_commands]
+        venv_value = str(params.get("venv") or "").strip()
+        venv = self._sandbox_path(venv_value) if venv_value else self._detect_venv(project)
+        if venv is not None and not venv.is_dir():
+            raise ToolError(f"Virtual environment not found: {self._relative(venv)}")
+        timeout = _seconds_argument(params.get("timeout"), 180.0, 900.0,
+                                    "code.verify timeout")
+        requested_timeout = _requested_seconds(params.get("timeout"))
+        planned = [display for display, _argv in commands]
+        if self.dry_run:
+            return {"dry_run": True, "ok": True, "verified": False,
+                    "project": self._relative(project), "commands": planned,
+                    "venv": self._relative(venv) if venv else "",
+                    "note": "Verification skipped in test mode"}
+        if not commands:
+            return {"ok": False, "verified": False, "checks": [],
+                    "project": self._relative(project),
+                    "note": ("No checks were supplied or detected, so verification did not "
+                             "run. Pass commands, or add a test script or manifest.")}
+        environment = self._venv_environment(venv) if venv else self._project_environment()
+        deadline = time.monotonic() + timeout
+        fail_fast = _truthy(params.get("fail_fast"), False)
+        checks = []
+        for display, provided in commands:
+            remaining = deadline - time.monotonic()
+            if remaining <= 1.0:
+                checks.append({"command": display[:MAX_VERIFY_COMMAND_CHARS], "ok": False,
+                               "skipped": True,
+                               "error": "Verification budget exhausted before this check"})
+                break
+            started = time.monotonic()
+            try:
+                argv = provided if provided is not None else shlex.split(display)
+            except ValueError as failure:
+                checks.append({"command": display[:MAX_VERIFY_COMMAND_CHARS], "ok": False,
+                               "error": f"Cannot split the command into arguments: {failure}",
+                               "failures": [str(failure)[:300]]})
+                if fail_fast:
+                    break
+                continue
+            if not argv:
+                checks.append({"command": display[:MAX_VERIFY_COMMAND_CHARS], "ok": False,
+                               "error": "The check has no command"})
+                continue
+            try:
+                outcome = self._run_process(argv, shell=False, timeout=remaining,
+                                            cwd=project, env=environment,
+                                            on_output=self.on_output)
+            except ToolError as failure:
+                if self.cancelled is not None and self.cancelled.is_set():
+                    raise
+                checks.append({"command": display[:MAX_VERIFY_COMMAND_CHARS],
+                               "ok": False, "error": str(failure)[:400],
+                               "failures": [str(failure)[:300]]})
+                if fail_fast:
+                    break
+                continue
+            combined = "\n".join(part for part in (outcome["stdout"], outcome["stderr"])
+                                 if part.strip())
+            output = combined[-MAX_VERIFY_OUTPUT:]
+            unavailable = _unavailable_check(combined) if not outcome["ok"] else None
+            failures = [] if outcome["ok"] else _verification_failures(combined)
+            if not outcome["ok"] and not failures and outcome.get("error"):
+                failures = [str(outcome["error"])[:300]]
+            record = {
+                "command": display[:MAX_VERIFY_COMMAND_CHARS],
+                "ok": outcome["ok"], "returncode": outcome["returncode"],
+                "timed_out": outcome["timed_out"],
+                "seconds": round(time.monotonic() - started, 2),
+                "output": output,
+                "failures": failures,
+            }
+            if unavailable:
+                # A missing linter is not a code failure.  Say so, and give the
+                # exact install line, instead of asking the model to "fix the
+                # first failing check" when the check never ran.
+                reason, install = unavailable
+                record["unavailable"] = True
+                record["reason"] = reason
+                if install:
+                    record["install"] = install
+            if outcome.get("error"):
+                record["error"] = outcome["error"][:400]
+            checks.append(record)
+            if fail_fast and not record["ok"]:
+                break
+        HOT_CACHE.clear()
+        passed = sum(1 for item in checks if item.get("ok"))
+        unavailable = sum(1 for item in checks if item.get("unavailable"))
+        skipped = sum(1 for item in checks if item.get("skipped"))
+        failed = sum(1 for item in checks
+                     if not item.get("ok") and not item.get("unavailable")
+                     and not item.get("skipped"))
+        executed = sum(1 for item in checks if "returncode" in item)
+        result = {"ok": (executed > 0 and failed == 0 and unavailable == 0
+                          and skipped == 0),
+                  "verified": executed > 0,
+                  "passed": passed, "failed": failed, "unavailable": unavailable,
+                  "skipped": skipped, "checks": checks,
+                  "project": self._relative(project),
+                  "venv": self._relative(venv) if venv else "",
+                  "timeout": timeout, **self._command_interpreter(environment)}
+        if requested_timeout is not None and requested_timeout > timeout + 0.001:
+            result["timeout_requested"] = requested_timeout
+            result["timeout_clamped"] = True
+        if not result["ok"]:
+            hints = []
+            if unavailable:
+                names = sorted({str(item.get("reason") or "") for item in checks
+                                if item.get("unavailable")} - {""})
+                installs = sorted({str(item.get("install") or "") for item in checks
+                                   if item.get("unavailable")} - {""})
+                detail = f" ({', '.join(names[:3])})" if names else ""
+                commands = [value for value in installs
+                            if value.startswith(("python -m pip install", "npm install"))]
+                guidance = [value for value in installs if value not in commands]
+                action = ""
+                if commands:
+                    action += f" Install them with: {'; '.join(commands[:3])}."
+                if guidance:
+                    action += " " + " ".join(guidance[:2])
+                if not action:
+                    action = " Install the missing tools in the project environment."
+                hints.append(f"{unavailable} check(s) could not run because a tool or "
+                             f"module is missing{detail}.{action} The remaining checks "
+                             "are reported above.")
+            if failed:
+                hints.append("Fix the first failing check and rerun it; code.verify runs "
+                             "each command without a shell, so use shell.exec for pipes "
+                             "and redirection.")
+            if skipped:
+                hints.append("Raise the timeout or reduce the check count; some checks "
+                             "were skipped when the budget ran out.")
+            result["hint"] = " ".join(hints) if hints else (
+                "Fix the first failing check and rerun it. code.verify runs each command "
+                "without a shell; use shell.exec for pipes and redirection.")
+        return result
+
+    def _verify_commands(self, params: dict, project: Path) -> list[tuple[str, list[str] | None]]:
+        """Normalise supplied checks, or detect project commands when none are given."""
+        raw = params.get("commands")
+        if isinstance(raw, str):
+            text = raw.strip()
+            if text.startswith("["):
+                try:
+                    raw = json.loads(text)
+                except (TypeError, ValueError):
+                    raw = [text]
+            else:
+                raw = [text]
+        elif isinstance(raw, dict):
+            raw = [raw]
+        values: list[tuple[str, list[str] | None]] = []
+        seen = set()
+        for item in raw if isinstance(raw, (list, tuple)) else []:
+            provided = None
+            if isinstance(item, (list, tuple)):
+                argv = [str(value) for value in item if str(value).strip()]
+                if not argv:
+                    continue
+                display = " ".join(shlex.quote(value) for value in argv)
+                provided = argv
+            elif isinstance(item, dict):
+                value = item.get("command") or item.get("cmd") or ""
+                if isinstance(value, (list, tuple)):
+                    argv = [str(part) for part in value if str(part).strip()]
+                    if not argv:
+                        continue
+                    display = " ".join(shlex.quote(part) for part in argv)
+                    provided = argv
+                else:
+                    display = str(value).strip()
+            else:
+                display = str(item or "").strip()
+            if not display or display in seen or len(display) > MAX_VERIFY_COMMAND_CHARS:
+                continue
+            seen.add(display)
+            values.append((display, provided))
+        if values:
+            return values[:MAX_VERIFY_COMMANDS]
+        try:
+            scan = coding.scan_project(project)
+        except (OSError, ValueError) as failure:
+            raise ToolError(f"Cannot detect project checks: {failure}") from failure
+        detected = coding.available_verification_commands(scan, project, MAX_VERIFY_COMMANDS)
+        return [(item["command"], None) for item in detected]
+
+    def _python_interpreter(self, value: str) -> tuple[str, str]:
+        """A safe Python interpreter name or an existing Python executable path."""
+        candidates = [str(value or "").strip(), os.environ.get("MARIANA_PYTHON", "").strip()]
+        candidates += ["python3", "python"]
+        for candidate in candidates:
+            if not candidate:
+                continue
+            if "/" in candidate or "\\" in candidate:
+                path = Path(candidate).expanduser()
+                if not path.is_absolute():
+                    path = self.files / path
+                try:
+                    path = path.resolve()
+                except OSError:
+                    continue
+                if (path.is_file() and os.access(path, os.X_OK)
+                        and path.name.lower().startswith(("python", "pypy"))):
+                    return str(path), path.name
+                continue
+            if not re.fullmatch(r"(?:python|pypy)\d*(?:\.\d+)*", candidate):
+                continue
+            found = shutil.which(candidate)
+            if found:
+                return found, candidate
+        raise ToolError("No Python interpreter found; install python3, set MARIANA_PYTHON, "
+                        "or pass python with an existing executable path")
+
+    @staticmethod
+    def _venv_python(venv: Path) -> Path | None:
+        for candidate in ("bin/python", "bin/python3", "Scripts/python.exe",
+                          "Scripts/python3.exe"):
+            path = venv / candidate
+            if path.is_file():
+                return path
+        return None
+
+    def _venv_environment(self, venv: Path) -> dict[str, str]:
+        environment = self._project_environment()
+        environment["VIRTUAL_ENV"] = str(venv)
+        scripts = venv / ("Scripts" if os.name == "nt" else "bin")
+        if scripts.is_dir():
+            environment["PATH"] = str(scripts) + os.pathsep + environment.get("PATH", "")
+        environment.pop("PYTHONHOME", None)
+        return environment
+
+    def _detect_venv(self, folder: Path) -> Path | None:
+        """The project's own virtual environment, if it keeps one.
+
+        A project can keep a lane-specific folder (``.venv-gil``,
+        ``.venv-py314``).  Detecting one of those is much better than falling
+        back to Studio's interpreter, which has the wrong packages and lane.
+        """
+        for name in (".venv", "venv", "env"):
+            candidate = folder / name
+            if (candidate / "pyvenv.cfg").is_file():
+                return candidate
+        try:
+            candidates = sorted(
+                (child for child in folder.iterdir()
+                 if child.is_dir() and not child.is_symlink()
+                 and (child / "pyvenv.cfg").is_file()
+                 and "venv" in child.name.lower()),
+                key=lambda path: path.name.lower(),
+            )
+        except OSError:
+            return None
+        return candidates[0] if candidates else None
+
+    def _command_interpreter(self, environment: dict[str, str]) -> dict[str, str]:
+        """The ``python`` a project command will actually resolve to.
+
+        Commands are written as ``python -m pytest``; reporting the resolved
+        path makes a wrong environment visible instead of letting a check pass
+        inside Studio's own venv.
+        """
+        path = (shutil.which("python", path=environment.get("PATH"))
+                or shutil.which("python3", path=environment.get("PATH")))
+        if not path:
+            return {}
+        result = {"python": path}
+        version = self._python_version(Path(path))
+        if version:
+            result["python_version"] = version
+        return result
+
+    @staticmethod
+    def _python_version(python: Path) -> str:
+        try:
+            completed = subprocess.run([str(python), "--version"], capture_output=True,
+                                       text=True, encoding="utf-8", errors="replace",
+                                       timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        output = (completed.stdout or completed.stderr or "").strip()
+        return output.splitlines()[-1][:60] if output else ""
+
+    @staticmethod
+    def _install_command(project: Path, kind: str) -> tuple[Path | None, list[str]]:
+        """The manifest to install from and fixed pip arguments, if any."""
+        if kind == "python":
+            for name in ("requirements.txt", "requirements-dev.txt"):
+                path = project / name
+                if path.is_file():
+                    return path, ["-r", name]
+            if ((project / "pyproject.toml").is_file()
+                    or (project / "setup.py").is_file()
+                    or (project / "setup.cfg").is_file()):
+                return project, ["-e", "."]
+        return None, []
+
+    @staticmethod
+    def _node_install(project: Path) -> tuple[str, list[str]]:
+        if (project / "pnpm-lock.yaml").is_file():
+            return "pnpm", ["install", "--frozen-lockfile"]
+        if (project / "yarn.lock").is_file():
+            return "yarn", ["install", "--frozen-lockfile"]
+        if (project / "package-lock.json").is_file():
+            return "npm", ["ci"]
+        return "npm", ["install"]
+
+    @staticmethod
+    def _command_record(command: str, outcome: dict) -> dict:
+        output = (" ".join(str(outcome.get("stdout") or "").splitlines()[-8:])
+                  + " " + " ".join(str(outcome.get("stderr") or "").splitlines()[-4:])).strip()
+        record = {"command": command[:300], "ok": bool(outcome.get("ok")),
+                  "returncode": outcome.get("returncode")}
+        if output:
+            record["output"] = output[:2_000]
+        if outcome.get("error"):
+            record["error"] = str(outcome["error"])[:400]
+        return record
+
+    def _run_process(self, command, *, shell: bool, timeout: float, cwd: Path,
+                     env: dict[str, str], on_output=None) -> dict:
+        """Run one bounded process and return its output without raising on exit codes."""
+        try:
+            process = subprocess.Popen(
+                command, shell=shell, cwd=cwd, env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                encoding="utf-8", errors="replace", start_new_session=(os.name != "nt"),
+            )
+        except OSError as error:
+            raise ToolError(f"Could not start command: {error}") from error
+        stdout_capture: list = ["", 0]
+        stderr_capture: list = ["", 0]
+
+        def emit(stream_name: str, chunk: str) -> None:
+            if on_output is None:
+                return
+            try:
+                on_output(stream_name, chunk)
+            except Exception:  # noqa: BLE001 - display output must not stop the process
+                pass
+
+        readers = [
+            threading.Thread(target=_capture_stream,
+                             args=(process.stdout, stdout_capture),
+                             kwargs={"on_chunk": (
+                                 lambda chunk: emit("stdout", chunk)
+                             ) if on_output is not None else None},
+                             daemon=True,
+                             name=f"{threading.current_thread().name}-stdout"),
+            threading.Thread(target=_capture_stream,
+                             args=(process.stderr, stderr_capture),
+                             kwargs={"on_chunk": (
+                                 lambda chunk: emit("stderr", chunk)
+                             ) if on_output is not None else None},
+                             daemon=True,
+                             name=f"{threading.current_thread().name}-stderr"),
+        ]
+        for reader in readers:
+            reader.start()
+        deadline = time.monotonic() + timeout
+        timed_out = False
+        try:
+            while True:
+                if self.cancelled is not None and self.cancelled.is_set():
+                    self._stop_process(process)
+                    raise ToolError("Command cancelled")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._stop_process(process)
+                    timed_out = True
+                    break
+                try:
+                    process.wait(timeout=min(0.1, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            if process.poll() is None:
+                self._stop_process(process)
+            self._finish_readers(process, readers)
+        stdout = stdout_capture[0]
+        stderr = stderr_capture[0]
+        result = {"returncode": process.returncode, "stdout": stdout or "",
+                  "stderr": stderr or "", "timed_out": timed_out,
+                  "ok": process.returncode == 0 and not timed_out}
+        if timed_out:
+            detail = stderr.strip().splitlines()[-1] if stderr.strip() else ""
+            result["timeout"] = timeout
+            result["error"] = (f"Command timed out after {timeout:.0f}s"
+                               + (f": {detail[:300]}" if detail else ""))
+        elif process.returncode != 0:
+            detail = stderr.strip().splitlines()[-1] if stderr.strip() else ""
+            result["error"] = (f"Command failed with exit code {process.returncode}"
+                               + (f": {detail[:300]}" if detail else ""))
+        return result
+
     def shell_exec(self, params: dict, context: dict) -> dict:
         if not self.os_access and os.environ.get("MARIANA_AGENT_ALLOW_SHELL") != "1":
             raise ToolError(
@@ -2136,43 +4201,73 @@ class _AbilityRunner:
         command = str(params.get("command") or params.get("input") or "").strip()
         if not command:
             raise ToolError("shell.exec needs a command")
-        timeout = min(120.0, max(1.0, float(params.get("timeout", 30))))
+        timeout = _seconds_argument(params.get("timeout"), 30.0,
+                                    MAX_PROJECT_COMMAND_SECONDS, "shell.exec timeout")
+        requested_timeout = _requested_seconds(params.get("timeout"))
+        raw_cwd = str(params.get("cwd") or "").strip()
+        cwd = self.files
+        if raw_cwd and raw_cwd not in {".", "./"}:
+            cwd = self._sandbox_path(raw_cwd)
+            if not cwd.is_dir():
+                raise ToolError(f"Not a folder: {self._relative(cwd)}; use cwd for a "
+                                "folder inside the workspace, or a relative path")
         if self.dry_run:
             return {"dry_run": True, "command": command, "returncode": 0,
-                    "stdout": "", "stderr": "", "ok": True,
+                    "stdout": "", "stderr": "", "ok": True, "cwd": self._relative(cwd),
                     "note": "Shell command skipped in test mode"}
-        try:
-            process = subprocess.Popen(
-                command, shell=True, cwd=self.files, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, text=True, start_new_session=(os.name != "nt"),
-            )
-        except OSError as error:
-            raise ToolError(f"Could not start command: {error}") from error
-        deadline = time.monotonic() + timeout
-        while True:
-            if self.cancelled is not None and self.cancelled.is_set():
-                self._stop_process(process)
-                raise ToolError("Command cancelled")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                self._stop_process(process)
-                raise ToolError(f"Command timed out after {timeout:.0f}s")
-            try:
-                stdout, stderr = process.communicate(timeout=min(0.1, remaining))
-                break
-            except subprocess.TimeoutExpired:
-                continue
+        venv = self._detect_venv(cwd) or self._detect_venv(self.files)
+        environment = self._venv_environment(venv) if venv else self._project_environment()
+        outcome = self._run_process(command, shell=True, timeout=timeout, cwd=cwd,
+                                    env=environment, on_output=self.on_output)
         if _shell_may_write(command):
             HOT_CACHE.clear()
-        return {
-            "command": command, "returncode": process.returncode,
-            "stdout": stdout[-MAX_OUTPUT_CHARS:],
-            "stderr": stderr[-MAX_OUTPUT_CHARS:],
-            "ok": process.returncode == 0,
+        stdout, stdout_truncated = _bounded_output(outcome["stdout"])
+        stderr, stderr_truncated = _bounded_output(outcome["stderr"])
+        result = {
+            "command": command, "cwd": self._relative(cwd),
+            "venv": self._relative(venv) if venv else "",
+            "returncode": outcome["returncode"],
+            "stdout": stdout, "stderr": stderr,
+            "ok": outcome["ok"], "timeout": timeout,
         }
+        if requested_timeout is not None and requested_timeout > timeout + 0.001:
+            result["timeout_requested"] = requested_timeout
+            result["timeout_clamped"] = True
+        if _shell_change_directory_failed(stderr):
+            # ``cd /missing && long-task & echo started`` exits 0 because the
+            # background list and the echo are separate shell commands.  The
+            # model then believes its work started when nothing ran.
+            result["ok"] = False
+            result["warning"] = (
+                "A cd in the command failed; the remaining commands may still have run. "
+                "Use cwd for the project folder instead of an absolute cd path.")
+        if outcome.get("error"):
+            result["error"] = outcome["error"]
+        if outcome.get("timed_out"):
+            result["timed_out"] = True
+        if stdout_truncated:
+            result["stdout_truncated"] = True
+        if stderr_truncated:
+            result["stderr_truncated"] = True
+        return result
+
+    @staticmethod
+    def _finish_readers(process: subprocess.Popen, readers: list[threading.Thread]) -> None:
+        """Join pipe readers and release their descriptors, even after a stuck child."""
+        for reader in readers:
+            reader.join(timeout=2)
+        for stream in (process.stdout, process.stderr):
+            try:
+                stream.close()
+            except (AttributeError, OSError, ValueError):
+                pass
+        for reader in readers:
+            if reader.is_alive():
+                reader.join(timeout=1)
 
     @staticmethod
     def _stop_process(process: subprocess.Popen) -> None:
+        """Kill a shell and its children; readers collect whatever was buffered."""
         if os.name == "nt":
             process.kill()
         else:
@@ -2181,9 +4276,108 @@ class _AbilityRunner:
             except (ProcessLookupError, PermissionError):
                 process.kill()
         try:
-            process.communicate(timeout=5)
+            process.wait(timeout=5)
         except subprocess.TimeoutExpired:
             pass
+
+
+_VERIFY_FAILURE_LINE = re.compile(
+    r"(?mi)^\s*(?:FAILED\s|ERROR\s|FAIL\s|--- FAIL:|E\s{2,}|✕\s|●\s|panic:|"
+    r"AssertionError|error(?:\[[^\]]+\])?:).+$")
+
+_MISSING_MODULE = re.compile(r"No module named ['\"]?([A-Za-z0-9_.-]+)")
+_MISSING_COMMANDS = (
+    re.compile(r"(?mi)^(?:[^\n:]*:\s*)?(?:(?:line\s+)?\d+:\s*)?"
+               r"([A-Za-z0-9_.@+/-]+): (?:command )?not found\s*$"),
+    re.compile(r"(?mi)^[^\n:]*:\s*command not found:\s*([A-Za-z0-9_.@+/-]+)"),
+    re.compile(r"(?mi)^\s*'?([^'\n]+)'? is not recognized as an internal or "
+               r"external command"),
+    re.compile(r"(?mi)^\s*env:\s*['\"]?([A-Za-z0-9_.@+/-]+)['\"]?: "
+               r"no such file or directory"),
+)
+_MISSING_NODE_MODULE = re.compile(r"Cannot find module ['\"]([^'\"]+)['\"]")
+_DISTRIBUTION_NAMES = {
+    "yaml": "PyYAML", "PIL": "Pillow", "cv2": "opencv-python",
+    "sklearn": "scikit-learn", "bs4": "beautifulsoup4", "dotenv": "python-dotenv",
+    "pytest_cov": "pytest-cov", "dateutil": "python-dateutil",
+}
+
+
+def _install_hint(name: str, kind: str) -> str:
+    """The command or instruction that makes a missing check available."""
+    clean = str(name or "").strip().strip("'\"")
+    if not re.fullmatch(r"[A-Za-z0-9_.@+/-]+", clean):
+        return ""
+    if kind == "python":
+        distribution = _DISTRIBUTION_NAMES.get(clean.split(".")[0], clean)
+        return f"python -m pip install {distribution}"
+    if kind == "node" and "/" not in clean and not clean.startswith("."):
+        return f"npm install {clean}"
+    if kind == "node":
+        return ""
+    return (f"Install the {clean} command in the project environment, or use "
+            "env.create to install its dependencies")
+
+
+def _unavailable_check(text: str) -> tuple[str, str] | None:
+    """A missing tool or module behind a failed check, with an install line.
+
+    A linter that is not installed did not fail; it did not run.  Reporting the
+    two the same way made the model try to "fix" a missing package and, in the
+    observed runs, install tools into Studio's own venv.  Keep the distinction
+    in the result so the next step is unambiguous.
+    """
+    body = str(text or "")
+    match = _MISSING_MODULE.search(body)
+    if match:
+        name = match.group(1)
+        return f"No module named {name!r}", _install_hint(name, "python")
+    for pattern in _MISSING_COMMANDS:
+        match = pattern.search(body)
+        if match:
+            name = match.group(1).strip()
+            return f"{name} is not installed", _install_hint(name, "command")
+    match = _MISSING_NODE_MODULE.search(body)
+    if match:
+        name = match.group(1).strip()
+        return f"Cannot find module {name!r}", _install_hint(name, "node")
+    return None
+
+
+def _verification_failures(text: str, limit: int = MAX_VERIFY_FAILURES) -> list[str]:
+    """The actionable failure lines from a test or build log."""
+    found = []
+    seen = set()
+    for match in _VERIFY_FAILURE_LINE.finditer(str(text or "")):
+        line = " ".join(match.group(0).split())[:300]
+        if not line or line in seen:
+            continue
+        seen.add(line)
+        found.append(line)
+        if len(found) >= max(1, int(limit or 8)):
+            return found
+    if found:
+        return found
+    tail = [" ".join(line.split())[:300] for line in str(text or "").splitlines()
+            if line.strip()]
+    return tail[-min(3, len(tail)):]
+
+
+def _vision_answer(data) -> str:
+    """The text of an OpenAI-compatible chat completion, in either content shape."""
+    if not isinstance(data, dict):
+        return ""
+    choices = data.get("choices")
+    if isinstance(choices, list) and choices:
+        message = choices[0].get("message") if isinstance(choices[0], dict) else {}
+        content = message.get("content") if isinstance(message, dict) else ""
+    else:
+        content = data.get("content") or data.get("response") or data.get("answer")
+    if isinstance(content, list):
+        content = "".join(
+            str(part.get("text", "")) for part in content
+            if isinstance(part, dict) and part.get("type", "text") == "text")
+    return str(content or "").strip()
 
 
 def json_safe(value, limit: int = MAX_OUTPUT_CHARS):

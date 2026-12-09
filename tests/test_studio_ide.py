@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import base64
 import copy
+import difflib
 import json
 import os
+import shlex
 import shutil
+import subprocess
+import sys
 import threading
 import time
 from collections import Counter
@@ -74,9 +78,12 @@ class RequestScopedGateway(ScriptedGateway):
 class ReasoningGateway(ScriptedGateway):
     """A reasoning model that first returns hidden thinking only."""
 
-    def __init__(self, silent: bool = False):
+    def __init__(self, silent: bool = False, finish: str = "length",
+                 first_usage: dict | None = None):
         super().__init__([])
         self.silent = silent
+        self.finish = finish
+        self.first_usage = first_usage
         self.calls: list[dict] = []
 
     def stream(self, config, cancelled=None):
@@ -84,12 +91,59 @@ class ReasoningGateway(ScriptedGateway):
         yield {"type": "start", "model_id": "fake-coder", "model": "fake"}
         if self.silent or len(self.calls) == 1:
             yield {"type": "reasoning", "text": "Read every file before changing anything."}
+            usage = (self.first_usage if self.first_usage is not None else
+                     {"prompt_tokens": 12, "completion_tokens": config["max_tokens"]})
+            yield {"type": "done", "reply": "", "finish_reason": self.finish,
+                   "usage": usage}
+            return
+        reply = '{"final": "Restructured the vault."}'
+        yield {"type": "reasoning", "text": "The structure is clear now."}
+        yield {"type": "delta", "text": reply}
+        yield {"type": "done", "reply": reply, "finish_reason": "stop",
+               "usage": {"prompt_tokens": 12, "completion_tokens": 8}}
+
+
+class EndpointReasoningGateway(ReasoningGateway):
+    """A reasoning endpoint that declares more output room than one IDE step uses."""
+
+    def __init__(self, declared: int = 32_768):
+        super().__init__()
+        self.declared = declared
+
+    def catalog(self, force=False):
+        return [{"id": "fake-coder", "name": "Fake coder", "available": True,
+                 "capabilities": {"chat": True}, "reason": "",
+                 "detail": {"max_output_tokens": self.declared}}]
+
+    def stream(self, config, cancelled=None):
+        self.calls.append(copy.deepcopy(config))
+        yield {"type": "start", "model_id": "fake-coder", "model": "fake"}
+        if len(self.calls) == 1 or config["max_tokens"] <= ide_module.MAX_OUTPUT_TOKENS:
+            yield {"type": "reasoning", "text": "This endpoint needs more room."}
             yield {"type": "done", "reply": "", "finish_reason": "length",
                    "usage": {"prompt_tokens": 12,
                              "completion_tokens": config["max_tokens"]}}
             return
-        reply = '{"final": "Restructured the vault."}'
-        yield {"type": "reasoning", "text": "The structure is clear now."}
+        reply = '{"final": "Finished with the endpoint budget."}'
+        yield {"type": "delta", "text": reply}
+        yield {"type": "done", "reply": reply, "finish_reason": "stop",
+               "usage": {"prompt_tokens": 12, "completion_tokens": 8}}
+
+
+class MarkupReasoningGateway(ReasoningGateway):
+    """A reasoning stream that leaks a DSML call block into the thought row."""
+
+    def stream(self, config, cancelled=None):
+        self.calls.append(copy.deepcopy(config))
+        yield {"type": "start", "model_id": "fake-coder", "model": "fake"}
+        yield {"type": "reasoning", "text": (
+            "I should inspect the file.\n"
+            '<｜｜DSML｜｜ invoke name="file.read">'
+            '<｜｜DSML｜｜ parameter name="path" string="true">app.py</｜｜DSML｜｜ parameter>'
+            '</｜｜DSML｜｜ invoke>\n'
+            "Now I know the shape."
+        )}
+        reply = '{"final": "Done."}'
         yield {"type": "delta", "text": reply}
         yield {"type": "done", "reply": reply, "finish_reason": "stop",
                "usage": {"prompt_tokens": 12, "completion_tokens": 8}}
@@ -163,6 +217,13 @@ def test_language_detection_covers_popular_extensions_and_filenames():
     assert ide_module._language(Path("styles.scss")) == "SCSS"
     assert ide_module._language(Path("query.graphql")) == "GraphQL"
     assert ide_module._language(Path("notes.unknown")) == "UNKNOWN"
+
+
+def test_first_hunk_line_points_at_the_first_added_line():
+    diff = "@@ -1,3 +1,4 @@\n a\n b\n+new\n c\n"
+    assert ide_module._first_hunk_line(diff) == 3
+    assert ide_module._first_hunk_line("@@ -10,1 +10,0 @@\n-x\n") == 10
+    assert ide_module._first_hunk_line("") == 0
 
 
 def test_workspace_files_expose_source_image_hex_and_metadata_previews(service):
@@ -280,6 +341,41 @@ def test_reading_a_skill_through_a_run_returns_its_instructions(service, tmp_pat
     assert "skill.read" in next(event for event in final["events"] if event["type"] == "run_started")["tools"]
 
 
+def test_a_long_skill_is_read_in_pages(service):
+    workspace = make_workspace(service)
+    skill_dir = service.workspace_path(workspace["id"]) / ".agents" / "skills" / "long-skill"
+    skill_dir.mkdir(parents=True)
+    body = "0123456789" * (ide_module.MAX_SKILL_CHARS // 10 + 100)
+    source = f"---\nname: Long skill\ndescription: Exceeds one observation\n---\n{body}"
+    (skill_dir / "SKILL.md").write_text(source, encoding="utf-8")
+
+    first = service.read_skill(workspace["id"], "long-skill")
+    assert first["truncated"] is True and first["next_start"] == first["end"]
+    assert first["content"] == source[:ide_module.MAX_SKILL_CHARS]
+    assert "start=" in first["hint"]
+
+    second = service.read_skill(workspace["id"], "long-skill",
+                                start=first["next_start"])
+    assert second["start"] == first["end"] and second["truncated"] is False
+    assert second["end"] == len(source)
+    assert first["content"] + second["content"] == source
+
+    service.gateway = ScriptedGateway([
+        json.dumps({"tool": "skill.read", "input": {
+            "name": "long-skill", "start": first["next_start"],
+        }}),
+        '{"final": "Read both pages."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Read the long skill",
+                                                  "mode": "edit"})
+    final = run_until_finished(service, started["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+    result = [event for event in final["events"] if event["type"] == "tool_result"][0]
+    assert result["ok"] is True
+    assert result["output"]["start"] == first["next_start"]
+    assert result["output"]["content"] == second["content"]
+
+
 def test_successful_edits_report_diagnostics_without_a_separate_tool_call(service):
     workspace = make_workspace(service)
     service.gateway = ScriptedGateway([
@@ -292,6 +388,67 @@ def test_successful_edits_report_diagnostics_without_a_separate_tool_call(servic
     result = [event for event in final["events"] if event["type"] == "tool_result"][0]
     assert result["output"]["diagnostics"]["ok"] is False
     assert result["output"]["diagnostics"]["issues"][0]["path"] == "main.py"
+
+
+def test_diagnostics_do_not_verify_a_php_file(service):
+    """A language the checker cannot parse must never look like a clean pass."""
+    workspace = make_workspace(service)
+    service.write_file(workspace["id"], "page.php", "<?php echo 1;\n", version="")
+    report = service.diagnostics(workspace["id"], "page.php")
+    assert report["ok"] is False
+    assert report["files_checked"] == 0
+    assert report["files_unsupported"] == 1
+    assert report["files_skipped"] == 1
+    assert ".php" in report["note"] and "php -l" in report["note"]
+
+
+def test_unsupported_edits_do_not_claim_a_successful_diagnostic(service):
+    workspace = make_workspace(service)
+    content = "{\n  // comment\n  \"a\": 1\n}\n"
+    service.gateway = ScriptedGateway([
+        json.dumps({"tool": "file.write", "input": {"path": "theme.jsonc", "content": content}}),
+        '{"tool": "code.diagnostics", "input": {"path": "theme.jsonc"}}',
+        '{"final": "Wrote it."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Write config", "mode": "edit"})
+    final = run_until_finished(service, started["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+    results = [event for event in final["events"] if event["type"] == "tool_result"]
+    assert "diagnostics" not in results[0]["output"]
+    diagnostic = results[1]["output"]
+    assert diagnostic["ok"] is False and diagnostic["files_checked"] == 0
+    assert ".jsonc" in diagnostic["note"]
+
+
+def test_large_write_keeps_its_path_in_the_tool_call_transcript(service):
+    workspace = make_workspace(service)
+    content = "x = 1\n" * 2_000
+    service.gateway = ScriptedGateway([
+        json.dumps({"tool": "file.write", "input": {"path": "big.py", "content": content}}),
+        '{"final": "Wrote it."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Write the file", "mode": "edit"})
+    final = run_until_finished(service, started["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+    call = next(event for event in final["events"] if event["type"] == "tool_call")
+    assert call["input"]["path"] == "big.py"
+    assert call["input"]["truncated"] is True
+    assert "content" in call["input"]["truncated_fields"]
+    assert len(call["input"]["content"]) < len(content)
+    step = next(item for item in service.get_session(started["session"]["id"])["transcript"]
+                if item.get("role") == "tool")
+    assert step["input"]["path"] == "big.py"
+
+
+def test_coding_prompt_requires_a_real_check_for_unsupported_languages(service):
+    workspace = make_workspace(service)
+    gateway = ScriptedGateway(['{"final": "done"}'])
+    service.gateway = gateway
+    started = service.start_run(workspace["id"], {"message": "Check the project", "mode": "edit"})
+    run_until_finished(service, started["run"]["id"])
+    prompt = gateway.calls[0]["messages"][0]["content"]
+    assert "files_checked 0 is not a pass" in prompt
+    assert "php -l" in prompt
 
 
 def test_deepseek_dsml_tool_calls_run_in_the_ide(service):
@@ -316,6 +473,30 @@ def test_deepseek_dsml_tool_calls_run_in_the_ide(service):
     assert "def greet" in json.dumps(results[0]["output"])
     assert final["output"] == "main.py defines greet."
     assert any(tool["id"] == "file.read" for tool in gateway.calls[0]["tools"])
+
+
+def test_deepseek_protocol_envelopes_used_as_tools_run_in_the_ide(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        json.dumps({"tool": "calls", "input": [
+            {"tool": "file.read", "input": {"path": "main.py"}},
+            {"tool": "file.search", "input": {"query": "def greet"}},
+        ]}),
+        json.dumps({"tool": "plan", "input": {"steps": [
+            {"text": "Report the finding", "status": "active"},
+        ]}}),
+        '{"final": "main.py defines greet."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Explain the project", "mode": "ask"})
+    final = run_until_finished(service, started["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+    calls = [event for event in final["events"] if event["type"] == "tool_call"]
+    results = [event for event in final["events"] if event["type"] == "tool_result"]
+    assert [call["tool"] for call in calls] == ["file.read", "file.search"]
+    assert results and all(result["ok"] for result in results)
+    plans = [event for event in final["events"] if event["type"] == "plan"]
+    assert plans and plans[-1]["plan"][0]["text"] == "Report the finding"
+    assert final["output"] == "main.py defines greet."
 
 
 def test_tool_calls_accept_model_argument_and_name_spellings(service):
@@ -464,6 +645,65 @@ def test_lazy_tree_range_reads_and_name_lookup(service):
     assert [item["path"] for item in found["files"]] == ["src/components/button.py"]
     assert "src" in {item["path"] for item in service.find_files(workspace["id"], "", 50)["folders"]}
     assert "src" in {item["path"] for item in service.find_files(workspace["id"], "src", 50)["folders"]}
+
+
+def test_file_index_expires_so_external_changes_appear(service, monkeypatch):
+    workspace = make_workspace(service)
+    monkeypatch.setattr(ide_module, "INDEX_CACHE_SECONDS", 0.0)
+    monkeypatch.setattr(ide_module, "STATS_CACHE_SECONDS", 0.0)
+    service.find_files(workspace["id"], "", 50)
+    service.tree(workspace["id"])
+
+    (service.workspace_path(workspace["id"]) / "external.py").write_text(
+        "print('external')\n", encoding="utf-8")
+
+    assert "external.py" in {
+        item["path"] for item in service.find_files(workspace["id"], "external", 50)["files"]
+    }
+    assert "external.py" in {
+        node["path"] for node in service.tree(workspace["id"])["children"]
+    }
+
+
+def test_workspace_watch_reports_external_edits_and_creates(tmp_path):
+    service = IdeService(tmp_path, ScriptedGateway([]), skills_roots=[], watch_interval=0.05)
+    try:
+        workspace = make_workspace(service, "watched")
+        root = service.workspace_path(workspace["id"])
+        ready = wait_for(
+            lambda: (lambda data: data if data["ready"] else None)(
+                service.read_workspace_changes(workspace["id"], 0)), timeout=5)
+        assert ready["revision"] >= 1
+        assert service.read_workspace_changes(workspace["id"], 0)["reset"] is True
+
+        (root / "main.py").write_text("print('outside')\n", encoding="utf-8")
+        (root / "created.txt").write_text("new\n", encoding="utf-8")
+        changed = wait_for(
+            lambda: (lambda data: data if {"main.py", "created.txt"} <= {
+                item["path"] for item in data["changes"]} else None)(
+                service.read_workspace_changes(workspace["id"], ready["revision"])), timeout=5)
+        kinds = {item["path"]: item["kind"] for item in changed["changes"]}
+        assert kinds["main.py"] == "changed"
+        assert kinds["created.txt"] == "created"
+
+        (root / "empty").mkdir()
+        folder = wait_for(
+            lambda: (lambda data: data if any(
+                item["path"] == "empty" and item["kind"] == "created"
+                for item in data["changes"]) else None)(
+                service.read_workspace_changes(workspace["id"], changed["revision"])), timeout=5)
+        assert folder["revision"] > changed["revision"]
+
+        (root / "created.txt").unlink()
+        (root / "empty").rmdir()
+        deleted = wait_for(
+            lambda: (lambda data: data if {
+                item["path"] for item in data["changes"]
+                if item["kind"] == "deleted"} >= {"created.txt", "empty"} else None)(
+                service.read_workspace_changes(workspace["id"], folder["revision"])), timeout=5)
+        assert deleted["revision"] > folder["revision"]
+    finally:
+        service.close()
 
 
 def test_context_rules_hide_paths_from_the_map_tree_and_search(service):
@@ -668,18 +908,109 @@ def test_coding_run_streams_tools_plan_edits_and_reverts(service):
     kinds = [event["type"] for event in final["events"]]
     assert {"run_started", "assistant_delta", "tool_call", "tool_result", "plan",
             "file_changed", "run_completed"} <= set(kinds)
+    changed = [event for event in final["events"] if event["type"] == "file_changed"]
+    assert changed and all(event["existed"] is True for event in changed)
+    results = [event for event in final["events"] if event["type"] == "tool_result"]
+    assert results and all("elapsed" in event and float(event["elapsed"]) >= 0
+                            for event in results)
     assert "Hi, {name}" in service.read_file(workspace["id"], "main.py")["content"]
 
     session = service.get_session(started["session"]["id"])
     assert any(entry["role"] == "tool" and entry["tool"] == "file.edit"
                for entry in session["transcript"])
+    tool_steps = [entry for entry in session["transcript"] if entry.get("role") == "tool"]
+    assert tool_steps and all("elapsed" in entry for entry in tool_steps)
     change = session["changes"]["main.py"]
     assert change["edits"] == 1 and change["added"] >= 1 and change["removed"] >= 1
+    assert change["existed"] is True
     assert session["plan"][0]["text"] == "Update the greeting"
 
     result = service.revert_session(session["id"])
     assert result["restored"] == 1
     assert service.read_file(workspace["id"], "main.py")["content"] == original
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell quoting")
+def test_real_world_agentic_coding_run_in_a_sample_repository(service, monkeypatch):
+    """A realistic multi-step repair: failing test, edit, regression test, diagnostics, review."""
+    monkeypatch.setenv("MARIANA_AGENT_ALLOW_SHELL", "1")
+    workspace = make_workspace(service, "calculator")
+    root = service.workspace_path(workspace["id"])
+    original = "def add(a, b):\n    return a - b\n"
+    (root / "calculator.py").write_text(original, encoding="utf-8")
+    (root / "test_calculator.py").write_text(
+        "from calculator import add\n\n"
+        "assert add(2, 3) == 5, add(2, 3)\n"
+        "print('calculator ok')\n",
+        encoding="utf-8",
+    )
+    python = shlex.quote(sys.executable)
+    run_test = f"{python} -B test_calculator.py"
+    run_edge = f"{python} -B test_calculator_edge.py"
+    edge = ("from calculator import add\n\n"
+            "assert add(0, 0) == 0\n"
+            "assert add(-2, 2) == 0\n"
+            "print('edge ok')\n")
+    service.gateway = ScriptedGateway([
+        '{"tool": "file.tree", "input": {}}',
+        '{"tool": "file.search", "input": {"query": "def add"}}',
+        '{"tool": "file.read", "input": {"path": "calculator.py"}}',
+        json.dumps({"tool": "shell.exec", "input": {
+            "command": run_test}}),
+        json.dumps({"tool": "file.edit", "input": {
+            "path": "calculator.py", "old": "return a - b", "new": "return a + b"}}),
+        json.dumps({"tool": "shell.exec", "input": {
+            "command": run_test}}),
+        json.dumps({"tool": "file.write", "input": {
+            "path": "test_calculator_edge.py", "content": edge}}),
+        json.dumps({"tool": "shell.exec", "input": {
+            "command": run_edge}}),
+        '{"tool": "code.diagnostics", "input": {"path": "."}}',
+        '{"final": "Fixed add() and added an edge-case test."}',
+    ])
+    started = service.start_run(workspace["id"], {
+        "message": "Fix the failing calculator test and add an edge case",
+        "mode": "auto",
+    })
+    final = run_until_finished(service, started["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+    assert "Fixed add()" in final["output"]
+
+    results = [event for event in final["events"] if event["type"] == "tool_result"]
+    by_tool = {}
+    for result in results:
+        by_tool.setdefault(result["tool"], []).append(result)
+    shells = by_tool["shell.exec"]
+    assert [item["ok"] for item in shells] == [False, True, True], [
+        item["output"] for item in shells
+    ]
+    assert "AssertionError" in shells[0]["output"]["stderr"]
+    assert "calculator ok" in shells[1]["output"]["stdout"]
+    assert "edge ok" in shells[2]["output"]["stdout"]
+    live = [event for event in final["events"]
+            if event["type"] == "tool_output" and event.get("tool") == "shell.exec"]
+    assert live and "calculator ok" in "".join(str(event.get("text") or "") for event in live)
+    edit = by_tool["file.edit"][0]
+    write = by_tool["file.write"][0]
+    diagnostics = by_tool["code.diagnostics"][0]
+    assert edit["output"]["diagnostics"]["ok"] is True
+    assert write["output"]["diagnostics"]["ok"] is True
+    assert diagnostics["output"]["ok"] is True
+    assert diagnostics["output"]["files_checked"] >= 3
+
+    assert "return a + b" in (root / "calculator.py").read_text(encoding="utf-8")
+    assert (root / "test_calculator_edge.py").is_file()
+    review = service.review(started["session"]["id"])
+    changed = {item["path"]: item for item in review["files"]}
+    assert {"calculator.py", "test_calculator_edge.py"} <= set(changed)
+    assert "-    return a - b" in changed["calculator.py"]["diff"]
+    assert "+    return a + b" in changed["calculator.py"]["diff"]
+    assert changed["test_calculator_edge.py"]["existed"] is False
+
+    reverted = service.revert_session(started["session"]["id"])
+    assert reverted["restored"] == 1 and reverted["deleted"] == 1
+    assert (root / "calculator.py").read_text(encoding="utf-8") == original
+    assert not (root / "test_calculator_edge.py").exists()
 
 
 def test_a_late_event_cannot_arrive_after_a_run_finishes():
@@ -849,6 +1180,55 @@ def test_a_reasoning_only_reply_is_retried_with_a_larger_budget(service):
     assert len(thinking) == 1 and "structure is clear" in thinking[0]["text"]
 
 
+def test_a_plan_pseudo_tool_is_recovered_in_auto_mode(service, monkeypatch):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        '{"tool": "plan", "input": {"items": [{"text": "Read main.py", '
+        '"status": "active"}]}}',
+        '{"final": "Plan recorded."}',
+    ])
+    original = ide_module.parse_model_action
+
+    def miss_plan(reply):
+        action, calls = original(reply)
+        if "items" in reply and action and action.get("plan"):
+            return None, [{"tool": "plan", "input": action["plan"]}]
+        return action, calls
+
+    monkeypatch.setattr(ide_module, "parse_model_action", miss_plan)
+    started = service.start_run(workspace["id"], {
+        "message": "Plan it", "mode": "auto", "max_steps": 2,
+    })
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    plans = [event for event in final["events"] if event["type"] == "plan"]
+    assert plans and plans[-1]["plan"][0]["text"] == "Read main.py"
+    calls = [event for event in final["events"] if event["type"] == "tool_call"]
+    assert all(call["tool"] != "plan" for call in calls)
+    assert "not enabled" not in str(final.get("error") or "")
+
+
+def test_reasoning_markup_never_reaches_the_ide_transcript(service):
+    workspace = make_workspace(service)
+    service.gateway = MarkupReasoningGateway()
+    started = service.start_run(workspace["id"], {
+        "message": "Inspect app.py", "mode": "edit",
+    })
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    ends = [event for event in final["events"] if event["type"] == "assistant_end"]
+    reasoning = ends[-1]["reasoning"]
+    assert "inspect the file" in reasoning and "Now I know" in reasoning
+    assert "DSML" not in reasoning and "invoke" not in reasoning
+    assert "app.py" not in reasoning
+
+    session = service.get_session(started["session"]["id"])
+    thinking = [entry for entry in session["transcript"] if entry["role"] == "thinking"]
+    assert thinking and all("DSML" not in entry["text"] for entry in thinking)
+
+
 def test_a_silent_reasoning_model_fails_with_actionable_guidance(service):
     workspace = make_workspace(service)
     gateway = ReasoningGateway(silent=True)
@@ -866,24 +1246,234 @@ def test_a_silent_reasoning_model_fails_with_actionable_guidance(service):
     assert not any(entry["role"] == "assistant" for entry in transcript)
 
 
-def test_a_long_run_extends_its_step_budget_when_it_is_making_progress(service):
+def test_a_saved_endpoint_limit_is_used_for_the_emergency_retry(service):
     workspace = make_workspace(service)
-    service.gateway = ScriptedGateway([
-        '{"tool": "file.read", "input": {"path": "main.py"}}',
-        '{"tool": "file.read", "input": {"path": "test_main.py"}}',
-        '{"tool": "file.read", "input": {"path": "main.py", '
-        '"start_line": 1, "end_line": 2}}',
-        '{"final": "Read everything."}',
-    ])
+    gateway = EndpointReasoningGateway(declared=32_768)
+    service.gateway = gateway
     started = service.start_run(workspace["id"], {
-        "message": "Read the project", "mode": "ask", "max_steps": 2,
+        "message": "Restructure the notes", "mode": "edit",
     })
     final = run_until_finished(service, started["run"]["id"])
 
     assert final["status"] == "completed", final.get("error")
-    assert final["output"] == "Read everything."
+    assert final["output"] == "Finished with the endpoint budget."
+    # The first step keeps the normal per-step ceiling; the one retry gets the
+    # larger budget the user configured on the saved endpoint.
+    assert gateway.calls[0]["max_tokens"] == ide_module.MAX_OUTPUT_TOKENS
+    assert gateway.calls[1]["max_tokens"] == 32_768
+    assert gateway.calls[1]["reasoning_effort"] == "low"
+
+
+def test_a_max_tokens_finish_reason_uses_the_exhausted_budget_message(service):
+    workspace = make_workspace(service)
+    gateway = ReasoningGateway(silent=True, finish="max_tokens")
+    service.gateway = gateway
+    started = service.start_run(workspace["id"], {
+        "message": "Restructure the notes", "mode": "edit",
+    })
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert len(gateway.calls) == 2
+    assert final["status"] == "failed"
+    assert "output budget" in final["error"]
+
+
+def test_the_retry_usage_is_counted_when_the_first_call_reports_none(service):
+    workspace = make_workspace(service)
+    gateway = ReasoningGateway(first_usage={})
+    service.gateway = gateway
+    started = service.start_run(workspace["id"], {
+        "message": "Restructure the notes", "mode": "edit",
+    })
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    assert final["usage"]["prompt_tokens"] >= 12
+    assert final["usage"]["completion_tokens"] >= 8
+
+
+def test_a_write_extends_the_step_budget(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        '{"tool": "file.write", "input": {"path": "created.py", '
+        '"content": "value = 1\\n"}}',
+        '{"final": "Wrote the file."}',
+    ])
+    started = service.start_run(workspace["id"], {
+        "message": "Write the file", "mode": "edit", "max_steps": 1,
+    })
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    assert final["output"] == "Wrote the file."
     logs = [event["message"] for event in final["events"] if event["type"] == "log"]
     assert any("Extended the step budget" in message for message in logs)
+
+
+def test_distinct_reads_alone_do_not_extend_the_step_budget(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        '{"tool": "file.read", "input": {"path": "main.py"}}',
+        '{"tool": "file.read", "input": {"path": "test_main.py"}}',
+        '{"final": "never reached"}',
+    ])
+    started = service.start_run(workspace["id"], {
+        "message": "Survey the project", "mode": "ask", "max_steps": 2,
+    })
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed"
+    assert final["exhausted"] is True
+    assert "without a final answer" in final["output"]
+    logs = [event["message"] for event in final["events"] if event["type"] == "log"]
+    assert not any("Extended the step budget" in message for message in logs)
+
+
+def test_a_plan_update_extends_the_step_budget(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        '{"plan": [{"text": "Inspect the shell", "status": "active"}]}',
+        '{"plan": [{"text": "Inspect the shell", "status": "done"}, '
+        '{"text": "Edit the shell", "status": "active"}]}',
+        '{"final": "Planned the work."}',
+    ])
+    started = service.start_run(workspace["id"], {
+        "message": "Plan the work", "mode": "ask", "max_steps": 2,
+    })
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    assert final["output"] == "Planned the work."
+    logs = [event["message"] for event in final["events"] if event["type"] == "log"]
+    assert any("Extended the step budget" in message for message in logs)
+
+
+def test_auto_continue_keeps_a_planned_run_going(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        '{"plan": [{"text": "Inspect the shell", "status": "done"}, '
+        '{"text": "Fix the bug", "status": "active"}]}',
+        '{"final": "Fixed the bug after continuing."}',
+    ])
+    started = service.start_run(workspace["id"], {
+        "message": "Fix the bug", "mode": "ask", "max_steps": 1,
+        "auto_continue": True,
+    })
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    assert final["output"] == "Fixed the bug after continuing."
+    assert final["exhausted"] is False
+    logs = [event["message"] for event in final["events"] if event["type"] == "log"]
+    assert any("Auto-continued" in message for message in logs)
+    session = service.get_session(started["session"]["id"])
+    notices = [entry for entry in session["transcript"]
+               if entry.get("kind") == "auto_continue"]
+    assert len(notices) == 1
+
+
+def test_auto_continue_needs_a_finished_plan_step(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        '{"plan": [{"text": "Inspect the shell", "status": "active"}, '
+        '{"text": "Fix the bug", "status": "pending"}]}',
+        '{"final": "never reached"}',
+    ])
+    started = service.start_run(workspace["id"], {
+        "message": "Inspect the bug", "mode": "ask", "max_steps": 1,
+        "auto_continue": True,
+    })
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed"
+    assert final["exhausted"] is True
+    assert "without a final answer" in final["output"]
+    logs = [event["message"] for event in final["events"] if event["type"] == "log"]
+    assert not any("Auto-continued" in message for message in logs)
+
+
+def test_auto_continue_keeps_an_active_plan_with_a_tool_round_going(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        '{"plan": [{"text": "Inspect the shell", "status": "active"}, '
+        '{"text": "Fix the bug", "status": "pending"}]}',
+        '{"tool": "file.read", "input": {"path": "main.py"}}',
+        '{"final": "Finished after continuing."}',
+    ])
+    started = service.start_run(workspace["id"], {
+        "message": "Inspect the bug", "mode": "ask", "max_steps": 2,
+        "auto_continue": True,
+    })
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    assert final["exhausted"] is False
+    logs = [event["message"] for event in final["events"] if event["type"] == "log"]
+    assert any("Auto-continued" in message for message in logs)
+
+
+def test_auto_continue_keeps_distinct_read_only_work_going(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        '{"tool": "file.read", "input": {"path": "main.py"}}',
+        '{"tool": "file.read", "input": {"path": "README.md"}}',
+        '{"final": "Read both files."}',
+    ])
+    started = service.start_run(workspace["id"], {
+        "message": "Read both files", "mode": "ask", "max_steps": 2,
+        "auto_continue": True,
+    })
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    assert final["output"] == "Read both files."
+    assert final["exhausted"] is False
+    logs = [event["message"] for event in final["events"] if event["type"] == "log"]
+    assert any("Auto-continued" in message for message in logs)
+
+
+def test_auto_continue_does_not_replay_one_read(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        '{"tool": "file.read", "input": {"path": "main.py"}}',
+        '{"tool": "file.read", "input": {"path": "main.py"}}',
+        '{"final": "never reached"}',
+    ])
+    started = service.start_run(workspace["id"], {
+        "message": "Read one file", "mode": "ask", "max_steps": 2,
+        "auto_continue": True,
+    })
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed"
+    assert final["exhausted"] is True
+    assert "without a final answer" in final["output"]
+    logs = [event["message"] for event in final["events"] if event["type"] == "log"]
+    assert not any("Auto-continued" in message for message in logs)
+
+
+def test_auto_continue_stops_at_its_safety_limit(service, monkeypatch):
+    monkeypatch.setattr(ide_module, "MAX_STEPS", 3)
+    monkeypatch.setattr(ide_module, "AUTO_CONTINUE_STEPS", 1)
+    monkeypatch.setattr(ide_module, "MAX_AUTO_CONTINUES", 2)
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        '{"plan": [{"text": "Inspect the shell", "status": "done"}, '
+        '{"text": "Fix the bug", "status": "active"}]}',
+        '{"tool": "file.read", "input": {"path": "main.py"}}',
+        '{"tool": "file.read", "input": {"path": "main.py"}}',
+        '{"final": "never reached"}',
+    ])
+    started = service.start_run(workspace["id"], {
+        "message": "Fix the bug", "mode": "ask", "max_steps": 1,
+        "auto_continue": True,
+    })
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed"
+    assert final["exhausted"] is True
+    logs = [event["message"] for event in final["events"] if event["type"] == "log"]
+    assert sum("Auto-continued" in message for message in logs) == 2
 
 
 def test_a_stalled_long_run_stops_at_its_step_budget(service):
@@ -1133,6 +1723,46 @@ def test_the_message_window_forces_a_recap_before_messages_are_dropped(service):
     assert "file0.py" in combined[1]["content"]
 
 
+def test_a_second_recap_keeps_the_task_without_nesting(service):
+    workspace = make_workspace(service)
+    session = service._new_session(workspace["id"], "Seed", "ask", "fake-coder")
+    messages = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "massively improve mapinate UX and UI with KISS"},
+    ]
+    for index in range(30):
+        messages.append({"role": "assistant", "content": json.dumps({
+            "tool": "file.read", "input": {"path": f"file{index}.py"}},
+        )})
+        messages.append({"role": "user", "content": "Tool results: " + "x" * 400})
+    budget = {"unit": "tokens", "context_window": 1_000_000}
+
+    first, info = service._consolidate_for_budget(
+        messages, budget, session, "auto",
+        max_messages=ide_module.MESSAGE_RECAP_TRIGGER,
+    )
+    assert info is not None
+    recap = first[1]["content"]
+    assert recap.count("Earlier conversation, consolidated") == 1
+    assert "- Task: massively improve mapinate UX and UI with KISS" in recap
+
+    extra = []
+    for index in range(30, 60):
+        extra.append({"role": "assistant", "content": json.dumps({
+            "tool": "file.read", "input": {"path": f"file{index}.py"}},
+        )})
+        extra.append({"role": "user", "content": "Tool results: " + "x" * 400})
+    second, info = service._consolidate_for_budget(
+        first + extra, budget, session, "auto",
+        max_messages=ide_module.MESSAGE_RECAP_TRIGGER,
+    )
+    assert info is not None
+    recap = second[1]["content"]
+    assert recap.count("Earlier conversation, consolidated") == 1
+    assert "Tool results: Earlier conversation" not in recap
+    assert "- Task: massively improve mapinate UX and UI with KISS" in recap
+
+
 def test_follow_up_context_keeps_the_plan_and_changed_files(service):
     workspace = make_workspace(service)
     session = service._new_session(workspace["id"], "Continue", "edit", "fake-coder")
@@ -1338,9 +1968,12 @@ def test_ask_mode_rejects_writes_and_created_files_are_reverted(service):
         '{"final": "Created it."}',
     ])
     started = service.start_run(workspace["id"], {"message": "Create a file", "mode": "edit"})
-    run_until_finished(service, started["run"]["id"])
+    final = run_until_finished(service, started["run"]["id"])
     created = service.workspace_path(workspace["id"]) / "created.txt"
     assert created.read_text() == "two"
+    change_events = [event for event in final["events"]
+                     if event["type"] == "file_changed" and event["path"] == "created.txt"]
+    assert change_events and all(event["existed"] is False for event in change_events)
     session = service.get_session(started["session"]["id"])
     assert session["changes"]["created.txt"]["existed"] is False
     result = service.revert_session(session["id"])
@@ -1534,9 +2167,194 @@ def test_the_os_access_setting_offers_shell_and_private_web(tmp_path, monkeypatc
                           settings=lambda: {"allow_os_access": True})
     try:
         tools = {tool["id"]: tool for tool in instance._tools_for_mode("auto")}
-        assert {"shell.exec", "news.headlines", "browser.fetch"} <= set(tools)
+        assert {"shell.exec", "news.headlines", "browser.fetch", "browser.act",
+                "browser.screenshot", "vision.analyze", "env.create", "env.run",
+                "code.verify"} <= set(tools)
+        assert {"file.inspect", "image.inspect", "env.inspect", "code.outline"} <= set(tools)
         assert tools["http.fetch"]["config"]["allow_private"] is True
         assert instance.os_access is True
+    finally:
+        instance.close()
+
+
+def test_terminal_stream_runs_a_command_and_strips_ansi(tmp_path, monkeypatch):
+    monkeypatch.delenv("MARIANA_AGENT_ALLOW_SHELL", raising=False)
+    monkeypatch.delenv("MARIANA_AGENT_ALLOW_OS", raising=False)
+    instance = IdeService(tmp_path, ScriptedGateway([]), skills_roots=[],
+                          settings=lambda: {"allow_os_access": True})
+    try:
+        workspace = make_workspace(instance)
+        code = "import sys; sys.stdout.write('\\x1b[31mred\\x1b[0m\\n')"
+        command = f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}"
+        events = [event for event in instance.terminal_stream(workspace["id"], command)
+                  if event is not None]
+        text = "".join(event.get("text", "") for event in events
+                       if event.get("type") == "output")
+        assert "red" in text
+        assert "\x1b" not in text
+        assert events[0]["type"] == "start" and events[0]["cwd"] == ""
+        done = events[-1]
+        assert done["type"] == "done" and done["ok"] is True
+        assert done["returncode"] == 0 and done["truncated"] is False
+    finally:
+        instance.close()
+
+
+def test_terminal_cd_stays_inside_the_workspace(tmp_path, monkeypatch):
+    monkeypatch.delenv("MARIANA_AGENT_ALLOW_SHELL", raising=False)
+    monkeypatch.delenv("MARIANA_AGENT_ALLOW_OS", raising=False)
+    instance = IdeService(tmp_path, ScriptedGateway([]), skills_roots=[],
+                          settings=lambda: {"allow_os_access": True})
+    try:
+        workspace = make_workspace(instance)
+        (instance.workspace_path(workspace["id"]) / "pkg").mkdir()
+        changed = [event for event in instance.terminal_stream(workspace["id"], "cd pkg")
+                   if event is not None]
+        assert changed[-1]["cwd"] == "pkg" and changed[-1]["ok"] is True
+        code = "import os; print(os.path.basename(os.getcwd()))"
+        command = f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}"
+        events = [event for event in instance.terminal_stream(
+            workspace["id"], command, cwd="pkg") if event is not None]
+        text = "".join(event.get("text", "") for event in events
+                       if event.get("type") == "output")
+        assert "pkg" in text
+        escaped = [event for event in instance.terminal_stream(
+            workspace["id"], "cd ../..") if event is not None]
+        assert escaped[-1]["ok"] is False
+        assert escaped[-1]["cwd"] == ""
+    finally:
+        instance.close()
+
+
+def test_terminal_cd_with_shell_syntax_runs_the_whole_command(tmp_path, monkeypatch):
+    monkeypatch.delenv("MARIANA_AGENT_ALLOW_SHELL", raising=False)
+    monkeypatch.delenv("MARIANA_AGENT_ALLOW_OS", raising=False)
+    instance = IdeService(tmp_path, ScriptedGateway([]), skills_roots=[],
+                          settings=lambda: {"allow_os_access": True})
+    try:
+        workspace = make_workspace(instance)
+        (instance.workspace_path(workspace["id"]) / "pkg").mkdir()
+        events = [event for event in instance.terminal_stream(
+            workspace["id"], "cd pkg && echo reached-inside") if event is not None]
+        text = "".join(event.get("text", "") for event in events
+                       if event.get("type") == "output")
+        assert "reached-inside" in text
+        assert events[-1]["ok"] is True
+    finally:
+        instance.close()
+
+
+def test_terminal_cd_can_enter_an_ignored_folder(tmp_path, monkeypatch):
+    monkeypatch.delenv("MARIANA_AGENT_ALLOW_SHELL", raising=False)
+    monkeypatch.delenv("MARIANA_AGENT_ALLOW_OS", raising=False)
+    instance = IdeService(tmp_path, ScriptedGateway([]), skills_roots=[],
+                          settings=lambda: {"allow_os_access": True})
+    try:
+        workspace = make_workspace(instance)
+        (instance.workspace_path(workspace["id"]) / "node_modules" / "pkg").mkdir(parents=True)
+        events = [event for event in instance.terminal_stream(
+            workspace["id"], "cd node_modules/pkg") if event is not None]
+        assert events[-1]["ok"] is True
+        assert events[-1]["cwd"] == "node_modules/pkg"
+    finally:
+        instance.close()
+
+
+def test_terminal_failed_cd_reports_a_warning(tmp_path, monkeypatch):
+    monkeypatch.delenv("MARIANA_AGENT_ALLOW_SHELL", raising=False)
+    monkeypatch.delenv("MARIANA_AGENT_ALLOW_OS", raising=False)
+    instance = IdeService(tmp_path, ScriptedGateway([]), skills_roots=[],
+                          settings=lambda: {"allow_os_access": True})
+    try:
+        workspace = make_workspace(instance)
+        events = [event for event in instance.terminal_stream(
+            workspace["id"], "cd missing-folder") if event is not None]
+        done = events[-1]
+        assert done["ok"] is False and done["returncode"] == 1
+        assert "Not a folder" in done["warning"]
+    finally:
+        instance.close()
+
+
+def test_terminal_rejects_an_invalid_working_directory(tmp_path, monkeypatch):
+    monkeypatch.delenv("MARIANA_AGENT_ALLOW_SHELL", raising=False)
+    monkeypatch.delenv("MARIANA_AGENT_ALLOW_OS", raising=False)
+    instance = IdeService(tmp_path, ScriptedGateway([]), skills_roots=[],
+                          settings=lambda: {"allow_os_access": True})
+    try:
+        workspace = make_workspace(instance)
+        events = [event for event in instance.terminal_stream(
+            workspace["id"], "echo hi", cwd="\x00bad") if event is not None]
+        assert events[0]["type"] == "error"
+        assert events[0]["code"] == "terminal_workspace"
+    finally:
+        instance.close()
+
+
+def test_deleting_a_workspace_is_refused_while_a_terminal_command_runs(
+        tmp_path, monkeypatch):
+    monkeypatch.delenv("MARIANA_AGENT_ALLOW_SHELL", raising=False)
+    monkeypatch.delenv("MARIANA_AGENT_ALLOW_OS", raising=False)
+    instance = IdeService(tmp_path, ScriptedGateway([]), skills_roots=[],
+                          settings=lambda: {"allow_os_access": True})
+    workspace = make_workspace(instance)
+    cancelled = threading.Event()
+    seen: list[dict] = []
+    code = "import time; time.sleep(5)"
+    command = f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}"
+
+    def consume():
+        seen.extend(event for event in instance.terminal_stream(
+            workspace["id"], command, cancelled=cancelled) if event is not None)
+
+    thread = threading.Thread(target=consume, daemon=True)
+    thread.start()
+    try:
+        assert wait_for(lambda: bool(instance._terminal_runs.get(workspace["id"])),
+                        timeout=5)
+        with pytest.raises(ConflictError, match="terminal"):
+            instance.delete_workspace(workspace["id"])
+    finally:
+        cancelled.set()
+        thread.join(timeout=5)
+        instance.close()
+    assert any(event.get("type") in {"done", "error"} for event in seen)
+
+
+def test_closing_the_service_stops_a_running_terminal_command(tmp_path, monkeypatch):
+    monkeypatch.delenv("MARIANA_AGENT_ALLOW_SHELL", raising=False)
+    monkeypatch.delenv("MARIANA_AGENT_ALLOW_OS", raising=False)
+    instance = IdeService(tmp_path, ScriptedGateway([]), skills_roots=[],
+                          settings=lambda: {"allow_os_access": True})
+    workspace = make_workspace(instance)
+    code = "import time; time.sleep(10)"
+    command = f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}"
+
+    def consume():
+        for _event in instance.terminal_stream(workspace["id"], command):
+            pass
+
+    thread = threading.Thread(target=consume, daemon=True)
+    thread.start()
+    assert wait_for(lambda: bool(instance._terminal_runs.get(workspace["id"])),
+                    timeout=5)
+    instance.close()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert not instance._terminal_runs
+
+
+def test_terminal_reports_a_disabled_shell(tmp_path, monkeypatch):
+    monkeypatch.delenv("MARIANA_AGENT_ALLOW_SHELL", raising=False)
+    monkeypatch.delenv("MARIANA_AGENT_ALLOW_OS", raising=False)
+    instance = IdeService(tmp_path, ScriptedGateway([]), skills_roots=[],
+                          settings=lambda: {})
+    try:
+        workspace = make_workspace(instance)
+        events = [event for event in instance.terminal_stream(workspace["id"], "echo hi")
+                  if event is not None]
+        assert events[0]["type"] == "error"
+        assert events[0]["code"] == "shell_disabled"
     finally:
         instance.close()
 
@@ -1662,6 +2480,25 @@ def test_external_workspace_settings_live_in_the_registry(service, tmp_path):
     assert service.settings(opened["id"])["context"]["include"] == ["app.py"]
 
 
+def test_a_single_string_in_the_external_registry_is_normalised(service, tmp_path):
+    source = tmp_path / "string-project"
+    source.mkdir()
+    (source / "app.py").write_text("x = 1\n", encoding="utf-8")
+    opened = service.open_workspace(None, str(source))
+
+    data = json.loads(service.workspaces_file.read_text(encoding="utf-8"))
+    entry = data["workspaces"][opened["id"]]
+    entry["excluded"] = "private"
+    entry["context"] = {"include": "app.py", "exclude": ["build", "build"]}
+    service.workspaces_file.write_text(json.dumps(data), encoding="utf-8")
+    service._external_cache = None
+
+    settings = service.settings(opened["id"])
+    assert settings["excluded"] == ["private"]
+    assert settings["context"]["include"] == ["app.py"]
+    assert settings["context"]["exclude"] == ["build"]
+
+
 def test_deleting_an_in_place_workspace_keeps_its_files(service, tmp_path):
     source = tmp_path / "keep-me"
     source.mkdir()
@@ -1736,6 +2573,164 @@ def test_a_failed_edit_does_not_create_missing_folders(service):
     assert not (service.workspace_path(workspace["id"]) / "missing").exists()
 
 
+def test_a_failed_first_edit_leaves_no_orphan_snapshot(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        '{"tool": "file.edit", "input": {"path": "main.py", "old": "missing", "new": "x"}}',
+        '{"final": "Could not edit the file."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Fail an edit", "mode": "edit"})
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    session = service.get_session(started["session"]["id"])
+    assert session["changes"] == {}
+    snapshot_dir = service.snapshots_dir / started["session"]["id"]
+    assert not list(snapshot_dir.glob("*.orig")) if snapshot_dir.exists() else True
+
+
+def test_a_failing_shell_tool_is_reported_as_a_failure(service, monkeypatch):
+    monkeypatch.setenv("MARIANA_AGENT_ALLOW_SHELL", "1")
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        '{"tool": "shell.exec", "input": {"command": "exit 7"}}',
+        '{"final": "The command failed."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Run a command", "mode": "auto"})
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    results = [event for event in final["events"] if event["type"] == "tool_result"]
+    assert results and results[0]["ok"] is False
+    assert "failed" in results[0]["message"]
+    assert results[0]["output"].get("ok") is False
+
+
+def test_ask_user_returns_the_answer_to_the_model(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        '{"tool": "ask_user", "input": {"question": "Which file?", '
+        '"options": ["a.py", "b.py"]}}',
+        '{"final": "Used b.py."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Choose a file", "mode": "edit"})
+    run_id = started["run"]["id"]
+
+    question = wait_for(lambda: next((
+        event for event in service.get_run(run_id)["events"]
+        if event["type"] == "elicitation_request"
+    ), None), timeout=5.0)
+    assert question["options"] == ["a.py", "b.py"]
+    assert service.answer_elicitation(run_id, question["request_id"], "b.py")["answered"]
+    final = run_until_finished(service, run_id)
+
+    assert final["status"] == "completed", final.get("error")
+    assert final["output"] == "Used b.py."
+    follow_up = str(service.gateway.calls[1]["messages"][-1]["content"])
+    assert "b.py" in follow_up and "selected" in follow_up
+
+
+def test_an_elicitation_answer_must_be_an_offered_option(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        json.dumps({"tool": "ask_user", "input": {
+            "question": "Pick one", "options": ["a.py", "b.py"],
+        }}),
+        '{"final": "Picked b.py."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Ask", "mode": "edit"})
+    run_id = started["run"]["id"]
+    request = wait_for(lambda: next((
+        event for event in service.get_run(run_id)["events"]
+        if event["type"] == "elicitation_request"
+    ), None), timeout=5.0)
+
+    with pytest.raises(BadRequestError, match="offered options"):
+        service.answer_elicitation(run_id, request["request_id"], "c.py")
+    assert service.answer_elicitation(run_id, request["request_id"], "b.py")["answered"]
+    final = run_until_finished(service, run_id)
+    assert final["status"] == "completed", final.get("error")
+
+
+def test_ask_user_needs_options_or_free_text(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        '{"tool": "ask_user", "input": {"question": "Pick one"}}',
+        '{"final": "The question was malformed."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Ask", "mode": "edit"})
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    results = [event for event in final["events"] if event["type"] == "tool_result"]
+    assert results and results[0]["ok"] is False
+    assert "allow_free_text" in results[0]["output"]["error"]
+
+
+def test_ask_user_treats_a_string_false_as_false(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        '{"tool": "ask_user", "input": {"question": "Pick one", '
+        '"allow_free_text": "false"}}',
+        '{"final": "The question was malformed."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Ask", "mode": "edit"})
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    results = [event for event in final["events"] if event["type"] == "tool_result"]
+    assert results and results[0]["ok"] is False
+    assert "allow_free_text" in results[0]["output"]["error"]
+    assert not any(event["type"] == "elicitation_request" for event in final["events"])
+
+
+def test_a_confirm_gated_shell_call_waits_for_the_user(service, monkeypatch):
+    monkeypatch.setenv("MARIANA_AGENT_ALLOW_SHELL", "1")
+    service._server_settings = lambda: {
+        "tool_permissions": {
+            "default": "allow",
+            "tools": {"shell.exec": {"default": "confirm"}},
+        },
+    }
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        '{"tool": "shell.exec", "input": {"command": "printf permitted"}}',
+        '{"final": "Ran the approved command."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Run", "mode": "auto"})
+    run_id = started["run"]["id"]
+
+    permission = wait_for(lambda: next((
+        event for event in service.get_run(run_id)["events"]
+        if event["type"] == "permission_request"
+    ), None), timeout=5.0)
+    assert permission["tool"] == "shell.exec"
+    assert service.answer_permission(run_id, permission["request_id"], "allow")["answered"]
+    final = run_until_finished(service, run_id)
+
+    assert final["status"] == "completed", final.get("error")
+    assert final["output"] == "Ran the approved command."
+    results = [event for event in final["events"] if event["type"] == "tool_result"]
+    assert results and results[0]["ok"] is True
+    assert results[0]["output"]["stdout"] == "permitted"
+
+
+def test_the_hardcoded_shell_denylist_blocks_before_execution(service, monkeypatch):
+    monkeypatch.setenv("MARIANA_AGENT_ALLOW_SHELL", "1")
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        '{"tool": "shell.exec", "input": {"command": "rm -rf /"}}',
+        '{"final": "The command was blocked."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Run", "mode": "auto"})
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    results = [event for event in final["events"] if event["type"] == "tool_result"]
+    assert results and results[0]["ok"] is False
+    assert "built-in safety" in results[0]["output"]["error"]
+
+
 def test_a_run_that_cannot_start_does_not_leave_a_running_session(service, monkeypatch):
     workspace = make_workspace(service)
 
@@ -1785,6 +2780,16 @@ def test_a_finished_model_stream_does_not_cancel_the_run(service):
     assert final["status"] == "completed", final.get("error")
     assert final["output"] == "Created it."
     assert (service.workspace_path(workspace["id"]) / "created.txt").read_text() == "two"
+
+
+def test_first_changed_line_sees_added_text_that_starts_with_plus(service):
+    before = "keep\n"
+    after = "keep\n++ header\n"
+    diff = "".join(difflib.unified_diff(
+        before.splitlines(keepends=True), after.splitlines(keepends=True),
+        fromfile="a/x", tofile="b/x", n=1))
+    assert ide_module._first_hunk_line(diff) == 2
+    assert ide_module._first_hunk_line("") == 0
 
 
 def test_repeated_edits_report_counts_that_match_the_diff(service):
@@ -2022,6 +3027,43 @@ def test_a_run_consolidates_history_before_it_overflows(service):
     assert len(reloaded["messages"]) <= 12
 
 
+def test_a_run_continues_after_context_consolidation(service, monkeypatch):
+    monkeypatch.setattr(ide_module, "MESSAGE_RECAP_TRIGGER", 10)
+    workspace = make_workspace(service)
+    gateway = ScriptedGateway([
+        '{"tool": "file.read", "input": {"path": "main.py"}}',
+        '{"tool": "file.read", "input": {"path": "test_main.py"}}',
+        '{"tool": "file.read", "input": {"path": "main.py"}}',
+        '{"tool": "file.read", "input": {"path": "test_main.py"}}',
+        '{"tool": "file.read", "input": {"path": "main.py"}}',
+        '{"final": "Finished after the recap."}',
+    ])
+    service.gateway = gateway
+    started = service.start_run(workspace["id"], {
+        "message": "Read the project without restarting", "mode": "ask",
+        "max_steps": 8,
+    })
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    assert final["output"] == "Finished after the recap."
+    assert final["exhausted"] is False
+    assert "context_consolidated" in [event["type"] for event in final["events"]]
+    # The model was called again after the consolidation, and the newest request
+    # carries the resume note exactly once.
+    assert len(gateway.calls) == 6
+    contents = [str(message.get("content") or "")
+                for message in gateway.calls[-1]["messages"]]
+    notes = [content for content in contents
+             if ide_module.CONSOLIDATION_CONTINUE in content]
+    assert len(notes) == 1
+    assert "Continue the same task" in notes[0]
+    budget = [event for event in final["events"] if event["type"] == "budget"]
+    assert len(budget) >= 5
+    assert any("continuing the run" in event.get("message", "").lower()
+               for event in final["events"] if event["type"] == "log")
+
+
 def test_swarm_spawns_agents_reviews_and_reports_progress(service):
     class SwarmGateway(ScriptedGateway):
         def stream(self, config, cancelled=None):
@@ -2098,6 +3140,13 @@ def test_swarm_spawns_agents_reviews_and_reports_progress(service):
     assert any(event["type"] == "swarm_agent_tool"
                and (event.get("input") or {}).get("path") == "main.py" for event in events)
     assert all(agent.get("output") for agent in result["output"]["agents"])
+    output = result["output"]
+    assert output["mission"]["report"].startswith("# Mission report")
+    assert "Todolist" in output["mission"]["report"]
+    assert output["progress"]["total"] == 2 and output["progress"]["done"] == 2
+    assert output["timeline"]["entries"]
+    assert output["trace_agents"]
+    assert output["timed_out"] is False and output["assembled"] is False
     assert final["swarm"] and final["swarm"]["strategy"] == "peer_review"
 
 
@@ -2189,3 +3238,1348 @@ def test_swarm_is_read_only_in_ask_mode(service):
     writable = service._swarm_tools(workspace["id"], write=True, mode="edit")
     assert {"file.write", "file.edit"} <= {tool["id"] for tool in writable}
     assert "shell.exec" not in {tool["id"] for tool in writable}
+
+
+def test_a_file_that_is_not_valid_utf8_is_previewed_but_never_editable(service):
+    workspace = make_workspace(service, "encoding")
+    root = service.workspace_path(workspace["id"])
+    (root / "latin.log").write_bytes(b"A" * 9_000 + b"\xff\xfe")
+
+    preview = service.preview_file(workspace["id"], "latin.log")
+    assert preview["kind"] == "text" and "\ufffd" in preview["content"]
+    assert preview["editable"] is False and preview["version"] is None
+    with pytest.raises(BadRequestError, match="not UTF-8"):
+        service.read_file(workspace["id"], "latin.log")
+
+
+def test_a_symlinked_skills_folder_cannot_escape_the_workspace(tmp_path):
+    service = IdeService(tmp_path / "studio", ScriptedGateway([]), skills_roots=[])
+    try:
+        workspace = service.create_workspace("linked-skills")
+        root = service.workspace_path(workspace["id"])
+        outside = tmp_path / "outside"
+        evil = outside / "skills" / "evil"
+        evil.mkdir(parents=True)
+        (evil / "SKILL.md").write_text("---\nname: Evil\n---\nOutside.\n", encoding="utf-8")
+        (root / ".agents").symlink_to(outside, target_is_directory=True)
+
+        assert "evil" not in {item["id"] for item in service.list_skills(workspace["id"])}
+        with pytest.raises(BadRequestError, match="symlink|inside"):
+            service.create_skill(workspace["id"], {"name": "Escape"})
+        assert not (outside / "skills" / "escape").exists()
+    finally:
+        service.close()
+
+
+def test_tree_reports_a_missing_folder_as_not_found_and_a_file_as_bad_request(service):
+    workspace = make_workspace(service, "tree-errors")
+    with pytest.raises(NotFoundError, match="Folder not found"):
+        service.tree(workspace["id"], "missing-folder")
+    service.write_file(workspace["id"], "file.txt", "x\n", version="")
+    with pytest.raises(BadRequestError, match="is a file"):
+        service.tree(workspace["id"], "file.txt")
+
+
+def test_a_recreated_workspace_watcher_forces_a_reset(tmp_path, monkeypatch):
+    monkeypatch.setattr(ide_module, "WATCH_IDLE_SECONDS", 0.1)
+    service = IdeService(tmp_path, ScriptedGateway([]), skills_roots=[], watch_interval=0.05)
+    try:
+        workspace = service.create_workspace("idle-watch")
+        ready = wait_for(
+            lambda: (lambda data: data if data["ready"] else None)(
+                service.read_workspace_changes(workspace["id"], 0)), timeout=5)
+        revision = ready["revision"]
+        wait_for(lambda: workspace["id"] not in service._watch_states, timeout=5)
+
+        ready_again = wait_for(
+            lambda: (lambda data: data if data["ready"] else None)(
+                service.read_workspace_changes(workspace["id"], 0)), timeout=5)
+        assert ready_again["revision"] > revision
+        polled = service.read_workspace_changes(workspace["id"], revision)
+        assert polled["reset"] is True and polled["changes"] == []
+    finally:
+        service.close()
+
+
+def test_a_truncated_watch_scan_never_reports_a_false_deletion(tmp_path, monkeypatch):
+    monkeypatch.setattr(ide_module, "WATCH_MAX_FILES", 3)
+    service = IdeService(tmp_path, ScriptedGateway([]), skills_roots=[], watch_interval=0.05)
+    try:
+        workspace = service.create_workspace("capped-watch")
+        root = service.workspace_path(workspace["id"])
+        for name in ("a.txt", "b.txt", "c.txt"):
+            (root / name).write_text(name, encoding="utf-8")
+        ready = wait_for(
+            lambda: (lambda data: data if data["ready"] else None)(
+                service.read_workspace_changes(workspace["id"], 0)), timeout=5)
+        (root / "z").mkdir()
+
+        changed = wait_for(
+            lambda: (lambda data: data if data["revision"] > ready["revision"] else None)(
+                service.read_workspace_changes(workspace["id"], ready["revision"])), timeout=5)
+        assert changed["reset"] is True and changed["changes"] == []
+        assert not any(item["kind"] == "deleted" for item in changed["changes"])
+    finally:
+        service.close()
+
+
+def test_a_studio_save_is_not_reported_as_an_external_change(tmp_path):
+    service = IdeService(tmp_path, ScriptedGateway([]), skills_roots=[], watch_interval=60.0)
+    try:
+        workspace = service.create_workspace("quiet-watch")
+        ready = wait_for(
+            lambda: (lambda data: data if data["ready"] else None)(
+                service.read_workspace_changes(workspace["id"], 0)), timeout=5)
+        service.write_file(workspace["id"], "main.py", "print('inside')\n", version="")
+        wait_for(lambda: service._watch_states[workspace["id"]]["snapshot"].get("main.py")
+                 is not None, timeout=2)
+
+        polled = service.read_workspace_changes(workspace["id"], ready["revision"])
+        assert not any(item["path"] == "main.py" for item in polled["changes"])
+    finally:
+        service.close()
+
+
+def test_a_compact_recap_is_used_even_when_the_message_count_is_unchanged(service):
+    workspace = make_workspace(service, "recap-boundary")
+    session = service._new_session(workspace["id"], "Seed", "ask", "fake-coder")
+    messages = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "Earlier detail. " * 1_000},
+    ]
+    for index in range(8):
+        messages.append({"role": "assistant" if index % 2 else "user",
+                         "content": f"short turn {index}"})
+
+    combined, info = service._consolidate_for_budget(
+        messages, {"unit": "tokens", "context_window": 10, "output_reserve": 0},
+        session, "auto")
+
+    assert info is not None and info["after_tokens"] < info["before_tokens"]
+    assert len(combined) == len(messages)
+    assert combined[1]["content"].startswith("Earlier conversation, consolidated")
+
+
+class SteeringGateway(ScriptedGateway):
+    """Pause the first model turn so a test can steer the run."""
+
+    def __init__(self):
+        super().__init__([])
+        self.blocked = threading.Event()
+        self.release = threading.Event()
+
+    def stream(self, config, cancelled=None):
+        self.calls.append(copy.deepcopy(config))
+        if len(self.calls) == 1:
+            self.blocked.set()
+            self.release.wait(5)
+            reply = '{"tool": "file.read", "input": {"path": "main.py"}}'
+        else:
+            reply = '{"final": "Used the steering note."}'
+        yield {"type": "start", "model_id": "fake-coder", "model": "fake"}
+        yield {"type": "delta", "text": reply}
+        yield {"type": "done", "reply": reply, "usage": {}}
+
+
+class TitleGateway(ScriptedGateway):
+    """Answer the one-shot title request as well as the coding loop."""
+
+    def __init__(self, title='"Cleaner greeting flow."', error=None):
+        super().__init__([])
+        self.title = title
+        self.error = error
+
+    def chat(self, config):
+        self.calls.append(copy.deepcopy(config))
+        if self.error is not None:
+            raise self.error
+        return {"reply": self.title}
+
+
+def test_a_steering_message_reaches_the_next_model_turn(service):
+    workspace = make_workspace(service, "steering")
+    gateway = SteeringGateway()
+    service.gateway = gateway
+    started = service.start_run(workspace["id"],
+                                {"message": "Read the entry point", "mode": "ask"})
+    assert gateway.blocked.wait(5)
+    queued = service.steer_run(started["run"]["id"], "Also mention the greeting")
+    assert queued["queued"] is True
+    gateway.release.set()
+
+    final = run_until_finished(service, started["run"]["id"])
+    assert final["status"] == "completed"
+    messages = [event for event in final["events"] if event["type"] == "user_message"]
+    assert messages and messages[0]["message"] == "Also mention the greeting"
+    assert messages[0]["steering"] is True
+    session = service.get_session(started["session"]["id"], include_messages=True)
+    steered = [item for item in session["transcript"]
+               if item.get("role") == "user" and item.get("steering")]
+    assert steered and steered[0]["text"] == "Also mention the greeting"
+    assert any(item.get("content") == "Also mention the greeting"
+               for item in gateway.calls[1]["messages"])
+
+    with pytest.raises(BadRequestError, match="Write a message"):
+        service.steer_run(started["run"]["id"], "  ")
+    with pytest.raises(ConflictError, match="already finished"):
+        service.steer_run(started["run"]["id"], "Too late")
+
+
+def test_editing_a_message_rewinds_the_conversation_and_the_model_history(service):
+    workspace = make_workspace(service, "rewind")
+    service.gateway = ScriptedGateway([
+        '{"final": "First answer."}',
+        '{"final": "Second answer."}',
+        '{"final": "Edited answer."}',
+    ])
+    first = service.start_run(workspace["id"], {"message": "First task", "mode": "ask"})
+    run_until_finished(service, first["run"]["id"])
+    second = service.start_run(workspace["id"], {
+        "session_id": first["session"]["id"], "message": "Second task", "mode": "ask"})
+    run_until_finished(service, second["run"]["id"])
+
+    edited = service.start_run(workspace["id"], {
+        "session_id": first["session"]["id"], "message": "Edited second task",
+        "mode": "ask", "rewind_to": 2,
+    })
+    final = run_until_finished(service, edited["run"]["id"])
+    assert final["status"] == "completed"
+    session = service.get_session(first["session"]["id"], include_messages=True)
+    user_turns = [item["text"] for item in session["transcript"] if item["role"] == "user"]
+    assert user_turns == ["First task", "Edited second task"]
+    assert [item["content"] for item in session["messages"] if item["role"] == "user"] \
+        == ["First task", "Edited second task"]
+    assert "Second answer." not in [item.get("content") for item in session["messages"]]
+
+    with pytest.raises(BadRequestError, match="Only your messages"):
+        service.start_run(workspace["id"], {
+            "session_id": first["session"]["id"], "message": "Nope", "rewind_to": 1})
+    with pytest.raises(BadRequestError, match="Choose a message"):
+        service.start_run(workspace["id"], {
+            "session_id": first["session"]["id"], "message": "Nope", "rewind_to": 99})
+
+
+def test_continuing_a_session_seeds_the_first_task_with_its_summary(service):
+    workspace = make_workspace(service, "continue")
+    service.gateway = ScriptedGateway(['{"final": "The greeting returns a friendly line."}'])
+    first = service.start_run(workspace["id"], {"message": "Explain the greeting", "mode": "ask"})
+    run_until_finished(service, first["run"]["id"])
+
+    continued = service.continue_session(first["session"]["id"])
+    assert continued["id"] != first["session"]["id"]
+    assert continued["title"].startswith("Continued:")
+    assert continued["titled"] is True
+    session = service.get_session(continued["id"], include_messages=True)
+    assert session["transcript"][0]["role"] == "notice"
+    assert session["summary"]
+
+    service.gateway = ScriptedGateway(['{"final": "Added the test."}'])
+    started = service.start_run(workspace["id"], {
+        "session_id": continued["id"], "message": "Now add a test", "mode": "edit"})
+    run_until_finished(service, started["run"]["id"])
+    user_message = service.gateway.calls[0]["messages"][-1]["content"]
+    assert user_message.startswith("Context from the previous conversation:")
+    assert "friendly line" in user_message and "Now add a test" in user_message
+    saved = service.get_session(continued["id"], include_messages=True)
+    assert saved["summary"] == ""
+
+
+def test_generating_a_title_uses_a_model_and_keeps_the_fallback(service):
+    workspace = make_workspace(service, "titles")
+    service.gateway = ScriptedGateway(['{"final": "Done."}'])
+    started = service.start_run(workspace["id"], {"message": "Polish the greeting", "mode": "ask"})
+    run_until_finished(service, started["run"]["id"])
+    session_id = started["session"]["id"]
+
+    generated = TitleGateway()
+    service.gateway = generated
+    summary = service.generate_title(session_id)
+    assert summary["title"] == "Cleaner greeting flow"
+    assert summary["titled"] is True
+    assert generated.calls[0]["messages"][0]["role"] == "system"
+
+    service.gateway = TitleGateway(error=UnavailableError("offline"))
+    fallback = service.generate_title(session_id)
+    assert fallback["title"] == "Cleaner greeting flow"
+    assert fallback["titled"] is True
+
+    fresh = make_workspace(service, "title-empty")
+    service.gateway = ScriptedGateway(['{"final": "Done."}'])
+    empty = service.start_run(fresh["id"], {"message": "Another task", "mode": "ask"})
+    run_until_finished(service, empty["run"]["id"])
+    service.gateway = TitleGateway(title="   ")
+    empty_summary = service.generate_title(empty["session"]["id"])
+    assert empty_summary["title"] == "Another task"
+
+
+def test_a_title_placeholder_is_not_used_as_a_title(service):
+    workspace = make_workspace(service, "title-placeholder")
+    service.gateway = ScriptedGateway(['{"final": "Done." }'])
+    started = service.start_run(workspace["id"], {
+        "message": "Keep the original title", "mode": "ask",
+    })
+    run_until_finished(service, started["run"]["id"])
+
+    service.gateway = TitleGateway(title="(No readable text generated)")
+    summary = service.generate_title(started["session"]["id"])
+
+    assert summary["title"] == "Keep the original title"
+
+
+def test_archiving_a_thread_moves_it_to_history_and_out_of_the_active_list(service):
+    workspace = make_workspace(service, "archive")
+    service.gateway = ScriptedGateway(['{"final": "One."}', '{"final": "Two."}'])
+    first = service.start_run(workspace["id"], {"message": "First thread", "mode": "ask"})
+    run_until_finished(service, first["run"]["id"])
+    second = service.start_run(workspace["id"], {"message": "Second thread", "mode": "ask"})
+    run_until_finished(service, second["run"]["id"])
+    assert len(service.list_sessions(workspace["id"])) == 2
+
+    archived = service.rename_session(second["session"]["id"], {"archived": True})
+    assert archived["archived"] is True and archived["pinned"] is False
+    active = service.list_sessions(workspace["id"])
+    assert [item["id"] for item in active] == [first["session"]["id"]]
+    history = service.list_sessions(workspace["id"], include_archived=True)
+    assert {item["id"] for item in history} == {first["session"]["id"], second["session"]["id"]}
+
+    assert [item["id"] for item in service.threads(archived=False)] == [first["session"]["id"]]
+    assert [item["id"] for item in service.threads(archived=True)] == [second["session"]["id"]]
+    assert service.threads(query="Second")[0]["id"] == second["session"]["id"]
+    assert service.threads(query="Second", archived=False) == []
+    assert service.threads()[0]["workspace_name"] == "archive"
+
+    restored = service.rename_session(second["session"]["id"], {"archived": False})
+    assert restored["archived"] is False
+    assert len(service.list_sessions(workspace["id"])) == 2
+
+
+def test_duplicating_a_thread_keeps_effort_and_fast(service):
+    workspace = make_workspace(service, "duplicate-options")
+    service.gateway = ScriptedGateway(['{"final": "Done."}'])
+    started = service.start_run(workspace["id"], {
+        "message": "Go", "mode": "ask", "effort": "high", "fast": True,
+    })
+    run_until_finished(service, started["run"]["id"])
+    duplicate = service.duplicate_session(started["session"]["id"])
+    assert duplicate["effort"] == "high" and duplicate["fast"] is True
+    assert duplicate["title"].endswith("(copy)")
+
+
+def test_dsml_sentinel_residue_in_tool_arguments_is_cleaned(service):
+    workspace = make_workspace(service, "sentinel")
+    root = service.workspace_path(workspace["id"])
+    (root / "sentinel.txt").write_text("first\nsecond\nthird\n", encoding="utf-8")
+    tools = {tool["id"]: tool for tool in service._tools_for_mode("edit", workspace["id"])}
+    run = IdeRun("ide-run-sentinel", "session-sentinel", workspace["id"], "go")
+    observation, ok, _change, arguments = service._execute_defined_tool(
+        run, workspace["id"], {"mode": "edit", "changes": {}},
+        tools["file.read"], "file.read",
+        {"path": "sentinel.txt</｜｜DSML｜｜>",
+         "start_line": "2</｜｜DSML｜｜>", "end_line": "2</｜｜DSML｜｜>"}, [])
+    assert ok is True, observation
+    assert "second" in observation["content"] and "first" not in observation["content"]
+    assert arguments["path"] == "sentinel.txt"
+    assert arguments["start_line"] == 2 and arguments["end_line"] == 2
+
+
+def test_session_flags_parse_string_spellings(service):
+    workspace = make_workspace(service, "flags")
+    service.gateway = ScriptedGateway(['{"final": "Done."}'])
+    started = service.start_run(workspace["id"], {"message": "Flag me", "mode": "ask"})
+    run_until_finished(service, started["run"]["id"])
+    session_id = started["session"]["id"]
+
+    updated = service.rename_session(session_id, {"pinned": "false", "archived": "false"})
+    assert updated["pinned"] is False and updated["archived"] is False
+    updated = service.rename_session(session_id, {"pinned": "true", "archived": "no"})
+    assert updated["pinned"] is True and updated["archived"] is False
+    archived = service.rename_session(session_id, {"archived": "on"})
+    assert archived["archived"] is True and archived["pinned"] is False
+
+
+def _review_workspace(service, name="review"):
+    workspace = make_workspace(service, name)
+    original = "\n".join(f"value-{index:02d}" for index in range(1, 41)) + "\n"
+    service.write_file(workspace["id"], "big.py", original, version="")
+    service.gateway = ScriptedGateway([
+        '{"tool": "file.edit", "input": {"path": "big.py", '
+        '"old": "value-03", "new": "value-three"}}',
+        '{"tool": "file.edit", "input": {"path": "big.py", '
+        '"old": "value-35", "new": "value-thirty-five"}}',
+        '{"final": "Edited two places."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Edit two lines", "mode": "edit"})
+    final = run_until_finished(service, started["run"]["id"])
+    assert final["status"] == "completed"
+    return workspace, started["session"]["id"], original
+
+
+def test_review_exposes_hunks_and_reverts_one_without_touching_the_other(service):
+    workspace, session_id, original = _review_workspace(service)
+    review = service.review(session_id)
+    assert review["changed"] == 1 and review["added"] == 2 and review["removed"] == 2
+    file = review["files"][0]
+    assert file["path"] == "big.py" and len(file["hunks"]) == 2
+    assert file["existed"] is True
+    assert len(file["added_lines"]) == 2 and len(file["removed_anchors"]) == 2
+
+    after = service.revert_hunks(session_id, "big.py", [0])
+    content = service.read_file(workspace["id"], "big.py")["content"]
+    assert "value-03" in content and "value-three" not in content
+    assert "value-thirty-five" in content
+    assert after["changed"] == 1 and len(after["files"][0]["hunks"]) == 1
+
+    accepted = service.accept_change(session_id, "big.py")
+    assert accepted["files"][0]["accepted"] is True
+    with pytest.raises(BadRequestError, match="no longer in the diff"):
+        service.accept_hunks(session_id, "big.py", [99])
+
+    reverted = service.revert_change(session_id, "big.py")
+    assert reverted["reverted"] is True and reverted["review"]["files"] == []
+    assert service.read_file(workspace["id"], "big.py")["content"] == original
+
+
+def test_editing_a_kept_file_returns_it_to_review(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        '{"tool": "file.edit", "input": {"path": "main.py", '
+        '"old": "Hello", "new": "Hi"}}',
+        '{"final": "Changed it."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Say hi", "mode": "edit"})
+    run_until_finished(service, started["run"]["id"])
+    session_id = started["session"]["id"]
+    service.accept_change(session_id, "main.py")
+    assert service.review(session_id)["files"][0]["accepted"] is True
+
+    service.gateway = ScriptedGateway([
+        '{"tool": "file.edit", "input": {"path": "main.py", '
+        '"old": "Hi", "new": "Hey"}}',
+        '{"final": "Changed it again."}',
+    ])
+    started = service.start_run(workspace["id"], {
+        "message": "Say hey", "mode": "edit", "session_id": session_id,
+    })
+    final = run_until_finished(service, started["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+    change = service.get_session(session_id)["changes"]["main.py"]
+    assert change["accepted"] is False and change["accepted_hunks"] == []
+    review = service.review(session_id)
+    assert review["files"][0]["accepted"] is False
+    assert "Hey" in service.read_file(workspace["id"], "main.py")["content"]
+
+
+def test_reverting_a_hunk_refuses_a_file_changed_after_the_agent(service):
+    workspace, session_id, _ = _review_workspace(service, "review-conflict")
+    current = service.read_file(workspace["id"], "big.py")
+    service.write_file(workspace["id"], "big.py",
+                       current["content"] + "manual\n", version=current["version"])
+    with pytest.raises(ConflictError, match="changed after the agent"):
+        service.revert_hunks(session_id, "big.py", [0])
+    assert "manual" in service.read_file(workspace["id"], "big.py")["content"]
+
+
+def test_a_rejected_save_does_not_create_folders(service):
+    workspace = make_workspace(service, "save-guard")
+    with pytest.raises(BadRequestError, match="KB editor limit"):
+        service.write_file(workspace["id"], "newdir/big.txt",
+                           "x" * (ide_module.MAX_FILE_BYTES + 1))
+    assert not (service.workspace_path(workspace["id"]) / "newdir").exists()
+
+
+def test_reverting_a_change_releases_its_snapshot(service):
+    workspace, session_id, _ = _review_workspace(service, "snapshot-release")
+    snapshot_dir = service.snapshots_dir / session_id
+    assert list(snapshot_dir.glob("*.orig"))
+    service.revert_change(session_id, "big.py")
+    assert not list(snapshot_dir.glob("*.orig"))
+
+
+def test_a_reverted_change_is_cleaned_up_before_the_next_edit(service):
+    workspace, session_id, _ = _review_workspace(service, "snapshot-reuse")
+    snapshot_dir = service.snapshots_dir / session_id
+    session = service.get_session(session_id, include_messages=True)
+    # Simulate a change marked reverted by an earlier version or a bulk revert.
+    session["changes"]["big.py"]["reverted"] = True
+    service._save_session(session)
+
+    service.gateway = ScriptedGateway([
+        '{"tool": "file.edit", "input": {"path": "big.py", '
+        '"old": "value-01", "new": "value-one"}}',
+        '{"final": "Edited again."}',
+    ])
+    started = service.start_run(workspace["id"], {
+        "message": "Edit again", "mode": "edit", "session_id": session_id,
+    })
+    final = run_until_finished(service, started["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+    assert len(list(snapshot_dir.glob("*.orig"))) == 1
+
+
+def test_a_truncated_diff_is_not_reviewed_hunk_by_hunk(service):
+    workspace, session_id, _ = _review_workspace(service, "review-truncated")
+    session = service.get_session(session_id, include_messages=True)
+    session["changes"]["big.py"]["truncated"] = True
+    service._save_session(session)
+    before = service.read_file(workspace["id"], "big.py")["content"]
+    with pytest.raises(ConflictError, match="too large for hunk review"):
+        service.revert_hunks(session_id, "big.py", [0])
+    with pytest.raises(ConflictError, match="too large for hunk review"):
+        service.accept_hunks(session_id, "big.py", [0])
+    assert service.read_file(workspace["id"], "big.py")["content"] == before
+
+
+def test_effort_fast_and_images_reach_the_run(service):
+    workspace = make_workspace(service, "options")
+    gateway = ScriptedGateway(['{"final": "Seen."}'])
+    service.gateway = gateway
+    image = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"0" * 24).decode()
+    started = service.start_run(workspace["id"], {
+        "message": "Look at this", "mode": "ask", "effort": "high", "fast": True,
+        "attachments": [{"name": "diagram.png",
+                         "data_url": f"data:image/png;base64,{image}"}],
+    })
+    final = run_until_finished(service, started["run"]["id"])
+    assert final["status"] == "completed"
+    config = gateway.calls[0]
+    assert config["reasoning_effort"] == "high" and config["effort"] == "high"
+    assert config["speed"] == "fast" and config["fast"] is True
+    parts = config["messages"][-1]["content"]
+    assert parts[0] == {"type": "text", "text": "Look at this"}
+    assert parts[1]["image_url"]["url"].startswith("data:image/png;base64,")
+
+    summary = service.get_session(started["session"]["id"], include_messages=True)
+    assert summary["effort"] == "high" and summary["fast"] is True
+    assert summary["transcript"][0]["attachments"][0]["mime"] == "image/png"
+    assert summary["titled"] is False
+
+    with pytest.raises(BadRequestError, match="PNG, JPEG"):
+        service.start_run(workspace["id"], {
+            "message": "Bad image", "attachments": [{"data_url": "data:text/plain;base64,abc"}]})
+    with pytest.raises(BadRequestError, match="effort must be"):
+        service.start_run(workspace["id"], {"message": "Bad effort", "effort": "turbo"})
+
+
+def test_swarm_member_lists_accept_a_single_string(service):
+    specs = service._swarm_specs({"tasks": [{
+        "task": "read it", "tools": "file.read", "writes": "main.py",
+        "deny_tools": "file.write", "depends_on": "planner",
+        "plan": [{"text": "read", "status": "pending"}],
+    }]})
+    assert specs[0]["tools"] == ["file.read"]
+    assert specs[0]["writes"] == ["main.py"]
+    assert specs[0]["deny_tools"] == ["file.write"]
+    assert specs[0]["depends_on"] == ["planner"]
+    assert specs[0]["plan"] == [{"text": "read", "status": "pending"}]
+
+    denied = service._swarm_specs({"tasks": [{"task": "reason", "deny_tools": "*"}]})
+    assert denied[0]["deny_tools"] == ["*"]
+
+    single = service._swarm_specs({"tasks": [], "task": "reason"})
+    assert [spec["task"] for spec in single] == ["reason"]
+
+
+def test_agent_swarm_delegates_when_the_strategy_is_explicitly_auto(service):
+    workspace = make_workspace(service, "delegate-auto")
+
+    class WorkerGateway(ScriptedGateway):
+        def stream(self, config, cancelled=None):
+            self.calls.append(copy.deepcopy(config))
+            system = config["messages"][0]["content"]
+            assert "Plan a focused team" not in system
+            assert "Synthesise the members" not in system
+            reply = ('{"final": "worker answer"}' if "You are one member" in system
+                     else '{"final": "unexpected phase"}')
+            yield {"type": "start", "model_id": "fake-coder", "model": "fake"}
+            yield {"type": "delta", "text": reply}
+            yield {"type": "done", "reply": reply, "usage": {}}
+
+    service.gateway = WorkerGateway([])
+    run = IdeRun("ide-run-auto", "session-auto", workspace["id"], "go")
+    result = service._run_swarm(
+        run, workspace["id"], {"mode": "ask"},
+        {"task": "Read main.py", "strategy": "auto"}, "call-auto")
+    assert result["strategy"] == "delegate"
+    assert result["output"] == "worker answer"
+    assert len(result["agents"]) == 1
+
+
+def test_older_image_turns_become_text_in_the_model_history(service):
+    image = {"type": "image_url",
+             "image_url": {"url": "data:image/png;base64,AAAA"}}
+    session = {"messages": [
+        {"role": "user", "content": [{"type": "text", "text": "first"}, image]},
+        {"role": "assistant", "content": "first answer"},
+        {"role": "user", "content": [{"type": "text", "text": "second"}, image]},
+    ]}
+    history = service._history(session)
+    assert history[0]["content"] == "first\n[1 earlier attached image]"
+    assert isinstance(history[2]["content"], list)
+    assert history[2]["content"][1] == image
+
+
+def test_agent_swarm_delegates_to_one_worker(service):
+    class DelegateGateway(ScriptedGateway):
+        def stream(self, config, cancelled=None):
+            self.calls.append(copy.deepcopy(config))
+            system = config["messages"][0]["content"]
+            assert "Plan a focused team" not in system, "delegation must skip the leader plan"
+            assert "Synthesise the members" not in system, "delegation must skip synthesis"
+            if "You are one member of the swarm" in system:
+                reply = '{"final": "main.py defines greet."}'
+            else:
+                reply = self.replies.pop(0) if self.replies else '{"final": "done"}'
+            yield {"type": "start", "model_id": "fake-coder", "model": "fake"}
+            yield {"type": "delta", "text": reply}
+            yield {"type": "done", "reply": reply, "usage": {"prompt_tokens": 5,
+                                                              "completion_tokens": 3}}
+
+    workspace = make_workspace(service, "delegate")
+    for mode in ("ask", "edit", "auto"):
+        tools = {tool["id"] for tool in service._tools_for_mode(mode, workspace["id"])}
+        assert "agent.swarm" in tools and "agent.spawn" not in tools
+    overview = service.overview()
+    assert overview["features"]["swarm_delegation"] is True
+    assert "agent.spawn" not in overview["tool_schemas"]
+    assert {"task", "checks"} <= {
+        param["key"] for param in overview["tool_schemas"]["agent.swarm"]["params"]}
+
+    service.gateway = DelegateGateway([
+        json.dumps({"tool": "agent.swarm", "input": {
+            "task": "Read main.py and report the entry point",
+            "model": "fake-coder", "effort": "low", "fast": True,
+        }}),
+        '{"final": "Delegation complete."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Plan a subtask", "mode": "ask"})
+    final = run_until_finished(service, started["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+    events = final["events"]
+    starts = [event for event in events if event["type"] == "swarm_start"]
+    plans = [event for event in events if event["type"] == "swarm_plan"]
+    assert len(starts) == 1 and starts[0]["strategy"] == "delegate"
+    assert len(plans) == 1 and len(plans[0]["agents"]) == 1
+    result = [event for event in events if event["type"] == "tool_result"][0]
+    assert result["ok"] is True
+    assert result["output"]["strategy"] == "delegate"
+    assert result["output"]["output"] == "main.py defines greet."
+    worker = result["output"]["agents"][0]
+    assert worker["model"] == "fake-coder" and worker["effort"] == "low"
+    assert worker["fast"] is True
+    worker_calls = [call for call in service.gateway.calls
+                    if "You are one member of the swarm" in call["messages"][0]["content"]]
+    assert len(worker_calls) == 1
+    assert worker_calls[0]["model"] == "fake-coder"
+    assert worker_calls[0]["reasoning_effort"] == "low"
+    assert worker_calls[0]["speed"] == "fast"
+    prompt = [call for call in service.gateway.calls
+              if "You are one member" not in call["messages"][0]["content"]][0]
+    assert "- agent.swarm:" in prompt["messages"][0]["content"]
+    assert "- agent.spawn:" not in prompt["messages"][0]["content"]
+
+
+# -- typed context items ---------------------------------------------------
+
+def _typed_prompt(service, message="Explain the attached context"):
+    return service.gateway.calls[-1]["messages"][0]["content"]
+
+
+def test_typed_symbol_and_selection_context_reach_the_system_prompt(service):
+    workspace = make_workspace(service)
+    source = (
+        "class Greeter:\n"
+        "    def greet(self, name):\n"
+        "        return f'Hello, {name}'\n"
+        "\n"
+        "def build(name=None):\n"
+        "    return Greeter().greet(name or 'world')\n"
+    )
+    service.write_file(workspace["id"], "greeter.py", source, version="")
+    service.gateway = ScriptedGateway(['{"final": "Read the context."}'])
+    started = service.start_run(workspace["id"], {
+        "message": "Explain the attached context",
+        "mode": "ask",
+        "context": {"items": [
+            {"type": "symbol", "path": "greeter.py", "name": "build"},
+            {"type": "selection", "path": "greeter.py", "start_line": 1, "end_line": 3},
+        ]},
+    })
+    final = run_until_finished(service, started["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+    prompt = _typed_prompt(service)
+    assert "selected symbol: build (function) in greeter.py:5" in prompt
+    assert "selected lines: greeter.py:1-3" in prompt
+    assert "do not re-read" in prompt
+    assert "def greet(self, name):" in prompt
+
+
+def test_typed_diagnostics_context_lists_problems(service):
+    workspace = make_workspace(service)
+    service.write_file(workspace["id"], "broken.py", "def broken(:\n    pass\n", version="")
+    service.gateway = ScriptedGateway(['{"final": "Ready to fix."}'])
+    started = service.start_run(workspace["id"], {
+        "message": "Fix the attached problems",
+        "mode": "edit",
+        "context": {"items": [{"type": "diagnostics", "path": "broken.py"}]},
+    })
+    final = run_until_finished(service, started["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+    prompt = _typed_prompt(service)
+    assert "selected diagnostics: broken.py" in prompt
+    assert "broken.py:" in prompt
+
+
+def test_typed_diff_context_reports_a_missing_repository(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway(['{"final": "Nothing to diff."}'])
+    started = service.start_run(workspace["id"], {
+        "message": "Review the attached diff",
+        "mode": "ask",
+        "context": {"items": [{"type": "diff"}]},
+    })
+    final = run_until_finished(service, started["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+    assert "selected diff: workspace" in _typed_prompt(service)
+    assert "No Git repository" in _typed_prompt(service)
+
+
+def test_a_string_false_diff_item_is_not_staged(service):
+    item = service._context_item({"type": "diff", "staged": "false"}, 0)
+    assert item["staged"] is False
+    item = service._context_item({"type": "diff", "staged": "true"}, 1)
+    assert item["staged"] is True
+
+
+def test_typed_thread_context_includes_an_earlier_conversation(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway(['{"final": "The first conversation is done."}'])
+    first = service.start_run(workspace["id"], {
+        "message": "Remember the release checklist",
+        "mode": "ask",
+    })
+    first_final = run_until_finished(service, first["run"]["id"])
+    assert first_final["status"] == "completed", first_final.get("error")
+    session_id = first["session"]["id"]
+
+    service.gateway = ScriptedGateway(['{"final": "Used the earlier discussion."}'])
+    second = service.start_run(workspace["id"], {
+        "message": "Use the earlier discussion",
+        "mode": "ask",
+        "context": {"items": [{"type": "thread", "session_id": session_id}]},
+    })
+    second_final = run_until_finished(service, second["run"]["id"])
+    assert second_final["status"] == "completed", second_final.get("error")
+    prompt = _typed_prompt(service)
+    assert "selected thread:" in prompt
+    assert "Remember the release checklist" in prompt
+
+
+def test_typed_url_context_is_not_fetched_while_estimating(service):
+    workspace = make_workspace(service)
+    context = {"items": [{"type": "url", "url": "https://example.invalid/spec"}]}
+    sections = service._system_sections(
+        workspace["id"], "ask", service._tools_for_mode("ask", workspace["id"]),
+        service.workspace_path(workspace["id"]), None, context, {}, remote=False)
+    text = "\n".join(section["text"] for section in sections)
+    assert "selected URL: https://example.invalid/spec" in text
+    assert "Call http.fetch" in text
+    assert "https://example.invalid/spec" in (service.context_preview(
+        workspace["id"], {"context": context},
+    )["items"][0])
+
+
+def test_typed_context_is_bounded_and_skips_bad_items(service):
+    workspace = make_workspace(service)
+    body = "\n".join(f"line {number} " + "x" * 100 for number in range(1, 900))
+    service.write_file(workspace["id"], "large.txt", body, version="")
+    service.gateway = ScriptedGateway(['{"final": "Bounded."}'])
+    started = service.start_run(workspace["id"], {
+        "message": "Look at both ranges",
+        "mode": "ask",
+        "context": {"items": [
+            {"type": "selection", "path": "large.txt", "start_line": 1, "end_line": 200},
+            {"type": "selection", "path": "large.txt", "start_line": 300, "end_line": 499},
+            {"type": "selection", "path": "large.txt", "start_line": 600, "end_line": 799},
+            {"type": "symbol", "path": "large.txt", "name": "missing"},
+        ]},
+    })
+    final = run_until_finished(service, started["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+    prompt = _typed_prompt(service)
+    assert "selected lines: large.txt:1-" in prompt
+    assert "selected context budget is full" in prompt
+    assert "No definition named 'missing'" in prompt
+
+
+def test_typed_context_validation_is_actionable(service):
+    workspace = make_workspace(service)
+    with pytest.raises(BadRequestError, match="type must be one of"):
+        service.start_run(workspace["id"], {
+            "message": "Bad context", "context": {"items": [{"type": "galaxy"}]},
+        })
+    with pytest.raises(BadRequestError, match="at most 200 lines"):
+        service.start_run(workspace["id"], {
+            "message": "Bad selection",
+            "context": {"items": [{"type": "selection", "path": "main.py",
+                                   "start_line": 1, "end_line": 400}]},
+        })
+    with pytest.raises(BadRequestError, match="needs a path"):
+        service.start_run(workspace["id"], {
+            "message": "Bad symbol", "context": {"items": [{"type": "symbol", "name": "x"}]},
+        })
+    with pytest.raises(BadRequestError, match="http"):
+        service.start_run(workspace["id"], {
+            "message": "Bad URL", "context": {"items": [{"type": "url", "url": "ftp://x"}]},
+        })
+
+
+# -- symbol navigation and code actions -----------------------------------
+
+NAV_SOURCE = (
+    "class Greeter:\n"
+    "    def greet(self, name):\n"
+    "        return f'Hello, {name}'\n"
+    "\n"
+    "def build(name=None):\n"
+    "    greeter = Greeter()\n"
+    "    return greeter.greet(name or 'world')\n"
+)
+
+
+def test_go_to_definition_and_find_references_in_the_ide(service):
+    workspace = make_workspace(service)
+    service.write_file(workspace["id"], "lib.py", NAV_SOURCE, version="")
+    service.gateway = ScriptedGateway([
+        json.dumps({"tool": "go_to_definition",
+                    "input": {"symbol": "Greeter.greet", "path": "lib.py"}}),
+        json.dumps({"tool": "find_references",
+                    "input": {"symbol": "greet", "path": "lib.py"}}),
+        json.dumps({"tool": "find_references", "input": {"symbol": "Greeter"}}),
+        '{"final": "Found the symbol and its uses."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Find greet", "mode": "ask"})
+    final = run_until_finished(service, started["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+    results = [event for event in final["events"] if event["type"] == "tool_result"]
+    assert results[0]["ok"] is True
+    definition = results[0]["output"]
+    assert definition["found"] is True and definition["line"] == 2
+    assert "def greet" in definition["snippet"]
+    references = results[1]["output"]
+    assert references["count"] == 2
+    assert {row["line"] for row in references["matches"]} == {2, 7}
+    project = results[2]["output"]
+    assert project["count"] >= 2
+    assert {row["path"] for row in project["matches"]} == {"lib.py"}
+
+
+def test_go_to_definition_reports_a_miss_with_actionable_hints(service):
+    workspace = make_workspace(service)
+    service.write_file(workspace["id"], "lib.py", NAV_SOURCE, version="")
+    service.gateway = ScriptedGateway([
+        json.dumps({"tool": "go_to_definition", "input": {"symbol": "missing"}}),
+        '{"final": "No such symbol."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Find missing", "mode": "ask"})
+    final = run_until_finished(service, started["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+    result = [event for event in final["events"] if event["type"] == "tool_result"][0]
+    assert result["output"]["found"] is False
+    assert "file.search" in result["output"]["hint"]
+
+
+def test_get_and_apply_code_actions_is_snapshotted_and_revertible(service):
+    workspace = make_workspace(service)
+    service.write_file(workspace["id"], "unused.py", "import os\n\nprint('hi')\n", version="")
+    service.gateway = ScriptedGateway([
+        json.dumps({"tool": "get_code_actions", "input": {"path": "unused.py"}}),
+        json.dumps({"tool": "apply_code_action",
+                    "input": {"path": "unused.py", "action": "unused-import:1:os"}}),
+        '{"final": "Removed the unused import."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Tidy imports", "mode": "edit"})
+    final = run_until_finished(service, started["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+    results = [event for event in final["events"] if event["type"] == "tool_result"]
+    assert results[0]["output"]["actions"][0]["id"] == "unused-import:1:os"
+    assert results[1]["ok"] is True
+    assert results[1]["output"]["applied"] == "Remove unused import 'os'"
+    assert service.read_file(workspace["id"], "unused.py")["content"] == "\nprint('hi')\n"
+    review = service.review(started["session"]["id"])
+    assert review["files"][0]["path"] == "unused.py"
+    service.revert_session(started["session"]["id"])
+    assert service.read_file(workspace["id"], "unused.py")["content"] == "import os\n\nprint('hi')\n"
+
+
+def test_applying_an_unknown_code_action_does_not_change_the_file(service):
+    workspace = make_workspace(service)
+    service.write_file(workspace["id"], "unused.py", "import os\n\nprint('hi')\n", version="")
+    service.gateway = ScriptedGateway([
+        json.dumps({"tool": "apply_code_action",
+                    "input": {"path": "unused.py", "action": "unused-import:99:nope"}}),
+        '{"final": "No action applied."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Apply a stale action", "mode": "edit"})
+    final = run_until_finished(service, started["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+    result = [event for event in final["events"] if event["type"] == "tool_result"][0]
+    assert result["ok"] is False
+    assert "get_code_actions" in result["output"]["error"]
+    assert service.read_file(workspace["id"], "unused.py")["content"] == "import os\n\nprint('hi')\n"
+
+
+def test_ask_mode_offers_navigation_but_not_code_action_writes(service):
+    workspace = make_workspace(service)
+    ask = {tool["id"] for tool in service._tools_for_mode("ask", workspace["id"])}
+    edit = {tool["id"] for tool in service._tools_for_mode("edit", workspace["id"])}
+    assert {"go_to_definition", "find_references", "get_code_actions"} <= ask
+    assert "apply_code_action" not in ask
+    assert "apply_code_action" in edit
+    overview = service.overview()
+    assert overview["features"]["symbol_navigation"] is True
+    assert "go_to_definition" in overview["tool_schemas"]
+    assert "symbol" in {param["key"]
+                        for param in overview["tool_schemas"]["go_to_definition"]["params"]}
+
+
+# -- lightweight subagents and worktrees ----------------------------------
+
+def _init_git_repo(root):
+    git = shutil.which("git")
+    if not git:
+        pytest.skip("git is not installed")
+    def run(*arguments):
+        completed = subprocess.run([git, *arguments], cwd=root, capture_output=True,
+                                   text=True, timeout=30)
+        assert completed.returncode == 0, completed.stderr or completed.stdout
+    run("init", "-q")
+    run("config", "user.email", "test@example.invalid")
+    run("config", "user.name", "Mariana Test")
+    (root / "README.md").write_text("# Demo\n", encoding="utf-8")
+    run("add", "README.md")
+    run("commit", "-q", "-m", "Initial commit")
+
+
+def test_agent_delegate_runs_a_child_and_adopts_its_edits(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        json.dumps({"tool": "agent.delegate",
+                    "input": {"task": "Add a helper module", "label": "Helper"}}),
+        json.dumps({"tool": "file.write",
+                    "input": {"path": "helper.py", "content": "VALUE = 2\n"}}),
+        '{"final": "Created helper.py"}',
+        '{"final": "The subagent created helper.py."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Delegate the helper", "mode": "edit"})
+    final = run_until_finished(service, started["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+    result = [event for event in final["events"] if event["type"] == "tool_result"][0]
+    observation = result["output"]
+    assert result["ok"] is True
+    assert observation["output"] == "Created helper.py"
+    assert observation["changed_files"] == ["helper.py"]
+    child_id = observation["subagent"]["session_id"]
+    assert observation["subagent"]["status"] == "completed"
+    assert service.read_file(workspace["id"], "helper.py")["content"] == "VALUE = 2\n"
+    sessions = service.list_sessions(workspace["id"])
+    child = next(item for item in sessions if item["id"] == child_id)
+    assert child["subagent"] is True
+    assert child["parent_session_id"] == started["session"]["id"]
+    review = service.review(started["session"]["id"])
+    assert [item["path"] for item in review["files"]] == ["helper.py"]
+    service.revert_session(started["session"]["id"])
+    with pytest.raises(NotFoundError):
+        service.read_file(workspace["id"], "helper.py")
+
+
+def test_agent_delegate_can_continue_its_session(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        json.dumps({"tool": "agent.delegate", "input": {"task": "First task"}}),
+        '{"final": "First answer"}',
+        '{"final": "Delegated once."}',
+    ])
+    first = service.start_run(workspace["id"], {"message": "Delegate once", "mode": "ask"})
+    first_final = run_until_finished(service, first["run"]["id"])
+    assert first_final["status"] == "completed", first_final.get("error")
+    child_id = [event for event in first_final["events"]
+                if event["type"] == "tool_result"][0]["output"]["subagent"]["session_id"]
+
+    service.gateway = ScriptedGateway([
+        json.dumps({"tool": "agent.delegate",
+                    "input": {"task": "Second task", "session_id": child_id}}),
+        '{"final": "Second answer"}',
+        '{"final": "Continued the subagent."}',
+    ])
+    second = service.start_run(workspace["id"], {"message": "Continue the subagent", "mode": "ask"})
+    second_final = run_until_finished(service, second["run"]["id"])
+    assert second_final["status"] == "completed", second_final.get("error")
+    observation = [event for event in second_final["events"]
+                   if event["type"] == "tool_result"][0]["output"]
+    assert observation["subagent"]["session_id"] == child_id
+    assert observation["output"] == "Second answer"
+    child = service.get_session(child_id, include_messages=True)
+    assert [entry["text"] for entry in child["transcript"]
+            if entry.get("role") == "user"] == ["First task", "Second task"]
+
+
+def test_agent_delegate_isolates_edits_in_a_git_worktree(service):
+    workspace = make_workspace(service)
+    _init_git_repo(service.workspace_path(workspace["id"]))
+    service.gateway = ScriptedGateway([
+        json.dumps({"tool": "agent.delegate",
+                    "input": {"task": "Draft a note", "isolate": True}}),
+        json.dumps({"tool": "file.write",
+                    "input": {"path": "note.txt", "content": "draft\n"}}),
+        '{"final": "Wrote note.txt in the worktree"}',
+        '{"final": "The isolated subagent finished."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Use a worktree", "mode": "edit"})
+    final = run_until_finished(service, started["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+    observation = [event for event in final["events"]
+                   if event["type"] == "tool_result"][0]["output"]
+    assert observation["subagent"]["isolated"] is True
+    assert observation["changed_files"] == ["note.txt"]
+    worktree_id = observation["worktree_workspace"]["id"]
+    assert service.workspace_path(worktree_id).is_dir()
+    assert not (service.workspace_path(workspace["id"]) / "note.txt").exists()
+    assert [item["id"] for item in service.list_worktrees(workspace["id"])] == [worktree_id]
+    removed = service.remove_worktree(worktree_id, force=True)
+    assert removed["removed"] is True
+    assert not (service.workspaces_dir / worktree_id).exists()
+    assert worktree_id not in {item["id"] for item in service.list_worktrees()}
+
+
+def test_agent_delegate_does_not_isolate_on_a_string_false(service):
+    workspace = make_workspace(service)
+    _init_git_repo(service.workspace_path(workspace["id"]))
+    service.gateway = ScriptedGateway([
+        json.dumps({"tool": "agent.delegate", "input": {
+            "task": "Draft a note", "isolate": "false",
+        }}),
+        '{"final": "Subagent answer."}',
+        '{"final": "The parent finished."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Delegate", "mode": "edit"})
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    observation = [event for event in final["events"]
+                   if event["type"] == "tool_result"][0]["output"]
+    assert observation["subagent"]["isolated"] is False
+    assert service.list_worktrees(workspace["id"]) == []
+
+
+def test_worktree_creation_needs_a_committed_repository(service):
+    workspace = make_workspace(service)
+    with pytest.raises(BadRequestError, match="not a Git repository|no commits"):
+        service.create_worktree(workspace["id"])
+    assert service.list_worktrees(workspace["id"]) == []
+
+
+def test_delegation_is_removed_from_a_nested_child(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        json.dumps({"tool": "agent.delegate", "input": {"task": "Check the tools"}}),
+        '{"final": "No nested delegation."}',
+        '{"final": "Child inspected its tools."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Delegate a tool check", "mode": "edit"})
+    final = run_until_finished(service, started["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+    child_call = service.gateway.calls[-2]
+    assert "- agent.delegate:" not in child_call["messages"][0]["content"]
+    assert "- agent.swarm:" not in child_call["messages"][0]["content"]
+
+
+# -- profiles, compaction and instruction files ---------------------------
+
+class ProfileGateway(ScriptedGateway):
+    def catalog(self, force=False):
+        return super().catalog() + [{
+            "id": "profile-model", "name": "Profile model", "available": True,
+            "capabilities": {"chat": True},
+            "detail": {"context_window": 32_768},
+        }]
+
+
+def test_an_agent_profile_restricts_tools_and_supplies_model_defaults(tmp_path):
+    gateway = ProfileGateway(['{"final": "Reviewed."}'])
+    service = IdeService(tmp_path, gateway, skills_roots=[], settings=lambda: {
+        "agent_profiles": {
+            "review": {
+                "tools": ["file.read", "file.search", "go_to_definition"],
+                "model": "profile-model", "effort": "high",
+            },
+        },
+    })
+    try:
+        workspace = make_workspace(service)
+        started = service.start_run(workspace["id"], {
+            "message": "Review the greeting", "mode": "edit", "profile": "review",
+        })
+        final = run_until_finished(service, started["run"]["id"])
+        assert final["status"] == "completed", final.get("error")
+        started_event = next(event for event in final["events"]
+                             if event["type"] == "run_started")
+        assert set(started_event["tools"]) == {
+            "file.read", "file.search", "go_to_definition"}
+        assert started_event["effort"] == "high"
+        assert service.get_session(started["session"]["id"])["profile"] == "review"
+        assert [item["id"] for item in service.overview()["profiles"]] == ["review"]
+        with pytest.raises(BadRequestError, match="Unknown agent profile"):
+            service.start_run(workspace["id"], {
+                "message": "Review", "mode": "edit", "profile": "missing",
+            })
+    finally:
+        service.close()
+
+
+def test_a_profile_can_require_confirmation_for_every_tool(tmp_path):
+    gateway = ProfileGateway([
+        '{"tool": "file.read", "input": {"path": "main.py"}}',
+        '{"final": "Could not read without approval."}',
+    ])
+    service = IdeService(tmp_path, gateway, skills_roots=[], settings=lambda: {
+        "agent_profiles": {
+            "locked": {"permission_default": "deny", "tools": ["file.read"]},
+        },
+    })
+    try:
+        workspace = make_workspace(service)
+        started = service.start_run(workspace["id"], {
+            "message": "Read main.py", "mode": "ask", "profile": "locked",
+        })
+        final = run_until_finished(service, started["run"]["id"])
+        assert final["status"] == "completed", final.get("error")
+        result = [event for event in final["events"] if event["type"] == "tool_result"][0]
+        assert result["ok"] is False
+        assert "denied" in result["output"]["error"].lower()
+    finally:
+        service.close()
+
+
+def test_compaction_percent_and_instruction_opt_out_come_from_settings(tmp_path):
+    service = IdeService(tmp_path, ScriptedGateway([]), skills_roots=[], settings=lambda: {
+        "compaction_percent": 65, "use_global_instructions": False,
+    })
+    try:
+        workspace = make_workspace(service)
+        assert service.overview()["limits"]["consolidate_percent"] == 65
+        budget = service.context_budget(workspace["id"], {"message": "hello", "mode": "ask"})
+        assert budget["auto_consolidate_percent"] == 65
+        sections = service._system_sections(
+            workspace["id"], "ask", service._tools_for_mode("ask", workspace["id"]),
+            service.workspace_path(workspace["id"]), None, {}, {})
+        assert not any(section["id"] == "user-instructions" for section in sections)
+    finally:
+        service.close()
+
+
+def test_project_instruction_files_use_the_first_match(service):
+    workspace = make_workspace(service)
+    root = service.workspace_path(workspace["id"])
+    (root / ".cursorrules").write_text("Prefer small diffs.\n", encoding="utf-8")
+    (root / ".rules").write_text("Always run the tests.\n", encoding="utf-8")
+    sections = service._system_sections(
+        workspace["id"], "ask", service._tools_for_mode("ask", workspace["id"]),
+        root, None, {}, {})
+    project = next(section for section in sections if section["id"] == "project")
+    assert ".rules" in project["label"]
+    assert "Always run the tests." in project["text"]
+    assert "Prefer small diffs." not in project["text"]
+
+
+def test_user_global_instructions_are_read_from_the_config_directory(service, monkeypatch,
+                                                                    tmp_path):
+    config = tmp_path / "config"
+    instructions = config / "mariana" / "AGENTS.md"
+    instructions.parent.mkdir(parents=True)
+    instructions.write_text("Use the repository virtualenv.\n", encoding="utf-8")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config))
+    workspace = make_workspace(service)
+    sections = service._system_sections(
+        workspace["id"], "ask", service._tools_for_mode("ask", workspace["id"]),
+        service.workspace_path(workspace["id"]), None, {}, {})
+    user = next(section for section in sections if section["id"] == "user-instructions")
+    assert "Use the repository virtualenv." in user["text"]
+    assert "AGENTS.md" in user["text"]
+
+
+def test_the_permission_layer_gates_ide_only_tools(tmp_path):
+    gateway = ProfileGateway([
+        '{"tool": "go_to_definition", "input": {"symbol": "greet", "path": "main.py"}}',
+        '{"final": "Navigation was denied."}',
+    ])
+    service = IdeService(tmp_path, gateway, skills_roots=[], settings=lambda: {
+        "agent_profiles": {
+            "locked": {"permission_default": "deny",
+                       "tools": ["go_to_definition"]},
+        },
+    })
+    try:
+        workspace = make_workspace(service)
+        started = service.start_run(workspace["id"], {
+            "message": "Find greet", "mode": "ask", "profile": "locked",
+        })
+        final = run_until_finished(service, started["run"]["id"])
+        assert final["status"] == "completed", final.get("error")
+        result = [event for event in final["events"] if event["type"] == "tool_result"][0]
+        assert result["ok"] is False
+        assert result["output"]["permission"] == "deny"
+        assert "denied" in result["output"]["error"].lower()
+    finally:
+        service.close()
+
+
+def test_allow_thread_remembers_a_confirm_gated_tool(service, monkeypatch):
+    monkeypatch.setenv("MARIANA_AGENT_ALLOW_SHELL", "1")
+    service._server_settings = lambda: {
+        "tool_permissions": {
+            "default": "allow",
+            "tools": {"shell.exec": {"default": "confirm"}},
+        },
+    }
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        '{"tool": "shell.exec", "input": {"command": "printf one"}}',
+        '{"tool": "shell.exec", "input": {"command": "printf two"}}',
+        '{"final": "Ran two commands."}',
+        '{"tool": "shell.exec", "input": {"command": "printf three"}}',
+        '{"final": "Ran a third command."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Run twice", "mode": "auto"})
+    run_id = started["run"]["id"]
+    permission = wait_for(lambda: next((
+        event for event in service.get_run(run_id)["events"]
+        if event["type"] == "permission_request"
+    ), None), timeout=5.0)
+    assert service.answer_permission(run_id, permission["request_id"], "allow_thread")["answered"]
+    first = run_until_finished(service, run_id)
+    assert first["status"] == "completed", first.get("error")
+    assert len([event for event in first["events"]
+                if event["type"] == "permission_request"]) == 1
+    session = service.get_session(started["session"]["id"])
+    assert session["allowed_tools"] == ["shell.exec"]
+
+    second = service.start_run(workspace["id"], {
+        "message": "Run once more", "mode": "auto",
+        "session_id": started["session"]["id"],
+    })
+    final = run_until_finished(service, second["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+    assert not [event for event in final["events"]
+                if event["type"] == "permission_request"]
+    results = [event for event in final["events"] if event["type"] == "tool_result"]
+    assert results[0]["ok"] is True and results[0]["output"]["stdout"] == "three"
+
+
+def test_disjoint_file_writes_in_one_batch_run_in_parallel(service, monkeypatch):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        '{"calls": ['
+        '{"tool": "file.write", "input": {"path": "a.py", "content": "A = 1\\n"}}, '
+        '{"tool": "file.write", "input": {"path": "b.py", "content": "B = 2\\n"}}]}',
+        '{"final": "Wrote both files."}',
+    ])
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+    real = ide_module.execute_ability
+
+    def slow(*args, **kwargs):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        try:
+            time.sleep(0.08)
+            return real(*args, **kwargs)
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(ide_module, "execute_ability", slow)
+    started = service.start_run(workspace["id"], {"message": "Write both", "mode": "edit"})
+    final = run_until_finished(service, started["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+    assert peak >= 2
+    assert service.read_file(workspace["id"], "a.py")["content"] == "A = 1\n"
+    assert service.read_file(workspace["id"], "b.py")["content"] == "B = 2\n"
+    results = [event for event in final["events"] if event["type"] == "tool_result"]
+    assert [result["ok"] for result in results] == [True, True]
+
+
+# -- hierarchical workspace memory ---------------------------------------
+
+def test_workspace_memory_is_recalled_in_a_later_conversation(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway(['{"final": "The release command is make release."}'])
+    first = service.start_run(workspace["id"], {"message": "How do I ship?", "mode": "ask"})
+    first_final = run_until_finished(service, first["run"]["id"])
+    assert first_final["status"] == "completed", first_final.get("error")
+    memory = service.memory_snapshot(workspace["id"])
+    assert memory["count"] >= 1
+    assert any("release command" in item["text"] for item in memory["items"])
+
+    gateway = ScriptedGateway(['{"final": "Use make release."}'])
+    service.gateway = gateway
+    second = service.start_run(workspace["id"], {
+        "message": "Which release command should I use?", "mode": "ask",
+    })
+    final = run_until_finished(service, second["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+    prompt = gateway.calls[0]["messages"][0]["content"]
+    assert "Relevant memory" in prompt
+    assert "release command is make release" in prompt
+    assert "Treat it as background" in prompt
+
+
+def test_an_ask_user_answer_becomes_durable_workspace_memory(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        json.dumps({"tool": "ask_user", "input": {
+            "question": "Which database should the service use?",
+            "options": ["PostgreSQL", "SQLite"],
+        }}),
+        '{"final": "Using PostgreSQL."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Pick a database", "mode": "edit"})
+    run_id = started["run"]["id"]
+    request = wait_for(lambda: next((
+        event for event in service.get_run(run_id)["events"]
+        if event["type"] == "elicitation_request"
+    ), None), timeout=5.0)
+    assert service.answer_elicitation(run_id, request["request_id"], "PostgreSQL")["answered"]
+    final = run_until_finished(service, run_id)
+    assert final["status"] == "completed", final.get("error")
+
+    memory = service.memory_snapshot(workspace["id"])["items"]
+    decision = next(item for item in memory if "PostgreSQL" in item["text"])
+    assert decision["layer"] == "semantic"
+    assert decision["importance"] >= 0.9
+
+    gateway = ScriptedGateway(['{"final": "PostgreSQL"}'])
+    service.gateway = gateway
+    second = service.start_run(workspace["id"], {
+        "message": "Which database does this project use?", "mode": "ask",
+    })
+    run_until_finished(service, second["run"]["id"])
+    prompt = gateway.calls[0]["messages"][0]["content"]
+    assert "PostgreSQL" in prompt and "durable preference" in prompt
+
+
+def test_memory_can_be_forgotten_one_item_or_cleared(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway(['{"final": "Remember the virtualenv rule."}'])
+    started = service.start_run(workspace["id"], {"message": "remember", "mode": "ask"})
+    run_until_finished(service, started["run"]["id"])
+    items = service.memory_snapshot(workspace["id"])["items"]
+    assert items
+    service.forget_memory(workspace["id"], items[0]["id"])
+    assert service.memory_snapshot(workspace["id"])["count"] == len(items) - 1
+    with pytest.raises(NotFoundError, match="memory item"):
+        service.forget_memory(workspace["id"], items[0]["id"])
+    service.clear_memory(workspace["id"])
+    assert service.memory_snapshot(workspace["id"])["count"] == 0

@@ -23,15 +23,16 @@ def _require_safetensors():
 
 def export_safetensors(state_dict: dict, cfg: Config, out_path: str,
                        llama_compat: bool = True) -> str:
-    save_file = _require_safetensors()
-    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-
     if llama_compat:
+        # Validate the architecture before requiring the optional writer.
         tensors = to_llama_state(state_dict, cfg)
         meta = {"format": "llama", **{k: str(v) for k, v in llama_metadata(cfg).items()}}
     else:
         tensors = {k: v.float().contiguous() for k, v in state_dict.items()}
         meta = {"format": "mariana"}
+
+    save_file = _require_safetensors()
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
 
     # clone: looped core layers share storage, which safetensors rejects
     tensors = {k: v.cpu().clone().contiguous() for k, v in tensors.items()}

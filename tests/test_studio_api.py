@@ -62,10 +62,10 @@ def test_ide_opens_a_folder_in_place_over_http(api):
 def test_amp_protocol_workflow(api):
     _, base, _ = api
     protocol = request(base + "/api/agents/protocol")
-    assert protocol["protocol"] == "AMP" and protocol["version"] == "1.10"
+    assert protocol["protocol"] == "AMP" and protocol["version"] == "1.19"
     assert "assistant_delta" in protocol["event_types"]
     assert "reasoning_delta" in protocol["event_types"]
-    assert protocol["aml_version"] == "1.9"
+    assert protocol["aml_version"] == "1.19"
     assert protocol["tool_calling"]["formats"] == ["json", "dsml", "native"]
     assert "swarm" in protocol["node_types"]
     assert protocol["swarm"]["node_type"] == "swarm"
@@ -120,6 +120,30 @@ def test_amp_protocol_workflow(api):
     assert request_error(base + f"/api/agents/runs/{run['id']}/step", {})[0] == 409
     assert request(base + "/api/agents/imported", method="DELETE") == {"deleted": True, "id": "imported"}
     assert request_error(base + "/api/agents/imported", method="DELETE")[0] == 404
+
+
+def test_amp_run_input_contract(api):
+    _, base, _ = api
+    document = minimal_agent("api-contract")
+    document["input_schema"] = {
+        "type": "object", "required": ["message"],
+        "properties": {"message": {"type": "string", "minLength": 2}},
+        "additionalProperties": False,
+    }
+    checked = request(base + "/api/agents/validate", {**document, "input": {"message": ""}})
+    assert checked["ok"] is True and checked["input_ok"] is False
+    assert checked["input_issues"][0]["path"] == "$.message"
+    assert "input_ok" not in request(base + "/api/agents/validate", document)
+
+    request(base + "/api/agents", document)
+    status, error = request_error(base + "/api/agents/api-contract/runs",
+                                  {"input": {"message": ""}})
+    assert status == 400 and error["code"] == "invalid_run_input"
+    assert error["detail"]["issues"][0]["path"] == "$.message"
+
+    run = request(base + "/api/agents/api-contract/runs",
+                  {"input": {"message": "ok"}, "dry_run": True})
+    assert run_finished(base, run["id"])["status"] == "completed"
 
 
 def test_amp_swarm_state_is_available_over_http(api):
@@ -246,6 +270,28 @@ def test_conversations_settings_and_browsing(api):
                       method="PUT")["settings"]
     assert updated["idle_unload_minutes"] == 3 and updated["model_dirs"] == [str(root)]
     assert updated["allow_os_access"] is True
+    configured = request(base + "/api/settings", {
+        "tool_permissions": {"default": "allow", "tools": {
+            "shell.exec": {"default": "confirm", "always_deny": ["rm\\s+-rf"]},
+        }},
+        "agent_profiles": {"review": {
+            "tools": ["file.read"], "permission_default": "deny",
+        }},
+        "compaction_percent": 70,
+        "use_global_instructions": False,
+    }, method="PUT")["settings"]
+    assert configured["compaction_percent"] == 70
+    assert configured["use_global_instructions"] is False
+    assert configured["agent_profiles"]["review"]["permission_default"] == "deny"
+    assert configured["tool_permissions"]["tools"]["shell.exec"]["default"] == "confirm"
+    status, error = request_error(base + "/api/settings", {
+        "tool_permissions": {"tools": {"shell.exec": {"always_deny": ["("]}}},
+    }, method="PUT")
+    assert status == 400 and "not a valid regular expression" in error["error"]
+    status, error = request_error(base + "/api/settings", {
+        "agent_profiles": {"review": {"permission_default": "maybe"}},
+    }, method="PUT")
+    assert status == 400 and "permission_default" in error["error"]
     for patch, message in (({"unknown": 1}, "Unknown setting"), ({"model_dirs": ["/no/such"]}, "does not exist"),
                            ({"gguf_runtime": "magic"}, "gguf_runtime must be"),
                            ({"idle_unload_minutes": -1}, "between 0 and 1440")):
@@ -370,6 +416,11 @@ def test_system_overview_and_route_index(api):
     assert system["counts"] == {"models": 0, "chat_ready": 0, "tunable": 0, "agents": 0,
                                 "chats": 0, "active_jobs": 0}
     assert system["disk"]["free"] > 0 and system["software"]["torch"] and system["device"]["type"]
+    assert system["device"]["lane"]
+    assert "gpu_available" in system["device"]
+    assert "gpu_reason" in system["device"]
+    if not system["device"]["gpu_available"]:
+        assert "No accelerator" in system["device"]["gpu_reason"]
     events = read_events(base + "/api/system/events", limit=1)
     assert len(events) == 1 and events[0]["type"] == "stats"
     assert "memory" in events[0] and events[0]["disk"]["free"] > 0

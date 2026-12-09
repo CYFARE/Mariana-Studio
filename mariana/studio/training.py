@@ -72,11 +72,19 @@ DRV_MODES = {"fresh", "continue", "finetune"}
 NCM_LATENT_DIM = 128
 
 
-def _checkpoint_step(path, expected_stage=None):
+def _load_state(path) -> dict:
+    """Load checkpoint metadata/tensors lazily when the file format allows it."""
+    try:
+        return torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    except (TypeError, RuntimeError, ValueError):
+        return torch.load(path, map_location="cpu", weights_only=True)
+
+
+def _checkpoint_state(path, expected_stage=None) -> dict:
     if not path.exists():
         raise ValueError(f"Required checkpoint does not exist: {path.name}")
     try:
-        state = torch.load(path, map_location="cpu", weights_only=True)
+        state = _load_state(path)
     except Exception as error:  # noqa: BLE001 - corrupt user data, not a code path
         raise ValueError(
             f"{path.name} could not be read as a checkpoint ({error}); "
@@ -85,11 +93,15 @@ def _checkpoint_step(path, expected_stage=None):
     if not isinstance(state, dict):
         raise ValueError(f"{path.name} is not a Mariana checkpoint")
     stage = state.get("stage")
-    if expected_stage == "drv" and stage is not None:
+    if expected_stage == "drv" and stage not in {None, "drv"}:
         raise ValueError(f"{path.name} must be a Mariana DRV-LM checkpoint")
     if expected_stage not in {None, "drv"} and stage != expected_stage:
         raise ValueError(f"{path.name} must be an NCM {expected_stage} checkpoint")
-    return int(state.get("step", 0) or 0)
+    return state
+
+
+def _checkpoint_step(path, expected_stage=None) -> int:
+    return int(_checkpoint_state(path, expected_stage).get("step", 0) or 0)
 
 
 def _model_geometry(config, latent_dim: int | None = None):
@@ -146,7 +158,7 @@ def _integrated_training_command(config, corpus_path, checkpoint, root: Path):
         raise ValueError("Unknown device")
     if config.get("pause_file"):
         command += ["--pause-file", str(config["pause_file"])]
-    if config.get("init_from"):
+    if config.get("init_from") and mode != "continue":
         command += ["--init-from", str(config["init_from"])]
     if int(config.get("freeze_layers", 0) or 0) > 0:
         command += ["--freeze-layers", str(number(config, "freeze_layers", 0, 0, 10000))]
@@ -176,16 +188,47 @@ def _integrated_training_command(config, corpus_path, checkpoint, root: Path):
         if config.get("cache_codes"):
             command.append("--ncm-cache-codes")
     else:
-        command += ["--legacy" if technique == "legacy" else "--fast"]
-        if config.get("compile"):
-            command.append("--compile")
+        # A continue resumes the checkpoint's stored mode, just as it keeps its
+        # stored loop depth below: cmd_train only overrides fast_train when a
+        # --fast/--legacy flag is present.  Fresh runs and fine-tunes still
+        # state their mode explicitly.
+        if mode != "continue":
+            command += ["--legacy" if technique == "legacy" else "--fast"]
+        # The UI toggle is authoritative: keep an explicit off as --no-compile
+        # instead of letting the CLI's CUDA auto-compile override the user.
+        command.append("--compile" if config.get("compile") else "--no-compile")
         command += [
             "--n-pre", str(number(config, "n_pre", 2, 0, 128)),
             "--n-core", str(number(config, "n_core", 2, 0, 128)),
             "--n-post", str(number(config, "n_post", 2, 0, 128)),
-            "--loops", str(number(config, "loops", 2, 1, 128)),
+        ]
+        # A resume uses the checkpoint's stored depth. Passing the form value
+        # would resize a CF-LoopT checkpoint (which is refused) or silently
+        # change a non-CF one; the checkpoint config is the source of truth.
+        if mode != "continue":
+            command += ["--loops", str(number(config, "loops", 2, 1, 128))]
+        command += [
             "--block-size", str(number(config, "block_size", 32, 1, 8192)),
         ]
+        if config.get("cf_loopt"):
+            command += [
+                "--cf-loopt",
+                "--w-cf-depth", str(number(config, "w_cf_depth", 0.2, 0.0, 100.0, float)),
+                "--w-cf-entropy", str(number(config, "w_cf_entropy", 0.01, 0.0, 100.0, float)),
+                "--w-cf-consistency", str(number(config, "w_cf_consistency", 0.05, 0.0, 100.0, float)),
+                "--w-cf-exit", str(number(config, "w_cf_exit", 0.1, 0.0, 100.0, float)),
+                "--w-cf-ponder", str(number(config, "w_cf_ponder", 0.01, 0.0, 100.0, float)),
+                "--w-cf-prior", str(number(config, "w_cf_prior", 0.01, 0.0, 100.0, float)),
+                "--cf-prior-lambda", str(number(config, "cf_prior_lambda", 0.5, 0.001, 0.999, float)),
+                "--cf-halt-threshold", str(number(config, "cf_halt_threshold", 0.0, 0.0, 1.0, float)),
+            ]
+            if config.get("cf_loop_curriculum") is False:
+                command.append("--no-cf-curriculum")
+            if config.get("cf_full_depth_prob") is not None:
+                command += [
+                    "--cf-full-depth-prob",
+                    str(number(config, "cf_full_depth_prob", 0.25, 0.0, 1.0, float)),
+                ]
         if config.get("moe"):
             command.append("--moe")
             if not config.get("grouped_moe", True):
@@ -637,7 +680,7 @@ class TrainingManager:
                 if base == checkpoint:
                     raise ValueError("Choose a new output name so the base checkpoint is preserved")
                 try:
-                    base_state = torch.load(base, map_location="cpu", weights_only=True)
+                    base_state = _load_state(base)
                 except Exception as error:  # noqa: BLE001 - corrupt user data
                     raise ValueError(
                         f"Base checkpoint {base.name} could not be read ({error}); "
@@ -655,9 +698,27 @@ class TrainingManager:
                 elif stage not in {None, "drv"}:
                     raise ValueError("DRV fine-tuning requires a DRV-LM checkpoint")
                 config["init_from"] = str(base)
-            generator_start = _checkpoint_step(
-                checkpoint, "generator" if technique == "ncm" else "drv"
-            ) if mode == "continue" else 0
+            if mode == "continue" and config.get("init_from"):
+                raise ValueError(
+                    "Continue resumes the checkpoint's own weights; choose a new "
+                    "output name for fine-tuning or start a fresh run with a base "
+                    "checkpoint"
+                )
+            generator_start = 0
+            if mode == "continue":
+                state = _checkpoint_state(
+                    checkpoint, "generator" if technique == "ncm" else "drv"
+                )
+                generator_start = int(state.get("step", 0) or 0)
+                if technique != "ncm":
+                    stored = state.get("cfg") or {}
+                    # The checkpoint owns its training mode; the form's
+                    # technique card only describes a fresh run.  A missing
+                    # field is the legacy default, matching Config.from_dict.
+                    technique = (
+                        "fast" if stored.get("fast_train", False) else "legacy"
+                    )
+                    config["technique"] = technique
             tokenizer_start = _checkpoint_step(
                 tokenizer, "tokenizer"
             ) if technique == "ncm" and mode in {"update", "update_tokenizer"} else 0
@@ -782,7 +843,7 @@ class TrainingManager:
             self._append("$ " + shlex.join(command), job)
             process = subprocess.Popen(
                 command, cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, bufsize=1,
+                text=True, encoding="utf-8", errors="replace", bufsize=1,
                 env={**os.environ, "PYTHONUNBUFFERED": "1", **(env or {})},
             )
             with self.condition:
@@ -855,6 +916,16 @@ class TrainingManager:
             output.relative_to(models)
         except ValueError:
             raise ValueError("Fine-tuned models are written under models/") from None
+        if plan.get("base"):
+            base_path = Path(str(plan["base"])).expanduser()
+            if base_path.exists():
+                base_path = base_path.resolve()
+                if (
+                    output == base_path
+                    or base_path in output.parents
+                    or output in base_path.parents
+                ):
+                    raise ValueError("Output must be outside the base model")
         folder = Path(str(plan.get("folder", ""))).expanduser()
         if not str(plan.get("folder", "")).strip() or not folder.exists():
             raise ValueError("Select a valid fine-tuning data folder")

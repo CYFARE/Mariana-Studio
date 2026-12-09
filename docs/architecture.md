@@ -1,0 +1,189 @@
+# Studio architecture
+
+This is the implementation map for `mariana/studio/`: the local web server, its
+services, the browser client, and the boundaries between them. The model and
+training architecture is described separately in
+[`architecture.txt`](../architecture.txt); the contribution rules are in
+[`AGENTS.md`](../AGENTS.md).
+
+## Design goals
+
+1. **Local-first and fail-closed.** One process on one machine, no account
+   system, no cloud dependency. Anything reachable from the network without
+   authentication is a deliberate, explicit decision.
+2. **Dependencies point downward.** Transport depends on handlers, handlers
+   depend on services, and services never import HTTP types.
+3. **Bounded work.** Every run, stream, cache, queue and graph has a size or a
+   time limit. A model, client or filesystem cannot make memory grow forever.
+4. **Observable by default.** A monitor can ask whether the process is alive,
+   how many requests it served, how slow they were, and how many streams are
+   open without reading logs or private state.
+5. **Recoverable state.** User data is written atomically and interpreted
+   defensively; a corrupt file is skipped rather than crashing the studio.
+
+## Runtime topology
+
+```mermaid
+flowchart TB
+  subgraph Browser["Browser (no build step)"]
+    Shell["Shell + views"]
+    Streams["SSE readers"]
+  end
+  subgraph Transport["Transport"]
+    HTTP["HTTP transport"]
+    Assets["Static assets"]
+  end
+  subgraph API["Handlers (api/*.py)"]
+    Routes["Router /api"]
+  end
+  subgraph Services["Services"]
+    Gateway["ModelGateway"]
+    Jobs["JobRegistry"]
+    Ide["IdeService"]
+    Agents["AgentManager"]
+    Chat["Chat stores"]
+    Fine["Fine-tune and deploy"]
+    Ops["Settings and operations"]
+  end
+  subgraph Data["Runtime data (git-ignored)"]
+    Workspace["agent-workspace"]
+    Models["models and exports"]
+  end
+  Browser -->|HTTP| HTTP
+  Streams -->|SSE| HTTP
+  HTTP --> Assets
+  HTTP --> Routes
+  Routes --> Services
+  Services --> Data
+```
+
+The browser is a single assembled document (`index.html` plus `views/*.html`)
+using classic scripts under a strict CSP. There is no bundler, framework, CDN
+or origin other than the Studio process. That constraint is deliberate: the UI
+is inspectable, starts without a toolchain and cannot silently pull remote code.
+
+## Request lifecycle
+
+1. `BaseHTTPRequestHandler` accepts the connection. `Host` must be a loopback
+   authority unless the operator explicitly allowed a remote bind. A foreign
+   `Origin`, a cross-site `Sec-Fetch-Site`, or a non-JSON write body is rejected.
+2. A correlation ID is accepted from `X-Request-ID` when it matches a strict
+   token pattern, otherwise generated. Every response carries it.
+3. Static paths are served from the asset cache, with `ETag`,
+   `Last-Modified`, gzip and revalidation. API paths go through the router.
+4. The router selects the most literal matching route and fills `Request`.
+   Handlers read the request, call one service, and return a dict, `Response`
+   or `EventStream`.
+5. `StudioError` subclasses map to one error shape:
+   `{"error": "<actionable message>", "code": "<snake_case>"}`. Unexpected
+   exceptions are logged on stderr; a 500 response carries a stable message and
+   the request id, never the exception text or a traceback.
+6. Telemetry records route, method, status and duration. A stream records open
+   and close separately so an hour-long SSE connection does not distort the
+   request latency buckets.
+
+## Layer responsibilities
+
+| Layer | Owns | Must not |
+| --- | --- | --- |
+| `server.py`, `http.py`, `assets.py` | Sockets, routing, static files, headers, SSE framing | contain domain behaviour |
+| `api/*.py` | Boundary validation and one service call per handler | hold locks, spawn threads or do long work |
+| Services (`training`, `jobs`, `corpus`, `models/`, `ide`, `chats`, `deploy`, `dependencies`, `updates`, `voice`, `monitor`, `telemetry`) | Domain state and work | import `http` request/response types |
+| `mariana/agents/` | AML/AMP, runtime, swarm, abilities, coding intelligence, store | speak HTTP |
+| `mariana/studio/web/` | Presentation and browser state | load off-origin code or bypass the API |
+| `mariana/*.py` | Model, training, generation and export | import `studio` or `agents` |
+
+## Trust boundaries
+
+| Boundary | Control |
+| --- | --- |
+| Another web page → the server | Loopback `Host`, same-origin `Origin`, `Sec-Fetch-Site`, JSON content type on writes, no CORS; DNS rebinding blocked. |
+| Remote network → the server | Loopback bind by default. A non-loopback bind requires `--allow-remote` or `MARIANA_ALLOW_REMOTE=1`; the warning is explicit because there is no authentication. |
+| Browser → rendered markup | Strict CSP, no inline script/style/handlers, DOM built with `textContent`/`Studio.h`; `innerHTML` only after the Markdown renderer escapes. |
+| Agent/imported document → filesystem | Resolved workspace paths, symlink and `..` checks, per-ability write scopes, opt-in OS access, denied private subtrees. |
+| Agent → network | `http.fetch`/`news.headlines`/`browser.fetch` block loopback, private, link-local, metadata and reserved addresses unless the ability opts in; redirects and the connected peer are checked. |
+| Model/checkpoint file → process | `mariana/checkpoint.py` loads with `weights_only=True`; a checkpoint containing arbitrary Python objects is rejected with an actionable error. |
+| API response → browser | API keys are write-only (`has_api_key`, never the key); error responses carry no traceback. |
+| Remote endpoint | User-configured only; a saved endpoint is not a permission grant for agent tools. |
+
+## Concurrency and background work
+
+- `ThreadingHTTPServer` is keep-alive and daemon-threaded. Shutdown closes every
+  service once, including child processes and model runtimes.
+- Long work is a `Job`: a daemon thread or subprocess with a bounded log,
+  numeric progress, cancellation and a terminal state. Requests return quickly.
+- Trainers log `step <n>/<total> | total <loss> | <key> <value>` so every
+  progress view can parse the same stream.
+- Managers hold one lock per state change, never across disk or network I/O.
+- Swarms meter model and tool calls with semaphores; the mission ledger, tool
+  cache, context bank and per-run traces are all bounded.
+- SSE producers close on client disconnect and on `Studio.close()`; telemetry
+  exposes the active count and the transport admits at most 64 concurrent
+  streams, returning a 503 beyond that instead of blocking another thread.
+
+## Persistence
+
+Runtime state is JSON on disk under `agent-workspace/` (chats, agents, runs,
+IDE sessions/snapshots, endpoints, settings) and model artifacts under
+`trained-model/`, `models/`, `datasets/`, `exports/` and `backups/`. None of
+these are committed. Writes go through a temporary file plus `replace`; reads
+treat malformed data as absent and surface an actionable message when the user
+explicitly opens it. New fields are additive; formats that need a migration
+carry an explicit version or marker and are upgraded on read.
+
+Secrets (endpoint API keys) live in `endpoints.json` with mode `0600` when the
+platform allows it and never leave the boundary in a response.
+
+## Observability
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /api/health` | Cheap liveness: version, uptime, active requests/streams/jobs. |
+| `GET /api/metrics` | Bounded request counts, status classes, error counts, fixed latency buckets and per-handler totals. |
+| `GET /api/routes` | The registered route table. |
+| `GET /api/system` | Hardware, software and workspace summary. |
+| `GET /api/events`, `/api/jobs/events` | Live state streams. |
+
+Telemetry never records query strings, bodies, headers or error text. Route
+labels are handler names, and the route table is capped so a long session has a
+fixed cardinality.
+
+## Performance rules
+
+- Virtualise repeated UI rows and editor lines; checkpoint lexer state so
+  scrolling a large file does not rescan from the top.
+- Cache derived filesystem views by root state and a TTL, and invalidate them
+  after writes or shell commands that can change the tree.
+- Reuse static assets with validators and gzip; no per-view build step.
+- Prefer one shared pool or semaphore over per-call threads.
+- Keep progress streams small and typed; send a snapshot when a UI needs full
+  state rather than replaying every event.
+
+## Add a capability
+
+1. Service: pure Python, type hints, one lock around state, bounded inputs and
+   outputs, `close()` if it starts a thread or process.
+2. Handler: validate with `studio.validation`, call the service once, return a
+   dict or `StudioError`.
+3. Register the router in `api/__init__.py`.
+4. Test the service directly and the route through `tests/helpers.studio`.
+5. If it does long work, create a job and report progress; do not hold the
+   request open.
+6. If it changes behaviour, update the README, docs and `CHANGELOG.md`; if it
+   changes AML/AMP, update the spec in the same change.
+
+## Known limits and next steps
+
+- **Authentication.** Remote exposure still relies on an external proxy. A
+  token-based bind is the next hardening step if remote use becomes a supported
+  first-class mode.
+- **Large modules.** `studio/ide.py`, `agents/swarm.py` and `agents/tools.py`
+  are cohesive but large. The next split is by responsibility (editor, agent
+  loop, swarm phases) with the same public service API.
+- **Search index.** The IDE name index is an in-memory walk with a TTL. A
+  persistent incremental index is only justified when projects routinely exceed
+  the walk budget.
+- **Update trust.** Updates run through the checkout's git remote. Signature or
+  checksum verification would add supply-chain protection beyond TLS.
+- **Metrics export.** `/api/metrics` is JSON for a local monitor. Prometheus
+  text can be added without changing the in-process counters.

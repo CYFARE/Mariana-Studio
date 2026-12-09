@@ -1,24 +1,19 @@
 <section id="ide-view" class="view fill hidden" aria-label="IDE">
   <div class="ide-shell card">
-    <header class="ide-toolbar">
+    <header class="ide-toolbar" role="toolbar" aria-label="IDE actions">
       <button id="ide-sidebar-toggle" class="icon-button small" type="button" aria-label="Toggle explorer" aria-pressed="true" title="Toggle explorer (Ctrl+B)"></button>
-      <button id="ide-layout-menu" class="icon-button small" type="button" aria-label="Layout options" title="Layout options"></button>
-      <select id="ide-workspace" aria-label="Open project"><option value="">Open project…</option></select>
-      <button id="ide-new-workspace" class="button small" type="button">New</button>
-      <button id="ide-open-folder" class="button small" type="button" title="Open an existing project folder in place">Open folder</button>
-      <button id="ide-refresh" class="icon-button small" type="button" aria-label="Refresh files" title="Refresh files"></button>
-      <button id="ide-quick-open" class="button small ghost" type="button" title="Quick open (Ctrl+P)">Quick open</button>
-      <span class="spacer"></span>
-      <button id="ide-agent-toggle" class="icon-button small" type="button" aria-label="Toggle agent panel" aria-pressed="true" title="Toggle agent panel (Ctrl+Shift+B)"></button>
-      <select id="ide-model" aria-label="Coding model" class="ide-model"><option value="">Default model</option></select>
-      <button id="ide-provider-menu" class="icon-button small" type="button" aria-label="Model providers" title="Add or manage model providers"></button>
-      <div id="ide-mode" class="segmented" role="group" aria-label="Agent mode">
-        <button type="button" data-value="ask" aria-pressed="false" title="Read and diagnose only">Ask</button>
-        <button type="button" data-value="edit" aria-pressed="true" title="Edit files with snapshots">Edit</button>
-        <button type="button" data-value="auto" aria-pressed="false" title="Edit, delete and run commands when enabled">Auto</button>
+      <div class="ide-project-group" role="group" aria-label="Project">
+        <select id="ide-workspace" aria-label="Open project"><option value="">Open project…</option></select>
+        <button id="ide-new-workspace" class="icon-button small" type="button" aria-label="New project" title="New project"></button>
+        <button id="ide-open-folder" class="icon-button small" type="button" aria-label="Open folder" title="Open an existing project folder in place"></button>
+        <button id="ide-quick-open" class="icon-button small" type="button" aria-label="Quick open a file" title="Quick open (Ctrl+P)"></button>
       </div>
+      <span class="spacer"></span>
+      <button id="ide-terminal-toggle" class="icon-button small" type="button" aria-label="Toggle terminal" aria-controls="ide-terminal" aria-pressed="false" title="Toggle terminal (Ctrl+`)"></button>
+      <button id="ide-agent-toggle" class="icon-button small" type="button" aria-label="Toggle agent panel" aria-controls="ide-agent" aria-pressed="true" title="Toggle agent panel (Ctrl+Shift+B)"></button>
+      <button id="ide-focus-toggle" class="icon-button small" type="button" aria-label="Focus mode" aria-pressed="false" title="Focus mode (Ctrl+Alt+Z)"></button>
       <button id="ide-save" class="button small primary" type="button" title="Save the open file (Ctrl+S)">Save</button>
-      <button id="ide-revert" class="button small danger" type="button" disabled title="Restore every file this session changed">Revert edits</button>
+      <button id="ide-more" class="icon-button small" type="button" aria-label="More IDE actions" aria-haspopup="menu" title="More IDE actions"></button>
     </header>
 
     <div id="ide-project-tabs" class="ide-project-tabs" role="tablist" aria-label="Open projects"></div>
@@ -36,7 +31,10 @@
             <input id="ide-file-filter" type="search" aria-label="Filter files" placeholder="Filter files…">
             <button id="ide-new-file" class="icon-button small" type="button" aria-label="New file" title="New file"></button>
             <button id="ide-new-folder" class="icon-button small" type="button" aria-label="New folder" title="New folder"></button>
+            <button id="ide-tree-refresh" class="icon-button small" type="button" aria-label="Refresh files" title="Refresh files (F5)"></button>
           </div>
+          <div id="ide-selection-bar" class="ide-selection-bar hidden" role="toolbar"
+            aria-label="Selected files and folders"></div>
           <div id="ide-tree" class="ide-tree"></div>
         </div>
         <div id="ide-search-panel" role="tabpanel" class="ide-panel hidden">
@@ -54,7 +52,7 @@
         </div>
         <div id="ide-sessions-panel" role="tabpanel" class="ide-panel hidden">
           <div class="row">
-            <button id="ide-new-session" class="button small" type="button">New chat</button>
+            <button id="ide-new-session" class="button small" type="button">New conversation</button>
             <span class="spacer"></span>
             <button id="ide-delete-session" class="icon-button small" type="button" aria-label="Delete this conversation" title="Delete this conversation"></button>
           </div>
@@ -68,18 +66,42 @@
 
       <div id="ide-editor-column" class="ide-editor-column">
         <div id="ide-file-tabs" class="ide-file-tabs" role="tablist" aria-label="Open files"></div>
-        <nav id="ide-breadcrumbs" class="ide-breadcrumbs hidden" aria-label="File path"></nav>
-        <div id="ide-view-bar" class="ide-view-bar hidden" role="toolbar" aria-label="File view"></div>
+        <div id="ide-file-bar" class="ide-file-bar hidden">
+          <nav id="ide-breadcrumbs" class="ide-breadcrumbs hidden" aria-label="File path"></nav>
+          <div id="ide-view-bar" class="ide-view-bar hidden" role="toolbar" aria-label="File view"></div>
+        </div>
         <div id="ide-file-notice" class="ide-file-notice hidden" role="status"></div>
         <div id="ide-editor-host" class="ide-editor-host" role="tabpanel" aria-label="Editor"></div>
+        <section id="ide-terminal" class="ide-terminal hidden" aria-label="Terminal">
+          <header class="ide-terminal-head">
+            <span class="ide-terminal-title">Terminal</span>
+            <span id="ide-terminal-cwd" class="ide-terminal-cwd muted tiny" title="Working directory">.</span>
+            <span class="spacer"></span>
+            <button id="ide-terminal-clear" class="button small ghost" type="button"
+              title="Clear terminal output">Clear</button>
+            <button id="ide-terminal-close" class="icon-button small" type="button"
+              aria-label="Close terminal" title="Close terminal"></button>
+          </header>
+          <pre id="ide-terminal-output" class="ide-terminal-output" role="log"
+            aria-live="polite" aria-label="Terminal output" tabindex="0"></pre>
+          <form id="ide-terminal-form" class="ide-terminal-form">
+            <label class="ide-terminal-prompt" for="ide-terminal-input" aria-hidden="true">$</label>
+            <input id="ide-terminal-input" type="text" autocomplete="off" autocapitalize="off"
+              spellcheck="false" aria-label="Terminal command"
+              placeholder="Type a command and press Enter" disabled>
+            <button id="ide-terminal-run" class="button small" type="submit" disabled>Run</button>
+            <button id="ide-terminal-stop" class="button small danger hidden" type="button">Stop</button>
+          </form>
+        </section>
         <footer class="ide-statusbar">
           <span id="ide-status-file" class="truncate muted">No file open</span>
           <span id="ide-status-position" class="muted tiny"></span>
           <span class="spacer"></span>
+          <button id="ide-status-problems" class="button small ghost hidden" type="button"
+            aria-label="Problems in the active file" title="Problems in the active file"></button>
           <span id="ide-status-mode" class="badge">Edit</span>
           <span id="ide-status-shell" class="badge">Shell off</span>
           <span id="ide-status-tokens" class="badge hidden" title="Tokens used by the last run">0 tokens</span>
-          <button id="ide-check" class="button small ghost" type="button">Check project</button>
         </footer>
       </div>
 
@@ -88,53 +110,116 @@
 
       <aside id="ide-agent" class="ide-agent" aria-label="Coding agent">
         <header class="ide-agent-head">
-          <div class="grow">
-            <h2 id="ide-session-title">New session</h2>
-            <p id="ide-agent-status" class="muted tiny">Ask for a change; the agent reads, edits and verifies.</p>
+          <div class="ide-agent-head-main">
+            <div class="grow ide-agent-title">
+              <h2 id="ide-session-title">New conversation</h2>
+              <p id="ide-agent-status" class="muted tiny">Ask for a change; the agent reads, edits and verifies.</p>
+            </div>
+            <span id="ide-run-badge" class="badge running hidden"><span class="dot" aria-hidden="true"></span>Running</span>
+            <div class="ide-agent-head-actions">
+              <button id="ide-follow-agent" class="icon-button small" type="button" aria-label="Follow agent edits" aria-pressed="false"
+                title="Follow agent edits: open and scroll to each changed file"></button>
+              <button id="ide-voice-auto" class="icon-button small" type="button" aria-label="Read replies aloud automatically" aria-pressed="false" title="Read replies aloud automatically"></button>
+              <button id="ide-agent-collapse" class="icon-button small" type="button" aria-label="Collapse agent panel" aria-controls="ide-agent" title="Collapse agent panel"></button>
+              <button id="ide-session-menu" class="icon-button small" type="button" aria-label="Conversation actions" aria-haspopup="menu" title="Conversation actions"></button>
+            </div>
           </div>
-          <span id="ide-run-badge" class="badge running hidden">Running</span>
-          <button id="ide-voice-auto" class="icon-button small" type="button" aria-label="Read replies aloud automatically" aria-pressed="false" title="Read replies aloud automatically"></button>
-          <button id="ide-agent-collapse" class="icon-button small" type="button" aria-label="Collapse agent panel" title="Collapse agent panel"></button>
-          <button id="ide-session-menu" class="icon-button small" type="button" aria-label="Conversation actions" title="Conversation actions"></button>
+          <div class="ide-agent-config">
+            <select id="ide-model" class="ide-model" aria-label="Coding model"><option value="">Default model</option></select>
+            <div id="ide-mode" class="segmented" role="group" aria-label="Agent mode">
+              <button type="button" data-value="ask" aria-pressed="false" title="Read and diagnose only">Ask</button>
+              <button type="button" data-value="edit" aria-pressed="true" title="Edit files with snapshots">Edit</button>
+              <button type="button" data-value="auto" aria-pressed="false" title="Edit, delete and run commands when enabled">Auto</button>
+            </div>
+            <button id="ide-3d-toggle" class="ide-3d-toggle" type="button" aria-pressed="false"
+              aria-controls="ide-3d-graph" aria-label="3D Agents graph" title="3D Agents: visualize this run as an interactive graph"></button>
+          </div>
         </header>
         <div id="ide-plan" class="ide-plan hidden"></div>
+        <section id="ide-change-review" class="ide-change-review hidden" aria-label="Files changed by this conversation"></section>
         <div class="ide-transcript-wrap">
+          <div id="ide-3d-graph" class="ide-3d-graph hidden" role="group" aria-label="3D Agents graph">
+            <canvas id="ide-3d-canvas" class="ide-3d-canvas" tabindex="0" role="application"
+              aria-label="Interactive 3D graph of the agent run"
+              aria-describedby="ide-3d-help"></canvas>
+            <div class="ide-3d-hud">
+              <span id="ide-3d-phase" class="ide-3d-phase" data-phase="idle">Idle</span>
+              <span id="ide-3d-count" class="badge">0 nodes</span>
+              <span class="spacer"></span>
+              <button id="ide-3d-reset" class="button small ghost" type="button"
+                title="Reset the camera and layout">Reset</button>
+              <button id="ide-3d-pause" class="button small ghost" type="button"
+                aria-pressed="false" title="Pause the graph animation">Pause</button>
+              <button id="ide-3d-close" class="icon-button small" type="button"
+                aria-label="Return to the transcript" title="Return to the transcript"></button>
+            </div>
+            <div id="ide-3d-inspector" class="ide-3d-inspector hidden" aria-live="polite"></div>
+            <div class="ide-3d-foot">
+              <div class="ide-3d-legend" aria-label="Graph legend">
+                <span class="ide-3d-legend-item"><span class="ide-3d-dot task"></span>Run</span>
+                <span class="ide-3d-legend-item"><span class="ide-3d-dot agent"></span>Agent</span>
+                <span class="ide-3d-legend-item"><span class="ide-3d-dot thought"></span>Thought</span>
+                <span class="ide-3d-legend-item"><span class="ide-3d-dot tool"></span>Tool</span>
+                <span class="ide-3d-legend-item"><span class="ide-3d-dot file"></span>File</span>
+                <span class="ide-3d-legend-item"><span class="ide-3d-dot synergy"></span>Synergy</span>
+              </div>
+              <span id="ide-3d-help" class="ide-3d-help muted tiny">Drag to orbit · scroll or pinch to zoom · click a node or link · [ ] cycle · A active · Enter opens its file</span>
+            </div>
+            <p id="ide-3d-status" class="sr-only" role="status"></p>
+          </div>
           <div id="ide-transcript" class="ide-transcript" aria-live="polite"></div>
           <button id="ide-scroll-latest" class="button small ide-scroll-latest hidden" type="button"
             title="Scroll to the latest output">Jump to latest</button>
         </div>
         <div class="ide-compose">
-          <div id="ide-context-chips" class="ide-context-chips"></div>
-          <div class="row between wrap">
-            <div id="ide-context" class="ide-context muted tiny"></div>
-            <div class="row">
+          <div id="ide-queue" class="ide-queue hidden" role="list" aria-label="Queued messages"></div>
+          <div id="ide-context-chips" class="ide-context-chips" role="group" aria-label="Pinned context"></div>
+          <textarea id="ide-message" rows="3" aria-label="Coding task" placeholder="Describe a task. Ctrl+Enter sends; Shift+Enter adds a line." disabled></textarea>
+          <div id="ide-attachments" class="ide-attachments hidden" role="group" aria-label="Attached images"></div>
+          <div class="ide-context-line">
+            <span id="ide-context" class="ide-context muted tiny"></span>
+          </div>
+          <div class="ide-compose-actions">
+            <div class="ide-compose-group">
+              <button id="ide-image" class="icon-button small" type="button" aria-label="Attach images"
+                title="Attach images for vision models"></button>
               <button id="ide-use-selection" class="icon-button small" type="button" aria-label="Insert editor selection"
                 title="Insert the editor selection into the task"></button>
-              <button id="ide-context-add" class="button small ghost" type="button" title="Pin files or folders to the agent context">Pin context</button>
-              <button id="ide-context-manage" class="icon-button small" type="button" aria-label="Manage agent context" title="Manage agent context"></button>
+              <button id="ide-context-add" class="icon-button small" type="button" aria-label="Pin files or folders to the agent context"
+                aria-haspopup="menu" title="Pin files or folders to the agent context"></button>
+              <button id="ide-prompt-menu" class="icon-button small" type="button" aria-label="Prompt presets"
+                aria-haspopup="menu" title="Prompt presets"></button>
+              <span class="ide-action-sep" aria-hidden="true"></span>
+              <select id="ide-effort" class="ide-effort" aria-label="Reasoning effort" title="Reasoning effort">
+                <option value="">Effort: auto</option>
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+                <option value="xhigh">Extra high</option>
+                <option value="max">Max</option>
+              </select>
+              <button id="ide-fast" class="icon-button small" type="button" aria-label="Fast mode"
+                aria-pressed="false" title="Fast mode when the provider supports it"></button>
             </div>
-          </div>
-          <textarea id="ide-message" rows="3" aria-label="Coding task" placeholder="Describe a task. Ctrl+Enter sends; Shift+Enter adds a line."></textarea>
-          <div class="row between wrap">
-            <div class="ide-budget">
-              <button id="ide-budget-open" class="ide-budget-button" type="button"
-                aria-label="Open context and token analysis">
-                <span id="ide-budget-track" class="ide-budget-track" role="meter" aria-label="Context used"
-                  aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-                  <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-                    <circle class="ide-budget-ring" cx="12" cy="12" r="9"></circle>
-                    <circle id="ide-budget-fill" class="ide-budget-fill" cx="12" cy="12" r="9"></circle>
-                  </svg>
-                  <span id="ide-budget-text" class="sr-only">Estimating…</span>
-                </span>
-              </button>
-            </div>
-            <div class="row">
+            <span class="spacer"></span>
+            <div class="ide-compose-group ide-compose-send">
+              <div class="ide-budget">
+                <button id="ide-budget-open" class="ide-budget-button" type="button"
+                  aria-label="Open context and token analysis" aria-haspopup="dialog"
+                  aria-describedby="ide-budget-text">
+                  <span id="ide-budget-track" class="ide-budget-track" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                      <circle class="ide-budget-ring" cx="12" cy="12" r="9"></circle>
+                      <circle id="ide-budget-fill" class="ide-budget-fill" cx="12" cy="12" r="9"></circle>
+                    </svg>
+                  </span>
+                </button>
+                <span id="ide-budget-text" class="sr-only">Estimating…</span>
+              </div>
               <button id="ide-voice" class="icon-button small" type="button" aria-label="Dictate a task"
                 aria-pressed="false" title="Dictate a task"></button>
-              <button id="ide-prompt-menu" class="button small ghost" type="button" title="Prompt presets">Prompts</button>
               <button id="ide-stop" class="button danger small hidden" type="button">Stop</button>
-              <button id="ide-send" class="button primary" type="button">Send</button>
+              <button id="ide-send" class="button primary" type="button" disabled>Send</button>
             </div>
           </div>
         </div>

@@ -71,6 +71,7 @@
       }
       this.current = name;
       this.parameters = parsed.parameters;
+      document.body.dataset.view = name;
       for (const key of this.registry.keys()) {
         const section = document.getElementById(`${key}-view`);
         if (section) section.classList.toggle("hidden", key !== name);
@@ -83,6 +84,7 @@
       $("shell-subtitle").textContent = view.subtitle || "";
       document.title = view.title ? `${view.title} · Mariana Studio` : "Mariana Studio";
       $("app").classList.remove("menu-open");
+      document.body.classList.remove("menu-open");
       const menu = $("shell-menu");
       if (menu) {
         menu.setAttribute("aria-expanded", "false");

@@ -11,6 +11,30 @@ from mariana.studio.corpus import inspect_folder, prepare_corpus
 from tests.helpers import make_corpus
 
 
+def test_parallel_inspection_matches_serial_and_keeps_skip_order(tmp_path, monkeypatch):
+    from mariana.studio import corpus as corpus_module
+
+    folder = tmp_path / "input"
+    (folder / "nested").mkdir(parents=True)
+    for index in range(12):
+        (folder / f"note-{index:02d}.txt").write_text(
+            f"document {index}\n" * 20, encoding="utf-8")
+    for index in range(3):
+        (folder / "nested" / f"binary-{index}.bin").write_bytes(b"\x00\x01\x02")
+    (folder / "nested" / "data.json").write_text('{"text": "kept"}', encoding="utf-8")
+
+    monkeypatch.setenv("MARIANA_PARALLEL", "off")
+    serial = inspect_folder(folder)
+    monkeypatch.setenv("MARIANA_PARALLEL", "threads")
+    monkeypatch.setattr(corpus_module, "CORPUS_INSPECT_THREAD_FILES", 8)
+    parallel = inspect_folder(folder)
+
+    assert parallel == serial
+    assert parallel["files"] == 13 and parallel["skipped"] == 3
+    assert [row["path"] for row in parallel["skipped_files"]] == [
+        "nested/binary-0.bin", "nested/binary-1.bin", "nested/binary-2.bin"]
+
+
 def test_corpus_ingestion_smart_and_raw():
     with tempfile.TemporaryDirectory() as directory:
         folder = make_corpus(Path(directory) / "input")
@@ -26,6 +50,31 @@ def test_corpus_ingestion_smart_and_raw():
         assert "Text without an extension" in text
         raw = prepare_corpus(folder, Path(directory) / "raw", mode="raw")
         assert "<root>" in Path(raw["output"]).read_text(encoding="utf-8")
+
+
+def test_parallel_corpus_extraction_matches_serial(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    for index in range(10):
+        (source / f"doc-{index:02d}.txt").write_text(
+            f"document {index} body\n" * 10, encoding="utf-8")
+    (source / "skip.bin").write_bytes(b"\x00\x01\x02")
+    (source / "rows.jsonl").write_text(
+        '{"text": "one"}\n{"text": "two"}\n', encoding="utf-8")
+
+    monkeypatch.setenv("MARIANA_PARALLEL", "off")
+    serial = prepare_corpus(source, tmp_path / "serial")
+    monkeypatch.setenv("MARIANA_PARALLEL", "threads")
+    parallel = prepare_corpus(source, tmp_path / "parallel")
+
+    serial_text = Path(serial["output"]).read_text(encoding="utf-8")
+    parallel_text = Path(parallel["output"]).read_text(encoding="utf-8")
+    assert parallel_text == serial_text
+    assert parallel_text.index("document 0 body") < parallel_text.index("one")
+    for key in ("files", "skipped", "output_bytes", "documents",
+                "median_document_bytes", "p90_document_bytes", "signature",
+                "skipped_files", "skipped_reasons"):
+        assert parallel[key] == serial[key]
 
 
 def test_generated_corpus_is_not_reingested():

@@ -44,6 +44,33 @@ def test_literal_segments_win_over_parameters_and_values_are_decoded():
     assert len(merged.routes) == 4
 
 
+def test_registration_order_breaks_a_literal_tie():
+    router = Router()
+
+    @router.get("/{first}/x")
+    def first(app, request):
+        """First."""
+
+    @router.get("/y/{second}")
+    def second(app, request):
+        """Second."""
+
+    assert router.resolve("GET", "/y/x") == (first, {"first": "y"})
+
+
+def test_malformed_paths_and_trailing_slashes():
+    router = Router()
+
+    @router.get("/api/things/{id}")
+    def read(app, request):
+        """Read one thing."""
+
+    assert router.resolve("GET", "/api/things/7/") == (read, {"id": "7"})
+    for missing in ("/api//7", "/api/things//", "api/things/7"):
+        with pytest.raises(NotFoundError):
+            router.resolve("GET", missing)
+
+
 def test_request_reads_query_and_json_with_limits():
     request = Request("post", "/api/x?name=a&name=b&flag=TRUE&n=250&bad=x", {"Content-Type": "application/json"},
                       b'{"key": 1}', {"id": "7"})

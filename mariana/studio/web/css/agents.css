@@ -61,7 +61,7 @@
 .agent-canvas-column.no-agent { grid-template-rows: auto minmax(0, 1fr) auto var(--ide-split) 0; }
 .agent-canvas-column.no-agent > .agent-bottom { display: none; }
 .agent-canvas-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1); min-width: 0; padding: var(--space-2); border-bottom: 1px solid var(--border); }
-.agent-canvas { position: relative; min-height: 0; overflow: hidden; background-color: var(--bg); background-image: radial-gradient(var(--border-bright) .7px, transparent .7px); background-size: 20px 20px; outline: none; cursor: default; touch-action: none; }
+.agent-canvas { position: relative; min-height: 0; overflow: hidden; background-color: var(--bg); background-image: radial-gradient(var(--border-bright) .7px, transparent .7px); background-size: 20px 20px; outline: none; cursor: default; touch-action: none; contain: layout paint; }
 .agent-canvas.connecting { cursor: crosshair; }
 .agent-canvas:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .agent-canvas.pan-mode, .agent-canvas.pan-ready { cursor: grab; }
@@ -84,7 +84,7 @@
 .agent-arrow-selected { fill: var(--accent); }
 .agent-arrow-drop { fill: var(--accent); }
 .agent-edge-label { fill: var(--muted); font: var(--text-xs) var(--font-sans); paint-order: stroke; stroke: var(--bg); stroke-width: 4px; pointer-events: none; }
-.agent-node { position: absolute; width: 190px; min-height: 78px; color: var(--text); background: var(--panel); border: 1px solid var(--border-bright); border-radius: var(--radius); box-shadow: var(--shadow-sm); cursor: grab; user-select: none; touch-action: none; transition: border-color .12s, box-shadow .12s; }
+.agent-node { position: absolute; width: 190px; min-height: 78px; color: var(--text); background: var(--panel); border: 1px solid var(--border-bright); border-radius: var(--radius); box-shadow: var(--shadow-sm); cursor: grab; user-select: none; touch-action: none; transition: border-color .12s; }
 .agent-node.dragging { z-index: 3; cursor: grabbing; will-change: transform; }
 .agent-node-intelligence { border-left: 3px solid var(--violet); }
 .agent-node-action { border-left: 3px solid var(--success); }
