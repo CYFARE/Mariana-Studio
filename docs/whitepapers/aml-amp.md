@@ -1,6 +1,6 @@
 # AML and AMP: a portable language and protocol for local agent automation
 
-**Whitepaper · Mariana v2.4.5 · 2026-12-11**
+**Whitepaper · Mariana v2.3.5 · 2026-12-11**
 
 | | |
 | --- | --- |
@@ -586,7 +586,7 @@ behind them.
   author      = {{Mariana contributors}},
   institution = {Mariana},
   year        = {2026},
-  version     = {2.4.5},
+  version     = {2.3.5},
   url         = {https://github.com/CYFARE/Mariana/blob/main/docs/whitepapers/aml-amp.md}
 }
 ```

@@ -2,7 +2,7 @@
 
 All notable changes to Mariana Studio are recorded here, newest first.
 
-## v2.4.5 — 2026-12-11
+## v2.3.5 — 2026-12-11
 
 ### Security
 

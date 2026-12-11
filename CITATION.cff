@@ -16,7 +16,7 @@ authors:
   - name: "Mariana contributors"
 repository-code: "https://github.com/CYFARE/Mariana"
 license: AGPL-3.0-only
-version: "2.4.5"
+version: "2.3.5"
 date-released: "2026-12-11"
 keywords:
   - language-model
