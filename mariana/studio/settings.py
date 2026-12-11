@@ -10,6 +10,7 @@ from pathlib import Path
 from ..agents.permissions import MODES as PERMISSION_MODES
 from ..workspace import read_json, settings_path, write_json
 from .errors import BadRequestError
+from .team import TEAM_TRANSPORT_IDS
 
 DEFAULTS = {
     "model_dirs": [],            # extra folders scanned for models
@@ -26,8 +27,34 @@ DEFAULTS = {
     "agent_profiles": {},
     "compaction_percent": 80,
     "use_global_instructions": True,
+    # Everything below backs the unified Settings workspace.  Keeping the keys
+    # here (rather than in several stores) gives one validated document and one
+    # place to add a feature.
+    "appearance": {
+        "theme": "system", "accent": "", "density": "comfortable",
+        "font_scale": 100, "reduce_motion": False,
+    },
+    "workbench": {
+        "terminal_shell": "", "terminal_font_size": 13, "browser_home": "",
+        "assistant_model": "", "assistant_instructions": "",
+        "keep_terminals": True,
+    },
+    "mcp_servers": [],
+    "acp_agents": [],
+    "team": {
+        "enabled": False, "display_name": "", "stun_urls": [],
+        "turn_url": "", "turn_username": "", "turn_credential": "",
+        "default_transport": "auto", "enabled_transports": [],
+        "max_rooms": 8, "max_members": 16,
+    },
+    # Sessions do not expire; the lock screen is the deliberate alternative.
+    "access_control": {"enabled": False},
 }
 GGUF_RUNTIMES = ("auto", "llama-server", "llama-cpp-python")
+THEMES = ("system", "light", "dark", "paper", "forest", "rose", "midnight")
+DENSITIES = ("comfortable", "compact")
+COMMAND_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
+MAX_COMMANDS = 20
 PROFILE_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 PROFILE_KEYS = frozenset({"description", "tools", "model", "effort", "fast",
                           "permission_default"})
@@ -156,6 +183,231 @@ def _clean_profiles(value) -> dict:
     return profiles
 
 
+def _bounded_text(value, field: str, limit: int, *, required: bool = False) -> str:
+    text = str(value or "").strip()
+    if required and not text:
+        raise BadRequestError(f"{field} is required")
+    if len(text) > limit:
+        raise BadRequestError(f"{field} is limited to {limit} characters")
+    return text
+
+
+def _bounded_int(value, field: str, low: int, high: int) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise BadRequestError(f"{field} must be a number") from None
+    if not low <= number <= high:
+        raise BadRequestError(f"{field} must be between {low} and {high}")
+    return number
+
+
+def _url(value, field: str) -> str:
+    text = _bounded_text(value, field, 2048)
+    if text and not text.startswith(("http://", "https://")):
+        raise BadRequestError(f"{field} must start with http:// or https://")
+    return text
+
+
+def _string_list(value, field: str, limit: int = 32, item_limit: int = 1000) -> list[str]:
+    if value in (None, ""):
+        return []
+    if not isinstance(value, list):
+        raise BadRequestError(f"{field} must be a list")
+    items = []
+    for item in value[:limit]:
+        text = _bounded_text(item, field, item_limit)
+        if text and text not in items:
+            items.append(text)
+    return items
+
+
+def _clean_appearance(value) -> dict:
+    if not isinstance(value, dict):
+        raise BadRequestError("appearance must be an object")
+    unknown = set(value) - set(DEFAULTS["appearance"])
+    if unknown:
+        raise BadRequestError(
+            "appearance has unknown keys: " + ", ".join(sorted(unknown)))
+    clean = dict(DEFAULTS["appearance"])
+    if "theme" in value:
+        theme = str(value.get("theme") or "system").strip().lower()
+        if theme not in THEMES:
+            raise BadRequestError("appearance.theme must be one of: " + ", ".join(THEMES))
+        clean["theme"] = theme
+    if "accent" in value:
+        accent = str(value.get("accent") or "").strip().lower()
+        if accent and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,23}", accent):
+            raise BadRequestError("appearance.accent uses lowercase letters, digits and dashes")
+        clean["accent"] = accent
+    if "density" in value:
+        density = str(value.get("density") or "comfortable").strip().lower()
+        if density not in DENSITIES:
+            raise BadRequestError("appearance.density must be comfortable or compact")
+        clean["density"] = density
+    if "font_scale" in value:
+        clean["font_scale"] = _bounded_int(value.get("font_scale"), "appearance.font_scale", 80, 160)
+    if "reduce_motion" in value:
+        clean["reduce_motion"] = bool(value.get("reduce_motion"))
+    return clean
+
+
+def _clean_workbench(value) -> dict:
+    if not isinstance(value, dict):
+        raise BadRequestError("workbench must be an object")
+    unknown = set(value) - set(DEFAULTS["workbench"])
+    if unknown:
+        raise BadRequestError(
+            "workbench has unknown keys: " + ", ".join(sorted(unknown)))
+    clean = dict(DEFAULTS["workbench"])
+    if "terminal_shell" in value:
+        clean["terminal_shell"] = _bounded_text(value.get("terminal_shell"), "workbench.terminal_shell", 500)
+    if "terminal_font_size" in value:
+        clean["terminal_font_size"] = _bounded_int(
+            value.get("terminal_font_size"), "workbench.terminal_font_size", 10, 28)
+    if "browser_home" in value:
+        clean["browser_home"] = _url(value.get("browser_home"), "workbench.browser_home")
+    if "assistant_model" in value:
+        clean["assistant_model"] = _bounded_text(
+            value.get("assistant_model"), "workbench.assistant_model", 200)
+    if "assistant_instructions" in value:
+        clean["assistant_instructions"] = _bounded_text(
+            value.get("assistant_instructions"), "workbench.assistant_instructions", 4000)
+    if "keep_terminals" in value:
+        clean["keep_terminals"] = bool(value.get("keep_terminals"))
+    return clean
+
+
+def _clean_commands(value, field: str) -> list[dict]:
+    if value in (None, ""):
+        return []
+    if not isinstance(value, list):
+        raise BadRequestError(f"{field} must be a list")
+    if len(value) > MAX_COMMANDS:
+        raise BadRequestError(f"{field} holds at most {MAX_COMMANDS} entries")
+    entries: list[dict] = []
+    used: set[str] = set()
+    for raw in value:
+        if not isinstance(raw, dict):
+            raise BadRequestError(f"Each {field} entry must be an object")
+        unknown = set(raw) - {"id", "name", "command", "args", "env", "cwd", "enabled",
+                              "auto_approve"}
+        if unknown:
+            raise BadRequestError(
+                f"{field} entry has unknown keys: " + ", ".join(sorted(str(key) for key in unknown)))
+        entry_id = str(raw.get("id") or "").strip().lower()
+        if not COMMAND_ID.fullmatch(entry_id):
+            raise BadRequestError(
+                f"{field} ids use lowercase letters, digits and dashes, up to 40 characters")
+        if entry_id in used:
+            raise BadRequestError(f"{field} ids must be unique: {entry_id}")
+        used.add(entry_id)
+        env_raw = raw.get("env") or {}
+        if not isinstance(env_raw, dict) or len(env_raw) > 50:
+            raise BadRequestError(f"{field}.{entry_id}.env must be an object of at most 50 values")
+        env = {}
+        for key, item in env_raw.items():
+            name = str(key or "").strip()
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,99}", name):
+                raise BadRequestError(f"{field}.{entry_id}.env has an invalid variable name")
+            env[name] = _bounded_text(item, f"{field}.{entry_id}.env.{name}", 4000)
+        entries.append({
+            "id": entry_id,
+            "name": _bounded_text(raw.get("name") or entry_id, f"{field}.name", 120),
+            "command": _bounded_text(raw.get("command"), f"{field}.command", 500, required=True),
+            "args": _string_list(raw.get("args"), f"{field}.args", 32, 1000),
+            "env": env,
+            "cwd": _bounded_text(raw.get("cwd"), f"{field}.cwd", 1000),
+            "enabled": bool(raw.get("enabled", True)),
+            "auto_approve": bool(raw.get("auto_approve")),
+        })
+    return entries
+
+
+def _clean_team(value) -> dict:
+    if not isinstance(value, dict):
+        raise BadRequestError("team must be an object")
+    unknown = set(value) - set(DEFAULTS["team"])
+    if unknown:
+        raise BadRequestError(
+            "team has unknown keys: " + ", ".join(sorted(unknown)))
+    clean = dict(DEFAULTS["team"])
+    if "enabled" in value:
+        clean["enabled"] = bool(value.get("enabled"))
+    if "display_name" in value:
+        clean["display_name"] = _bounded_text(value.get("display_name"), "team.display_name", 80)
+    if "stun_urls" in value:
+        urls = _string_list(value.get("stun_urls"), "team.stun_urls", 8, 300)
+        for url in urls:
+            if not re.fullmatch(r"stuns?:[A-Za-z0-9.:\[\]-]+", url):
+                raise BadRequestError("team.stun_urls entries must be stun: or stuns: URLs")
+        clean["stun_urls"] = urls
+    if "turn_url" in value:
+        url = _bounded_text(value.get("turn_url"), "team.turn_url", 300)
+        if url and not re.fullmatch(r"turns?:[A-Za-z0-9.:\[\]-]+", url):
+            raise BadRequestError("team.turn_url must be a turn: or turns: URL")
+        clean["turn_url"] = url
+    if "turn_username" in value:
+        clean["turn_username"] = _bounded_text(value.get("turn_username"), "team.turn_username", 200)
+    if "turn_credential" in value:
+        clean["turn_credential"] = _bounded_text(
+            value.get("turn_credential"), "team.turn_credential", 1000)
+    if "default_transport" in value:
+        transport = _bounded_text(
+            value.get("default_transport"), "team.default_transport", 40).lower() or "auto"
+        if transport not in TEAM_TRANSPORT_IDS:
+            raise BadRequestError(
+                "team.default_transport must be one of: " + ", ".join(TEAM_TRANSPORT_IDS))
+        clean["default_transport"] = transport
+    if "enabled_transports" in value:
+        methods = [item.lower() for item in _string_list(
+            value.get("enabled_transports"), "team.enabled_transports",
+            len(TEAM_TRANSPORT_IDS), 40)]
+        unknown = [item for item in methods if item not in TEAM_TRANSPORT_IDS]
+        if unknown:
+            raise BadRequestError(
+                "team.enabled_transports has unknown methods: " + ", ".join(unknown))
+        clean["enabled_transports"] = methods
+    if "max_rooms" in value:
+        clean["max_rooms"] = _bounded_int(value.get("max_rooms"), "team.max_rooms", 1, 64)
+    if "max_members" in value:
+        clean["max_members"] = _bounded_int(value.get("max_members"), "team.max_members", 2, 64)
+    return clean
+
+
+def _clean_access_control(value) -> dict:
+    if not isinstance(value, dict):
+        raise BadRequestError("access_control must be an object")
+    # ``session_minutes`` is accepted from older settings files but deliberately
+    # ignored: sessions no longer expire.  Dropping it keeps the document clean.
+    unknown = set(value) - set(DEFAULTS["access_control"]) - {"session_minutes"}
+    if unknown:
+        raise BadRequestError(
+            "access_control has unknown keys: " + ", ".join(sorted(unknown)))
+    clean = dict(DEFAULTS["access_control"])
+    if "enabled" in value:
+        clean["enabled"] = bool(value.get("enabled"))
+    return clean
+
+
+def redact(settings: dict) -> dict:
+    """A settings copy safe to return to the browser: secrets become presence flags."""
+    value = copy.deepcopy(settings)
+    team = value.get("team")
+    if isinstance(team, dict):
+        credential = team.pop("turn_credential", "")
+        team["has_turn_credential"] = bool(credential)
+    for key in ("mcp_servers", "acp_agents"):
+        entries = value.get(key)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if isinstance(entry, dict):
+                env = entry.pop("env", {})
+                entry["has_env"] = bool(env)
+    return value
+
+
 def _clean(patch: dict) -> dict:
     clean = {}
     for key, value in patch.items():
@@ -228,6 +480,18 @@ def _clean(patch: dict) -> dict:
             clean[key] = percent
         elif key == "use_global_instructions":
             clean[key] = bool(value)
+        elif key == "appearance":
+            clean[key] = _clean_appearance(value)
+        elif key == "workbench":
+            clean[key] = _clean_workbench(value)
+        elif key == "mcp_servers":
+            clean[key] = _clean_commands(value, "mcp_servers")
+        elif key == "acp_agents":
+            clean[key] = _clean_commands(value, "acp_agents")
+        elif key == "team":
+            clean[key] = _clean_team(value)
+        elif key == "access_control":
+            clean[key] = _clean_access_control(value)
     return clean
 
 
@@ -252,8 +516,45 @@ class SettingsStore:
     def update(self, patch: dict) -> dict:
         if not isinstance(patch, dict):
             raise BadRequestError("Settings must be a JSON object")
-        clean = _clean(patch)
         current = self.get()
+        # Nested sections are partial updates too: sending only one appearance
+        # control must not reset the others to their defaults.  Keys that are no
+        # longer part of the schema are dropped here, so an older settings file
+        # migrates on its first save instead of failing validation.
+        patch = dict(patch)
+        for key in ("appearance", "workbench", "team", "access_control"):
+            if isinstance(patch.get(key), dict) and isinstance(current.get(key), dict):
+                base = {name: current[key][name] for name in DEFAULTS[key]
+                        if name in current[key]}
+                patch[key] = {**base, **patch[key]}
+        # Command entries are matched by id so an edit that omits the write-only
+        # environment map does not erase stored credentials.
+        for key in ("mcp_servers", "acp_agents"):
+            if not isinstance(patch.get(key), list):
+                continue
+            previous = {str(item.get("id")): item for item in current.get(key) or []
+                        if isinstance(item, dict)}
+            merged = []
+            for entry in patch[key]:
+                if isinstance(entry, dict):
+                    old = previous.get(str(entry.get("id") or "").lower())
+                    if old is not None:
+                        env = old.get("env") if isinstance(old.get("env"), dict) else {}
+                        if isinstance(entry.get("env"), dict):
+                            env = {**env, **entry["env"]}
+                        entry = {**old, **entry, "env": env}
+                    entry.pop("has_env", None)
+                merged.append(entry)
+            patch[key] = merged
+        if (isinstance(patch.get("team"), dict) and not patch["team"].get("turn_credential")
+                and isinstance(current.get("team"), dict)):
+            # TURN credentials are write-only: an omitted or blank value keeps the
+            # stored secret instead of erasing it on every unrelated save.
+            patch = dict(patch)
+            merged = {**patch["team"]}
+            merged["turn_credential"] = current["team"].get("turn_credential", "")
+            patch["team"] = merged
+        clean = _clean(patch)
         current.update(clean)
         with self._lock:
             write_json(self.path, current)

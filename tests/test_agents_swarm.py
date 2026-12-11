@@ -881,6 +881,32 @@ def test_criterion_ids_are_not_matched_as_substrings():
     assert coordinator._graph.get(negative["id"])["status"] == "done"
 
 
+def test_settlement_does_not_promote_criteria_the_leader_never_matched():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-criteria-settle", goal="x", model="fake",
+        limits=SwarmLimits(max_agents=2),
+    )
+    tests = coordinator._graph.add_node("criterion", "Tests pass", status="open")
+    secrets = coordinator._graph.add_node("criterion", "No secrets in logs", status="open")
+    coordinator.unmet_criteria = ["tests fail"]
+    coordinator._settle_criteria()
+    assert coordinator._graph.get(tests["id"])["status"] == "open"
+    assert coordinator._graph.get(secrets["id"])["status"] == "open"
+
+
+def test_settlement_blocks_an_explicit_unmet_criterion_and_verifies_the_rest():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-criteria-settle-2", goal="x", model="fake",
+        limits=SwarmLimits(max_agents=2),
+    )
+    tests = coordinator._graph.add_node("criterion", "Tests pass", status="open")
+    secrets = coordinator._graph.add_node("criterion", "No secrets in logs", status="open")
+    coordinator.unmet_criteria = ["Tests pass"]
+    coordinator._settle_criteria()
+    assert coordinator._graph.get(tests["id"])["status"] == "blocked"
+    assert coordinator._graph.get(secrets["id"])["status"] == "done"
+
+
 def test_channel_rejects_unknown_recipients_oversize_and_quota():
     channel = SwarmChannel(["a", "b"], SwarmLimits(max_messages=15, max_message_chars=20))
     message = channel.send("a", "b", "hello")

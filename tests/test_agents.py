@@ -168,7 +168,7 @@ def test_templates_and_validation():
     assert "missing ability" in " ".join(validate_agent(bad_ability)["errors"])
     legacy = minimal_agent()
     legacy["aml"] = "1.0"
-    assert validate_agent(legacy)["ok"] and validate_agent(legacy)["agent"]["aml"] == "1.19"
+    assert validate_agent(legacy)["ok"] and validate_agent(legacy)["agent"]["aml"] == "1.20"
 
 
 def test_validation_issues_name_the_node_and_field():
@@ -798,6 +798,14 @@ def test_aml_validation_covers_initial_vars_and_reply_format():
                for issue in too_many["issues"])
 
 
+def test_aml_validation_handles_a_long_acyclic_flow_without_recursion():
+    middle = [{"id": f"n{index}", "type": "note",
+               "data": {"text": f"step {index}"}} for index in range(1_200)]
+    nodes, edges = chain(*middle)
+    result = validate_agent(minimal_agent(nodes=nodes, edges=edges))
+    assert result["ok"] is True, result["issues"][:3]
+
+
 def test_llm_json_format_returns_the_parsed_value(tmp_path):
     gateway = ScriptedGateway(['```json\n{"answer": 42, "ok": true}\n```'])
     manager = AgentManager(tmp_path, gateway)
@@ -1123,6 +1131,8 @@ def test_cancel_stops_a_streaming_model_call(tmp_path):
     finally:
         manager.close()
     assert final["status"] == "cancelled" and gateway.stopped
+    assert final["nodes"]["think"] == "cancelled"
+    assert final["current_node"] is None and final["waiting_node"] is None
 
 
 def test_a_run_deadline_is_enforced_inside_an_llm_call(tmp_path):
@@ -1636,8 +1646,8 @@ def test_a_one_member_swarm_dry_run_reports_delegation():
 
 def test_protocol_metadata_is_complete_for_the_designer(manager):
     protocol = manager.protocol_metadata()
-    assert protocol["protocol"] == "AMP" and protocol["version"] == "1.19"
-    assert protocol["aml_version"] == "1.19"
+    assert protocol["protocol"] == "AMP" and protocol["version"] == "1.20"
+    assert protocol["aml_version"] == "1.20"
     assert protocol["tool_calling"]["formats"] == ["json", "dsml", "native"]
     assert "openai-compatible" in protocol["tool_calling"]["native_backends"]
     assert "validation" in protocol["event_types"]
@@ -1737,7 +1747,7 @@ def test_amp_discovery_publishes_current_tool_and_template_metadata(tmp_path):
         protocol = manager.protocol_metadata()
     finally:
         manager.close()
-    assert protocol["version"] == "1.19" and protocol["aml_version"] == "1.19"
+    assert protocol["version"] == "1.20" and protocol["aml_version"] == "1.20"
     assert "foreach" in protocol["input_schema"]["applies_to"]
     assert "trace" in protocol["swarm"]["member_protocol"]
     assert protocol["swarm"]["node_type"] == "swarm"

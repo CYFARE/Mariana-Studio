@@ -16,7 +16,8 @@ from pathlib import Path
 from ...workspace import endpoints_path, read_json, write_json
 from .catalog import KIND_LABELS, ModelError, has_module
 
-ENDPOINT_KINDS = ("openai", "ollama", "anthropic")
+ENDPOINT_KINDS = ("openai", "ollama", "anthropic", "gemini")
+ENDPOINT_AUTH = ("api_key", "oauth")
 ANTHROPIC_HINT = "pip install anthropic"
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 _ID_PATTERN = re.compile(r"endpoint:[a-z0-9][a-z0-9-]{0,80}")
@@ -47,6 +48,10 @@ PROVIDERS = [
      "base_url": "", "key_env": "ANTHROPIC_API_KEY", "default_model": "claude-opus-5-5",
      "models": ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"],
      "note": "Uses the official SDK. Sampling controls do not apply; set effort instead."},
+    {"id": "kimi", "name": "Kimi", "kind": "openai", "local": False,
+     "base_url": "https://api.kimi.com/coding/v1", "key_env": "KIMI_API_KEY",
+     "default_model": "kimi-k2-turbo-preview",
+     "note": "Kimi Code plans work with either an API key or the Kimi sign-in."},
     {"id": "openai", "name": "OpenAI", "kind": "openai", "local": False,
      "base_url": "https://api.openai.com/v1", "key_env": "OPENAI_API_KEY"},
     {"id": "gemini", "name": "Google Gemini", "kind": "openai", "local": False,
@@ -84,8 +89,8 @@ def endpoint_id(name: str) -> str:
     return f"endpoint:{slug}"
 
 
-def providers() -> list[dict]:
-    """Provider presets annotated with whether their conventional key is exported."""
+def providers(auth=None) -> list[dict]:
+    """Provider presets annotated with key availability and direct sign-in status."""
     result = []
     for preset in PROVIDERS:
         item = dict(preset)
@@ -94,6 +99,8 @@ def providers() -> list[dict]:
         if preset["kind"] == "anthropic":
             item["installed"] = has_module("anthropic")
             item["install_hint"] = ANTHROPIC_HINT
+        if auth is not None and preset["id"] in auth.providers:
+            item["login"] = auth.status(preset["id"])
         result.append(item)
     return result
 
@@ -104,6 +111,8 @@ def normalize_base_url(kind: str, value: str) -> str:
         base_url = DEFAULT_OLLAMA_URL
     if kind == "anthropic" and not base_url:
         return ""  # the SDK's default API host
+    if kind == "gemini" and not base_url:
+        base_url = "https://cloudcode-pa.googleapis.com"
     parsed = urllib.parse.urlparse(base_url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise ModelError("Base URL must be a full http(s) URL, for example https://api.example.com/v1")
@@ -166,23 +175,33 @@ class EndpointStore:
             raise ModelError("Give the endpoint a name")
         kind = config.get("kind", "openai")
         if kind not in ENDPOINT_KINDS:
-            raise ModelError("Endpoint kind must be openai, ollama, or anthropic")
+            raise ModelError("Endpoint kind must be openai, ollama, anthropic, or gemini")
+        auth_mode = str(config.get("auth") or "api_key").strip().lower()
+        if auth_mode not in ENDPOINT_AUTH:
+            raise ModelError("Endpoint authentication must be api_key or oauth")
         base_url = normalize_base_url(kind, config.get("base_url"))
         model = str(config.get("model") or "").strip()
         if not model:
             raise ModelError("Model name is required")
+        auth_provider = str(
+            config.get("auth_provider") or config.get("provider") or "").strip()[:40]
+        if auth_mode == "oauth" and not auth_provider:
+            raise ModelError("Choose the provider account this endpoint signs in with")
         headers = config.get("headers") if isinstance(config.get("headers"), dict) else {}
         entry = {
             "id": endpoint_id(config.get("id") or name),
             "kind": kind,
             "name": name,
             "provider": str(config.get("provider") or "").strip()[:40],
+            "auth": auth_mode,
             "base_url": base_url,
             "model": model,
             "api_path": str(config.get("api_path") or "").strip(),
             "api_key_env": str(config.get("api_key_env") or "").strip(),
             "headers": {str(key): str(value) for key, value in headers.items()},
         }
+        if auth_mode == "oauth":
+            entry["auth_provider"] = auth_provider
         for key in ("context_length", "max_output_tokens"):
             try:
                 value = int(config.get(key) or 0)
@@ -221,13 +240,26 @@ class EndpointStore:
         return result
 
 
-def endpoint_entry(endpoint: dict) -> dict:
-    """The catalog entry for a saved endpoint."""
+def endpoint_entry(endpoint: dict, login: dict | None = None) -> dict:
+    """The catalog entry for a saved endpoint.
+
+    ``login`` is the public status of the provider account when the endpoint
+    uses direct sign-in; ``None`` means the caller did not ask (or the endpoint
+    uses an API key).
+    """
     kind = endpoint["kind"]
     key_env = endpoint.get("api_key_env")
     has_key = bool(endpoint.get("api_key") or (key_env and os.environ.get(key_env)))
+    oauth = endpoint.get("auth") == "oauth"
+    auth_provider = endpoint.get("auth_provider") or endpoint.get("provider") or ""
+    provider_label = (login or {}).get("name") or auth_provider or "provider"
     available, reason = True, ""
-    if kind == "openai" and key_env and not has_key:
+    if oauth:
+        if login is not None and not login.get("signed_in"):
+            available = False
+            reason = (f"Not signed in to {provider_label}; open Models → Add provider and "
+                      "use Sign in, or store an API key instead.")
+    elif kind == "openai" and key_env and not has_key:
         available = False
         reason = f"API key not found; set {key_env} or store a key on this endpoint."
     if kind == "anthropic" and not has_module("anthropic"):
@@ -239,9 +271,22 @@ def endpoint_entry(endpoint: dict) -> dict:
     detail = {
         "architecture": endpoint.get("model"), "model": endpoint.get("model"),
         "base_url": base_url or ("https://api.anthropic.com" if kind == "anthropic" else ""),
-        "remote": not local, "has_api_key": has_key, "provider": endpoint.get("provider") or "",
-        "ctx_unit": "tokens",
+        "remote": not local, "has_api_key": has_key,
+        "has_oauth": bool(oauth and (login is None or login.get("signed_in"))),
+        "auth": "oauth" if oauth else "api_key", "auth_provider": auth_provider,
+        "provider": endpoint.get("provider") or "", "ctx_unit": "tokens",
     }
+    if login and login.get("account"):
+        detail["account"] = login["account"]
+    if login and login.get("method"):
+        detail["login_method"] = login["method"]
+    if kind == "gemini":
+        from .backends import gemini as gemini_backend
+        known = next((item for item in gemini_backend.MODELS
+                      if item["id"] == endpoint.get("model")), None)
+        if known:
+            detail.setdefault("ctx_len", known["context_length"])
+            detail.setdefault("max_output_tokens", known["max_output_tokens"])
     if endpoint.get("context_length"):
         detail["ctx_len"] = endpoint["context_length"]
     if endpoint.get("max_output_tokens"):
@@ -251,6 +296,8 @@ def endpoint_entry(endpoint: dict) -> dict:
         # Current Claude models reject temperature/top_p/top_k; depth is set with effort.
         capabilities.update({"sampling": False, "effort": True, "reasoning": True})
         detail["refusal_fallback"] = endpoint.get("refusal_fallback", True)
+    if oauth:
+        capabilities["login"] = True
     return {
         "id": endpoint["id"], "name": endpoint["name"], "kind": kind,
         "kind_label": KIND_LABELS[kind], "source": "endpoint",

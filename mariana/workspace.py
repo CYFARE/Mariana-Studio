@@ -38,6 +38,19 @@ def endpoints_path(root: Path | str) -> Path:
     return ensure_workspace(root) / "endpoints.json"
 
 
+def provider_auth_path(root: Path | str) -> Path:
+    """OAuth and device-login credentials for subscription model providers."""
+    return ensure_workspace(root) / "provider-auth.json"
+
+
+def skills_path(root: Path | str, create: bool = True) -> Path:
+    """Installed agent skills, one folder per skill."""
+    path = ensure_workspace(root) / "skills"
+    if create:
+        path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 def chats_path(root: Path | str) -> Path:
     path = ensure_workspace(root) / "chats"
     path.mkdir(parents=True, exist_ok=True)

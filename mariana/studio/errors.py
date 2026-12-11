@@ -64,6 +64,13 @@ class ConflictError(StudioError):
     code = "conflict"
 
 
+class LockedError(StudioError):
+    """The session is locked; only the lock screen may be used."""
+
+    status = 423
+    code = "locked"
+
+
 class TooLargeError(StudioError):
     """The request body exceeds the accepted size."""
 
@@ -87,6 +94,6 @@ class UnavailableError(StudioError):
 
 STATUS_CODES = {
     400: "bad_request", 403: "forbidden", 404: "not_found", 405: "method_not_allowed",
-    409: "conflict", 413: "too_large", 500: "server_error", 502: "upstream_error",
-    503: "unavailable",
+    409: "conflict", 413: "too_large", 423: "locked", 500: "server_error",
+    502: "upstream_error", 503: "unavailable",
 }

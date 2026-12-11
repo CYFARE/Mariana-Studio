@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import threading
 
-from ..errors import BadRequestError, StudioError
-from ..http import EventStream, Router, created
+from ..errors import BadRequestError
+from ..http import Router, created, guarded_stream
 
 router = Router()
 MAX_CHAT_BYTES = 16_000_000
@@ -53,18 +53,7 @@ def stream_chat(app, request):
     config = _chat_config(request)
     cancelled = threading.Event()
     events = _stream(app, config, cancelled)  # fail with a status before the stream opens
-
-    def emit():
-        try:
-            yield from events
-        except StudioError as error:
-            yield {"type": "error", **error.payload()}
-        except Exception as error:  # noqa: BLE001 - the stream has started; report in-band
-            yield {"type": "error", "error": str(error) or type(error).__name__, "code": "server_error"}
-        finally:
-            cancelled.set()
-
-    return EventStream(emit())
+    return guarded_stream(events, cancelled)
 
 
 @router.post("/api/chat/swarm/stream")
@@ -73,18 +62,7 @@ def stream_chat_swarm(app, request):
     config = request.large_json(MAX_CHAT_BYTES)
     prepared = app.chat_swarm.prepare(config)  # fail with a proper status before the stream opens
     cancelled = threading.Event()
-
-    def events():
-        try:
-            yield from app.chat_swarm.stream(prepared, cancelled)
-        except StudioError as error:
-            yield {"type": "error", **error.payload()}
-        except Exception as error:  # noqa: BLE001 - the stream has started; report in-band
-            yield {"type": "error", "error": str(error) or type(error).__name__, "code": "server_error"}
-        finally:
-            cancelled.set()
-
-    return EventStream(events())
+    return guarded_stream(app.chat_swarm.stream(prepared, cancelled), cancelled)
 
 
 @router.get("/api/chats")

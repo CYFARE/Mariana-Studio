@@ -1,14 +1,14 @@
-# Agent Management Protocol (AMP) v1.19
+# Agent Management Protocol (AMP) v1.20
 
 AMP is the HTTP/JSON protocol for creating, validating, running, testing,
 debugging and scheduling AML agents in Mariana Studio. It is intentionally
 small enough for another LLM to use from a prompt and complete enough for a
 local automation suite.
 
-- Current version: `1.19` (a superset of `1.18`, `1.17`, `1.16`, `1.15`, `1.14`, `1.13`, `1.12`, `1.11`, `1.10`, `1.9`, `1.8`, `1.7`, `1.6`, `1.5`, `1.4`, `1.3`, `1.2`, `1.1` and `1.0`; see [Changes in 1.19](#119))
+- Current version: `1.20` (a superset of `1.19`, `1.18`, `1.17`, `1.16`, `1.15`, `1.14`, `1.13`, `1.12`, `1.11`, `1.10`, `1.9`, `1.8`, `1.7`, `1.6`, `1.5`, `1.4`, `1.3`, `1.2`, `1.1` and `1.0`; see [Changes in 1.20](#120))
 - Transport: HTTP/1.1, JSON bodies, UTF-8
 - Base path: `/api/agents`
-- Language: [Agent Management Language (AML) v1.19](./AML.md)
+- Language: [Agent Management Language (AML) v1.20](./AML.md)
 - Discovery: `GET /api/agents/protocol`
 - Server default: `http://127.0.0.1:8765`
 
@@ -31,8 +31,8 @@ instead of hardcoding the schema.
 ```json
 {
   "protocol": "AMP",
-  "version": "1.19",
-  "aml_version": "1.19",
+  "version": "1.20",
+  "aml_version": "1.20",
   "tool_calling": {
     "formats": ["json", "dsml", "native"],
     "native_backends": ["openai-compatible", "anthropic", "ollama"],
@@ -808,6 +808,15 @@ Errors are `{"error": "<actionable detail>", "code": "<coarse code>"}`.
 ---
 
 ## 12. Changes
+
+### 1.20
+
+- Discovery reports `version: "1.20"` and `aml_version: "1.20"`. The new
+  `browser.dom`, `browser.eval`, `browser.context` and `browser.session`
+  abilities are additive; routes, events and the document schema are unchanged.
+  In the IDE they use the shared authenticated browser panel, and the
+  dependency installer gains an **Embedded browser** group that installs
+  Playwright and its matching Chromium build.
 
 ### 1.19
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import threading
 
@@ -24,6 +25,7 @@ from mariana.studio.chat_tools import (
     tool_executor,
 )
 from mariana.studio.errors import BadRequestError, ConflictError, NotFoundError
+from mariana.studio.skills import SkillStore
 from mariana.workspace import chat_files_path
 from tests.test_agents_swarm import SwarmGateway
 
@@ -533,3 +535,64 @@ def test_a_swarm_member_can_read_a_workspace_file(tmp_path):
     done = events[-1]
     assert done["type"] == "done"
     assert "file.read" in done["swarm"]["tools"]
+
+
+def install_swarm_skill(store, skill_id, name, description, body):
+    folder = store.directory / skill_id
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "SKILL.md").write_text(body, encoding="utf-8")
+    (folder / "skill.json").write_text(json.dumps({
+        "id": skill_id, "name": name, "description": description,
+        "tags": [], "enabled": True, "version": "1.0.0",
+    }), encoding="utf-8")
+    digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    reviews = {}
+    if store.reviews_path.is_file():
+        reviews = json.loads(store.reviews_path.read_text(encoding="utf-8"))
+    reviews[skill_id] = {
+        digest: {"digest": digest, "verdict": "safe", "summary": "ok", "flags": []}
+    }
+    store.reviews_path.write_text(json.dumps(reviews), encoding="utf-8")
+
+
+def test_prepare_adds_skill_graph_tools_without_loading_bodies(tmp_path):
+    store = SkillStore(tmp_path, ChatGateway())
+    for index in range(30):
+        install_swarm_skill(
+            store, f"skill-{index:02d}", f"Skill {index}",
+            f"Handles workflow {index}", f"BODY-{index}: private instructions.")
+    service = ChatSwarm(tmp_path, ChatGateway(), skills=store)
+    request = service.prepare(chat_config(chat_id="chat-tool09", tools={"files": True}))
+
+    ids = [tool["id"] for tool in request.tools]
+    assert ids[-2:] == ["skill.search", "skill.read"]
+    assert "skill.search" in request.system and "skill.read" in request.system
+    assert "skill.search" in request.skills
+    assert "BODY-" not in request.system and "BODY-" not in request.skills
+
+
+def test_skill_tools_respect_the_chat_tool_policy(tmp_path):
+    store = SkillStore(tmp_path, ChatGateway())
+    install_swarm_skill(store, "release", "Release", "Ship the package", "Body.")
+    workspace = tmp_path / "agent-workspace" / "files" / "chats" / "chat-tool10"
+    workspace.mkdir(parents=True)
+    tools = tool_definitions(True, False, False, skills=True)
+
+    denied = tool_executor(
+        tmp_path, workspace, tools, threading.Event(), skills=store,
+        permissions={"default": "allow", "tools": {"skill.search": {
+            "always_deny": [{"pattern": "release"}],
+        }}},
+    )
+    observation, ok = denied({"id": "a1"}, "skill.search", {"query": "release"})
+    assert ok is False and observation["permission"] == "deny"
+    assert "deny rule" in observation["error"]
+
+    allowed = tool_executor(
+        tmp_path, workspace, tools, threading.Event(), skills=store,
+        permissions={"default": "allow", "tools": {}},
+    )
+    observation, ok = allowed({"id": "a1"}, "skill.search", {"query": "release"})
+    assert ok is True and observation["skills"][0]["id"] == "release"
+    observation, ok = allowed({"id": "a1"}, "skill.read", {"name": "release"})
+    assert ok is True and observation["content"] == "Body."

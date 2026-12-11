@@ -11,25 +11,36 @@
 
   function theme() {
     const media = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+    const modes = [
+      { id: "system", label: "System", icon: "monitor" },
+      { id: "light", label: "Light", icon: "sun" },
+      { id: "dark", label: "Dark", icon: "moon" },
+      { id: "paper", label: "Paper · warm neutral", icon: "book" },
+      { id: "forest", label: "Forest · sage", icon: "book" },
+      { id: "rose", label: "Rose · warm blush", icon: "sparkle" },
+      { id: "midnight", label: "Midnight · deep navy", icon: "moon" },
+    ];
     const currentMode = () => document.documentElement.dataset.themeMode || "system";
     const resolved = mode => mode === "system"
       ? (media && media.matches ? "dark" : "light") : mode;
+    const entry = mode => modes.find(item => item.id === mode) || modes[0];
     const apply = (mode, announce = true) => {
       const next = resolved(mode);
       document.documentElement.dataset.theme = next;
       document.documentElement.dataset.themeMode = mode;
       Studio.store.set("theme", mode);
-      $("theme-icon").setAttribute("href", mode === "system" ? "#i-monitor"
-        : mode === "dark" ? "#i-moon" : "#i-sun");
-      $("theme-toggle").setAttribute("aria-label", `Theme: ${mode}. Choose theme`);
-      $("theme-toggle").setAttribute("title", `Theme: ${mode}`);
+      $("theme-icon").setAttribute("href", `#i-${entry(mode).icon}`);
+      $("theme-toggle").setAttribute("aria-label", `Theme: ${entry(mode).label}. Choose theme`);
+      $("theme-toggle").setAttribute("title", `Theme: ${entry(mode).label}`);
       if (announce) Studio.emit("theme", next);
     };
     const choose = anchor => Studio.overlay.menu(anchor, [
       { heading: "Theme" },
-      { label: "System", icon: "monitor", hint: currentMode() === "system" ? "Current" : "", onSelect: () => apply("system") },
-      { label: "Light", icon: "sun", hint: currentMode() === "light" ? "Current" : "", onSelect: () => apply("light") },
-      { label: "Dark", icon: "moon", hint: currentMode() === "dark" ? "Current" : "", onSelect: () => apply("dark") },
+      ...modes.map(item => ({
+        label: item.label, icon: item.icon,
+        hint: currentMode() === item.id ? "Current" : "",
+        onSelect: () => apply(item.id),
+      })),
     ], { label: "Theme", align: "end" });
     apply(currentMode(), false);
     $("theme-toggle").addEventListener("click", event => choose(event.currentTarget));
@@ -38,6 +49,7 @@
         if (currentMode() === "system") apply("system");
       });
     }
+    Studio.theme = { modes, set: mode => apply(mode), current: currentMode, resolved };
   }
 
   async function start() {
@@ -94,6 +106,10 @@
     Studio.jobs.start();
     Studio.dependencies.start();
     Studio.updates.start();
+    Studio.workbench.mount();
+    // Access control must finish before any workspace starts making API calls;
+    // a slow or unavailable server leaves the gate hidden and the shell usable.
+    if (Studio.auth) await Studio.auth.ensure();
     // Paint the routed workspace immediately; hardware discovery must never
     // hold the whole UI behind a slow probe.
     Studio.views.start();

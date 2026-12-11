@@ -2,7 +2,9 @@
 
 /* Studio.providers: one endpoint flow for every model picker.
    Chat, Agents, the IDE and the Models view all open the same dialog and the
-   same provider menu, so an external API added anywhere appears everywhere. */
+   same provider menu, so an external API added anywhere appears everywhere.
+   Providers whose plan is sold as a subscription (Claude, Kimi, Gemini) also
+   offer their official sign-in here; tokens stay on the backend. */
 (function () {
   const Studio = window.Studio;
   const { api, h } = Studio;
@@ -49,7 +51,16 @@
     }
     const existing = options.existing || null;
     const current = existing || {};
-    let preset = providers.find(item => item.id === current.provider) || providers[0];
+    const savedProvider = current.provider || current.auth_provider || "";
+    let preset = providers.find(item => item.id === savedProvider) || providers[0];
+    let login = preset.login || null;
+    let useLogin = Boolean(login && login.supported
+      && (current.auth === "oauth" || (!existing && login.signed_in)));
+    let session = null;
+    let pollTimer = null;
+    let waitText = null;
+    let closed = false;
+
     const provider = h("select", { "aria-label": "Provider" },
       providers.map(item => h("option", { value: item.id, text: item.name, selected: item.id === preset.id })));
     const name = h("input", { value: current.name || "", required: true });
@@ -68,15 +79,21 @@
     const output = h("input", { type: "number", min: 0, value: current.max_output_tokens || "" });
     const headers = h("textarea", { rows: 2, value: JSON.stringify(current.headers || {}), spellcheck: false });
     const fallback = h("input", { type: "checkbox", checked: current.refusal_fallback !== false });
-    const note = h("p", {
-      class: "help",
-      text: preset.note || (preset.key_present ? `${preset.key_env} is available in the environment.` : ""),
-    });
+    const note = h("p", { class: "help", text: preset.note || "" });
+    const useLoginInput = h("input", { type: "checkbox", checked: useLogin });
+    const loginLabel = h("span", { text: login && login.supported ? `Use ${login.method} instead of an API key` : "" });
+    const loginToggle = h("label", { class: "check" }, useLoginInput, loginLabel);
+    const loginBox = h("div", { class: "provider-login" });
+    const keyGrid = h("div", { class: "form-grid" },
+      Studio.ui.field("API key", key, "Keys are write-only and stored with mode 0600."),
+      Studio.ui.field("Key environment variable", keyEnv));
+
     const view = Studio.overlay.modal({
       key: `endpoint:${current.id || "new"}`,
       title: existing ? "Edit endpoint" : "Add model provider",
-      subtitle: "Connect one model on an Ollama, OpenAI-compatible or Anthropic server. It becomes available in Chat, Agents and the IDE.",
+      subtitle: "Connect one model on a subscription account, an API key, or an Ollama and OpenAI-compatible server. It becomes available in Chat, Agents and the IDE.",
       wide: true,
+      onClose: () => { closed = true; session = null; stopPolling(); },
     });
     if (view.reused) return;
 
@@ -94,27 +111,288 @@
       Studio.ui.button("Fetch models", {
         onclick: async event => {
           const result = await Studio.run(
-            () => api("/api/models/providers/models", { body: config(false) }),
+            () => api("/api/models/providers/models?refresh=1", { body: config(false) }),
             event.currentTarget,
           );
           if (!result) return;
           fetchedModels = result.models || [];
           Studio.ui.render(dataList, fetchedModels.map(item => h("option", { value: item.id || item.name || item })));
+          renderFetchedModels();
           if (fetchedModels.length && !model.value) model.value = fetchedModels[0].id || fetchedModels[0].name || fetchedModels[0];
           fillFromModel();
           Studio.toast(`Found ${fetchedModels.length} model(s).`, "success");
         },
       }));
+    const modelPick = h("select", {
+      class: "provider-model-pick hidden",
+      "aria-label": "Fetched models from this provider",
+    });
 
-    function applyPreset() {
-      preset = providers.find(item => item.id === provider.value) || providers[0];
-      if (!existing || !url.value) url.value = preset.base_url || "";
-      keyEnv.value = preset.key_env || "";
-      if (!existing && preset.default_model) model.value = preset.default_model;
+    function renderFetchedModels() {
+      Studio.ui.render(modelPick, [
+        h("option", { value: "", text: `Choose from ${fetchedModels.length} live model(s)…` }),
+        ...fetchedModels.slice(0, 300).map(item => h("option", {
+          value: item.id || item.name || item,
+          text: item.name && item.name !== item.id ? `${item.name} · ${item.id}` : (item.id || item.name || item),
+        })),
+      ]);
+      modelPick.classList.toggle("hidden", !fetchedModels.length);
+      modelPick.value = fetchedModels.some(item => (item.id || item.name) === model.value)
+        ? model.value : "";
+    }
+
+    modelPick.addEventListener("change", () => {
+      if (!modelPick.value) return;
+      model.value = modelPick.value;
+      fillFromModel();
+      model.focus();
+    });
+
+    function stopPolling() {
+      if (pollTimer) clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+
+    function setWaiting(message) {
+      if (waitText) waitText.textContent = message || "Waiting for approval…";
+    }
+
+    async function reloadProviders() {
+      cached = null;
+      providers = await ensure(true);
+      preset = providers.find(item => item.id === provider.value) || preset;
+      login = preset.login || null;
       Studio.ui.render(dataList, (preset.models || []).map(value => h("option", { value })));
-      note.textContent = preset.note || (preset.key_present ? `${preset.key_env} is available in the environment.` : "");
+    }
+
+    async function afterSignIn(providerStatus) {
+      if (closed) return;
+      if (providerStatus && providerStatus.id && providerStatus.id !== provider.value) return;
+      stopPolling();
+      session = null;
+      useLogin = true;
+      useLoginInput.checked = true;
+      try {
+        await reloadProviders();
+      } catch (error) {
+        Studio.toast(error.message, "error");
+      }
+      if (login && login.base_url) url.value = login.base_url;
+      if (!model.value && login && login.default_model) model.value = login.default_model;
+      let found = 0;
+      try {
+        const result = await api(`/api/models/auth/${encodeURIComponent(provider.value)}/models`);
+        fetchedModels = result.models || [];
+        Studio.ui.render(dataList, fetchedModels.map(item => h("option", { value: item.id || item.name || item })));
+        renderFetchedModels();
+        found = fetchedModels.length;
+        if (!model.value && found) model.value = fetchedModels[0].id || fetchedModels[0].name || fetchedModels[0];
+        fillFromModel();
+      } catch (error) {
+        Studio.toast(error.message, "error");
+      }
+      renderLogin();
+      syncLogin();
+      const account = providerStatus && providerStatus.account;
+      Studio.toast(`${preset.name} signed in${account ? ` as ${account}` : ""}`
+        + (found ? `; found ${found} model(s).` : ". Save the provider to use it."), "success");
+    }
+
+    async function pollNow() {
+      if (!session || closed) return;
+      stopPolling();
+      try {
+        const result = await api(`/api/models/auth/${encodeURIComponent(provider.value)}/poll`, {
+          body: { session_id: session.session_id },
+        });
+        if (!session) return;
+        if (result.status === "complete") {
+          await afterSignIn(result.provider);
+          return;
+        }
+        setWaiting(result.message);
+        pollTimer = setTimeout(() => { pollTimer = null; pollNow(); },
+          Math.max(1, Number(result.retry_after) || 2) * 1000);
+      } catch (error) {
+        session = null;
+        stopPolling();
+        Studio.toast(error.message, "error");
+        renderLogin();
+      }
+    }
+
+    async function startLogin(event) {
+      stopPolling();
+      session = null;
+      const result = await Studio.run(
+        () => api(`/api/models/auth/${encodeURIComponent(provider.value)}/start`, { body: {} }),
+        event.currentTarget,
+      );
+      if (!result) return;
+      session = result.session;
+      useLogin = true;
+      useLoginInput.checked = true;
+      renderLogin();
+      syncLogin();
+      if (session.flow === "device_code") pollNow();
+    }
+
+    async function finishLogin() {
+      if (!session) return;
+      const field = loginBox.querySelector("input[data-auth-code]");
+      const code = field ? field.value.trim() : "";
+      if (!code) {
+        Studio.toast("Paste the authorization code shown by the provider.", "error");
+        if (field) field.focus();
+        return;
+      }
+      const result = await Studio.run(
+        () => api(`/api/models/auth/${encodeURIComponent(provider.value)}/complete`, {
+          body: { session_id: session.session_id, code },
+        }),
+        loginBox.querySelector("[data-finish-login]"),
+      );
+      if (!result) return;
+      await afterSignIn(result.provider);
+    }
+
+    async function logout() {
+      if (!await Studio.confirm({
+        title: `Sign out of ${preset.name}?`,
+        message: `Studio will forget the stored ${login.method}. Endpoints that use this login stop working until you sign in again.`,
+        confirmLabel: "Sign out",
+        danger: true,
+      })) return;
+      const result = await Studio.run(
+        () => api(`/api/models/auth/${encodeURIComponent(provider.value)}/logout`, { body: {} }),
+        loginBox.querySelector("[data-logout]"),
+      );
+      if (!result) return;
+      session = null;
+      stopPolling();
+      try {
+        await reloadProviders();
+      } catch (error) {
+        Studio.toast(error.message, "error");
+      }
+      renderLogin();
+      syncLogin();
+      Studio.toast(`Signed out of ${preset.name}.`, "success");
+    }
+
+    function cancelLogin() {
+      session = null;
+      stopPolling();
+      renderLogin();
+    }
+
+    function renderLogin() {
+      if (!login || !login.supported) {
+        loginBox.classList.add("hidden");
+        return;
+      }
+      loginBox.classList.remove("hidden");
+      Studio.ui.render(loginBox);
+      const head = h("div", { class: "row wrap" },
+        h("strong", { text: session ? "Signing in" : login.signed_in ? "Signed in" : "Not signed in" }),
+        !session && login.signed_in && login.account ? h("span", { class: "muted", text: login.account }) : null,
+        login.method ? h("span", { class: "badge", text: login.method }) : null);
+      loginBox.append(head);
+      if (!session && login.signed_in) {
+        loginBox.append(
+          h("p", { class: "help", text: "The token is stored locally in agent-workspace and is never shown again." }),
+          h("div", { class: "row wrap" },
+            Studio.ui.button("Use a different account", { small: true, onclick: startLogin }),
+            Studio.ui.button("Sign out", { small: true, kind: "ghost", "data-logout": "", onclick: logout })),
+        );
+        return;
+      }
+      if (!session) {
+        loginBox.append(
+          h("p", { class: "help", text: login.note || "Uses the same account and plan as the official CLI." }),
+          Studio.ui.button(`Sign in to ${preset.name}`, { kind: "primary", onclick: startLogin }));
+        return;
+      }
+      const instructions = h("p", { class: "help", text: session.instructions });
+      const link = h("a", {
+        class: "button", href: session.auth_url, target: "_blank", rel: "noopener noreferrer",
+      }, "Open sign-in page");
+      const copy = Studio.ui.button("Copy link", {
+        small: true,
+        onclick: () => Studio.copy(session.auth_url, "Sign-in link copied."),
+      });
+      if (session.flow === "oauth_code") {
+        const code = h("input", { "data-auth-code": "", placeholder: "Paste the authorization code" });
+        const finish = Studio.ui.button("Finish sign-in", {
+          kind: "primary", "data-finish-login": "",
+          onclick: finishLogin,
+        });
+        code.addEventListener("keydown", event => {
+          if (event.key === "Enter") { event.preventDefault(); finish.click(); }
+        });
+        loginBox.append(
+          instructions,
+          h("div", { class: "row wrap" }, link, copy),
+          Studio.ui.field("Authorization code", code),
+          h("div", { class: "row wrap" }, finish,
+            Studio.ui.button("Cancel", { small: true, onclick: cancelLogin })),
+        );
+        code.focus();
+      } else {
+        waitText = h("span", { role: "status", "aria-live": "polite",
+          text: "Waiting for approval…" });
+        loginBox.append(
+          instructions,
+          h("div", { class: "provider-login-code" },
+            h("code", { text: session.user_code }),
+            Studio.ui.button("Copy code", {
+              small: true,
+              onclick: () => Studio.copy(session.user_code, "Device code copied."),
+            })),
+          h("div", { class: "row wrap" }, link, copy),
+          h("div", { class: "provider-login-wait" },
+            h("span", { class: "spinner" }), waitText),
+          h("div", { class: "row wrap" },
+            Studio.ui.button("I approved it", { small: true, onclick: pollNow }),
+            Studio.ui.button("Cancel", { small: true, onclick: cancelLogin })),
+        );
+      }
+    }
+
+    function syncLogin() {
+      const supported = Boolean(login && login.supported);
+      loginToggle.classList.toggle("hidden", !supported);
+      useLoginInput.disabled = !supported;
+      if (!supported) useLogin = false;
+      useLoginInput.checked = useLogin;
+      loginLabel.textContent = login && login.supported
+        ? `Use ${login.method} instead of an API key` : "";
+      keyGrid.classList.toggle("hidden", useLogin);
+      loginBox.classList.toggle("hidden", !useLogin);
+      if (useLogin) renderLogin();
       const holder = fallback.closest("label");
       if (holder) holder.classList.toggle("hidden", preset.kind !== "anthropic");
+    }
+
+    function applyPreset(initial = false) {
+      preset = providers.find(item => item.id === provider.value) || providers[0];
+      login = preset.login || null;
+      if (!initial || !existing) {
+        fetchedModels = [];
+        renderFetchedModels();
+      }
+      useLogin = Boolean(login && login.supported
+        && (current.auth === "oauth" || (!existing && login.signed_in))
+        && (!existing || provider.value === savedProvider));
+      if (!initial || !existing) url.value = preset.base_url || "";
+      keyEnv.value = preset.key_env || "";
+      if ((!initial && !existing) || (useLogin && login)) {
+        if (!model.value && login && login.default_model) model.value = login.default_model;
+        else if (!model.value && preset.default_model) model.value = preset.default_model;
+      }
+      Studio.ui.render(dataList, (preset.models || []).map(value => h("option", { value })));
+      note.textContent = preset.note || (preset.key_present ? `${preset.key_env} is available in the environment.` : "");
+      syncLogin();
     }
 
     function config(includeHeaders = true) {
@@ -126,40 +404,80 @@
           throw new Error("Custom headers must be a JSON object");
         }
       }
+      if (useLogin && (!login || !login.signed_in)) {
+        throw new Error(`Sign in to ${preset.name} before saving this provider.`);
+      }
       return {
-        id: current.id || "", provider: provider.value, kind: preset.kind,
+        id: current.id || "", provider: provider.value,
+        kind: useLogin && login && login.endpoint_kind ? login.endpoint_kind : preset.kind,
         name: name.value.trim(), base_url: url.value.trim(), model: model.value.trim(),
         api_key: key.value, api_key_env: keyEnv.value.trim(), headers: parsedHeaders,
+        auth: useLogin ? "oauth" : "api_key",
+        auth_provider: useLogin ? provider.value : "",
+        clear_api_key: useLogin,
         context_length: Number(context.value) || 0,
         max_output_tokens: Number(output.value) || 0,
         refusal_fallback: fallback.checked,
       };
     }
 
-    provider.addEventListener("change", applyPreset);
+    provider.addEventListener("change", () => {
+      session = null;
+      stopPolling();
+      applyPreset(false);
+    });
+    useLoginInput.addEventListener("change", () => {
+      useLogin = useLoginInput.checked;
+      if (useLogin && login) {
+        if (login.base_url) url.value = login.base_url;
+        if (login.default_model) model.value = login.default_model;
+      }
+      if (!useLogin) {
+        session = null;
+        stopPolling();
+      }
+      syncLogin();
+    });
     view.body.append(
       Studio.ui.field("Provider", provider),
       Studio.ui.field("Display name", name),
       Studio.ui.field("Base URL", url),
       Studio.ui.field("Model", modelRow),
+      modelPick,
       dataList,
       note,
-      h("div", { class: "form-grid" },
-        Studio.ui.field("API key", key, "Keys are write-only and stored with mode 0600."),
-        Studio.ui.field("Key environment variable", keyEnv)),
+      loginToggle,
+      loginBox,
+      keyGrid,
       h("div", { class: "form-grid" },
         Studio.ui.field("Context tokens (optional)", context),
         Studio.ui.field("Maximum output tokens (optional)", output)),
       Studio.ui.field("Custom headers (JSON)", headers),
       h("label", { class: "check" }, fallback, "Enable Anthropic server-side refusal fallback for supported models"),
     );
-    applyPreset();
+    applyPreset(true);
     view.footer.append(
       Studio.ui.button("Cancel", { onclick: view.close }),
       Studio.ui.button("Save provider", {
         kind: "primary",
         onclick: async event => {
           try {
+            if (!model.value.trim()) {
+              try {
+                const found = await api("/api/models/providers/models?refresh=1", {
+                  body: config(false),
+                });
+                fetchedModels = found.models || [];
+                Studio.ui.render(dataList, fetchedModels.map(item => h("option", { value: item.id || item.name || item })));
+                renderFetchedModels();
+                if (fetchedModels.length) {
+                  model.value = fetchedModels[0].id || fetchedModels[0].name || fetchedModels[0];
+                  fillFromModel();
+                }
+              } catch (error) {
+                Studio.toast(`Could not fetch the model list: ${error.message}`, "info");
+              }
+            }
             const result = await Studio.run(
               () => api("/api/models/endpoints", { body: config() }),
               event.currentTarget,

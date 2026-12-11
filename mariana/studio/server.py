@@ -33,6 +33,7 @@ from .errors import (
     STATUS_CODES,
     BadRequestError,
     ForbiddenError,
+    LockedError,
     NotFoundError,
     StudioError,
     TooLargeError,
@@ -56,7 +57,8 @@ BASE_HEADERS = {
     "Referrer-Policy": "no-referrer",
     "Cross-Origin-Opener-Policy": "same-origin",
     "Cross-Origin-Resource-Policy": "same-origin",
-    "Permissions-Policy": "camera=(), geolocation=(), microphone=(self)",
+    "Permissions-Policy": "camera=(self), display-capture=(self), geolocation=(), "
+                         "microphone=(self)",
 }
 
 
@@ -257,6 +259,39 @@ def make_handler(app: Studio, bind_host: str):
                 finally:
                     app.telemetry.stream_finished()
 
+        # -- access control ---------------------------------------------
+        def _check_access(self, method: str, path: str) -> None:
+            """Enforce the optional user access control policy for API routes.
+
+            Static files stay public so the page can render its sign-in screen;
+            every API route except the auth handshake and the health probe needs
+            a live session.  When access control is off this is a no-op.
+            """
+            service = getattr(app, "auth", None)
+            if service is None or not service.enabled:
+                return
+            if service.is_public(path, method):
+                return
+            token = service.token_from(self.headers)
+            _, denial = service.inspect(token, path, method)
+            if not denial:
+                return
+            if denial == "login":
+                raise StudioError(
+                    "Sign in to continue. Studio is locked by its access-control policy.",
+                    status=401, code="unauthorized")
+            if denial == "locked":
+                raise LockedError(
+                    "Studio is locked. Unlock it from the lock screen with your account "
+                    "password; running jobs and streams keep working.")
+            if denial == "admin":
+                raise StudioError(
+                    "Only an administrator can change Studio settings and accounts.",
+                    status=403, code="admin_required")
+            raise StudioError(
+                "Sign in to continue. Studio is locked by its access-control policy.",
+                status=401, code="unauthorized")
+
         # -- dispatch ----------------------------------------------------
         def _handle(self, method: str) -> None:
             started = time.monotonic()
@@ -291,6 +326,7 @@ def make_handler(app: Studio, bind_host: str):
                         headers["Content-Encoding"] = "gzip"
                     return self._send(200, asset.gzip if compressed else asset.body,
                                       asset.content_type, headers)
+                self._check_access(method, path)
                 handler, params = router.resolve("GET" if method == "HEAD" else method, path)
                 route = _route_label(handler)
                 request = Request(method, self.path, self.headers, self._read_body(), params)

@@ -43,6 +43,7 @@ upgrade or pin dependencies to make a test pass.
 | Path | Owns | Must not |
 | --- | --- | --- |
 | `mariana/*.py` | Core DRV-LM: config, model, train, generate, latent, saint, axiom, cli, setup, and the torch-free release updater | import `studio` or `agents` |
+| `mariana/browser_runtime.py` | Headless Chromium discovery and launch policy shared by Studio and agents | import `studio` or `agents` |
 | `mariana/ncm/` | Next-Concept Modeling | import `studio` |
 | `mariana/export/` | GGUF / ONNX / safetensors converters | import `studio` |
 | `mariana/agents/` | AML language, flow runtime, swarm coordinator and IPC, abilities, store, scheduler | speak HTTP |
@@ -69,11 +70,16 @@ created on demand and their generated contents can be deleted at any time.
 | NCM or export | `mariana/ncm/`, `mariana/export/` | `test_ncm`, `test_export` |
 | CLI, bootstrap, setup | `mariana.py`, `mariana/cli.py`, `mariana/bootstrap.py`, `mariana/setup.py` | `test_bootstrap`, `test_setup`; add `test_cli.py` for testable CLI logic |
 | Studio transport and API | `mariana/studio/http.py`, `server.py`, `api/<resource>.py`, `api/__init__.py` | `test_studio_http`, `test_studio_server`, `test_studio_api_*` |
-| Studio services | `mariana/studio/training.py`, `jobs.py`, `corpus.py`, `chats.py`, `ide.py`, `deploy.py`, `updates.py`, `telemetry.py` | the same-named `test_studio_*` |
+| Studio services | `mariana/studio/training.py`, `jobs.py`, `corpus.py`, `chats.py`, `ide.py`, `deploy.py`, `updates.py`, `telemetry.py`, `skills.py`, `auth.py`, `terminal.py`, `browser.py`, `team.py`, `mcp.py`, `acp.py`, `workbench.py` | the same-named `test_studio_*` |
+| Workbench, terminal, browser or assistant | `mariana/studio/terminal.py`, `browser.py`, `workbench.py`, `api/terminal.py`, `api/workbench.py`, `web/js/workbench.js` | `test_studio_terminal`, `test_studio_browser`, `test_studio_workbench`, `test_studio_api_terminal`, `test_studio_api_workbench`, `test_studio_assets` |
+| MCP or ACP | `mariana/studio/mcp.py`, `acp.py`, `api/mcp.py`, `api/acp.py`, `scripts/acp_server.py` | `test_studio_mcp`, `test_studio_acp`, `test_studio_api_mcp`, `test_studio_api_acp` |
+| Team rooms and calls | `mariana/studio/team.py`, `api/team.py`, `web/js/team-panel.js` | `test_studio_team`, `test_studio_api_team`, `test_studio_assets` |
+| Access control and unified settings | `mariana/studio/auth.py`, `settings.py`, `api/auth.py`, `api/system.py`, `web/js/auth.js`, `web/js/views/settings.js` | `test_studio_auth`, `test_studio_api_auth`, `test_studio_settings`, `test_studio_assets` |
 | Models and fine-tuning | `mariana/studio/models/`, `mariana/studio/finetune/` | `test_studio_models_*`, `test_studio_finetune_*` |
 | Agents, AML/AMP, abilities | `mariana/agents/aml.py`, `runtime.py`, `tools.py`, `schema.py`, `store.py`, `specs/` | `test_agents`, `test_agents_schema`, `test_agents_tools`, `test_agents_toolcalls` |
 | Swarm and mission ledger | `mariana/agents/swarm.py`, `mariana/agents/mission.py` | `test_agents_swarm`, `test_agents_mission` (including the long-run scenario) |
 | Chat, Solo and swarm UI | `mariana/studio/chats.py`, `chat_solo.py`, `chat_swarm.py`, `api/chat.py`, `web/js/views/chat.js`, `web/js/swarm.js` | `test_studio_chats`, `test_studio_chat_solo`, `test_studio_chat_swarm`, `test_studio_api_chat` |
+| Skills marketplace | `mariana/studio/skills.py`, `api/skills.py`, `web/js/views/skills.js` | `test_studio_skills`, `test_studio_api_skills` |
 | IDE | `mariana/studio/ide.py`, `web/js/views/ide.js`, `web/js/editor.js`, `web/js/highlight.js`, `web/js/agent-output.js` | `test_studio_ide`, `test_studio_api_ide`, `test_studio_assets` |
 | Frontend shell and shared modules | `web/index.html`, `web/views/*.html`, `web/js/*.js`, `web/css/*.css` | `test_studio_assets` plus the view/API test |
 | Docs and release metadata | `docs/`, `AGENTS.md`, `CHANGELOG.md`, `VERSION.txt`, `CITATION.cff`, `README.md` | `test_standards`, `test_update` |
@@ -113,8 +119,9 @@ the UI, or `agent-workspace/` on disk).
 
 1. `server.py`, `http.py` — transport: sockets, static files, security headers, routing.
 2. `api/<resource>.py` — handlers: read the request, call one service, return a dict.
-3. Services — `training.py`, `jobs.py`, `corpus.py`, `models/`, `finetune/`, `chats.py`,
-   `ide.py`, `deploy.py`, `dependencies.py`, `updates.py`, `telemetry.py`, and
+2. Services — `training.py`, `jobs.py`, `corpus.py`, `models/`, `finetune/`, `chats.py`,
+   `ide.py`, `deploy.py`, `dependencies.py`, `updates.py`, `telemetry.py`, `auth.py`,
+   `terminal.py`, `browser.py`, `team.py`, `mcp.py`, `acp.py`, `workbench.py`, and
    `mariana.agents`. Plain Python, no HTTP types, unit-testable.
 
 **Add an endpoint**

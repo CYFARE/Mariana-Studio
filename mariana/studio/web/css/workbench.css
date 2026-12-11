@@ -1,0 +1,352 @@
+/* Studio workbench dock, the access-control gate and the unified settings shell. */
+
+.workbench-actions { display: flex; align-items: center; gap: 2px; }
+
+/* -- access control ------------------------------------------------------- */
+.auth-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: grid;
+  place-items: center;
+  padding: var(--space-4);
+  background: var(--backdrop);
+  backdrop-filter: blur(4px);
+}
+.auth-gate.hidden { display: none; }
+.auth-card {
+  width: min(420px, 100%);
+  padding: var(--space-5);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+.auth-mark {
+  width: 44px;
+  height: 44px;
+  border-radius: var(--radius-md);
+  display: grid;
+  place-items: center;
+  font-weight: 750;
+  color: var(--accent-ink);
+  background: var(--accent);
+}
+.auth-card h2 { margin: 0; font-size: var(--text-lg); }
+.auth-card .field { display: flex; flex-direction: column; gap: var(--space-1); }
+.auth-card .button.wide { width: 100%; }
+.auth-error { min-height: 1.2em; margin: 0; color: var(--danger); font-size: var(--text-sm); }
+.account-chip { max-width: 190px; }
+.account-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* The lock screen is a modal dialog, so it sits in the top layer above native
+   dialogs, popovers and every fixed panel.  The background is opaque: locking
+   hides the workspace instead of merely dimming it. */
+.lock-dialog {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: var(--space-4);
+  border: 0;
+  display: grid;
+  place-items: center;
+  background: var(--bg);
+  color: var(--text);
+  overscroll-behavior: contain;
+}
+.lock-dialog:not([open]) { display: none; }
+.lock-dialog::backdrop { background: var(--backdrop); backdrop-filter: blur(24px); }
+.lock-card { width: min(430px, 100%); }
+.lock-mark { display: grid; place-items: center; }
+.lock-mark .icon { width: 22px; height: 22px; }
+.lock-card .button.wide { width: 100%; }
+body.studio-locked { overflow: hidden; }
+
+/* -- floating panels ------------------------------------------------------ */
+.studio-float {
+  position: fixed;
+  z-index: 70;
+  display: flex;
+  flex-direction: column;
+  min-width: 220px;
+  min-height: 80px;
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  box-shadow: 0 18px 48px var(--backdrop);
+  overflow: hidden;
+  contain: layout paint;
+}
+.studio-float.hidden { display: none; }
+.studio-float.dragging, .studio-float.resizing { user-select: none; }
+.studio-float-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 32px;
+  padding: 0 var(--space-1) 0 var(--space-2);
+  border-bottom: 1px solid var(--border);
+  background: var(--panel-soft);
+  cursor: grab;
+  touch-action: none;
+}
+.studio-float.dragging .studio-float-head { cursor: grabbing; }
+.studio-float-title { font-size: var(--text-sm); font-weight: 600; }
+.studio-float-body { flex: 1 1 auto; min-height: 0; min-width: 0; display: flex; }
+.studio-float-body > * { flex: 1 1 auto; width: 100%; height: 100%; min-height: 0; min-width: 0; }
+.studio-float-body > .studio-dock {
+  position: static;
+  inset: auto;
+  width: 100%;
+  height: 100%;
+  border-left: 0;
+  box-shadow: none;
+}
+.studio-float.collapsed { min-height: 0; height: auto !important; }
+.studio-float.collapsed .studio-float-body { display: none; }
+.studio-float .studio-resize-handle {
+  position: absolute;
+  z-index: 2;
+  touch-action: none;
+}
+.studio-resize-handle[data-edge="n"] { top: -3px; left: 10px; right: 10px; height: 8px; cursor: ns-resize; }
+.studio-resize-handle[data-edge="s"] { bottom: -3px; left: 10px; right: 10px; height: 8px; cursor: ns-resize; }
+.studio-resize-handle[data-edge="e"] { top: 10px; bottom: 10px; right: -3px; width: 8px; cursor: ew-resize; }
+.studio-resize-handle[data-edge="w"] { top: 10px; bottom: 10px; left: -3px; width: 8px; cursor: ew-resize; }
+.studio-resize-handle[data-edge="ne"] { top: -3px; right: -3px; width: 14px; height: 14px; cursor: nesw-resize; }
+.studio-resize-handle[data-edge="nw"] { top: -3px; left: -3px; width: 14px; height: 14px; cursor: nwse-resize; }
+.studio-resize-handle[data-edge="se"] { bottom: -3px; right: -3px; width: 14px; height: 14px; cursor: nwse-resize; }
+.studio-resize-handle[data-edge="sw"] { bottom: -3px; left: -3px; width: 14px; height: 14px; cursor: nesw-resize; }
+.studio-float.collapsed .studio-resize-handle { display: none; }
+.studio-panel-float { flex: none; }
+
+/* Docked panels collapse to their own header like an LXDE panel. */
+.ide-browser.panel-collapsed { height: auto; }
+.ide-browser.panel-collapsed > :not(.ide-browser-head):not(.ide-browser-grip) { display: none; }
+.ide-terminal.panel-collapsed, .ide-team.panel-collapsed { height: auto; }
+.ide-terminal.panel-collapsed > :not(.ide-terminal-head):not(.ide-terminal-grip),
+.ide-team.panel-collapsed > :not(.ide-terminal-head):not(.ide-terminal-grip) { display: none; }
+.studio-dock.panel-collapsed > :not(.studio-dock-head) { display: none; }
+
+/* A detached explorer or agent gives its whole grid track to the editor. */
+.ide-body.sidebar-floating { grid-template-columns: 0 0 minmax(0, 1fr) var(--ide-split) var(--ide-agent-size) !important; }
+.ide-body.agent-floating { grid-template-columns: var(--ide-sidebar-size) var(--ide-split) minmax(0, 1fr) 0 0 !important; }
+.ide-body.sidebar-floating.agent-floating { grid-template-columns: 0 0 minmax(0, 1fr) 0 0 !important; }
+.ide-body.sidebar-floating > #ide-split-sidebar,
+.ide-body.agent-floating > #ide-split-agent { display: none; }
+.ide-body.stacked.sidebar-floating { grid-template-columns: 0 0 minmax(0, 1fr) !important; }
+.ide-body.stacked.agent-floating { grid-template-rows: minmax(0, 1fr) 0 0 !important; }
+
+/* -- dock ----------------------------------------------------------------- */
+.studio-dock {
+  position: fixed;
+  top: var(--topbar-height, 56px);
+  right: 0;
+  bottom: 0;
+  z-index: 50;
+  width: min(460px, 94vw);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--panel);
+  border-left: 1px solid var(--border);
+  box-shadow: -12px 0 30px var(--backdrop);
+}
+.studio-dock.hidden { display: none; }
+.studio-dock-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  border-bottom: 1px solid var(--border);
+  background: var(--panel-soft);
+  flex: none;
+}
+.studio-dock-tabs { flex: none; }
+.studio-dock-head > #studio-dock-status { flex: 1 1 auto; min-width: 0; text-align: right; }
+.studio-dock-panel {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1 1 auto;
+  padding: var(--space-2);
+  gap: var(--space-2);
+}
+.studio-dock-panel.hidden { display: none; }
+
+/* terminal */
+.studio-dock-toolbar { display: flex; align-items: center; gap: var(--space-1); flex: none; }
+.studio-terminal-output {
+  flex: 1 1 auto;
+  min-height: 120px;
+  margin: 0;
+  padding: var(--space-2);
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--log-bg);
+  color: var(--log-text);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.studio-terminal-form {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex: none;
+}
+.studio-terminal-form input { flex: 1 1 auto; min-width: 0; }
+.studio-terminal-prompt { color: var(--accent); font-family: var(--font-mono); }
+
+/* browser reuse: the IDE panel supplies the chrome, the dock supplies the box */
+.studio-dock .ide-browser {
+  position: static;
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--panel);
+}
+.studio-dock .ide-browser-stage { min-height: 160px; }
+.studio-browser-actions {
+  display: flex;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-2);
+  border-top: 1px solid var(--border);
+  background: var(--panel-soft);
+  flex: none;
+}
+.studio-browser-actions .icon { margin-right: 4px; }
+
+/* assistant */
+.studio-assistant-transcript {
+  flex: 1 1 auto;
+  min-height: 120px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel-soft);
+}
+.studio-assistant-turn { padding: var(--space-2); border-radius: var(--radius-sm); }
+.studio-assistant-turn.user { background: var(--user-bg); color: var(--user-text); align-self: flex-end; max-width: 88%; }
+.studio-assistant-turn.assistant { background: var(--panel); border: 1px solid var(--border); max-width: 96%; }
+.studio-assistant-turn.error { background: var(--danger-soft); border: 1px solid var(--danger-border); color: var(--danger); }
+.studio-assistant-turn .markdown { font-size: var(--text-sm); }
+.studio-assistant-context { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; flex: none; }
+.studio-assistant-context .check { white-space: nowrap; }
+.studio-assistant-context > .truncate { flex: 1 1 auto; min-width: 0; }
+.studio-assistant-actions { display: flex; align-items: center; gap: var(--space-1); flex: none; }
+
+@media (max-width: 700px) {
+  .studio-dock { width: 100%; top: 0; border-left: 0; }
+  .workbench-actions { display: none; }
+  .auth-card { padding: var(--space-4); }
+}
+
+/* -- unified settings ----------------------------------------------------- */
+.settings-shell { display: flex; flex-direction: column; min-height: 0; }
+.settings-head {
+  display: flex; align-items: center; gap: var(--space-2);
+  padding: var(--space-3); border-bottom: 1px solid var(--border); flex-wrap: wrap;
+}
+.settings-head h2 { margin: 0 0 2px; }
+.settings-body { display: grid; grid-template-columns: 190px minmax(0, 1fr); min-height: 0; }
+.settings-tabs {
+  display: flex; flex-direction: column; align-items: stretch; gap: 2px;
+  padding: var(--space-2); border-right: 1px solid var(--border);
+  background: var(--panel-soft);
+}
+.settings-tabs [role="tab"] { text-align: left; justify-content: flex-start; }
+.settings-panels { padding: var(--space-3); min-width: 0; }
+.settings-panel { display: flex; flex-direction: column; gap: var(--space-3); }
+.settings-panel.hidden { display: none; }
+.settings-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: var(--space-3);
+}
+.settings-grid .span-2 { grid-column: 1 / -1; }
+.settings-section-head {
+  display: flex; align-items: flex-start; gap: var(--space-2);
+  padding-bottom: var(--space-1); border-bottom: 1px solid var(--border);
+}
+.settings-section-head > div { flex: 1 1 auto; }
+.settings-section-head h3, .settings-callout h4 { margin: 0 0 2px; }
+.settings-command-list { display: flex; flex-direction: column; gap: var(--space-2); }
+.settings-command {
+  display: flex; flex-direction: column; gap: var(--space-1);
+  padding: var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--panel-soft);
+}
+.settings-command-head { display: flex; align-items: center; gap: var(--space-1); }
+.settings-command-actions { display: flex; align-items: center; gap: var(--space-1); flex-wrap: wrap; }
+.settings-command-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: var(--space-1);
+}
+.settings-command textarea { min-height: 44px; }
+.settings-status { min-height: 1.2em; margin: 0; color: var(--muted); font-size: var(--text-sm); }
+.settings-status.success { color: var(--success); }
+.settings-status.warning { color: var(--warning); }
+.settings-status.danger { color: var(--danger); }
+.settings-callout {
+  padding: var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--panel-soft); display: flex; flex-direction: column; gap: var(--space-2);
+}
+.settings-users { display: flex; flex-direction: column; gap: var(--space-1); }
+.settings-user {
+  display: flex; align-items: center; gap: var(--space-2);
+  padding: var(--space-1) 0; border-bottom: 1px solid var(--border);
+}
+.settings-user:last-child { border-bottom: 0; }
+.settings-inline-form { display: flex; align-items: center; gap: var(--space-1); flex-wrap: wrap; }
+.settings-inline-form input, .settings-inline-form select { min-width: 150px; flex: 1 1 160px; }
+.settings-facts { display: grid; grid-template-columns: 160px 1fr; gap: var(--space-1) var(--space-2); margin: 0; }
+.settings-facts dt { color: var(--muted); }
+.settings-facts dd { margin: 0; overflow-wrap: anywhere; }
+.settings-foot {
+  display: flex; align-items: center; gap: var(--space-2);
+  padding: var(--space-2) var(--space-3); border-top: 1px solid var(--border);
+  background: var(--panel-soft);
+}
+.settings-foot .spacer { flex: 1 1 auto; }
+
+/* density and motion preferences */
+:root[data-density="compact"] .view { padding-top: var(--space-2); }
+:root[data-reduce-motion="true"] *,
+:root[data-reduce-motion="true"] *::before,
+:root[data-reduce-motion="true"] *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+  scroll-behavior: auto !important;
+}
+:root { --ui-font-scale: 1; }
+@media (max-width: 860px) {
+  .settings-body { grid-template-columns: 1fr; }
+  .settings-tabs { flex-direction: row; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--border); }
+}
+
+/* Interface scale: saved with the unified settings document.  `zoom` is the
+   only cross-browser primitive that scales fixed pixel typography tokens as a
+   whole; the dock and dialogs live inside body and scale with it. */
+body { zoom: var(--ui-font-scale, 1); }
+:root[data-density="compact"] {
+  --space-2: 6px;
+  --space-3: 8px;
+  --space-4: 12px;
+  --space-5: 16px;
+  --space-6: 20px;
+}

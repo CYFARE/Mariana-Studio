@@ -1,6 +1,6 @@
 # Mariana whitepapers
 
-These whitepapers document the techniques implemented in Mariana v2.3.4. They
+These whitepapers document the techniques implemented in Mariana v2.4.5. They
 replace the former single research-paper PDF with focused, independently
 readable documents that can evolve with the code. Each paper's header records
 the release it was last revised for; the project citation below names the
@@ -67,7 +67,7 @@ For the project as a whole:
   title   = {Mariana: One-stop Research and Development Studio for language models},
   author  = {{Mariana contributors}},
   year    = {2026},
-  version = {2.3.4},
+  version = {2.4.5},
   url     = {https://github.com/CYFARE/Mariana}
 }
 ```

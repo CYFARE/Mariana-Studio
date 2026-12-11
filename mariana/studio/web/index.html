@@ -14,6 +14,7 @@
   <link rel="stylesheet" href="/css/views.css">
   <link rel="stylesheet" href="/css/agents.css">
   <link rel="stylesheet" href="/css/ide.css">
+  <link rel="stylesheet" href="/css/workbench.css">
 </head>
 <body>
   <svg class="sr-only" aria-hidden="true" focusable="false">
@@ -82,6 +83,11 @@
     <symbol id="i-preview" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M14 4v16"/><path d="M7 9h4M7 13h4"/></symbol>
     <symbol id="i-graph" viewBox="0 0 24 24"><circle cx="12" cy="5" r="2"/><circle cx="5" cy="18" r="2"/><circle cx="19" cy="18" r="2"/><path d="M12 7v4M11 12l-4.5 4M13 12l4.5 4"/></symbol>
     <symbol id="i-code" viewBox="0 0 24 24"><path d="M8 7l-5 5 5 5"/><path d="M16 7l5 5-5 5"/><path d="M14 4l-4 16"/></symbol>
+    <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 5-3.4 8-8 9-4.6-1-8-4-8-9V6z"/><path d="M9 12l2 2 4-4"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/><path d="M12 14v3"/></symbol>
+    <symbol id="i-phone" viewBox="0 0 24 24"><path d="M5 4h4l2 5-3 2a12 12 0 0 0 5 5l2-3 5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2z"/></symbol>
+    <symbol id="i-screen" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/><path d="M8 10h8M8 8h5"/></symbol>
   </svg>
 
   <a id="skip-to-main" class="skip-link" href="#main">Skip to content</a>
@@ -102,9 +108,13 @@
         <a class="nav-item" data-view="ide" href="#/ide" title="IDE"><svg class="icon" aria-hidden="true"><use href="#i-ide"/></svg><span>IDE</span></a>
         <a class="nav-item" data-view="chat" href="#/chat" title="Chat"><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg><span>Chat</span></a>
         <a class="nav-item" data-view="agents" href="#/agents" title="Agents"><svg class="icon" aria-hidden="true"><use href="#i-agents"/></svg><span>Agents</span></a>
+        <a class="nav-item" data-view="skills" href="#/skills" title="Skills"><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg><span>Skills</span></a>
         <a class="nav-item" data-view="deploy" href="#/deploy" title="Deploy"><svg class="icon" aria-hidden="true"><use href="#i-deploy"/></svg><span>Deploy</span></a>
+        <div class="nav-label">Studio</div>
+        <a class="nav-item" data-view="settings" href="#/settings" title="Settings"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg><span>Settings</span></a>
       </nav>
       <div class="sidebar-footer">
+        <button id="shell-account" class="device-chip account-chip hidden" type="button" aria-haspopup="menu" title="Account"><svg class="icon small" aria-hidden="true"><use href="#i-user"/></svg><span id="shell-account-name">Account</span></button>
         <div class="device-chip" title="Compute device"><svg class="icon small" aria-hidden="true"><use href="#i-cpu"/></svg><span id="shell-device">Detecting device…</span></div>
         <button id="shell-collapse" class="icon-button collapse-button" type="button" aria-label="Collapse sidebar" title="Collapse sidebar"><svg class="icon" aria-hidden="true"><use href="#i-sidebar"/></svg></button>
       </div>
@@ -119,6 +129,13 @@
         </div>
         <div class="topbar-actions">
           <button id="shell-command" class="command-button" type="button" aria-label="Search and commands"><svg class="icon small" aria-hidden="true"><use href="#i-search"/></svg><span>Search or jump to…</span><kbd id="shell-command-key">Ctrl K</kbd></button>
+          <div class="workbench-actions" role="group" aria-label="Studio workbench">
+            <button id="workbench-terminal" class="icon-button" type="button" aria-label="Studio terminal" aria-controls="studio-dock" title="Studio terminal (Ctrl+Alt+`)"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg></button>
+            <button id="workbench-browser" class="icon-button" type="button" aria-label="Studio browser" aria-controls="studio-dock" title="Studio browser"><svg class="icon" aria-hidden="true"><use href="#i-globe"/></svg></button>
+            <button id="workbench-assistant" class="icon-button" type="button" aria-label="Mariana assistant" aria-controls="studio-dock" title="Ask Mariana about this page or terminal"><svg class="icon" aria-hidden="true"><use href="#i-sparkle"/></svg></button>
+          </div>
+          <button id="shell-lock" class="icon-button hidden" type="button" aria-label="Lock Studio" title="Lock Studio"><svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg></button>
+          <button id="shell-settings" class="icon-button" type="button" aria-label="Settings" title="Settings"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg></button>
           <button id="jobs-button" class="icon-button jobs-button" type="button" aria-label="Jobs" aria-haspopup="dialog" aria-expanded="false" title="Jobs"><svg class="icon" aria-hidden="true"><use href="#i-jobs"/></svg><span id="jobs-count" class="jobs-count hidden">0</span></button>
           <button id="theme-toggle" class="icon-button" type="button" aria-label="Choose colour theme" title="Choose colour theme"><svg class="icon" aria-hidden="true"><use id="theme-icon" href="#i-sun"/></svg></button>
         </div>
@@ -132,6 +149,8 @@
         <!-- include views/chat.html -->
         <!-- include views/ide.html -->
         <!-- include views/agents.html -->
+        <!-- include views/skills.html -->
+        <!-- include views/settings.html -->
         <!-- include views/deploy.html -->
       </main>
     </div>
@@ -246,6 +265,121 @@
     </div>
   </dialog>
 
+  <section id="auth-gate" class="auth-gate hidden" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+    <form id="auth-form" class="auth-card card" autocomplete="on">
+      <div class="auth-mark" aria-hidden="true">M</div>
+      <h2 id="auth-title">Sign in to Mariana Studio</h2>
+      <p id="auth-message" class="muted small">Access control is enabled on this Studio.</p>
+      <label class="field"><span>Username</span>
+        <input id="auth-username" type="text" autocomplete="username" spellcheck="false" required></label>
+      <label class="field"><span>Password</span>
+        <input id="auth-password" type="password" autocomplete="current-password" required></label>
+      <p id="auth-error" class="auth-error" role="alert"></p>
+      <button id="auth-submit" class="button primary wide" type="submit">Sign in</button>
+      <p class="muted tiny">Accounts are stored only in <code>agent-workspace/auth</code> on this machine. The default account is <code>admin</code> / <code>admin</code>.</p>
+    </form>
+  </section>
+
+  <dialog id="lock-screen" class="lock-dialog" aria-labelledby="lock-title">
+    <form id="lock-form" class="auth-card card lock-card" autocomplete="off">
+      <div class="auth-mark lock-mark" aria-hidden="true"><svg class="icon"><use href="#i-lock"/></svg></div>
+      <h2 id="lock-title">Studio is locked</h2>
+      <p id="lock-account" class="muted small">Confirm your account password to unlock.</p>
+      <label class="field"><span>Password</span>
+        <input id="lock-password" type="password" autocomplete="current-password" required></label>
+      <p id="lock-error" class="auth-error" role="alert"></p>
+      <button id="lock-submit" class="button primary wide" type="submit">Unlock Studio</button>
+      <button id="lock-signout" class="button ghost wide" type="button">Sign out</button>
+      <p class="muted tiny">Running jobs, agents and streams continue while the screen is locked.</p>
+    </form>
+  </dialog>
+
+  <aside id="studio-dock" class="studio-dock hidden" aria-label="Studio workbench">
+    <header class="studio-dock-head">
+      <div id="studio-dock-tabs" class="tabs studio-dock-tabs" role="tablist" aria-label="Workbench panels">
+        <button type="button" role="tab" data-tab="terminal" aria-controls="studio-dock-terminal" aria-selected="false">Terminal</button>
+        <button type="button" role="tab" data-tab="browser" aria-controls="studio-dock-browser" aria-selected="false">Browser</button>
+        <button type="button" role="tab" data-tab="assistant" aria-controls="studio-dock-assistant" aria-selected="true">Assistant</button>
+      </div>
+      <span id="studio-dock-status" class="muted tiny truncate" role="status"></span>
+      <button id="studio-dock-close" class="icon-button small" type="button" aria-label="Close the workbench" title="Close workbench"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
+    </header>
+
+    <section id="studio-dock-terminal" class="studio-dock-panel hidden" role="tabpanel" aria-label="Studio terminal">
+      <div class="studio-dock-toolbar">
+        <span id="studio-terminal-cwd" class="muted tiny truncate">.</span>
+        <span class="spacer"></span>
+        <button id="studio-terminal-new" class="button small ghost" type="button">New</button>
+        <button id="studio-terminal-clear" class="button small ghost" type="button">Clear</button>
+        <button id="studio-terminal-stop" class="button small danger hidden" type="button">Stop</button>
+      </div>
+      <pre id="studio-terminal-output" class="studio-terminal-output" role="log" aria-live="polite" aria-label="Terminal output" tabindex="0"></pre>
+      <form id="studio-terminal-form" class="studio-terminal-form">
+        <label class="studio-terminal-prompt" for="studio-terminal-input" aria-hidden="true">$</label>
+        <input id="studio-terminal-input" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Terminal command" placeholder="Type a command, or ask with AI…" disabled>
+        <button id="studio-terminal-ai" class="icon-button small" type="button" aria-label="Write this command with AI" title="Ask the model to draft a command; review it before running"><svg class="icon" aria-hidden="true"><use href="#i-sparkle"/></svg></button>
+        <button id="studio-terminal-run" class="button small" type="submit" disabled>Run</button>
+      </form>
+      <p id="studio-terminal-status" class="muted tiny" role="status"></p>
+    </section>
+
+    <section id="studio-dock-browser" class="studio-dock-panel hidden" role="tabpanel" aria-label="Studio browser">
+      <section id="studio-browser" class="ide-browser studio-browser" aria-label="Authenticated browser">
+        <header class="ide-browser-head">
+          <div class="ide-browser-nav" role="group" aria-label="Page navigation">
+            <button id="studio-browser-back" class="icon-button small" type="button" aria-label="Back" title="Back"></button>
+            <button id="studio-browser-forward" class="icon-button small" type="button" aria-label="Forward" title="Forward"></button>
+            <button id="studio-browser-reload" class="icon-button small" type="button" aria-label="Reload page" title="Reload page"></button>
+          </div>
+          <form id="studio-browser-form" class="ide-browser-form">
+            <label class="sr-only" for="studio-browser-url">Address</label>
+            <input id="studio-browser-url" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://…" aria-label="Browser address">
+            <button id="studio-browser-go" class="button small" type="submit">Go</button>
+          </form>
+          <span id="studio-browser-agent" class="badge ide-browser-agent">Agent off</span>
+          <button id="studio-browser-menu" class="icon-button small" type="button" aria-label="Browser actions" aria-haspopup="menu" title="Browser actions"></button>
+          <button id="studio-browser-close" class="icon-button small" type="button" aria-label="Hide browser panel" title="Hide browser panel"></button>
+        </header>
+        <div class="ide-browser-meta">
+          <span id="studio-browser-status" class="ide-browser-status muted tiny" role="status">Not open</span>
+          <span id="studio-browser-note" class="ide-browser-note muted tiny">Sign in here; the session stays local.</span>
+        </div>
+        <div id="studio-browser-stage" class="ide-browser-stage">
+          <div id="studio-browser-viewport" class="ide-browser-viewport" tabindex="0" role="application" aria-label="Shared browser page. Click to focus and type; Tab moves focus out." aria-describedby="studio-browser-help">
+            <img id="studio-browser-frame" class="hidden" alt="Current page in the shared browser" draggable="false">
+            <p id="studio-browser-help" class="sr-only">Type and click to use the page. Press Tab to leave the page.</p>
+          </div>
+          <div id="studio-browser-empty" class="empty compact ide-browser-empty">
+            <h3 id="studio-browser-empty-title" class="ide-browser-empty-title"></h3>
+            <p id="studio-browser-empty-text"></p>
+            <button id="studio-browser-start" class="button small primary" type="button">Open browser</button>
+          </div>
+        </div>
+        <footer class="studio-browser-actions">
+          <button id="studio-browser-capture" class="button small ghost" type="button"><svg class="icon small" aria-hidden="true"><use href="#i-book"/></svg> Create skill from page</button>
+          <button id="studio-browser-download" class="button small ghost" type="button"><svg class="icon small" aria-hidden="true"><use href="#i-download"/></svg> Download page</button>
+        </footer>
+      </section>
+    </section>
+
+    <section id="studio-dock-assistant" class="studio-dock-panel" role="tabpanel" aria-label="Mariana assistant">
+      <div id="studio-assistant-transcript" class="studio-assistant-transcript" aria-live="polite"></div>
+      <div class="studio-assistant-context">
+        <label class="check"><input id="studio-assistant-browser" type="checkbox" checked> Current page</label>
+        <label class="check"><input id="studio-assistant-terminal" type="checkbox"> Terminal output</label>
+        <span id="studio-assistant-context-label" class="muted tiny truncate"></span>
+      </div>
+      <textarea id="studio-assistant-input" rows="3" aria-label="Ask the assistant" placeholder="Ask about the page, the terminal, or the project…" disabled></textarea>
+      <div class="studio-assistant-actions">
+        <button id="studio-assistant-clear" class="button small ghost" type="button">Clear</button>
+        <span class="spacer"></span>
+        <button id="studio-assistant-stop" class="button small danger hidden" type="button">Stop</button>
+        <button id="studio-assistant-send" class="button small primary" type="button" disabled>Send</button>
+      </div>
+      <p id="studio-assistant-status" class="muted tiny" role="status"></p>
+    </section>
+  </aside>
+
   <div id="toast-region" class="toast-region" role="status" aria-live="polite"></div>
 
   <script src="/js/dom.js"></script>
@@ -260,6 +394,7 @@
   <script src="/js/router.js"></script>
   <script src="/js/ui.js"></script>
   <script src="/js/split.js"></script>
+  <script src="/js/panel.js"></script>
   <script src="/js/overlay.js"></script>
   <script src="/js/markdown.js"></script>
   <script src="/js/diagrams.js"></script>
@@ -285,9 +420,15 @@
   <script src="/js/views/train.js"></script>
   <script src="/js/views/finetune.js"></script>
   <script src="/js/views/chat.js"></script>
+  <script src="/js/browser-panel.js"></script>
+  <script src="/js/team-panel.js"></script>
   <script src="/js/views/ide.js"></script>
   <script src="/js/views/agents.js"></script>
+  <script src="/js/views/skills.js"></script>
+  <script src="/js/views/settings.js"></script>
   <script src="/js/views/deploy.js"></script>
+  <script src="/js/workbench.js"></script>
+  <script src="/js/auth.js"></script>
   <script src="/js/boot.js"></script>
 </body>
 </html>

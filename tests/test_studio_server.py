@@ -132,6 +132,8 @@ def test_responses_carry_security_headers(server):
     assert headers["X-Frame-Options"] == "DENY"
     assert headers["Cross-Origin-Opener-Policy"] == "same-origin"
     assert "microphone=(self)" in headers["Permissions-Policy"]
+    assert "camera=(self)" in headers["Permissions-Policy"]
+    assert "display-capture=(self)" in headers["Permissions-Policy"]
     assert len(headers["X-Request-ID"]) == 16
     assert headers["Content-Type"] == "application/json; charset=utf-8"
     status, headers, body = raw(base, "HEAD", "/api/state")

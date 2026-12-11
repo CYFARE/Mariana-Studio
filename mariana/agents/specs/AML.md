@@ -1,4 +1,4 @@
-# Agent Management Language (AML) v1.19
+# Agent Management Language (AML) v1.20
 
 AML is a portable, human-readable format for describing an agent as a directed
 flowchart with abilities, model settings, schedules and run controls. The
@@ -6,7 +6,7 @@ canonical encoding is JSON; YAML is accepted on import when PyYAML is
 installed. Studio stores the normalized JSON form.
 
 - Media type: `application/vnd.mariana.aml+json`
-- Current version: `1.19` (a superset of `1.18`, `1.17`, `1.16`, `1.15`, `1.14`, `1.13`, `1.12`, `1.11`, `1.10`, `1.9`, `1.8`, `1.7`, `1.6`, `1.5`, `1.4`, `1.3`, `1.2`, `1.1` and `1.0`; see [Changelog](#9-changelog))
+- Current version: `1.20` (a superset of `1.19`, `1.18`, `1.17`, `1.16`, `1.15`, `1.14`, `1.13`, `1.12`, `1.11`, `1.10`, `1.9`, `1.8`, `1.7`, `1.6`, `1.5`, `1.4`, `1.3`, `1.2`, `1.1` and `1.0`; see [Changelog](#9-changelog))
 - Transport for execution: [Agent Management Protocol (AMP)](./AMP.md)
 - Studio location: **Agents** workspace → **Spec** panel
 
@@ -19,7 +19,7 @@ debug an automation entirely through HTTP.
 
 ```json
 {
-  "aml": "1.19",
+  "aml": "1.20",
   "kind": "agent",
   "id": "daily-digest",
   "name": "Daily digest",
@@ -79,7 +79,7 @@ debug an automation entirely through HTTP.
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
-| `aml` | string | recommended | `"1.19"`, `"1.18"`, `"1.17"`, `"1.16"`, `"1.15"`, `"1.14"`, `"1.13"`, `"1.12"`, `"1.11"`, `"1.10"`, `"1.9"`, `"1.8"`, `"1.7"`, `"1.6"`, `"1.5"`, `"1.4"`, `"1.3"`, `"1.2"`, `"1.1"` or `"1.0"`. An omitted value defaults to the current version; documents are normalized to `1.19`, and an unknown value validates with a warning. |
+| `aml` | string | recommended | `"1.20"`, `"1.19"`, `"1.18"`, `"1.17"`, `"1.16"`, `"1.15"`, `"1.14"`, `"1.13"`, `"1.12"`, `"1.11"`, `"1.10"`, `"1.9"`, `"1.8"`, `"1.7"`, `"1.6"`, `"1.5"`, `"1.4"`, `"1.3"`, `"1.2"`, `"1.1"` or `"1.0"`. An omitted value defaults to the current version; documents are normalized to `1.20`, and an unknown value validates with a warning. |
 | `kind` | string | yes | Must be `"agent"`. |
 | `id` | slug | recommended | Lowercase letters, digits and dashes. Derived from `name` when omitted. |
 | `name` | string | yes | Display name, max 120 chars. |
@@ -691,6 +691,10 @@ unconstrained, so an array input such as `sqlite.query.params` is valid.
 | `browser.fetch` | `url`, `timeout`, `max_chars` | `title`, `text`, `chars`, `truncated`, `engine`; renders JavaScript in Playwright or a Chromium binary and requires OS access |
 | `browser.act` | `url`, `actions` (up to 20 objects: `click`, `fill`, `press`, `select`, `check`, `uncheck`, `hover`, `wait`, `wait_for`, `scroll`, `goto`, `reload`, `back`, `forward`, `upload`, `focus`, `blur`), `timeout`, `max_chars`, `include_links`, `include_forms`, `include_aria`, `screenshot`, `screenshot_path`, `full_page` | `url`, `title`, `text`, `links`, `forms`, `aria?`, `actions[{index, type, ok, error?}]`, optional `screenshot`; requires Playwright and OS access, and a route guard aborts private-address requests made by page JavaScript |
 | `browser.screenshot` | `url`, `path`, `actions`, `width`, `height`, `full_page`, `ocr`, `timeout` | `path`, `bytes`, `mime`, `width`, `height`, `analysis` (brightness, contrast, dominant colours), `ocr?`; saves under the sandbox and requires OS access |
+| `browser.dom` | `action` (`query`, `text`, `html`, `attribute`, `value`, `bbox`, `set_text`, `set_html`, `insert_html`, `set_attribute`, `remove_attribute`, `fill`, `select`, `check`, `uncheck`, `click`, `focus`, `blur`, `scroll_into_view`, `remove`, `wait_for`), `selector`, `value`, `attribute`, `all`, `html_position`, `url`, `max_chars`, `timeout` | `action`, `selector`, `count`, `total`, `matches[{index, ok, tag?, id?, classes?, text?, html?, attributes?, bbox?, value?, error?}]`, `truncated`, `url`, `title`; requires the IDE browser panel or a host that provides one, and OS access |
+| `browser.eval` | `expression` (JavaScript), `url`, `max_chars`, `timeout` | `result` (JSON or a bounded string preview), `chars`, `truncated`, `url`, `title`; executes in the authenticated page and requires OS access |
+| `browser.context` | `action` (`info`, `open`, `switch`, `close`, `viewport`, `headers`, `offline`, `media`), `index`, `url`, `width`, `height`, `headers`, `offline`, `color_scheme`, `reduced_motion`, `timeout` | `context{headless, profile, viewport, offline, header_names, user_agent, locale, timezone}`, `pages[{index, url, title, active}]`, `active`, `url`, `title`; manages the shared panel's tabs and context |
+| `browser.session` | `action` (`info`, `cookies`, `set_cookie`, `remove_cookie`, `clear_cookies`, `storage`, `set_storage`, `remove_storage`, `clear_storage`, `save`, `list`, `restore`, `delete`, `clear`), `kind` (`local`/`session`), `key`, `value`, `name`, `url`, `domain`, `path`, `same_site`, `http_only`, `secure`, `expires`, `snapshot`, `timeout` | Redacted cookie and storage metadata, counts, snapshot names and restore warnings; raw cookie/storage values are never returned. Snapshots are stored under the browser profile and require OS access |
 | `image.inspect` | `path`, `ocr` | `format`, `width`, `height`, `mime`, `exif?`, `analysis`, `ocr?`; local image analysis with Pillow and Tesseract as optional extras |
 | `vision.analyze` | `path`, `question`; author config `endpoint`, `model`, `api_key_env`, `detail`, `max_tokens`, `timeout` | `answer`, `model`, `host`, `has_api_key`, `usage`; sends one image to an author-configured OpenAI-compatible multimodal endpoint and requires OS access |
 | `code.outline` | `path`, `max_symbols` | `language`, `engine` (`ast`/`regex`), `total_lines`, `symbols[{name, kind, line, end_line?, signature?, decorators?, doc?, depth}]`, `imports`, `truncated`, `parse_error?` |
@@ -730,12 +734,21 @@ unconstrained, so an array input such as `sqlite.query.params` is valid.
   retries the query on Bing News when Google returns nothing, and `source: bing`
   selects Bing directly. Both news and HTTP can reach private addresses when the
   server owner enables **OS access**.
-- `browser.fetch`, `browser.act` and `browser.screenshot` require **OS access**.
-  The Playwright path installs a request route that aborts private-address
-  requests made by page JavaScript; the URL check applies to redirects and
-  every `goto` action. `browser.screenshot` writes only inside the sandbox. The
-  Chromium binary fallback can enforce only the initial URL, not subrequests;
-  use Playwright when loading an untrusted page.
+- `browser.fetch`, `browser.act`, `browser.screenshot`, `browser.dom`,
+  `browser.eval`, `browser.context` and `browser.session` require **OS access**.
+  In the IDE they use the user's persistent, authenticated browser panel; the
+  DOM, JavaScript, tab/context and session abilities need that host session (an
+  AML flow without a panel returns an actionable error). `browser.eval` can run
+  arbitrary same-origin JavaScript and therefore read page-visible storage;
+  `browser.session` redacts cookie and storage values in every result and stores
+  named snapshots under the browser profile with owner-only permissions.
+  `browser.context` can change tabs, the viewport, extra headers, offline mode
+  and media emulation. The Playwright path installs a request route that aborts
+  private-address requests made by page JavaScript when the host does not opt
+  into private addresses; the URL check applies to redirects and every `goto`
+  action. `browser.screenshot` writes only inside the sandbox. The Chromium
+  binary fallback can enforce only the initial URL, not subrequests; use
+  Playwright when loading an untrusted page.
 - `vision.analyze` sends an image off the machine and therefore requires **OS
   access**. The endpoint, model and API-key environment variable are author
   configuration; model input cannot redirect the image. The key is read from the
@@ -870,6 +883,29 @@ input. Overlapping runs for the same agent are skipped.
 ---
 
 ## 9. Changelog
+
+### 1.20
+
+- New `browser.dom` ability reads or changes elements in the authenticated page:
+  query, text, HTML, attributes, form values and position; set text, HTML,
+  attributes or form values; insert or remove nodes; click, focus, blur, scroll
+  into view and wait for a selector. `all` applies a mutation to up to 100
+  matches.
+- New `browser.eval` ability evaluates one JavaScript expression in the page and
+  returns a bounded JSON result. It is intentionally powerful: it can read
+  page-visible storage and call same-origin APIs.
+- New `browser.context` ability manages the shared panel's tabs (`info`, `open`,
+  `switch`, `close`), viewport size, extra HTTP headers, offline mode and media
+  emulation.
+- New `browser.session` ability inspects and changes cookies, localStorage and
+  sessionStorage, saves/restores/deletes named session snapshots, and clears
+  site data. Cookie and storage values are redacted from every result; snapshot
+  files live under the browser profile with owner-only permissions.
+- The four new abilities are additive. In the IDE, `browser.fetch`,
+  `browser.act` and `browser.screenshot` can omit `url` to use the current
+  authenticated page, and all browser abilities share one persistent panel
+  session. The Playwright package and matching Chromium build are available as
+  the **Embedded browser** requirement group.
 
 ### 1.19
 

@@ -32,11 +32,11 @@ default; set `update_check_hours`, clamped to 1–168, to change it) and shows a
 non-modal panel when a release is available. A failed check backs off from two
 minutes up to one hour and reports `retry_in`; a manual **Check again** bypasses
 the cache and the backoff. The panel follows the git job, shows the full release
-notes, and asks for a restart when it completes. It also runs a local preflight
-before offering **Update now**, so uncommitted tracked files or a detached HEAD
-are shown as blockers instead of failing halfway through a job. Automatic checks
-can be turned off in **Models → Runtimes & settings**; **Check for updates** next
-to that setting runs a manual check either way.
+notes, and offers **Restart Studio** when it completes. It runs a local
+preflight before offering **Update now**: a detached HEAD is a blocker, while
+uncommitted tracked files are stashed automatically and restored afterwards.
+Automatic checks can be turned off in **Models → Runtimes & settings**; **Check
+for updates** next to that setting runs a manual check either way.
 
 The HTTP surface is small:
 
@@ -45,6 +45,7 @@ The HTTP surface is small:
 | `GET /api/updates` | Cached status (local version, release, git facts, preflight, retry window, latest job); starts a background check when none exists. |
 | `POST /api/updates/check` | Starts a fresh background check. |
 | `POST /api/updates/apply` | Starts the update job (`202`), visible in the job centre. |
+| `POST /api/system/restart` | Replaces the running Studio process with the same host, port and flags. Running jobs stop; the page reconnects. |
 
 A completed update reports `restart_required: true` when the checkout changed;
 the running process keeps the code it imported until it is restarted. The
@@ -53,10 +54,12 @@ modify anything.
 
 ## What the update does
 
-1. Refuses a non-git copy, a missing `git`, a detached `HEAD`, or uncommitted
-   changes to tracked files.
-2. `git fetch --tags --prune origin`
-3. `git merge --ff-only origin/<branch>`
+1. Refuses a non-git copy, a missing `git`, or a detached `HEAD`.
+2. Stashes tracked, uncommitted changes with an identifiable message.
+3. `git fetch --tags --prune origin`
+4. `git merge --ff-only origin/<branch>`
+5. Restores the stash. If the new release conflicts with the local work, the
+   update still succeeds and the changes stay in `git stash` with a warning.
 
 Only fast-forwards are allowed, so local commits are never merged or rewritten.
 Untracked files are ignored because a fast-forward aborts rather than
@@ -67,12 +70,12 @@ If the checkout has diverged, the usual recovery is:
 
 ```bash
 git status
-git stash          # or commit the work
 git pull --ff-only
-git stash pop
 ```
 
-Then run `python mariana.py update` again.
+Any automatic stash is listed by `git stash list`; restore it with
+`git stash pop` when the conflict is resolved. Then run
+`python mariana.py update` again.
 
 ## Network and privacy
 

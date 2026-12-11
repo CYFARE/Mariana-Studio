@@ -9,6 +9,7 @@ only object the HTTP layer and the agent runtime talk to about models.
 from __future__ import annotations
 
 import gc
+import hashlib
 import json
 import threading
 import time
@@ -19,11 +20,12 @@ from ...device import describe as describe_device
 from ...device import empty_cache, pick_device
 from ...memory import is_oom_error, oom_hint
 from ...workspace import ensure_workspace
-from ..errors import ConflictError
+from ..errors import ConflictError, UnavailableError, UpstreamError
 from ..validation import number
 from . import catalog as catalog_module
+from .auth import ProviderAuth
 from .backends import EMPTY_REPLY, ChatRequest
-from .backends import claude, huggingface, llama, ollama, onnx, openai
+from .backends import claude, gemini, huggingface, llama, ollama, onnx, openai
 from .backends import mariana as mariana_backend
 from .catalog import ModelError, checkpoint_entry, gguf_detail, scan_folder
 from .context import entry_context, positive_int
@@ -35,6 +37,7 @@ MAX_CONTEXT_MESSAGES = 40
 MAX_MESSAGE_CHARS = 24000
 MAX_LOCAL_MODELS = 2
 WORKSPACE_CACHE_SECONDS = 2.0
+MODEL_CACHE_SECONDS = 300.0
 CONTEXT_CACHE_SECONDS = 300.0
 CONTEXT_PROBE_TIMEOUT = 2.5
 WORKSPACE_FOLDERS = ("trained-model", "models", "exports")
@@ -47,10 +50,12 @@ BACKENDS = {
     "openai": openai.stream,
     "ollama": ollama.stream,
     "anthropic": claude.stream,
+    "gemini": gemini.stream,
 }
 # Runtimes that load weights into this process or onto this machine's GPU.
 LOCAL_RUNTIMES = frozenset({"mariana", "transformers", "llama-server", "llama-cpp-python", "onnxruntime"})
-DEFAULT_MAX_TOKENS = {"mariana": 80, "anthropic": claude.DEFAULT_MAX_TOKENS, "openai": 4_096}
+DEFAULT_MAX_TOKENS = {"mariana": 80, "anthropic": claude.DEFAULT_MAX_TOKENS,
+                      "openai": 4_096, "gemini": 8_192}
 FALLBACK_MAX_TOKENS = 1024
 
 
@@ -62,6 +67,7 @@ class ModelGateway:
         ensure_workspace(self.root)
         self._settings = settings or (lambda: {})
         self.endpoints = EndpointStore(self.root)
+        self.auth = ProviderAuth(self.root)
         self.discovery = Discovery(self.root, self._settings, own_port)
         self.llama = LlamaServer(self.root, self._settings)
         self.ollama = OllamaServer(self.root, self._settings)
@@ -69,6 +75,8 @@ class ModelGateway:
         self._cache_lock = threading.Lock()
         self._runtime_cache: OrderedDict[tuple, object] = OrderedDict()
         self._workspace_cache: tuple[float, list[dict]] | None = None
+        self._model_cache: dict[tuple, tuple[float, list[dict]]] = {}
+        self._model_lock = threading.Lock()
         self._context_cache: dict[str, tuple[float, int, str]] = {}
         self._context_lock = threading.Lock()
         self.training_active = lambda: False
@@ -131,6 +139,8 @@ class ModelGateway:
     # -- catalog ---------------------------------------------------------
     def invalidate(self) -> None:
         self._workspace_cache = None
+        with self._model_lock:
+            self._model_cache.clear()
         with self._context_lock:
             self._context_cache.clear()
         self.discovery.invalidate()
@@ -167,7 +177,7 @@ class ModelGateway:
             if entry["source"] == "server" and target in saved_targets:
                 continue  # the user already saved this exact server model
             entries.append(dict(entry))
-        entries += [endpoint_entry(endpoint) for endpoint in saved]
+        entries += [endpoint_entry(endpoint, self._login_status(endpoint)) for endpoint in saved]
         for entry in entries:
             entry["defaults"] = {"max_tokens": self._default_max_tokens(entry)}
         entries.sort(key=lambda item: (-(item["modified"] or 0), item["name"].lower()))
@@ -271,9 +281,16 @@ class ModelGateway:
                 base_url = endpoint["base_url"]
                 model = endpoint["model"]
                 headers = dict(endpoint.get("headers") or {})
-                key = resolve_key(endpoint)
-                if key:
-                    headers.setdefault("Authorization", f"Bearer {key}")
+                if endpoint.get("auth") == "oauth":
+                    try:
+                        headers.setdefault(
+                            "Authorization", f"Bearer {self._oauth_token(endpoint)}")
+                    except Exception:  # noqa: BLE001 - a probe must not fail the budget
+                        return 0, "unavailable"
+                else:
+                    key = resolve_key(endpoint)
+                    if key:
+                        headers.setdefault("Authorization", f"Bearer {key}")
             else:
                 base_url = detail.get("base_url") or ""
                 model = detail.get("model") or entry.get("name") or ""
@@ -282,10 +299,23 @@ class ModelGateway:
         if kind == "anthropic" and saved:
             endpoint = self.endpoints.get(entry["id"])
             model = detail.get("model") or entry.get("name") or ""
-            models = claude.list_models(endpoint)
+            token = self._oauth_token(endpoint) if endpoint.get("auth") == "oauth" else ""
+            models = claude.list_models(endpoint, token=token)
             match = next((item for item in models if item.get("id") == model), None)
             return (positive_int(match.get("context_length")) if match else 0), "endpoint"
         return 0, "unavailable"
+
+    def _login_status(self, endpoint: dict) -> dict | None:
+        """Public sign-in state for an OAuth endpoint, or ``None`` without login."""
+        if endpoint.get("auth") != "oauth":
+            return None
+        provider = endpoint.get("auth_provider") or endpoint.get("provider") or ""
+        if provider not in self.auth.providers:
+            return {"signed_in": False, "name": provider, "account": "", "method": ""}
+        try:
+            return self.auth.status(provider)
+        except Exception:  # noqa: BLE001 - a corrupt credential file must not break the catalog
+            return {"signed_in": False, "name": provider, "account": "", "method": ""}
 
     def get(self, model_id: str | None = None, checkpoint: str | None = None) -> dict:
         """Resolve a model id (or a legacy checkpoint path) to a catalog entry."""
@@ -345,38 +375,104 @@ class ModelGateway:
         return self.endpoints.public()
 
     def providers(self) -> list[dict]:
-        return providers()
+        return providers(self.auth)
 
-    def provider_models(self, config: dict) -> list[dict]:
+    def _oauth_token(self, config: dict) -> str:
+        provider = str(config.get("auth_provider") or config.get("provider") or "").strip()
+        if not provider:
+            raise ModelError("Choose the provider account this endpoint signs in with")
+        return self.auth.access_token(provider)
+
+    def provider_models(self, config: dict, refresh: bool = False) -> list[dict]:
         """List the models a server offers, before or after it is saved as an endpoint."""
         kind = config.get("kind", "openai")
         endpoint = {
             "kind": kind, "base_url": normalize_base_url(kind, config.get("base_url")),
             "api_key": str(config.get("api_key") or "").strip(),
             "api_key_env": str(config.get("api_key_env") or "").strip(),
+            "auth": str(config.get("auth") or "api_key"),
+            "auth_provider": str(config.get("auth_provider") or "").strip(),
             "headers": config.get("headers") if isinstance(config.get("headers"), dict) else {},
         }
         if not endpoint["api_key"] and config.get("id"):
             try:
-                endpoint["api_key"] = self.endpoints.get(str(config["id"])).get("api_key", "")
+                previous = self.endpoints.get(str(config["id"]))
+                endpoint["api_key"] = previous.get("api_key", "")
+                if not config.get("auth"):
+                    endpoint["auth"] = previous.get("auth", "api_key")
+                endpoint["auth_provider"] = (endpoint["auth_provider"]
+                                             or previous.get("auth_provider", ""))
             except ModelError:
                 pass
-        if kind == "anthropic":
-            return claude.list_models(endpoint)
-        if kind == "ollama":
-            return ollama.list_models(endpoint["base_url"], endpoint["headers"])
-        headers = dict(endpoint["headers"])
+        token = self._oauth_token(endpoint) if endpoint["auth"] == "oauth" else ""
         key = resolve_key(endpoint)
-        if key:
-            headers.setdefault("Authorization", f"Bearer {key}")
-        return openai.list_models(endpoint["base_url"], headers)
+        fingerprint = hashlib.sha256((key or token).encode("utf-8")).hexdigest()[:16]
+        header_fingerprint = hashlib.sha256(
+            json.dumps(endpoint["headers"], sort_keys=True).encode("utf-8")).hexdigest()[:16]
+        cache_key = (kind, endpoint["base_url"], endpoint["auth"],
+                     endpoint["auth_provider"], fingerprint, header_fingerprint)
+        now = time.time()
+        if not refresh:
+            with self._model_lock:
+                cached = self._model_cache.get(cache_key)
+            if cached and now - cached[0] < MODEL_CACHE_SECONDS:
+                return [dict(item) for item in cached[1]]
+
+        if kind == "anthropic":
+            models = claude.list_models(endpoint, token=token)
+        elif kind == "ollama":
+            models = ollama.list_models(endpoint["base_url"], endpoint["headers"])
+        elif kind == "gemini":
+            models = gemini.list_models()
+        else:
+            headers = dict(endpoint["headers"])
+            if token:
+                headers.setdefault("Authorization", f"Bearer {token}")
+            elif key:
+                headers.setdefault("Authorization", f"Bearer {key}")
+            models = openai.list_models(endpoint["base_url"], headers)
+        models = [dict(item) for item in models if isinstance(item, dict)]
+        with self._model_lock:
+            self._model_cache[cache_key] = (time.time(), models)
+        return [dict(item) for item in models]
+
+    def models_for_provider(self, provider_id: str, refresh: bool = False) -> list[dict]:
+        """The live model list for a signed-in provider, with its curated fallback."""
+        spec = self.auth.providers.get(provider_id)
+        if spec is None:
+            raise ModelError(
+                f"{provider_id or 'This provider'} does not support direct sign-in; "
+                "save an endpoint with an API key instead")
+        config = {
+            "kind": spec.get("endpoint_kind", spec["kind"]),
+            "base_url": spec.get("base_url", ""),
+            "auth": "oauth",
+            "auth_provider": provider_id,
+            "model": spec.get("default_model") or "model",
+        }
+        try:
+            fetched = self.provider_models(config, refresh=refresh)
+        except (ModelError, UnavailableError, UpstreamError):
+            fetched = []
+        merged: list[dict] = []
+        seen: set[str] = set()
+        for item in list(fetched) + [{"id": value} for value in spec.get("models") or []]:
+            model_id = str(item.get("id") or "").strip()
+            if not model_id or model_id in seen:
+                continue
+            seen.add(model_id)
+            merged.append(dict(item))
+            if len(merged) >= 300:
+                break
+        return merged
 
     def test_endpoint(self, endpoint_id: str) -> dict:
         entry = self.get(endpoint_id)
         result = self.chat({
             "model": entry["id"],
             "messages": [{"role": "user", "content": "Reply with the single word: ready"}],
-            "temperature": 0, "max_tokens": 512 if entry["kind"] == "anthropic" else 16,
+            "temperature": 0,
+            "max_tokens": 512 if entry["kind"] in {"anthropic", "gemini"} else 16,
         })
         return {"ok": True, "reply": result["reply"], "kind": result["kind"],
                 "elapsed": result["elapsed"]}
@@ -569,6 +665,7 @@ class ModelGateway:
 
     def close(self) -> None:
         """Unload models and stop every runtime Studio owns before the server exits."""
+        self.auth.close()
         try:
             self.llama.close()
         except Exception:  # noqa: BLE001 - a stuck child must not keep models resident

@@ -155,7 +155,8 @@
   --layer-toast: 50;
 }
 
-:root[data-theme="dark"] {
+:root[data-theme="dark"],
+:root[data-theme="midnight"] {
   color-scheme: dark;
   --bg: #282c33;
   --panel: #2f343e;
@@ -227,4 +228,170 @@
   --chart-grid: #3d424d;
   --shadow-sm: 0 1px 2px #0005;
   --shadow: 0 14px 40px #0008;
+}
+
+/* Clean alternate palettes.  Each one overrides the surfaces, ink, accents and
+   editor chrome; the syntax colours above stay because they are contrast-safe
+   on every light panel. */
+:root[data-theme="paper"] {
+  color-scheme: light;
+  --bg: #f4f0e7;
+  --panel: #fffdf8;
+  --panel-raised: #fffdf8;
+  --panel-soft: #faf6ee;
+  --sidebar: #efe9dd;
+  --input: #fffdf8;
+  --element-hover: #ece5d8;
+  --border: #ddd4c4;
+  --border-bright: #c7bca8;
+  --text: #2a2620;
+  --muted: #625b50;
+  --subtle: #7a7266;
+  --accent: #3f6b62;
+  --accent-strong: #345c53;
+  --accent-hover: #2a4d45;
+  --accent-ink: #ffffff;
+  --accent-soft: #e7f0ed;
+  --accent-border: #bfd6d1;
+  --violet: #98528f;
+  --violet-soft: #f4eaf2;
+  --violet-border: #e0c7dc;
+  --log-bg: #faf6ee;
+  --log-text: #464136;
+  --editor-bg: #fbf8f2;
+  --editor-gutter: #fbf8f2;
+  --editor-active-line: #eee7d9bf;
+  --tab-bar-bg: #ede6d9;
+  --ide-sidebar-bg: #faf6ee;
+  --status-bg: #e2dbc9;
+  --user-bg: #e7f0ed;
+  --user-border: #bfd6d1;
+  --user-text: #21332f;
+  --chart-grid: #e3ddd0;
+}
+
+:root[data-theme="forest"] {
+  color-scheme: light;
+  --bg: #edf2ec;
+  --panel: #fbfdf9;
+  --panel-raised: #fbfdf9;
+  --panel-soft: #f3f7f1;
+  --sidebar: #e3ebe1;
+  --input: #fbfdf9;
+  --element-hover: #e0e9dd;
+  --border: #cfdccb;
+  --border-bright: #b6c8b1;
+  --text: #1e2a22;
+  --muted: #4f6255;
+  --subtle: #697d6e;
+  --accent: #3f6b4f;
+  --accent-strong: #345c43;
+  --accent-hover: #2a4d37;
+  --accent-ink: #ffffff;
+  --accent-soft: #e5f0e8;
+  --accent-border: #bfd6c6;
+  --violet: #84538f;
+  --violet-soft: #f1eaf3;
+  --violet-border: #d9c8df;
+  --log-bg: #f3f7f1;
+  --log-text: #3b4a40;
+  --editor-bg: #f7faf5;
+  --editor-gutter: #f7faf5;
+  --editor-active-line: #e4ecdfbf;
+  --tab-bar-bg: #e4ece1;
+  --ide-sidebar-bg: #f3f7f1;
+  --status-bg: #d4e0d0;
+  --user-bg: #e5f0e8;
+  --user-border: #bfd6c6;
+  --user-text: #20332a;
+  --chart-grid: #dfe8db;
+}
+
+:root[data-theme="rose"] {
+  color-scheme: light;
+  --bg: #f7eff1;
+  --panel: #fffbfc;
+  --panel-raised: #fffbfc;
+  --panel-soft: #fbf3f5;
+  --sidebar: #f0e3e7;
+  --input: #fffbfc;
+  --element-hover: #eddfe3;
+  --border: #e8d3d9;
+  --border-bright: #d7b9c2;
+  --text: #2e2226;
+  --muted: #65525a;
+  --subtle: #7d6971;
+  --accent: #a34b62;
+  --accent-strong: #8f3e54;
+  --accent-hover: #7c3448;
+  --accent-ink: #ffffff;
+  --accent-soft: #f8e8ed;
+  --accent-border: #e8c4ce;
+  --violet: #8b4fa4;
+  --violet-soft: #f4eaf7;
+  --violet-border: #dfc9e7;
+  --log-bg: #fbf3f5;
+  --log-text: #4a3a41;
+  --editor-bg: #fdf7f9;
+  --editor-gutter: #fdf7f9;
+  --editor-active-line: #f2e6eabf;
+  --tab-bar-bg: #f1e4e8;
+  --ide-sidebar-bg: #fbf3f5;
+  --status-bg: #e3d1d7;
+  --user-bg: #f8e8ed;
+  --user-border: #e8c4ce;
+  --user-text: #3d2730;
+  --chart-grid: #eee0e4;
+}
+
+/* Midnight keeps the One Dark syntax family but moves the surfaces to a deep
+   navy, so it reads as one palette rather than a tinted default. */
+:root[data-theme="midnight"] {
+  --bg: #11151c;
+  --panel: #171d27;
+  --panel-raised: #1d2430;
+  --panel-soft: #121820;
+  --sidebar: #171d27;
+  --input: #121820;
+  --element-hover: #232b38;
+  --backdrop: #03060bd9;
+  --border: #2b3647;
+  --border-bright: #42506a;
+  --text: #e6ebf3;
+  --muted: #a3adbf;
+  --subtle: #8792a6;
+  --accent: #7aa2f7;
+  --accent-strong: #8db3ff;
+  --accent-hover: #a3c0ff;
+  --accent-ink: #101521;
+  --accent-soft: #1e2b45;
+  --accent-border: #38527d;
+  --violet: #bb9af7;
+  --violet-soft: #2c2742;
+  --violet-border: #574b7b;
+  --danger: #f7768e;
+  --danger-soft: #35232b;
+  --danger-border: #5f2f3a;
+  --success: #9ece6a;
+  --success-soft: #24301f;
+  --success-border: #405538;
+  --warning: #e0af68;
+  --warning-soft: #332b1d;
+  --warning-border: #5c4c2c;
+  --log-bg: #121820;
+  --log-text: #c0caf5;
+  --editor-bg: #121820;
+  --editor-gutter: #121820;
+  --editor-active-line: #1d2430bf;
+  --tab-bar-bg: #171d27;
+  --ide-sidebar-bg: #171d27;
+  --status-bg: #222b3a;
+  --user-bg: #1e2b45;
+  --user-border: #38527d;
+  --user-text: #e6ebf3;
+  --series-1: #7aa2f7;
+  --series-2: #e08a4f;
+  --chart-grid: #273143;
+  --shadow-sm: 0 1px 2px #0007;
+  --shadow: 0 14px 40px #000a;
 }

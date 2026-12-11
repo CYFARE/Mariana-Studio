@@ -226,6 +226,23 @@
     if (activeModal) activeModal.close();
   }
 
+  /* Close every transient surface before a full-screen state takes over (the
+     lock screen).  Native <dialog> elements live in the top layer, so a plain
+     z-index cannot cover them. */
+  function closeAll() {
+    closeFloating();
+    if (activeModal) activeModal.close();
+    if (picker.resolve) finishPicker(null);
+    for (const dialog of document.querySelectorAll("dialog[open]")) {
+      if (dialog.classList.contains("lock-dialog")) continue;
+      try {
+        dialog.close();
+      } catch (error) {
+        /* a dialog closing itself is fine */
+      }
+    }
+  }
+
   function modal(options = {}) {
     const key = options.key || "";
     /* Repeated clicks on the same action focus the open panel instead of
@@ -264,5 +281,8 @@
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", initPicker);
   else initPicker();
 
-  Studio.overlay = { place, float, closeFloating, menu, pickPath, bindBrowse, openDialog, modal, closeModal };
+  Studio.overlay = {
+    place, float, closeFloating, menu, pickPath, bindBrowse, openDialog, modal,
+    closeModal, closeAll,
+  };
 })();

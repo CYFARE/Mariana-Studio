@@ -387,9 +387,17 @@ def connection(gateway, entry: dict) -> tuple[str, str, dict, bool]:
     if entry["id"].startswith("endpoint:"):
         endpoint = gateway.endpoints.get(entry["id"])
         headers = dict(endpoint.get("headers") or {})
-        key = resolve_key(endpoint)
-        if key:
-            headers.setdefault("Authorization", f"Bearer {key}")
+        if endpoint.get("auth") == "oauth":
+            provider = endpoint.get("auth_provider") or endpoint.get("provider") or ""
+            auth = getattr(gateway, "auth", None)
+            if auth is None:
+                raise UnavailableError(
+                    "This endpoint uses a provider sign-in, but Studio has no sign-in service")
+            headers.setdefault("Authorization", f"Bearer {auth.access_token(provider)}")
+        else:
+            key = resolve_key(endpoint)
+            if key:
+                headers.setdefault("Authorization", f"Bearer {key}")
         return (chat_url(endpoint["base_url"], endpoint.get("api_path", "")), endpoint["model"],
                 headers, not detail.get("remote", True))
     return chat_url(detail["base_url"]), detail.get("model") or entry["name"], {}, True

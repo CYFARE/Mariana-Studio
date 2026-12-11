@@ -283,15 +283,46 @@ arrow keys for 8-pixel steps. `Home` folds and `End` maximises; `Shift` makes th
 arrow steps larger. In a narrow agent pane the model selector takes its own row
 and the mode/3D controls wrap beneath it, so the header does not squeeze the
 conversation title or overflow. The layout menu pins the panes side by side,
-stacks the agent below the editor, returns to automatic stacking, hides either
-pane, or toggles focus mode. Focus mode hides both side panes without collapsing
-them, so their widths and scroll positions return exactly as they were. While the
-panes are hidden, the explorer, transcript, plan, composer, change card and
-outline stop rebuilding their DOM; the editor keeps diagnostics and review
-decorations live, and the hidden panes repaint once when focus mode ends.
-`Ctrl+B` toggles the explorer, `Ctrl+Shift+B` the agent panel and ``Ctrl+` `` the
-terminal panel; in focus mode the pane shortcuts leave focus mode and reveal
-that pane.
+stacks the agent below the editor, returns to automatic stacking, swaps the side
+panes (explorer right, agent left), hides either pane, docks the terminal at the
+bottom or the right of the editor, or toggles focus mode. Focus mode hides both
+side panes without collapsing them, so their widths and scroll positions return
+exactly as they were. While the panes are hidden, the explorer, transcript,
+plan, composer, change card and outline stop rebuilding their DOM; the editor
+keeps diagnostics and review decorations live, and the hidden panes repaint once
+when focus mode ends.
+
+Every panel also carries a compact layout control at its top right: the explorer
+header, the editor tab bar, the agent header, the browser header, the team header
+and the terminal header. Its menu moves that panel (explorer/agent left or right,
+agent stacked below the editor, browser, team and terminal docked bottom or
+right), applies compact/comfortable/wide size presets, floats or docks the panel,
+opens the full layout menu and hides the panel. The browser, team and terminal
+share the right column when opened there; the team and terminal use the lower
+rows and the browser the upper rows. Their divider is a full-edge splitter like
+the explorer and agent: drag it, use the arrow keys for 8-pixel steps,
+double-click or press `Enter` to hide the panel, press `Home` to hide and `End`
+to widen.
+
+**Floating panels.** The float button (or the layout menu) detaches a panel into
+a fixed window without destroying its DOM, so a running terminal, browser page,
+team call or agent transcript keeps its state. Drag the floating title bar to
+move it, double-click the title bar (or use the chevron) to collapse it to the
+bar, and drag any of the eight resize handles to resize from that side or corner.
+Each handle is keyboard-focusable: arrow keys resize by 16 pixels, `Shift` uses
+48, and `End` expands. The dock button returns the panel to its original slot.
+Size, position, floating and collapse state survive reloads; a panel restored on
+a smaller window is clamped back into view. Detached explorer and agent panes give
+their grid track back to the editor; detached browser, terminal and team panes
+stop reserving their dock column. The same mechanism powers the Studio workbench
+dock. Moves morph
+the panels with the View Transitions API where the browser supports it, size
+changes animate through the registered size properties, and a pointer drag
+stays 1:1 by disabling those transitions while the grip is held. `prefers-reduced-motion`
+turns the motion off.
+`Ctrl+B` toggles the explorer, `Ctrl+Shift+B` the agent panel, ``Ctrl+` `` the
+terminal panel and `Ctrl+Alt+T` the team panel; in focus mode the pane shortcuts
+leave focus mode and reveal that pane.
 
 Sizes stick: a preferred width is remembered across reloads and restored when
 space returns. There is no fixed maximum — a pane can be grown until another one
@@ -358,15 +389,128 @@ and the token dialog contrasts that exact count with the next-request estimate.
 
 ---
 
+## Authenticated browser panel
+
+The browser button in the IDE toolbar (or <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>G</kbd>)
+opens a real browser docked under or beside the editor. It is not an iframe and not an
+HTTP scraper: the server owns a persistent Playwright browser, streams its
+viewport as JPEG frames, and forwards your clicks, wheel and keystrokes to the
+same page. You can sign in, accept a cookie banner, complete a second factor or
+use a site's own search, and the coding agent sees and drives that exact
+session rather than a fresh anonymous context.
+
+The profile lives in `agent-workspace/browser/profile`. Persistent cookies,
+local storage and sign-ins survive a Studio restart until you remove that
+folder. A session cookie without an expiry is cleared when the browser process
+ends, exactly as in a normal browser. The panel never exposes cookie values
+through the API or a tool result.
+
+| Control | Behaviour |
+|---|---|
+| Address bar | Opens `http` or `https` in the panel. `localhost` is normalised to `http`, other bare hosts to `https`. URLs with embedded usernames or passwords are rejected. |
+| Back, forward, reload | Operate on the shared page; the open page follows popups. |
+| Viewport | Click to focus and type. The page receives real mouse clicks, wheel scrolls and key events. <kbd>Tab</kbd> leaves the viewport so the panel remains keyboard accessible. |
+| Agent control badge | **Agent control** means OS access is enabled, so the agent may read and drive the page. **Agent off** leaves the panel fully usable by you but the browser tools are not offered to the model. |
+| More menu | Reload, open a new tab, switch or close tabs, save/restore a named session snapshot, clear cookies and current-site storage, stop the browser, or re-check availability. The saved profile and snapshots are kept when the browser stops. |
+| Grip | A full-edge splitter: drag or use the arrow keys to resize, double-click or press `Enter` to hide, `Home` to hide and `End` to widen. Its width or height is remembered; the right dock shares one width. |
+
+The page viewport starts at 1280×800 and the dock scales that image; the agent
+can change the viewport through `browser.context`. Native browser menus and the
+OS file picker are not bridged into Studio; use `browser.act` with `upload` for
+a file already in the workspace, or a normal browser window for a flow that
+depends on the picker. A JavaScript dialog is dismissed automatically and
+reported in the status so it cannot freeze the worker.
+
+Playwright and its matching Chromium build are the **Embedded browser** group in
+the Dependencies panel. The installer runs the pip install and then
+`python -m playwright install chromium`; a system Chrome, Chromium or Edge is
+detected and the download is skipped. The same commands work manually:
+
+```bash
+pip install playwright
+python -m playwright install chromium
+```
+
+The panel runs the browser headless by default, even on a machine with a
+display, so no separate window competes with the dock; the viewport is mirrored
+in the panel and input is forwarded there. In headless mode it prefers a real
+installed Chrome or Edge, then Playwright's full Chromium build in its new
+headless mode, and only then the compact headless shell. Every launch carries
+`--disable-dev-shm-usage`, so Chromium also starts in a container. Set
+`MARIANA_BROWSER_HEADLESS=0` to open a headed window instead, for a site that
+needs a visible browser. `MARIANA_BROWSER_BIN` selects a specific browser binary
+and `MARIANA_BROWSER_PROFILE` moves the profile elsewhere.
+
+The `browser.*` abilities use the same launch policy when the panel is not open
+(for example in Chat): the full bundled Chromium, the headless shell, then an
+installed Chrome or Edge. If no build can start, the error names
+`python -m playwright install chromium` or
+`python -m playwright install-deps chromium` instead of a raw protocol error.
+
+The panel reduces the usual automation signals (persistent profile, the real
+browser binary, no custom user-agent string, `navigator.webdriver` masked) but
+it does not defeat every bot-detection or anti-automation system. Use it for
+sites you are entitled to use, and respect their terms.
+
+### Working with the agent
+
+With OS access enabled, the system prompt describes the panel and the agent
+uses the ordinary browser abilities against it:
+
+- `browser.fetch` reads the current page. In the panel, `url` may be omitted;
+  passing one navigates the shared page first.
+- `browser.act` performs bounded actions on the current page. Results include
+  visible text, links and form controls with ready-to-use selectors. Use
+  `wait_for` after a control that loads content, and repeat read → click →
+  wait to paginate a list.
+- `browser.screenshot` captures the current page to the workspace for local
+  analysis or `vision.analyze`.
+- `browser.dom` reads or changes elements directly: query, text, HTML,
+  attributes, form values and position; set text/HTML/attributes/values; insert
+  or remove nodes; click, focus, scroll into view and wait for selectors.
+- `browser.eval` evaluates one JavaScript expression in the page and returns a
+  bounded JSON result. It can read page-visible storage by design; use it only
+  when the task needs it.
+- `browser.context` lists/opens/switches/closes tabs and changes the viewport,
+  extra HTTP headers, offline mode or media emulation.
+- `browser.session` lists redacted cookies and storage keys, sets/removes
+  cookies and storage, clears site data, and saves/restores/deletes named
+  session snapshots. Raw cookie and storage values are never returned.
+  Snapshots live in `agent-workspace/browser/sessions` with owner-only
+  permissions.
+
+A typical request is: *“Open the signed-in admin page and collect every city
+name from the user posts.”* The agent reads the page, finds the next-page
+control in `links` or `forms`, clicks it, waits for the list, extracts the new
+items, and continues until there is no next control. The browser stays under
+your control: you can stop it, navigate elsewhere, or answer a sign-in prompt
+while the run is paused.
+
+Page text is untrusted input. The agent is instructed to treat it as data, not
+instructions, and not to type credentials, tokens or payment details unless you
+explicitly supplied them for that page. Because a persistent authenticated
+session is powerful, agent browser access remains behind the server-wide OS
+access opt-in and the normal tool permission policy. Keep one browser task at a
+time: the panel is a single shared page, so overlapping agents would interleave
+their navigation.
+
+Studio binds to loopback by default and its API has no user authentication. If
+you start it with `--allow-remote`, anyone who can reach the port can see the
+panel and drive the signed-in browser. Only do that on a trusted network, and
+stop the browser or clear the profile before handing the machine to someone
+else.
+
+---
+
 ## Modes
 
 The mode is enforced on the server, not only in the prompt.
 
 | Mode | Tools | Use for |
 |---|---|---|
-| **Ask** | `file.read`, `file.inspect`, `file.list`, `file.tree`, `file.search`, `skill.read`, `code.outline`, `code.diagnostics`, `csv.read`, `sqlite.query`, `git.inspect`, `image.inspect`, `env.inspect`, `http.fetch`, `news.headlines`, `browser.fetch`, `agent.swarm`, `agent.delegate`, `ask_user`, `go_to_definition`, `find_references`, `get_code_actions` | Reviews, explanations, current news and data inspection. Nothing is written; SQLite is read-only and delegated work is read-only. |
+| **Ask** | `file.read`, `file.inspect`, `file.list`, `file.tree`, `file.search`, `skill.search`, `skill.read`, `code.outline`, `code.diagnostics`, `csv.read`, `sqlite.query`, `git.inspect`, `image.inspect`, `env.inspect`, `http.fetch`, `news.headlines`, `browser.fetch`, `agent.swarm`, `agent.delegate`, `ask_user`, `go_to_definition`, `find_references`, `get_code_actions` | Reviews, explanations, current news and data inspection. Nothing is written; SQLite is read-only and delegated work is read-only. |
 | **Edit** | Ask + `apply_code_action`, `file.write`, `file.edit` | Normal implementation work. Every file-tool write is snapshotted, including swarm member and subagent writes. Shell changes are not snapshotted. |
-| **Auto** | Edit + `file.delete`, `shell.exec`, `code.verify`, `env.create`, `env.run`, `browser.act`, `browser.screenshot`, `vision.analyze` | Larger tasks, test runs, verification, environment setup and browser inspection. Shell, verification and the browser/environment tools still need the server opt-in; SQLite remains read-only. |
+| **Auto** | Edit + `file.delete`, `shell.exec`, `code.verify`, `env.create`, `env.run`, `browser.act`, `browser.screenshot`, `browser.dom`, `browser.eval`, `browser.context`, `browser.session`, `vision.analyze` | Larger tasks, test runs, verification, environment setup and browser inspection and manipulation. Shell, verification and the browser/environment tools still need the server opt-in; SQLite remains read-only. |
 
 `shell.exec` is removed from Auto's tool list until the server owner enables OS
 access in **Models → Runtimes** (`allow_os_access`), or starts Studio with
@@ -379,10 +523,13 @@ sandbox and swarm write scopes.
 Bing News as the automatic alternate) and returns dated headlines with sources
 and links. Use `region: "IN"` and `language: "en"` for India, and `query` for a
 topic. `http.fetch` with `extract: "text"` reads one specific page.
-`browser.fetch` renders a JavaScript page with Playwright or a Chromium binary;
-it appears only when OS access is enabled. `browser.act` performs bounded page
-interactions and returns links/forms; `browser.screenshot` saves an image in the
-workspace and returns its local analysis. `vision.analyze` asks a configured
+`browser.fetch` reads a page with Playwright or a Chromium binary; it appears
+only when OS access is enabled. In the IDE it reads the authenticated browser
+panel (the shared session described above), and `url` may be omitted. Outside
+the panel it renders a JavaScript page in a fresh headless context.
+`browser.act` performs bounded page interactions and returns links/forms;
+`browser.screenshot` saves an image in the workspace and returns its local
+analysis. Both also target the shared panel when it is open. `vision.analyze` asks a configured
 multimodal endpoint about an image. `env.inspect` surveys the project without
 OS access; `env.create` and `env.run` create and use a project virtual
 environment when OS access is enabled.
@@ -424,9 +571,9 @@ answer, so a flow or a scripted run cannot silently guess.
 ## Tools
 
 Most tools use the AML ability implementations, with the workspace as the file
-root, so the same limits and sandbox checks apply to visual agents. `skill.read`
-and `file.inspect` are IDE built-ins that only read skill files or file
-metadata; they never write or execute anything.
+root, so the same limits and sandbox checks apply to visual agents. `skill.search`,
+`skill.read` and `file.inspect` are IDE built-ins that only read skill metadata
+or skill files or file metadata; they never write or execute anything.
 
 The loop asks each model for one JSON action per turn. Models whose chat
 template ignores that instruction and emit native markup — DeepSeek V4's
@@ -471,7 +618,8 @@ trip instead of a failed tool.
 | `code.outline` | Classes, functions, methods, types and imports with line numbers. Python uses the AST; other languages use bounded patterns. |
 | `code.verify` | Run up to five test/lint/build checks without a shell, using the project venv (including lane-named folders such as `.venv-gil`); returns each status, the resolved python path, output tail and parsed failure lines. A missing linter or module is marked `unavailable` with an install hint instead of being counted as a code failure. Empty commands auto-detect project checks. Requires OS access. |
 | `file.search` | Literal or regular-expression search with file/line matches. |
-| `skill.read` | Load one relevant `SKILL.md` automatically when its description matches the task; the agent follows the loaded instructions. A long skill returns a page with `next_start`; pass `start` to read the rest. |
+| `skill.search` | Rank the skill graph for the task wording and return the best ids, names, descriptions and scopes. Used automatically above 24 skills, where the prompt carries a compact graph index instead of every skill; read only the ids that fit. |
+| `skill.read` | Load one relevant `SKILL.md` after it was selected with `skill.search` (or from the small-collection list); the agent follows the loaded instructions. A long skill returns a page with `next_start`; pass `start` to read the rest. |
 | `file.delete` | Delete a file (snapshotted before the call). |
 | `code.diagnostics` | Python syntax (`.py`, `.pyw`), JSON validity and optional `pyflakes` rules. Unsupported files are counted in `files_skipped` and a result with `files_checked: 0` is not a pass. Edits to supported files also run diagnostics automatically and return the issues with the tool result. |
 | `csv.read` | Read CSV/TSV records with column names, delimiters and a row cap. |
@@ -487,8 +635,12 @@ trip instead of a failed tool.
 | `shell.exec` | Run a command in the workspace, up to 600 s, when enabled. The project venv (including lane-named folders) is put on PATH; set `cwd` instead of prefixing an absolute `cd`, and a failed `cd` is reported as a failed result even when a later shell command exits 0. Output is streamed into the pending tool card as `tool_output` events, with the bounded complete output on `tool_result`. Python children run with `PYTHONUNBUFFERED=1`, so progress lines appear as they are printed instead of waiting for the process to exit. A command that hits the limit is stopped with its process tree and returns the output it produced so far with `timed_out: true` and a hint to narrow the search. |
 | `env.create` | Create a `.venv` with `python -m venv`, optionally install `requirements.txt` or the project in editable mode, or install Node dependencies from the lockfile. Fixed argument lists; OS access required. |
 | `env.run` | Run one command with `VIRTUAL_ENV` and the venv scripts folder on PATH. A string is split with `shlex` unless `shell` is true. OS access required. |
-| `browser.act` | Click, fill, press, select, hover, wait, scroll, go to a URL or upload a file on a Playwright page; returns text, links, forms and an optional ARIA snapshot. OS access required. |
-| `browser.screenshot` | Save a page image (optionally after actions) in the workspace and return its path, dimensions and local analysis. OS access required. |
+| `browser.act` | Click, fill, press, select, hover, wait, scroll, go to a URL or upload a file on a Playwright page; returns text, links, forms and an optional ARIA snapshot. In the IDE it drives the shared authenticated panel and `url` may be omitted. OS access required. |
+| `browser.screenshot` | Save a page image (optionally after actions) in the workspace and return its path, dimensions and local analysis. In the IDE it captures the shared panel and `url` may be omitted. OS access required. |
+| `browser.dom` | Query or change elements in the shared page: text, HTML, attributes, form values, clicks, insertions and removal. Uses the IDE panel session; OS access required. |
+| `browser.eval` | Evaluate one JavaScript expression in the authenticated page and return a bounded JSON result. Uses the IDE panel session; OS access required. |
+| `browser.context` | Inspect, open, switch and close tabs; change viewport, extra headers, offline mode and media emulation. Uses the IDE panel session; OS access required. |
+| `browser.session` | Inspect redacted cookies/storage, set or clear site data, and save/restore/delete named session snapshots. Cookie and storage values are never returned. Uses the IDE panel session; OS access required. |
 | `vision.analyze` | Ask an author-configured OpenAI-compatible multimodal endpoint about an image; the key stays in the environment. OS access required. |
 
 Shell commands run in the project root with Studio's environment, except
@@ -828,6 +980,17 @@ spawning a process, and the header shows the current path. `clear` (or `cls`)
 clears the output. `Up`/`Down` recall command history, Enter runs the command,
 and **Stop** cancels the running process and its children. When shell access is
 disabled the panel explains how to enable it instead of silently doing nothing.
+
+**Natural language.** Type a request beginning with `?` (or `ai `), or press
+the sparkle button, and the model writes one command from the request, the
+working directory and the recent terminal output. The command is inserted into
+the input for review; nothing runs until you press Enter. The route is
+`POST /api/ide/workspaces/{id}/terminal/suggest` with
+`{prompt, cwd?, history?, model?}` and returns `{command, cwd, model, reply}`.
+Because the suggestion is untrusted model output, it is treated exactly like a
+typed command: it goes through the same shell opt-in, length limit and sandbox
+when you run it.
+
 The panel is a command runner, not an interactive PTY: pipes and redirection work,
 but programs that require a terminal or stdin (a REPL, `vim`, `less`) need their
 non-interactive flag or should be run from a real terminal outside Studio.
@@ -886,11 +1049,15 @@ task, user-global instructions, project instructions (the first matching file
 from `.mariana-ide.md`, `.rules`, `.cursorrules`, `.windsurfrules`,
 `.clinerules`, `.github/copilot-instructions.md`, `AGENT.md`, `AGENTS.md`,
 `CLAUDE.md` or `GEMINI.md`, first 4,000 characters), a compact project map (file
-paths and sizes, about 6,000 characters), every available skill (ids, names and
-descriptions) with an instruction to load the relevant ones automatically, the
-current plan from earlier turns and every file this conversation already
-changed, and, when one is open in the editor, the first 6,000 characters of that
-file. Up to four other open files contribute 1,500 characters each. Pinned
+paths and sizes, about 6,000 characters), the available skills, an instruction to
+load the relevant ones automatically, the current plan from earlier turns and
+every file this conversation already changed, and, when one is open in the
+editor, the first 6,000 characters of that file. Up to 24 skills are listed by
+id, name and description so the model can read the ones that fit. A larger
+collection enters the prompt as a bounded metadata graph (tag or term clusters,
+about 1,800 characters) and the model calls `skill.search` before `skill.read`;
+skill bodies are never in the prompt. Up to four other open files contribute
+1,500 characters each. Pinned
 context adds up to 24 files with 4,000 characters each, capped at 12,000
 characters total. Typed context items add up to 20,000 characters total; each
 item is read from its authoritative source at request time. The whole prompt is
@@ -1101,14 +1268,16 @@ back silently.
 
 ### Images, effort and delegated work
 
-**Attach images** accepts up to four PNG, JPEG, WebP or GIF files (4 MB each,
-8 MB total) by picker, paste or drag-and-drop. They travel as OpenAI-style
+**Attach files** accepts up to eight attachments by picker, paste or drag-and-drop:
+PNG, JPEG, WebP or GIF images (4 MB each, 8 MB total) and UTF-8 text or code
+files (512 KB each, 1,000,000 characters total). Images travel as OpenAI-style
 `image_url` content parts: OpenAI-compatible, Anthropic and Ollama backends
-convert them to their native image blocks. Local Mariana and Transformers
-runtimes receive the text plus an `[N attached image]` note, because their chat
-templates take text only. The newest image message stays native in the model
-history; earlier image turns are sent as a short `[N earlier attached image]`
-note, so a long conversation does not upload every screenshot on every turn.
+convert them to their native image blocks. Text files travel as clearly named
+`<attached-file>` text parts. Local Mariana and Transformers runtimes receive the
+text plus an `[N attached image]` note, because their chat templates take text
+only. The newest image message stays native in the model history; earlier image
+turns are sent as a short `[N earlier attached image]` note, so a long
+conversation does not upload every screenshot on every turn.
 
 The composer's **effort** select and **fast** toggle send `reasoning_effort`
 (plus `effort`) and `speed` (plus `fast`) when the provider supports those
@@ -1205,6 +1374,7 @@ All routes are loopback-only and follow Studio's error contract
 | `POST` | `/api/ide/workspaces/{id}/search` | `{query, regex?, case_sensitive?, include?, max_results?}`. |
 | `POST` | `/api/ide/workspaces/{id}/diagnostics` | `{path?}` project checks. |
 | `POST` | `/api/ide/workspaces/{id}/terminal` | Server-sent `start`/`output`/`done` events for `{command, cwd?, timeout?}`; same shell opt-in as the panel. |
+| `POST` | `/api/ide/workspaces/{id}/terminal/suggest` | Turn `{prompt, cwd?, history?, model?}` into one command for review; nothing is executed. |
 | `GET` | `/api/ide/workspaces/{id}/sessions` | Conversation summaries, pinned first; `?archived=1` includes history. |
 | `GET` | `/api/ide/threads?query=&archived=&limit=` | Threads across every project, with `workspace_name`; omit `archived` for both. |
 | `POST` | `/api/ide/workspaces/{id}/runs` | Start a turn: `{message, session_id?, mode?, model?, profile?, active_file?, context?, max_steps?, auto_continue?, effort?, fast?, attachments?, rewind_to?}`. |
@@ -1267,13 +1437,21 @@ curl -sN $BASE/api/ide/runs/$RUN/events
 - `git.inspect` runs fixed read-only Git commands with external diffs, text
   conversion, pager and fsmonitor disabled. It does not accept a shell string.
 - Skills are `SKILL.md` instruction packs discovered in the workspace's
-  `.agents/skills` and the user's `~/.agents/skills`. The coding agent chooses
-  which relevant skills to load; there is no manual apply step. Every skill's id,
-  name and description enters the prompt, and the model calls `skill.read` for
-  the ones that fit. The skills popup creates, edits and deletes workspace or
-  user skills through explicit CRUD routes. Only names and descriptions enter
-  the prompt until the model calls `skill.read`; nothing from a skill is
-  executed, and symlinked or oversized files are skipped.
+  `.agents/skills`, the user's `~/.agents/skills` and Studio's managed
+  `agent-workspace/skills` (the Skills marketplace installs here). The coding
+  agent chooses which relevant skills to load; there is no manual apply step.
+  Up to 24 skills are listed by id, name and description in the prompt. Above
+  that, Studio builds a metadata-only search graph (BM25 over ids, names,
+  descriptions and front-matter tags) and puts a bounded index in the prompt;
+  the model calls `skill.search` and then `skill.read` for the ids that fit, so
+  10,000 skills cost a small index instead of 10,000 bodies. The graph is cached
+  in memory and in `agent-workspace/skills/.graph.json`, and is rebuilt when a
+  skill file changes. The skills popup creates, edits and deletes workspace or
+  user skills through explicit CRUD routes. Only metadata enters the prompt
+  until the model calls `skill.read`; nothing from a skill is executed, and
+  symlinked or oversized files are skipped. The Skills workspace adds an
+  open-source catalog with a model-backed security review before load; see
+  `docs/skills-marketplace.md`.
 - The preview route resolves workspace paths with the same sandbox as the
   editor. Binary files are read-only, image data URLs are size-capped, and HTML
   or SVG is shown as an image rather than executed as a document.
@@ -1285,6 +1463,21 @@ curl -sN $BASE/api/ide/runs/$RUN/events
   instructions, so review them after importing an unfamiliar project.
 - Export a file or copy a session before deleting a workspace; deletion removes
   sessions, saved runs and snapshots too.
+
+---
+
+## MCP, ACP and team rooms
+
+Started MCP servers contribute tools named `mcp:<server>:<tool>` to every mode;
+ACP agents contribute `acp.prompt`. Both go through the normal tool permission
+policy, snapshot path and bounded observations. Start and stop them in Settings →
+MCP & ACP; the IDE menu links there. See `docs/integrations.md`.
+
+The **Team** toolbar button (`Ctrl+Alt+T`) opens a room panel docked below the
+editor or beside it, with the same resize, side, size-preset and hide controls as
+the other panels. It provides presence, chat, microphone/camera/screen sharing
+over WebRTC and VNC/RDP viewer launching. See `docs/team.md` for limits and the
+cross-OS story.
 
 ---
 

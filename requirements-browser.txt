@@ -1,0 +1,4 @@
+# Embedded browser for the IDE browser panel and the browser.* abilities.
+# The dependency installer also downloads the matching Chromium build unless
+# a system Chrome, Chromium or Edge is already installed.
+playwright>=1.49

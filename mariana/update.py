@@ -235,19 +235,21 @@ def preflight_update(root: Path | str | None = None,
                      runner: Runner | None = None) -> dict:
     """Report what would block a fast-forward without changing the checkout.
 
-    The Studio panel uses this to explain a disabled update button before a job
-    starts: uncommitted tracked files and a detached HEAD are the two states
-    ``apply_update`` refuses.  The call is local and does not contact the network.
+    Uncommitted tracked files are safe now: ``apply_update`` stashes them and
+    restores them after the fast-forward, so only a detached HEAD (or a copy
+    that is not a git checkout) keeps the update disabled.  The call is local
+    and does not contact the network.
     """
     root = Path(root or repository_root()).resolve()
     if not is_git_checkout(root):
         return {"checkout": False, "ok": False, "branch": "", "detached": False,
-                "dirty": [], "dirty_count": 0,
+                "dirty": [], "dirty_count": 0, "will_stash": False,
                 "reasons": ["this copy is not a git checkout"]}
     if runner is None:
         if not git_available():
             return {"checkout": True, "ok": False, "branch": "", "detached": False,
-                    "dirty": [], "dirty_count": 0, "reasons": ["git is not installed"]}
+                    "dirty": [], "dirty_count": 0, "will_stash": False,
+                    "reasons": ["git is not installed"]}
 
         def _runner(command: list[str], line_callback: LineCallback | None = None
                     ) -> tuple[int, str]:
@@ -261,29 +263,29 @@ def preflight_update(root: Path | str | None = None,
                        "Reading the current branch").strip()
     except UpdateError as error:
         return {"checkout": True, "ok": False, "branch": "", "detached": False,
-                "dirty": [], "dirty_count": 0, "reasons": [str(error)]}
+                "dirty": [], "dirty_count": 0, "will_stash": False,
+                "reasons": [str(error)]}
     dirty = [line[3:].strip() for line in status.splitlines()
              if line.strip() and not line.startswith("??")]
     detached = branch == "HEAD"
     reasons = []
-    if dirty:
-        reasons.append(f"{len(dirty)} uncommitted tracked file"
-                       f"{'s' if len(dirty) != 1 else ''}")
     if detached:
         reasons.append("detached HEAD")
     return {"checkout": True, "ok": not reasons, "branch": branch,
             "detached": detached, "dirty": dirty[:20], "dirty_count": len(dirty),
-            "reasons": reasons}
+            "will_stash": bool(dirty), "reasons": reasons}
 
 
 def apply_update(root: Path | str | None = None, runner: Runner | None = None,
                  on_line: LineCallback | None = None,
                  on_step: Callable[[int, str], None] | None = None) -> dict:
-    """Fast-forward the checkout to the latest release with git.
+    """Fast-forward the checkout to the latest release, preserving local work.
 
-    Only tracked, committed changes are allowed: a dirty tree would make the
-    fast-forward ambiguous.  Untracked files are ignored because they cannot be
-    overwritten by a fast-forward (git aborts if one would be).
+    Tracked changes are stashed first and re-applied after the fast-forward, so
+    a working tree with edits updates seamlessly.  If the restore conflicts
+    with the new release the update still succeeds and the changes stay in
+    ``git stash`` with an actionable warning.  Untracked files are left alone;
+    git aborts rather than overwrite one.
     """
     root = Path(root or repository_root()).resolve()
     if not is_git_checkout(root):
@@ -308,10 +310,6 @@ def apply_update(root: Path | str | None = None, runner: Runner | None = None,
     step(1, "Checking the checkout")
     status = _step(["git", "status", "--porcelain", "--untracked-files=no"], runner,
                    "Checking the checkout", report)
-    if any(line.strip() for line in status.splitlines()):
-        raise UpdateError(
-            "The checkout has uncommitted changes. Commit or stash them, then try again."
-        )
     branch = _step(["git", "rev-parse", "--abbrev-ref", "HEAD"], runner,
                    "Reading the current branch", report).strip()
     if branch == "HEAD":
@@ -319,24 +317,69 @@ def apply_update(root: Path | str | None = None, runner: Runner | None = None,
             "This checkout is on a detached HEAD. Switch to a branch "
             "(git switch main) and try again."
         )
+    dirty = any(line.strip() for line in status.splitlines())
+    stashed = False
+    if dirty:
+        step(1, "Saving local changes")
+        stash_message = f"Mariana Studio autostash {time.strftime('%Y-%m-%d %H:%M:%S')}"
+        output = _step(["git", "stash", "push", "-m", stash_message], runner,
+                       "Saving local changes", report)
+        # A race can make the tree clean between status and stash.  In that
+        # case git exits 0 without creating a stash; popping then would restore
+        # an unrelated older stash.
+        stashed = "no local changes to save" not in output.lower()
 
-    step(2, "Fetching the latest release")
-    _step(["git", "fetch", "--tags", "--prune", "origin"], runner,
-          "Fetching from GitHub", report)
+    try:
+        step(2, "Fetching the latest release")
+        _step(["git", "fetch", "--tags", "--prune", "origin"], runner,
+              "Fetching from GitHub", report)
 
-    step(3, "Fast-forwarding to the latest release")
-    _step(["git", "merge", "--ff-only", f"origin/{branch}"], runner,
-          "Updating the checkout", report)
+        step(3, "Fast-forwarding to the latest release")
+        _step(["git", "merge", "--ff-only", f"origin/{branch}"], runner,
+              "Updating the checkout", report)
+    except UpdateError:
+        if stashed:
+            step(3, "Restoring local changes")
+            code, output = runner(["git", "stash", "pop"], report)
+            if code != 0:
+                detail = _detail(output)
+                raise UpdateError(
+                    "The update failed and your local changes could not be restored "
+                    "automatically. They are saved in git stash; run `git stash list` "
+                    "and restore them by hand."
+                    + (f"\n{detail}" if detail else "")
+                ) from None
+        raise
+
+    restored = True
+    warning = ""
+    if stashed:
+        step(3, "Restoring local changes")
+        code, output = runner(["git", "stash", "pop"], report)
+        if code != 0:
+            restored = False
+            detail = _detail(output)
+            warning = (
+                "The new release is installed, but your local changes conflict with it "
+                "and could not be re-applied. They are safe in git stash: run "
+                "`git stash list` and restore them by hand."
+                + (f"\n{detail}" if detail else "")
+            )
 
     current = local_version(root)
     updated = current != previous
-    return {
+    outcome = {
         "previous_version": previous,
         "version": current,
         "branch": branch,
         "updated": updated,
         "restart_required": updated,
+        "stashed": stashed,
+        "restored": restored,
     }
+    if warning:
+        outcome["warning"] = warning
+    return outcome
 
 
 # ---------------------------------------------------------------------------

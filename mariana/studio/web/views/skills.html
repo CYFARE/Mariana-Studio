@@ -1,0 +1,25 @@
+<section id="skills-view" class="view hidden" aria-label="Skills">
+  <div class="skills-shell card">
+    <header class="skills-head">
+      <div class="grow">
+        <h2>Skills</h2>
+        <p class="muted small">Open-source instruction packs for coding, review, docs, security and analysis. Review a skill before loading it; loaded skills are offered to Chat and the IDE agent.</p>
+      </div>
+      <button id="skills-browser" class="button small ghost" type="button" title="Open the Studio browser here">Browser</button>
+      <button id="skills-download-page" class="button small ghost" type="button" title="Download the open page as Markdown">Download page</button>
+      <button id="skills-from-browser" class="button small" type="button" title="Draft a skill from the page open in the Studio browser">Create skill from page</button>
+      <button id="skills-refresh" class="button small" type="button">Refresh</button>
+    </header>
+    <div id="skills-tabs" class="tabs skills-tabs" role="tablist" aria-label="Skill views">
+      <button type="button" role="tab" data-tab="installed" aria-controls="skills-installed" aria-selected="true">Installed</button>
+      <button type="button" role="tab" data-tab="marketplace" aria-controls="skills-marketplace" aria-selected="false">Marketplace</button>
+    </div>
+    <div id="skills-installed" role="tabpanel" class="skills-panel">
+      <div id="skills-merge-bar" class="skills-merge-bar hidden"></div>
+      <div id="skills-installed-grid" class="skills-grid"></div>
+    </div>
+    <div id="skills-marketplace" role="tabpanel" class="skills-panel hidden">
+      <div id="skills-marketplace-grid" class="skills-grid"></div>
+    </div>
+  </div>
+</section>

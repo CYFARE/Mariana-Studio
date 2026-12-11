@@ -43,8 +43,8 @@
     },
   };
 
-  function download(filename, text, type = "application/json") {
-    const url = URL.createObjectURL(new Blob([text], { type }));
+  function downloadBlob(filename, blob) {
+    const url = URL.createObjectURL(blob);
     const link = h("a", { href: url, download: filename });
     document.body.append(link);
     link.click();
@@ -52,5 +52,9 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
-  Object.assign(Studio, { store, download });
+  function download(filename, text, type = "application/json") {
+    downloadBlob(filename, new Blob([text], { type }));
+  }
+
+  Object.assign(Studio, { store, download, downloadBlob });
 })();

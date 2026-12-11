@@ -221,16 +221,23 @@
   function renderEndpoints() {
     const list = Studio.ui.render($("endpoints-list"));
     if (!state.endpoints.length) {
-      list.append(h("div", { class: "span-all" }, Studio.ui.empty({ icon: "globe", title: "No saved endpoints", text: "Connect OpenAI, Anthropic, Ollama, llama.cpp, LM Studio, vLLM and compatible servers.", actions: [Studio.ui.button("Add endpoint", { kind: "primary", onclick: () => endpointDialog() })] })));
+      list.append(h("div", { class: "span-all" }, Studio.ui.empty({ icon: "globe", title: "No saved endpoints", text: "Connect OpenAI, Anthropic, Ollama, llama.cpp, LM Studio, vLLM and compatible servers, or sign in to a Claude, Kimi or Gemini plan.", actions: [Studio.ui.button("Add endpoint", { kind: "primary", onclick: () => endpointDialog() })] })));
       return;
     }
     for (const endpoint of state.endpoints) {
+      const entry = Studio.models.get(endpoint.id);
+      const account = entry && entry.detail ? entry.detail.account : "";
+      const meta = endpoint.auth === "oauth"
+        ? (entry && entry.available
+          ? `Signed in${account ? ` as ${account}` : ""}; uses this provider's plan.`
+          : (entry && entry.reason) || "Sign in again to use this endpoint.")
+        : endpoint.has_api_key ? "API key saved or available in the environment." : "No stored API key.";
       list.append(Studio.components.resultCard({
         glyph: "globe",
         title: endpoint.name,
-        subtitle: endpoint.kind,
+        subtitle: endpoint.auth === "oauth" ? `${endpoint.kind} · subscription login` : endpoint.kind,
         description: `${endpoint.model} · ${endpoint.base_url || "Provider default"}`,
-        meta: endpoint.has_api_key ? "API key saved or available in the environment." : "No stored API key.",
+        meta,
         actions: [
           Studio.ui.button("Chat", { small: true, kind: "primary", onclick: () => Studio.views.go("chat", { model: endpoint.id, new: "1" }) }),
           Studio.ui.button("Test", { small: true, onclick: async event => {
@@ -302,7 +309,18 @@
       value: JSON.stringify(settings.tool_permissions || { default: "allow", tools: {} }, null, 2) });
     const profiles = h("textarea", { rows: 4, spellcheck: false,
       value: JSON.stringify(settings.agent_profiles || {}, null, 2) });
-    form.append(h("h2", { text: "Discovery and runtime settings" }),
+    const themeModes = (Studio.theme && Studio.theme.modes) || [
+      { id: "system", label: "System" }, { id: "light", label: "Light" }, { id: "dark", label: "Dark" },
+    ];
+    const currentTheme = (Studio.theme && Studio.theme.current()) || "system";
+    const themeSelect = h("select", {}, themeModes.map(item => h("option", {
+      value: item.id, text: item.label, selected: item.id === currentTheme,
+    })));
+    themeSelect.addEventListener("change", () => Studio.theme.set(themeSelect.value));
+    form.append(h("h2", { text: "Appearance" }),
+      Studio.ui.field("Colour theme", themeSelect),
+      h("p", { class: "muted tiny", text: "Themes change surfaces, ink and accents together. System follows your desktop light/dark preference." }),
+      h("h2", { text: "Discovery and runtime settings" }),
       Studio.ui.field("Extra model folders (one per line)", dirs), h("label", { class: "check" }, discover, "Discover Ollama, llama.cpp, LM Studio, GPT4All, Jan and Hugging Face cache models"),
       h("div", { class: "form-grid three" }, Studio.ui.field("GGUF runtime", runtime), Studio.ui.field("llama-server binary", binary), Studio.ui.field("GPU layers", layers)),
       h("div", { class: "form-grid" }, Studio.ui.field("Ollama URL", url), Studio.ui.field("Unload managed runtime after idle minutes (0 = never)", idle)),

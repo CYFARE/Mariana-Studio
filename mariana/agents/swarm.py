@@ -74,7 +74,8 @@ MESSAGE_KINDS = ("message", "request", "response", "review", "feedback", "status
 # checks apply to the file-shaped subset below.
 WRITE_TOOLS = frozenset({
     "file.write", "file.edit", "file.delete", "shell.exec", "env.create", "env.run",
-    "browser.act", "browser.screenshot", "download.fetch",
+    "browser.act", "browser.screenshot", "browser.dom", "browser.eval",
+    "browser.context", "browser.session", "download.fetch",
 })
 FILE_WRITE_TOOLS = frozenset({"file.write", "file.edit", "file.delete", "download.fetch"})
 VERSIONED_WRITE_TOOLS = frozenset({"file.write", "file.edit"})
@@ -141,6 +142,7 @@ READ_TOOL_HINTS = {
     "csv.read": "Read a CSV or TSV file as records.",
     "news.headlines": "Read a public RSS/Atom news feed; returns dated headlines with sources and links.",
     "browser.fetch": "Render a page in a headless browser and return its visible text.",
+    "skill.search": "Search the installed skill graph for relevant skills.",
     "skill.read": "Load a SKILL.md instruction pack.",
 }
 # Read-only tools whose results can be reused inside one swarm.  A write tool
@@ -152,8 +154,8 @@ READ_TOOL_HINTS = {
 CACHEABLE_TOOLS = frozenset({
     "file.read", "file.search", "file.tree", "file.list", "file.inspect",
     "image.inspect", "env.inspect", "code.outline", "code.diagnostics",
-    "git.inspect", "csv.read", "skill.read", "http.fetch", "news.headlines",
-    "browser.fetch",
+    "git.inspect", "csv.read", "skill.search", "skill.read", "http.fetch",
+    "news.headlines", "browser.fetch",
 })
 NETWORK_TOOLS = frozenset({"http.fetch", "news.headlines", "browser.fetch"})
 TOOL_CACHE_TTL = 120.0
@@ -2543,8 +2545,13 @@ class SwarmCoordinator:
                     ref=member.intent_id, round_no=self.round)
 
     def _apply_criteria(self, value, *, status: str = "done",
-                        actor: str = "leader") -> int:
-        """Match named criteria to graph nodes and update their evidence status."""
+                        actor: str = "leader", report: bool = False):
+        """Match named criteria to graph nodes and update their evidence status.
+
+        Returns the number of changed nodes, or ``(changed, matched, attempted)``
+        when ``report`` is set.  The settlement uses the match counts to avoid
+        promoting criteria the leader never actually identified.
+        """
         if isinstance(value, dict):
             value = value.get("criteria", value.get("items", [value]))
         if isinstance(value, str):
@@ -2558,11 +2565,14 @@ class SwarmCoordinator:
         by_id = {node["id"]: node for node in criteria}
         by_text = {node["label"].lower(): node for node in criteria}
         changed = 0
+        matched = 0
+        attempted = 0
         for item in list(value)[:12]:
             if isinstance(item, str):
                 item = {"text": item}
             if not isinstance(item, dict):
                 continue
+            attempted += 1
             identifier = _clean_id(item.get("id") or item.get("criterion") or "", "")
             label = _clean_text(item.get("text") or item.get("label") or "", 160)
             if not label and isinstance(item.get("criterion"), str) \
@@ -2587,6 +2597,7 @@ class SwarmCoordinator:
                         node = ranked[0]
             if node is None:
                 continue
+            matched += 1
             new_status = str(item.get("status") or status).lower()
             if new_status not in NODE_STATUSES:
                 new_status = status
@@ -2601,11 +2612,21 @@ class SwarmCoordinator:
                     ref=node["id"], round_no=self.round)
         if changed:
             self._emit_mission("Success criteria updated", debounce=True)
-        return changed
+        return (changed, matched, attempted) if report else changed
 
     def _settle_criteria(self) -> None:
-        """Record the leader's final criterion verdict after a structured synthesis."""
-        self._apply_criteria(self.unmet_criteria, status="blocked")
+        """Record the leader's final criterion verdict after a structured synthesis.
+
+        The leader's ``unmet_criteria`` list is the explicit negative verdict.
+        When any entry cannot be matched to a criterion, the remaining open
+        criteria stay open instead of being reported as done: a ledger that says
+        "tests fail" was both unmet and complete is worse than an open item.
+        """
+        if self.unmet_criteria:
+            _, matched, attempted = self._apply_criteria(
+                self.unmet_criteria, status="blocked", report=True)
+            if attempted and matched < attempted:
+                return
         changed = 0
         for node in self._graph.find("criterion"):
             if node["status"] in {"open", "active"}:

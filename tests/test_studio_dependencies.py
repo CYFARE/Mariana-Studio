@@ -20,10 +20,10 @@ def registry():
     instance.close()
 
 
-def manager(registry, settings=None):
+def manager(registry, settings=None, browser_ready=False):
     return DependencyManager(
         ROOT, registry, settings or (lambda: {"auto_install_dependencies": False}),
-        requirements_root=ROOT,
+        requirements_root=ROOT, browser_ready=lambda: browser_ready,
     )
 
 
@@ -38,12 +38,16 @@ def test_status_lists_groups_and_missing_packages(registry, monkeypatch):
         lambda name: "1.0" if name in {"torch", "numpy"} else None,
     )
     status = instance.status()
-    assert [group["id"] for group in status["groups"]] == ["core", "finetune", "export", "data"]
-    assert status["missing"] == ["finetune", "export", "data"]
+    assert [group["id"] for group in status["groups"]] == [
+        "core", "finetune", "export", "data", "browser"]
+    assert status["missing"] == ["finetune", "export", "data", "browser"]
     assert status["missing_packages"] == [
         "transformers", "safetensors", "bitsandbytes", "accelerate",
         "gguf", "onnx", "onnxruntime", "datasets", "huggingface-hub", "pyarrow",
+        "playwright",
     ]
+    browser = next(group for group in status["groups"] if group["id"] == "browser")
+    assert browser["runtime_missing"] is True and browser["runtime"]["ready"] is False
     assert status["installed"] is False and status["auto_install"] is False
     assert status["pip"] is True and status["busy"] is False and status["job"] is None
     assert status["python"] == sys.executable
@@ -151,6 +155,53 @@ def test_a_second_install_returns_the_active_job(registry, monkeypatch):
     assert settled(registry, first["job"]["id"])["status"] == "completed"
 
 
+def test_the_browser_group_installs_playwright_then_chromium(registry, monkeypatch):
+    instance = manager(registry, browser_ready=False)
+    calls = []
+
+    def fake_run(job, command, **kwargs):
+        calls.append(command)
+        return 0
+
+    monkeypatch.setattr(registry, "run_process", fake_run)
+    started = instance.install(["browser"])
+    job = settled(registry, started["job"]["id"])
+    assert job["status"] == "completed"
+    assert len(calls) == 2
+    assert calls[0][-1].endswith("requirements-browser.txt")
+    assert calls[1][1:] == ["-m", "playwright", "install", "chromium"]
+    assert any("Chromium is ready" in line for line in job["logs"])
+
+
+def test_a_ready_browser_runtime_skips_the_chromium_download(registry, monkeypatch):
+    instance = manager(registry, browser_ready=True)
+    calls = []
+
+    def fake_run(job, command, **kwargs):
+        calls.append(command)
+        return 0
+
+    monkeypatch.setattr(registry, "run_process", fake_run)
+    started = instance.install(["browser"])
+    job = settled(registry, started["job"]["id"])
+    assert job["status"] == "completed"
+    assert len(calls) == 1
+    assert calls[0][-1].endswith("requirements-browser.txt")
+    assert any("skipping the browser download" in line for line in job["logs"])
+
+
+def test_an_installed_playwright_package_without_a_browser_is_missing(registry, monkeypatch):
+    instance = manager(registry, browser_ready=False)
+    monkeypatch.setattr(instance, "_installed", lambda name: "1.0")
+    status = instance.status()
+    browser = next(group for group in status["groups"] if group["id"] == "browser")
+    assert browser["missing"] == []
+    assert browser["runtime_missing"] is True
+    assert status["missing"] == ["browser"]
+    assert "playwright" not in status["missing_packages"]
+    assert status["installed"] is False
+
+
 def test_missing_requirement_file_is_reported(registry, tmp_path):
     instance = DependencyManager(
         ROOT, registry, lambda: {"auto_install_dependencies": False},
@@ -158,7 +209,7 @@ def test_missing_requirement_file_is_reported(registry, tmp_path):
     )
     status = instance.status()
     assert all(group["error"].endswith("is missing from the Mariana repository") for group in status["groups"])
-    assert status["errors"] == ["core", "finetune", "export", "data"]
+    assert status["errors"] == ["core", "finetune", "export", "data", "browser"]
     assert status["missing"] == [] and status["installed"] is False
     with pytest.raises(BadRequestError, match="is missing"):
         instance.install(["finetune"])

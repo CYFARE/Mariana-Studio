@@ -42,6 +42,7 @@ EXTRAS = {
     "data": "requirements-data.txt",
     "export": "requirements-export.txt",
     "finetune": "requirements-finetune.txt",
+    "browser": "requirements-browser.txt",
 }
 _VERSION = re.compile(r"^(\d+)\.(\d+)(?:\.(\d+))?$")
 _VERSION_FIELD = re.compile(r"^(\d+\.\d+(?:\.\d+)?)")
@@ -693,6 +694,13 @@ def install_requirements(python: Path, requirements: Path) -> None:
     ], f"Installing {requirements.name}")
 
 
+def install_browser(python: Path) -> None:
+    """Download the Chromium build used by the IDE browser panel."""
+    print("Downloading Chromium for the embedded browser…")
+    _stream([str(python), "-m", "playwright", "install", "chromium"],
+            "Downloading Chromium for Playwright")
+
+
 def verify_environment(python: Path) -> dict:
     """Import PyTorch and NumPy inside the venv and report the available devices."""
     code, output = _capture([str(python), "-c", VERIFY_SCRIPT])
@@ -742,7 +750,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--extras", metavar="LIST", default="",
-        help="optional groups to install: data,export,finetune (or all)",
+        help="optional groups to install: data,export,finetune,browser (or all)",
     )
     parser.add_argument(
         "--recreate", action="store_true",
@@ -842,8 +850,10 @@ def run(args: argparse.Namespace) -> int:
     for extra in extras:
         try:
             install_requirements(python, root / EXTRAS[extra])
+            if extra == "browser":
+                install_browser(python)
         except SetupError as error:
-            print(f"Warning: optional group {extra!r} was not installed: {error}")
+            print(f"Warning: optional group {extra!r} was not fully installed: {error}")
             failed_extras.append(extra)
 
     details = verify_environment(python)

@@ -173,6 +173,17 @@ def _primary_values(tool_type: str, arguments: dict) -> list[str]:
                 values.append(_permission_path(arguments[key]))
         values.extend(_browser_action_values(arguments))
         return [value for value in values if value]
+    if tool_type in {"browser.dom", "browser.eval", "browser.context", "browser.session"}:
+        keys = {
+            "browser.dom": ("url", "action", "selector", "attribute"),
+            "browser.eval": ("url", "expression"),
+            "browser.context": ("url", "action"),
+            "browser.session": ("url", "action", "domain", "snapshot", "name", "key"),
+        }[tool_type]
+        values = [str(arguments.get(key) or "") for key in keys]
+        if tool_type == "browser.context" and isinstance(arguments.get("headers"), dict):
+            values.extend(str(key) for key in arguments["headers"])
+        return [value for value in values if value]
     keys = {
         "shell.exec": ("command",),
         "env.run": ("command", "venv"),

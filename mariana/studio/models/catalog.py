@@ -33,6 +33,7 @@ KIND_LABELS = {
     "openai": "OpenAI-compatible",
     "ollama": "Ollama",
     "anthropic": "Anthropic",
+    "gemini": "Google Gemini",
 }
 SOURCE_LABELS = {
     "workspace": "This workspace",
@@ -73,6 +74,9 @@ FINETUNE_REASONS = {
         "Use the provider's own fine-tuning service, or pick a downloadable model."
     ),
     "anthropic": (
+        "This model runs on a remote server, so its weights are not available locally."
+    ),
+    "gemini": (
         "This model runs on a remote server, so its weights are not available locally."
     ),
     "mariana-ncm-tokenizer": "Fine-tune the NCM generator checkpoint, not its tokenizer.",

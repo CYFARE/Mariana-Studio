@@ -119,6 +119,13 @@
 .chat-compose { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-3) var(--space-4); border-top: 1px solid var(--border); }
 .chat-compose textarea { max-height: 180px; overflow-y: auto; resize: none; }
 .chat-compose.dragging { outline: 2px dashed var(--accent); outline-offset: -4px; border-radius: var(--radius); }
+.chat-compose { position: relative; }
+.chat-compose.dragging::after, .ide-compose.dragging::after {
+  content: "Drop files to attach"; position: absolute; inset: 0; z-index: 2;
+  display: flex; align-items: center; justify-content: center;
+  color: var(--accent); background: var(--accent-soft);
+  border-radius: var(--radius); font-size: var(--text-sm); font-weight: 600;
+  pointer-events: none; opacity: .94; }
 .chat-compose-meta { align-items: center; }
 .reasoning-live { padding: var(--space-2) var(--space-3); color: var(--muted); background: var(--panel-soft); border-radius: var(--radius-sm); white-space: pre-wrap; }
 
@@ -293,6 +300,50 @@
 .update-preflight strong { color: var(--warning); }
 .update-panel .install-mark { background: linear-gradient(135deg, var(--accent-strong), var(--accent)); }
 .update-panel.completed .install-mark { background: var(--success); }
+
+/* -- skills ---------------------------------------------------------------- */
+.skills-shell { display: flex; flex-direction: column; gap: var(--space-3);
+  padding: var(--space-4); min-height: 0; }
+.skills-head { display: flex; align-items: flex-start; gap: var(--space-3); }
+.skills-head h2 { margin: 0 0 2px; font-size: var(--text-lg); }
+.skills-head p { margin: 0; max-width: 760px; }
+.skills-tabs { flex: none; }
+.skills-panel { min-height: 0; }
+.skills-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: var(--space-3); align-items: start; }
+.skills-card { display: flex; flex-direction: column; gap: var(--space-2);
+  padding: var(--space-3); background: var(--panel);
+  border: 1px solid var(--border); border-radius: var(--radius);
+  box-shadow: var(--shadow-sm); }
+.skills-card-head { display: flex; align-items: flex-start; gap: var(--space-2); }
+.skills-card-head h3 { margin: 0 0 2px; font-size: var(--text-md); }
+.skills-card-head p { margin: 0; min-height: 2.6em; }
+.skills-card-head > .icon { color: var(--subtle); flex: none; margin-top: 2px; }
+.skills-select { margin-top: 3px; flex: none; }
+.skills-meta { display: flex; flex-wrap: wrap; gap: 4px; }
+.skills-actions { display: flex; flex-wrap: wrap; gap: var(--space-1); margin-top: auto; }
+.skills-merge-bar { display: flex; align-items: center; gap: var(--space-2);
+  padding: var(--space-2) var(--space-3); margin-bottom: var(--space-3);
+  background: var(--accent-soft); border: 1px solid var(--accent-border);
+  border-radius: var(--radius); }
+.skills-review-head { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
+.skills-review-summary { margin: var(--space-2) 0; font-size: var(--text-md); }
+.skills-flags { display: flex; flex-direction: column; gap: var(--space-2);
+  margin: 0; padding: 0; list-style: none; }
+.skills-flag { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px var(--space-2);
+  padding: var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--panel-soft); }
+.skills-flag code { overflow-wrap: anywhere; font-size: var(--text-xs); }
+.skills-flag .muted { grid-column: 2; }
+.skills-preview { max-height: 46vh; overflow: auto; margin: 0; padding: var(--space-3);
+  background: var(--log-bg); color: var(--log-text); border: 1px solid var(--border);
+  border-radius: var(--radius-sm); font-family: var(--font-mono); font-size: var(--text-xs);
+  white-space: pre-wrap; }
+.skills-eval-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: var(--space-3); }
+.skills-eval h3 { margin: 0 0 4px; font-size: var(--text-sm); }
+.skills-eval ul { margin: 0; padding-left: 18px; }
+.skills-eval li { margin: 2px 0; font-size: var(--text-sm); }
 
 @media (hover: none) {
   .message-actions, .code-block .code-copy, .message .code-block .code-preview { opacity: 1; }

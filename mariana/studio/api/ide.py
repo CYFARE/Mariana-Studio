@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import threading
 from pathlib import Path
+from urllib.parse import quote
 
-from ..errors import BadRequestError, StudioError
-from ..http import EventStream, Response, Router, accepted, created
+from ..browser import MAX_URL_CHARS
+from ..errors import BadRequestError
+from ..http import EventStream, Response, Router, accepted, created, guarded_stream
 from ..ide import MAX_FILE_BYTES, MAX_READ_LINES
-from ..validation import flag
+from ..validation import choice, flag, number, text
 
 router = Router()
 SPEC = Path(__file__).resolve().parents[3] / "docs" / "ide.md"
@@ -264,23 +266,22 @@ def run_terminal(app, request):
     body = request.json
     app.ide.workspace_path(request.params["id"])  # fail with 404 before opening a stream
     cancelled = threading.Event()
+    events = app.ide.terminal_stream(
+        request.params["id"], body.get("command"),
+        cwd=body.get("cwd") or "", timeout=body.get("timeout"),
+        cancelled=cancelled,
+    )
+    return guarded_stream(events, cancelled)
 
-    def events():
-        try:
-            yield from app.ide.terminal_stream(
-                request.params["id"], body.get("command"),
-                cwd=body.get("cwd") or "", timeout=body.get("timeout"),
-                cancelled=cancelled,
-            )
-        except StudioError as error:
-            yield {"type": "error", **error.payload()}
-        except Exception as error:  # noqa: BLE001 - the stream has started; report in-band
-            yield {"type": "error", "error": str(error) or type(error).__name__,
-                   "code": "server_error"}
-        finally:
-            cancelled.set()
 
-    return EventStream(events())
+@router.post("/api/ide/workspaces/{id}/terminal/suggest")
+def suggest_terminal_command(app, request):
+    """Turn a natural-language request into one command for the user to confirm."""
+    body = request.json
+    return app.ide.suggest_command(
+        request.params["id"], body.get("prompt"), cwd=body.get("cwd") or "",
+        history=body.get("history") or "", model=body.get("model") or "",
+    )
 
 
 @router.post("/api/ide/workspaces/{id}/search")
@@ -448,6 +449,97 @@ def delete_session(app, request):
     """Delete a coding conversation, its saved runs and its snapshots."""
     app.ide.delete_session(request.params["session_id"])
     return {"deleted": True, "id": request.params["session_id"]}
+
+
+@router.get("/api/ide/browser")
+def read_browser(app, request):
+    """The embedded browser panel: availability, engine and current page."""
+    return {"browser": app.browser.status()}
+
+
+@router.post("/api/ide/browser/start")
+def start_browser(app, request):
+    """Start the persistent browser with its saved profile."""
+    return {"browser": app.browser.start()}
+
+
+@router.post("/api/ide/browser/open")
+def open_browser(app, request):
+    """Navigate the panel to a URL the user typed."""
+    body = request.json
+    # Read one character past the limit so an overlong URL is rejected instead of
+    # being silently truncated into a different, navigable address.
+    url = text(body, "url", "", MAX_URL_CHARS + 1)
+    if not url:
+        raise BadRequestError("Enter a URL to open in the browser")
+    return {"browser": app.browser.navigate(url)}
+
+
+@router.post("/api/ide/browser/action")
+def run_browser_action(app, request):
+    """Go back, forward or reload the panel's page."""
+    body = request.json
+    action = choice(body, "action", "reload", ("back", "forward", "reload"), "action")
+    return {"browser": app.browser.action(action)}
+
+
+@router.post("/api/ide/browser/input")
+def forward_browser_input(app, request):
+    """Forward one click, scroll, typed string or key press to the page."""
+    body = request.json
+    kind = choice(body, "kind", "click",
+                  ("click", "dblclick", "move", "scroll", "text", "key"), "kind")
+    event = {"kind": kind}
+    if kind in {"click", "dblclick", "move"}:
+        event["x"] = number(body, "x", 0, -10_000, 10_000, cast=float)
+        event["y"] = number(body, "y", 0, -10_000, 10_000, cast=float)
+    elif kind == "scroll":
+        event["dx"] = number(body, "dx", 0, -10_000, 10_000)
+        event["dy"] = number(body, "dy", 0, -10_000, 10_000)
+        if "x" in body or "y" in body:
+            event["x"] = number(body, "x", 0, -10_000, 10_000, cast=float)
+            event["y"] = number(body, "y", 0, -10_000, 10_000, cast=float)
+    elif kind == "text":
+        # Do not strip: a trailing space is a real keystroke between words.
+        raw = body.get("text")
+        event["text"] = "" if raw is None else str(raw)[:20_000]
+        if not event["text"]:
+            raise BadRequestError("No text to type")
+    elif kind == "key":
+        event["key"] = text(body, "key", "", 40)
+        if not event["key"]:
+            raise BadRequestError("A key name is required")
+    return {"browser": app.browser.input(event)}
+
+
+@router.post("/api/ide/browser/context")
+def browser_context(app, request):
+    """Inspect or change the panel's tabs, viewport, headers and emulation."""
+    return {"context": app.browser.context(request.json)}
+
+
+@router.post("/api/ide/browser/session")
+def browser_session(app, request):
+    """Inspect or change cookies, storage and session snapshots; values stay redacted."""
+    return {"session": app.browser.session(request.json)}
+
+
+@router.get("/api/ide/browser/frame")
+def read_browser_frame(app, request):
+    """The newest JPEG frame of the panel viewport (204 while one is pending)."""
+    data, meta = app.browser.frame()
+    headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+    if meta.get("url"):
+        headers["X-Browser-Url"] = quote(str(meta["url"])[:2048], safe="")
+    if meta.get("title"):
+        headers["X-Browser-Title"] = quote(str(meta["title"])[:512], safe="")
+    return Response(data or b"", 204 if data is None else 200, "image/jpeg", headers)
+
+
+@router.delete("/api/ide/browser")
+def stop_browser(app, request):
+    """Stop the browser process; the saved profile and its sign-ins remain."""
+    return {"browser": app.browser.close_browser()}
 
 
 @router.post("/api/ide/sessions/{session_id}/revert")

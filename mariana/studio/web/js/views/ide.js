@@ -14,8 +14,8 @@
   const TERMINAL_OUTPUT_CHARS = 200_000;
   const TERMINAL_OMITTED = "[… earlier output omitted; the panel keeps the newest output …]\n";
   const TERMINAL_HISTORY = 100;
-  const SHELL_DISABLED_TEXT = ("Shell is disabled on this server. Enable OS access in Models "
-    + "settings or start Studio with MARIANA_AGENT_ALLOW_SHELL=1.\n");
+  const SHELL_DISABLED_TEXT = ("Shell is disabled on this server. Enable OS access in "
+    + "Settings → Workbench or start Studio with MARIANA_AGENT_ALLOW_SHELL=1.\n");
   const MAX_SAFE_EDIT_BYTES = 1_500_000;
   const MAX_RENDERED_ENTRIES = 160;
   const THINKING_LIVE_CHARS = 120_000;
@@ -61,6 +61,7 @@
   ];
 
   let layout = null;
+  let layoutAnimating = false;
   const expandedEntries = new WeakMap();
   const MAX_RECENT_FILES = 20;
   const DEFAULT_EDITOR_FONT = 13;
@@ -199,10 +200,15 @@
       terminalOpen: false,
       terminalCwd: "",
       terminalOutput: "",
+      terminalDraft: "",
+      terminalFollow: true,
+      terminalScrollTop: 0,
       terminalHistory: [],
       terminalHistoryIndex: -1,
       terminalBusy: false,
+      terminalSuggesting: false,
       terminalController: null,
+      teamOpen: false,
     };
     state.data.set(id, project);
     return project;
@@ -418,13 +424,15 @@
   function setFocusMode(on, options = {}) {
     state.focusMode = Boolean(on);
     Studio.store.set("ide-focus-mode", state.focusMode);
-    applyFocusMode();
-    if (layout) layout.apply();
     const project = activeProject();
-    if (!state.focusMode && project && isActive(project)) {
-      renderHiddenPanes(project);
-      refreshContextPreview(project);
-    }
+    withLayoutAnimation(() => {
+      applyFocusMode();
+      if (layout) layout.apply();
+      if (!state.focusMode && project && isActive(project)) {
+        renderHiddenPanes(project);
+        refreshContextPreview(project);
+      }
+    });
     if (!options.silent) {
       Studio.toast(state.focusMode
         ? "Focus mode: editor only. Ctrl+Alt+Z restores the panels."
@@ -601,24 +609,349 @@
       "hidden", !(project && project.terminalOpen));
     const available = terminalAvailable();
     const busy = Boolean(project && project.terminalBusy);
+    const suggesting = Boolean(project && project.terminalSuggesting);
     const input = $("ide-terminal-input");
     input.disabled = !project || !available || busy;
     input.placeholder = !available ? "Shell is disabled on this server"
-      : busy ? "A command is running…" : "Type a command and press Enter";
+      : busy ? "A command is running…" : "Type a command, or ask with ? (e.g. ? find the largest files)";
     $("ide-terminal-run").disabled = input.disabled;
+    const ask = $("ide-terminal-ai");
+    ask.disabled = !project || !available || busy || suggesting;
+    ask.setAttribute("aria-busy", String(suggesting));
     $("ide-terminal-stop").classList.toggle("hidden", !busy);
+  }
+
+  function applyTerminalSide(project) {
+    const column = $("ide-editor-column");
+    if (!column) return;
+    const detached = Studio.panels && Studio.panels.get("ide-terminal")
+      && Studio.panels.get("ide-terminal").floating;
+    const right = Studio.store.get("ide-terminal-side", "bottom") === "right";
+    column.classList.toggle("terminal-right",
+      !detached && right && Boolean(project && project.terminalOpen));
+    const grip = $("ide-terminal-grip");
+    if (grip) grip.setAttribute("aria-orientation", right ? "vertical" : "horizontal");
+    applyTerminalSize();
+    paintTerminalGrip(right, terminalSize(right));
+  }
+
+  function terminalSize(right) {
+    const key = right ? "ide-right-dock-width" : "ide-terminal-height";
+    const fallback = right ? 420 : 240;
+    const stored = Number(Studio.store.get(key, fallback));
+    return clampTerminalSize(right, Number.isFinite(stored) ? stored : fallback);
+  }
+
+  function clampTerminalSize(right, value) {
+    if (!right) return Math.max(120, Math.min(600, value));
+    const column = $("ide-editor-column");
+    const width = column ? column.clientWidth : 0;
+    // Leave room for the editor; a hidden column keeps the stored preference.
+    const room = width > 260 ? width - 260 : 900;
+    return Math.max(220, Math.min(900, room, value));
+  }
+
+  function paintTerminalSize(right, value) {
+    const column = $("ide-editor-column");
+    if (!column) return;
+    column.style.setProperty(right ? "--ide-right-dock-width" : "--ide-terminal-height",
+      `${value}px`);
+  }
+
+  function paintTerminalGrip(right, value) {
+    const grip = $("ide-terminal-grip");
+    if (!grip) return;
+    const minimum = right ? 220 : 120;
+    const maximum = right ? 900 : 600;
+    const size = Math.round(value);
+    grip.setAttribute("aria-orientation", right ? "vertical" : "horizontal");
+    grip.setAttribute("aria-valuemin", String(minimum));
+    grip.setAttribute("aria-valuemax", String(maximum));
+    grip.setAttribute("aria-valuenow", String(size));
+    grip.setAttribute("aria-valuetext", `Terminal ${right ? "width" : "height"} ${size} pixels`);
+    grip.title = "Terminal: drag to resize · double-click or Enter to hide";
+  }
+
+  function applyTerminalSize() {
+    paintTerminalSize(true, terminalSize(true));
+    paintTerminalSize(false, terminalSize(false));
+  }
+
+  function wireTerminalResize() {
+    const grip = $("ide-terminal-grip");
+    if (!grip) return;
+    let drag = null;
+    const current = () => $("ide-editor-column").classList.contains("terminal-right");
+    const commit = (right, value) => {
+      const size = clampTerminalSize(right, value);
+      paintTerminalSize(right, size);
+      paintTerminalGrip(right, size);
+      return size;
+    };
+    const close = () => toggleTerminal(activeProject(), false);
+    grip.addEventListener("pointerdown", event => {
+      if (event.button !== 0) return;
+      const right = current();
+      const size = terminalSize(right);
+      drag = { right, start: right ? event.clientX : event.clientY, size, last: size, snap: false };
+      grip.setPointerCapture(event.pointerId);
+      grip.classList.add("dragging");
+      grip.classList.remove("snap");
+      document.body.classList.add(right ? "pane-resizing-x" : "pane-resizing-y");
+      const column = $("ide-editor-column");
+      if (column) column.classList.add("resizing");
+      event.preventDefault();
+    });
+    grip.addEventListener("pointermove", event => {
+      if (!drag) return;
+      const delta = drag.right ? drag.start - event.clientX : drag.start - event.clientY;
+      const minimum = drag.right ? 220 : 120;
+      const wanted = drag.size + delta;
+      drag.snap = wanted < minimum - 48;
+      grip.classList.toggle("snap", drag.snap);
+      drag.last = commit(drag.right, wanted);
+    });
+    const finish = (event, cancelled) => {
+      if (!drag) return;
+      const snap = drag.snap;
+      const right = drag.right;
+      const last = drag.last;
+      drag = null;
+      grip.classList.remove("dragging", "snap");
+      document.body.classList.remove("pane-resizing-x", "pane-resizing-y");
+      const column = $("ide-editor-column");
+      if (column) column.classList.remove("resizing");
+      if (event && grip.hasPointerCapture(event.pointerId)) {
+        grip.releasePointerCapture(event.pointerId);
+      }
+      if (cancelled) {
+        applyTerminalSide(activeProject());
+      } else if (snap) {
+        close();
+      } else {
+        Studio.store.set(right ? "ide-right-dock-width" : "ide-terminal-height", last);
+      }
+    };
+    grip.addEventListener("pointerup", event => finish(event, false));
+    grip.addEventListener("pointercancel", event => finish(event, true));
+    grip.addEventListener("dblclick", event => {
+      event.preventDefault();
+      close();
+    });
+    grip.addEventListener("keydown", event => {
+      const right = current();
+      const step = event.shiftKey ? 48 : 16;
+      const grow = right ? "ArrowLeft" : "ArrowUp";
+      const shrink = right ? "ArrowRight" : "ArrowDown";
+      if (event.key === "Enter" || event.key === " " || event.key === "Home") {
+        event.preventDefault();
+        close();
+        return;
+      }
+      if (event.key === "End") {
+        event.preventDefault();
+        const value = commit(right, right ? 900 : 600);
+        Studio.store.set(right ? "ide-right-dock-width" : "ide-terminal-height", value);
+        return;
+      }
+      if (![grow, shrink].includes(event.key)) return;
+      event.preventDefault();
+      const size = terminalSize(right);
+      const value = commit(right, size + (event.key === grow ? step : -step));
+      Studio.store.set(right ? "ide-right-dock-width" : "ide-terminal-height", value);
+    });
+  }
+
+  /* -- team panel ---------------------------------------------------------- */
+  function teamSide() {
+    return Studio.store.get("ide-team-side", "bottom") === "right" ? "right" : "bottom";
+  }
+
+  function teamSize(right) {
+    const key = right ? "ide-team-width" : "ide-team-height";
+    const fallback = right ? 380 : 320;
+    const stored = Number(Studio.store.get(key, fallback));
+    const value = Number.isFinite(stored) ? stored : fallback;
+    return right ? Math.max(220, Math.min(760, value)) : Math.max(180, Math.min(600, value));
+  }
+
+  function paintTeamSize(right, value) {
+    const column = $("ide-editor-column");
+    if (!column) return;
+    column.style.setProperty(right ? "--ide-team-width" : "--ide-team-height", `${value}px`);
+  }
+
+  function paintTeamGrip(right, value) {
+    const grip = $("ide-team-grip");
+    if (!grip) return;
+    const size = Math.round(value);
+    grip.setAttribute("aria-orientation", right ? "vertical" : "horizontal");
+    grip.setAttribute("aria-valuemin", String(right ? 220 : 180));
+    grip.setAttribute("aria-valuemax", String(right ? 760 : 600));
+    grip.setAttribute("aria-valuenow", String(size));
+    grip.setAttribute("aria-valuetext", `Team panel ${right ? "width" : "height"} ${size} pixels`);
+  }
+
+  function applyTeamSide(project) {
+    const column = $("ide-editor-column");
+    if (!column) return;
+    const detached = Studio.panels && Studio.panels.get("ide-team")
+      && Studio.panels.get("ide-team").floating;
+    const open = Boolean(project && project.teamOpen);
+    const right = !detached && open && teamSide() === "right";
+    column.classList.toggle("team-right", right);
+    const grip = $("ide-team-grip");
+    if (grip) grip.setAttribute("aria-orientation", right ? "vertical" : "horizontal");
+    paintTeamSize(false, teamSize(false));
+    paintTeamSize(true, teamSize(true));
+    paintTeamGrip(right, teamSize(right));
+    const toggle = $("ide-team-toggle");
+    if (toggle) toggle.setAttribute("aria-pressed", String(open));
+    const panel = $("ide-team");
+    if (panel) panel.classList.toggle("hidden", !open);
+  }
+
+  function setTeamDock(side, options = {}) {
+    const next = side === "right" ? "right" : "bottom";
+    if (next === teamSide()) return;
+    if (next === "right") {
+      // The editor column has one right-hand column; the team panel joins it.
+      Studio.store.set("ide-terminal-side", "bottom");
+      Studio.store.set("ide-browser-side", "bottom");
+      applyTerminalSide(activeProject());
+      if (Studio.browserPanel) Studio.browserPanel.applySide();
+    }
+    Studio.store.set("ide-team-side", next);
+    withLayoutAnimation(() => applyTeamSide(activeProject()));
+    if (!options.silent) Studio.toast(`Team panel docked at the ${next}.`, "success");
+  }
+
+  function setTeamPanelSize(value) {
+    const right = teamSide() === "right";
+    const wanted = Number(value);
+    const size = right ? Math.max(220, Math.min(760, wanted)) : Math.max(180, Math.min(600, wanted));
+    Studio.store.set(right ? "ide-team-width" : "ide-team-height", size);
+    paintTeamSize(right, size);
+    paintTeamGrip(right, size);
+  }
+
+  function toggleTeam(project, next) {
+    if (!project || !project.id) {
+      Studio.toast("Open a project first.", "info");
+      return;
+    }
+    project.teamOpen = next === undefined ? !project.teamOpen : Boolean(next);
+    if (project.teamOpen && teamSide() === "right" && terminalDock() === "right") {
+      Studio.store.set("ide-terminal-side", "bottom");
+      applyTerminalSide(project);
+    }
+    applyTeamSide(project);
+    if (Studio.teamPanel) {
+      if (project.teamOpen) Studio.teamPanel.activate();
+      else Studio.teamPanel.deactivate();
+    }
+    if (!project.teamOpen) {
+      const active = document.activeElement;
+      if (active && active.closest && active.closest("#ide-team")) {
+        $("ide-team-toggle").focus({ preventScroll: true });
+      }
+      if (Studio.teamPanel && Studio.teamPanel.room) {
+        Studio.toast("The team call continues in the background; open Team and choose "
+          + "Leave to hang up.", "info");
+      }
+    }
+  }
+
+  function wireTeamResize() {
+    const grip = $("ide-team-grip");
+    if (!grip) return;
+    let drag = null;
+    const current = () => $("ide-editor-column").classList.contains("team-right");
+    const commit = (right, wanted) => {
+      const size = right ? Math.max(220, Math.min(760, wanted)) : Math.max(180, Math.min(600, wanted));
+      paintTeamSize(right, size);
+      paintTeamGrip(right, size);
+      return size;
+    };
+    const close = () => toggleTeam(activeProject(), false);
+    grip.addEventListener("pointerdown", event => {
+      if (event.button !== 0) return;
+      const right = current();
+      drag = { right, start: right ? event.clientX : event.clientY, size: teamSize(right), last: 0 };
+      grip.setPointerCapture(event.pointerId);
+      grip.classList.add("dragging");
+      document.body.classList.add(right ? "pane-resizing-x" : "pane-resizing-y");
+      event.preventDefault();
+    });
+    grip.addEventListener("pointermove", event => {
+      if (!drag) return;
+      const delta = drag.right ? drag.start - event.clientX : drag.start - event.clientY;
+      drag.last = commit(drag.right, drag.size + delta);
+    });
+    const finish = (event, cancelled) => {
+      if (!drag) return;
+      const right = drag.right;
+      const last = drag.last;
+      drag = null;
+      grip.classList.remove("dragging");
+      document.body.classList.remove("pane-resizing-x", "pane-resizing-y");
+      if (event && grip.hasPointerCapture(event.pointerId)) {
+        grip.releasePointerCapture(event.pointerId);
+      }
+      if (cancelled) applyTeamSide(activeProject());
+      else if (last) Studio.store.set(right ? "ide-team-width" : "ide-team-height", last);
+    };
+    grip.addEventListener("pointerup", event => finish(event, false));
+    grip.addEventListener("pointercancel", event => finish(event, true));
+    grip.addEventListener("dblclick", event => {
+      event.preventDefault();
+      close();
+    });
+    grip.addEventListener("keydown", event => {
+      const right = current();
+      const step = event.shiftKey ? 48 : 16;
+      const grow = right ? "ArrowLeft" : "ArrowUp";
+      const shrink = right ? "ArrowRight" : "ArrowDown";
+      if (event.key === "Enter" || event.key === " " || event.key === "Home") {
+        event.preventDefault();
+        close();
+        return;
+      }
+      if (event.key === "End") {
+        event.preventDefault();
+        const size = commit(right, right ? 760 : 600);
+        Studio.store.set(right ? "ide-team-width" : "ide-team-height", size);
+        return;
+      }
+      if (![grow, shrink].includes(event.key)) return;
+      event.preventDefault();
+      const size = commit(right, teamSize(right) + (event.key === grow ? step : -step));
+      Studio.store.set(right ? "ide-team-width" : "ide-team-height", size);
+    });
+  }
+
+  function setTerminalInput(project, value) {
+    const input = $("ide-terminal-input");
+    const next = String(value ?? "");
+    if (input && input.value !== next) input.value = next;
+    if (project) project.terminalDraft = next;
   }
 
   function renderTerminal(project) {
     updateTerminalHeader(project);
+    applyTerminalSide(project);
+    applyTeamSide(project);
     const output = $("ide-terminal-output");
     if (!project) {
       output.textContent = "";
+      setTerminalInput(null, "");
       return;
     }
     output.textContent = !terminalAvailable() && !project.terminalOutput
       ? SHELL_DISABLED_TEXT : project.terminalOutput;
-    output.scrollTop = output.scrollHeight;
+    output.scrollTop = project.terminalFollow === false
+      ? Math.min(project.terminalScrollTop || 0, output.scrollHeight)
+      : output.scrollHeight;
   }
 
   function appendTerminal(project, text) {
@@ -633,10 +966,16 @@
     if (!isActive(project)) return;
     const output = $("ide-terminal-output");
     if (!output) return;
-    const stick = output.scrollHeight - output.scrollTop - output.clientHeight < 24;
+    // While the view or panel is hidden, scrollHeight/clientHeight are zero;
+    // keep the last known follow state so returning does not jump to the top.
+    const measurable = output.clientHeight > 0;
+    if (measurable) {
+      project.terminalFollow = output.scrollHeight - output.scrollTop - output.clientHeight < 24;
+      project.terminalScrollTop = output.scrollTop;
+    }
     if (trimmed) output.textContent = project.terminalOutput;
     else output.append(document.createTextNode(text));
-    if (stick) output.scrollTop = output.scrollHeight;
+    if (measurable && project.terminalFollow) output.scrollTop = output.scrollHeight;
   }
 
   function focusTerminalInput() {
@@ -666,9 +1005,15 @@
     }
     project.terminalOpen = next === undefined ? !project.terminalOpen : Boolean(next);
     renderTerminal(project);
-    if (!project.terminalOpen) return;
+    if (!project.terminalOpen) {
+      const active = document.activeElement;
+      if (active && active.closest && active.closest("#ide-terminal")) {
+        $("ide-terminal-toggle").focus({ preventScroll: true });
+      }
+      return;
+    }
     if (!terminalAvailable()) {
-      Studio.toast("Shell is disabled on this server. Enable OS access in Models settings.",
+      Studio.toast("Shell is disabled on this server. Enable OS access in Settings → Workbench.",
         "info");
       return;
     }
@@ -678,9 +1023,53 @@
   function clearTerminal(project) {
     if (!project) return;
     project.terminalOutput = "";
+    project.terminalFollow = true;
+    project.terminalScrollTop = 0;
     renderTerminal(project);
     if (project.terminalOpen && terminalAvailable()) {
       $("ide-terminal-input").focus({ preventScroll: true });
+    }
+  }
+
+  async function suggestTerminalCommand(project, prompt) {
+    const request = String(prompt || "").trim();
+    if (!project || !project.id || !request || project.terminalSuggesting) return;
+    project.terminalSuggesting = true;
+    if (isActive(project)) updateTerminalHeader(project);
+    appendTerminal(project, `? ${request}\n`);
+    try {
+      const tail = String(project.terminalOutput || "").slice(-4000);
+      const result = await api(
+        `/api/ide/workspaces/${encodeURIComponent(project.id)}/terminal/suggest`,
+        { body: { prompt: request, cwd: project.terminalCwd || "", history: tail,
+          model: project.model || state.model || "" } });
+      const command = String(result.command || "").trim();
+      if (!command) throw new Error("The model returned no command. Rephrase the request.");
+      if (!isActive(project)) {
+        appendTerminal(project, `Suggested command: ${command}\n`);
+        return;
+      }
+      const input = $("ide-terminal-input");
+      if (project.terminalBusy) {
+        appendTerminal(project,
+          `Suggested command (not inserted while a command runs): ${command}\n`);
+        return;
+      }
+      if (input.value.trim()) {
+        appendTerminal(project, `Suggested command (not inserted because you typed): ${command}\n`);
+        return;
+      }
+      setTerminalInput(project, command);
+      input.focus({ preventScroll: true });
+      input.select();
+      appendTerminal(project, "Suggested command — review it, then press Enter:\n"
+        + `  ${command}\n`);
+    } catch (error) {
+      appendTerminal(project, `${error.message || "Could not write a command."}\n`);
+      Studio.toast(error.message || "Could not write a command.", "error");
+    } finally {
+      project.terminalSuggesting = false;
+      if (isActive(project)) updateTerminalHeader(project);
     }
   }
 
@@ -732,15 +1121,31 @@
     const input = $("ide-terminal-input");
     const command = String(input.value || "").trim();
     if (!command) return;
+    const wantsAi = command.startsWith("?") || /^ai(?:\s|$)/i.test(command);
+    const natural = wantsAi
+      ? command.replace(/^\?/, "").replace(/^ai(?:\s+|$)/i, "").trim() : "";
+    if (wantsAi && !natural) {
+      Studio.toast("Describe the command you want after ? or ai.", "info");
+      return;
+    }
+    if (natural) {
+      if (project.terminalSuggesting) {
+        Studio.toast("Wait for the current command suggestion to finish.", "info");
+        return;
+      }
+      setTerminalInput(project, "");
+      await suggestTerminalCommand(project, natural);
+      return;
+    }
     if (command === "clear" || command === "cls") {
-      input.value = "";
+      setTerminalInput(project, "");
       clearTerminal(project);
       return;
     }
     project.terminalHistory.push(command);
     if (project.terminalHistory.length > TERMINAL_HISTORY) project.terminalHistory.shift();
     project.terminalHistoryIndex = project.terminalHistory.length;
-    input.value = "";
+    setTerminalInput(project, "");
     setTerminalBusy(project, true);
     appendTerminal(project, `${project.terminalCwd || "."} $ ${command}\n`);
     const controller = new AbortController();
@@ -765,6 +1170,8 @@
   function terminalHistoryKey(project, event) {
     if (!project || !project.terminalHistory.length) return;
     if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey
+        || event.shiftKey) return;
     event.preventDefault();
     const history = project.terminalHistory;
     let index = Number.isInteger(project.terminalHistoryIndex)
@@ -773,7 +1180,7 @@
     else index = Math.min(history.length, index + 1);
     project.terminalHistoryIndex = index;
     const input = $("ide-terminal-input");
-    input.value = index >= history.length ? "" : history[index];
+    setTerminalInput(project, index >= history.length ? "" : history[index]);
     requestAnimationFrame(() => {
       input.selectionStart = input.selectionEnd = input.value.length;
     });
@@ -1110,7 +1517,7 @@
     updateModeBadge();
     fillModelSelect();
     const current = state.data.get(state.active);
-    if (current && isActive(current)) updateTerminalHeader(current);
+    if (current && isActive(current)) renderTerminal(current);
     if (options.restore === false) {
       // Refresh the workspace list without reopening a project.
       renderProjects();
@@ -1303,15 +1710,24 @@
     });
     if (!confirmed) return false;
     if (project) stopTerminal(project);
-    try {
-      await api(`/api/ide/workspaces/${encodeURIComponent(workspaceId)}`, { method: "DELETE" });
-    } catch (error) {
-      // The server closes the SSE reader on its next tick; retry once for the
-      // active-terminal conflict after the abort has been observed.
-      if (!project || error.status !== 409) throw error;
-      await new Promise(resolve => setTimeout(resolve, 250));
-      await api(`/api/ide/workspaces/${encodeURIComponent(workspaceId)}`, { method: "DELETE" });
+    let lastError = null;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        await api(`/api/ide/workspaces/${encodeURIComponent(workspaceId)}`,
+          { method: "DELETE" });
+        lastError = null;
+        break;
+      } catch (error) {
+        if (!project || error.status !== 409 || !/terminal/i.test(error.message || "")) {
+          throw error;
+        }
+        // The server notices the aborted SSE reader on its next keepalive, so
+        // give the run time to leave the workspace before retrying the delete.
+        lastError = error;
+        await new Promise(resolve => setTimeout(resolve, 300 + attempt * 400));
+      }
     }
+    if (lastError) throw lastError;
     if (project) {
       closeFeed(project);
       stopDictation(project, true);
@@ -1479,6 +1895,7 @@
       closeMention(previous);
     }
     state.active = id;
+    setTerminalInput(project, project.terminalDraft || "");
     state.model = project.model || state.model;
     Studio.store.set("ide-workspace", id);
     rememberProjects();
@@ -5061,13 +5478,17 @@
     root.classList.toggle("hidden", !(project.attachments || []).length);
     Studio.ui.render(root);
     (project.attachments || []).forEach((item, index) => {
-      root.append(h("div", { class: "ide-attachment", title: item.name },
-        h("img", { src: item.data_url, alt: item.name || "Attached image" }),
+      const chip = h("div", { class: `ide-attachment ${item.kind === "image" ? "image" : "file"}`, title: item.name },
+        item.kind === "image"
+          ? h("img", { src: item.data_url, alt: item.name || "Attached image" })
+          : h("span", { class: "ide-attachment-file" },
+              icon("file", "small"), h("span", { class: "truncate", text: item.name || "file" })),
         h("button", {
           class: "icon-button small", type: "button",
-          "aria-label": `Remove ${item.name || "image"}`,
+          "aria-label": `Remove ${item.name || "attachment"}`,
           onclick: () => { project.attachments.splice(index, 1); renderAttachments(project); },
-        }, icon("x", "small"))));
+        }, icon("x", "small")));
+      root.append(chip);
     });
   }
 
@@ -6128,15 +6549,19 @@
     if (entry.role === "user") {
       const bubble = h("div", { class: "ide-bubble user", text: entry.text || "" });
       if (Array.isArray(entry.attachments) && entry.attachments.length) {
-        const images = h("div", { class: "ide-attachments" });
+        const files = h("div", { class: "ide-attachments" });
         for (const attachment of entry.attachments) {
           if (attachment && attachment.data_url) {
-            images.append(h("div", { class: "ide-attachment", title: attachment.name || "Image" },
+            files.append(h("div", { class: "ide-attachment image", title: attachment.name || "Image" },
               h("img", { src: attachment.data_url, alt: attachment.name || "Attached image",
                 loading: "lazy" })));
+          } else if (attachment && attachment.name) {
+            files.append(h("div", { class: "ide-attachment file", title: attachment.name },
+              h("span", { class: "ide-attachment-file" }, icon("file", "small"),
+                h("span", { class: "truncate", text: attachment.name }))));
           }
         }
-        bubble.append(images);
+        bubble.append(files);
       }
       return h("article", { class: "ide-entry user" },
         h("div", { class: "ide-entry-head" },
@@ -7132,7 +7557,7 @@
         h("pre", { class: "code", text: JSON.stringify(event.input || {}, null, 2) }),
       ],
       onClose: value => {
-        const decision = value === "allow" ? "allow" : "deny";
+        const decision = value === "allow" || value === "allow_thread" ? value : "deny";
         void api(`/api/ide/runs/${runId}/permission`, {
           method: "POST", body: { request_id: event.request_id, decision },
         }).catch(error => toastFor(project, error.message, "error"));
@@ -8279,8 +8704,8 @@
       "conversations sessions archive history");
     add("Show this conversation's changes", "Action", "check", project,
       () => focusChangeReview(activeProject()), "diff hunks accept revert review");
-    add("Attach images to the task", "Action", "paperclip", project,
-      () => chooseImages(activeProject()), "screenshot vision picture");
+    add("Attach files to the task", "Action", "paperclip", project,
+      () => chooseAttachments(activeProject()), "screenshot vision picture file text");
     add("Previous message", "Alt+Up", "chevron-left", project,
       () => jumpMessage(activeProject(), -1), "navigate conversation");
     add("Next message", "Alt+Down", "chevron-right", project,
@@ -8936,37 +9361,149 @@
     input.focus();
   }
 
-  function addImageFiles(project, files) {
-    const source = Array.from(files || []);
-    const list = source.filter(file => file && /^image\/(png|jpeg|webp|gif)$/.test(file.type));
-    if (source.length > list.length) {
-      Studio.toast("Only PNG, JPEG, WebP and GIF images can be attached.", "info");
-    }
-    const room = Math.max(0, 4 - (project.attachments || []).length);
-    for (const file of list.slice(0, room)) {
-      if (file.size > 4_000_000) {
-        Studio.toast(`${file.name} is larger than 4 MB.`, "error");
-        continue;
-      }
+  const MAX_ATTACHMENTS = 8;
+  const MAX_ATTACHMENT_BYTES = 4_000_000;
+  const MAX_ATTACHMENT_DATA_CHARS = 4_000_000;
+  const MAX_ATTACHMENTS_TOTAL_DATA = 8_000_000;
+  const MAX_ATTACHMENT_TEXT_BYTES = 512_000;
+  const MAX_ATTACHMENT_TOTAL_TEXT_CHARS = 1_000_000;
+  const IMAGE_MIMES = {
+    png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg",
+    webp: "image/webp", gif: "image/gif",
+  };
+  const TEXT_EXTENSIONS = new Set([
+    "txt", "text", "md", "markdown", "csv", "tsv", "json", "jsonc", "yaml", "yml",
+    "toml", "ini", "cfg", "conf", "env", "html", "htm", "css", "scss", "sass", "less",
+    "js", "jsx", "mjs", "cjs", "ts", "tsx", "py", "rb", "php", "go", "rs", "java",
+    "kt", "kts", "c", "h", "cpp", "cc", "hpp", "cs", "swift", "dart", "lua", "r",
+    "sql", "sh", "bash", "zsh", "fish", "ps1", "bat", "xml", "svg", "vue", "svelte",
+    "astro", "graphql", "gql", "proto", "tf", "hcl", "nix", "tex", "log", "diff", "patch",
+  ]);
+
+  function readDataUrl(file) {
+    return new Promise((resolve, reject) => {
       const reader = new FileReader();
-      reader.onload = () => {
-        project.attachments.push({
-          id: `image-${Date.now()}-${project.attachments.length}`,
-          name: file.name || "image", kind: "image", mime: file.type,
-          size: file.size, data_url: String(reader.result || ""),
-        });
-        renderAttachments(project);
-      };
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = () => reject(new Error(`Could not read ${file.name || "the file"}.`));
       reader.readAsDataURL(file);
-    }
-    if (list.length > room) Studio.toast("Attach at most four images per message.", "info");
+    });
   }
 
-  function chooseImages(project) {
-    const input = h("input", { type: "file", accept: "image/png,image/jpeg,image/webp,image/gif",
-      multiple: true, class: "hidden" });
+  function isTextAttachment(file) {
+    const mime = String(file.type || "").toLowerCase();
+    if (/^text\//.test(mime)) return true;
+    if (["application/json", "application/xml", "application/javascript",
+      "application/x-yaml", "application/toml"].includes(mime)) return true;
+    const name = String(file.name || "").toLowerCase();
+    const extension = name.includes(".") ? name.split(".").pop() : name;
+    if (TEXT_EXTENSIONS.has(extension)) return true;
+    return !mime && Number(file.size) <= MAX_ATTACHMENT_TEXT_BYTES;
+  }
+
+  function imageMimeFor(name, mime) {
+    const declared = String(mime || "").toLowerCase();
+    if (declared === "image/jpg") return "image/jpeg";
+    if (Object.values(IMAGE_MIMES).includes(declared)) return declared;
+    const extension = String(name || "").toLowerCase().split(".").pop();
+    return IMAGE_MIMES[extension] || "";
+  }
+
+  function attachmentTotals(project) {
+    let imageChars = 0;
+    let textChars = 0;
+    for (const item of project.attachments || []) {
+      if (item.kind === "image") imageChars += String(item.data_url || "").length;
+      else textChars += String(item.text || "").length;
+    }
+    return { imageChars, textChars };
+  }
+
+  async function addAttachmentFiles(project, files) {
+    const list = Array.from(files || []);
+    if (!project || !list.length) return;
+    const room = Math.max(0, MAX_ATTACHMENTS - (project.attachments || []).length);
+    if (!room) {
+      Studio.toast(`A message can carry at most ${MAX_ATTACHMENTS} attachments.`, "info");
+      return;
+    }
+    if (list.length > room) {
+      Studio.toast(`Attaching ${room} of ${list.length} files; the limit is ${MAX_ATTACHMENTS}.`, "info");
+    }
+    for (const file of list.slice(0, room)) {
+      const name = file.name || "attachment";
+      const imageMime = imageMimeFor(name, file.type);
+      if (imageMime) {
+        if (!file.size) {
+          Studio.toast(`${name} is empty, so there is nothing to preview.`, "error");
+          continue;
+        }
+        if (file.size > MAX_ATTACHMENT_BYTES) {
+          Studio.toast(`${name} is larger than 4 MB.`, "error");
+          continue;
+        }
+        try {
+          let dataUrl = await readDataUrl(file);
+          const comma = dataUrl.indexOf(",");
+          if (comma < 0) throw new Error(`Could not read ${name} as an image.`);
+          if (!/^data:image\//i.test(dataUrl)) {
+            dataUrl = `data:${imageMime};base64,${dataUrl.slice(comma + 1)}`;
+          }
+          const totals = attachmentTotals(project);
+          if (dataUrl.length > MAX_ATTACHMENT_DATA_CHARS) {
+            Studio.toast(`${name} is too large after encoding; use an image under 3 MB.`, "error");
+            continue;
+          }
+          if (totals.imageChars + dataUrl.length > MAX_ATTACHMENTS_TOTAL_DATA) {
+            Studio.toast("Attached images must total less than 8 MB.", "error");
+            continue;
+          }
+          project.attachments.push({
+            id: `image-${Date.now()}-${project.attachments.length}`,
+            name, kind: "image", mime: imageMime, size: file.size, data_url: dataUrl,
+          });
+        } catch (error) {
+          Studio.toast(error.message, "error");
+        }
+        continue;
+      }
+      if (!isTextAttachment(file)) {
+        Studio.toast(`Skipped ${name}: attach images or text/code files.`, "info");
+        continue;
+      }
+      if (file.size > MAX_ATTACHMENT_TEXT_BYTES) {
+        Studio.toast(`${name} is too large to attach as text (limit 512 KB).`, "error");
+        continue;
+      }
+      try {
+        const text = await file.text();
+        if (!text.trim()) {
+          Studio.toast(`${name} is empty, so there is nothing to attach.`, "info");
+          continue;
+        }
+        if (text.includes("\u0000")) {
+          Studio.toast(`Skipped ${name}: it looks like a binary file.`, "info");
+          continue;
+        }
+        if (attachmentTotals(project).textChars + text.length > MAX_ATTACHMENT_TOTAL_TEXT_CHARS) {
+          Studio.toast("Attached text files must total less than 1,000,000 characters.", "error");
+          continue;
+        }
+        project.attachments.push({
+          id: `file-${Date.now()}-${project.attachments.length}`,
+          name, kind: "text", mime: file.type || "text/plain", size: file.size,
+          text: text.slice(0, 200_000),
+        });
+      } catch (error) {
+        Studio.toast(`Could not read ${name}.`, "error");
+      }
+    }
+    renderAttachments(project);
+  }
+
+  function chooseAttachments(project) {
+    const input = h("input", { type: "file", multiple: true, class: "hidden" });
     input.addEventListener("change", () => {
-      addImageFiles(project, input.files);
+      void addAttachmentFiles(project, input.files);
       input.remove();
     });
     document.body.append(input);
@@ -9213,11 +9750,53 @@
         : agentOpen ? "Agent panel folded for space (Ctrl+Shift+B)" : "Show agent panel (Ctrl+Shift+B)";
     $("ide-agent-toggle").setAttribute("aria-label", $("ide-agent-toggle").title);
     $("ide-agent-collapse").disabled = !agentOpen || focused;
+    const focusButton = $("ide-editor-focus");
+    if (focusButton) {
+      focusButton.setAttribute("aria-pressed", String(focused));
+      focusButton.title = focused
+        ? "Exit focus mode (Ctrl+Alt+Z)" : "Focus mode (Ctrl+Alt+Z)";
+      focusButton.setAttribute("aria-label", focusButton.title);
+    }
+    $("ide-sidebar-layout").disabled = focused;
+    $("ide-agent-layout").disabled = focused;
     const mode = view.mode === "auto"
       ? `Auto layout${view.stacked ? ", stacked" : ", side by side"}`
       : view.mode === "stacked" ? "Stacked layout" : "Side-by-side layout";
     $("ide-more").title = `More IDE actions — ${mode}`;
     $("ide-more").setAttribute("aria-label", `More IDE actions: ${mode}`);
+  }
+
+  function setupPanels() {
+    if (!Studio.panels) return;
+    const body = $("ide-body");
+    Studio.panels.attach($("ide-sidebar"), {
+      id: "ide-sidebar", title: "Explorer", owner: "#ide-view",
+      controls: ".ide-sidebar-tools", minWidth: 220, minHeight: 200, collapse: false,
+      onFloat() { body.classList.add("sidebar-floating"); },
+      onDock() { body.classList.remove("sidebar-floating"); },
+    });
+    Studio.panels.attach($("ide-agent"), {
+      id: "ide-agent", title: "Agent", owner: "#ide-view",
+      controls: ".ide-agent-head-actions", minWidth: 300, minHeight: 260, collapse: false,
+      onFloat() { body.classList.add("agent-floating"); },
+      onDock() { body.classList.remove("agent-floating"); },
+    });
+    const refresh = () => {
+      applyTerminalSide(activeProject());
+      applyTeamSide(activeProject());
+      if (Studio.browserPanel) Studio.browserPanel.applySide();
+    };
+    for (const [id, title, controls] of [
+      ["ide-browser", "Browser", ".ide-browser-head"],
+      ["ide-terminal", "Terminal", ".ide-terminal-head"],
+      ["ide-team", "Team", ".ide-terminal-head"],
+    ]) {
+      Studio.panels.attach($(id), {
+        id, title, owner: "#ide-view", controls, minWidth: 240, minHeight: 160,
+        onFloat: refresh, onDock: refresh,
+      });
+    }
+    window.addEventListener("resize", refresh, { passive: true });
   }
 
   function setupLayout() {
@@ -9253,6 +9832,347 @@
     if (!previous) layout.setCollapsed("sidebar", !Studio.store.get("ide-sidebar", true), false);
   }
 
+  function applyPaneSides() {
+    const body = $("ide-body");
+    if (!body) return;
+    body.classList.toggle("panes-swapped", paneSidesSwapped());
+    applyTerminalSide(activeProject());
+  }
+
+  function paneSidesSwapped() {
+    return Boolean(Studio.store.get("ide-panes-swapped", false));
+  }
+
+  function terminalDock() {
+    return Studio.store.get("ide-terminal-side", "bottom") === "right" ? "right" : "bottom";
+  }
+
+  function browserDock() {
+    return Studio.store.get("ide-browser-side", "bottom") === "right" ? "right" : "bottom";
+  }
+
+  /* Layout moves use the browser's View Transition API when available: the
+     panels keep their DOM (and scroll position) while their old and new boxes
+     morph.  The registered length properties animate plain resize changes. */
+  function withLayoutAnimation(mutate) {
+    if (!mutate) return;
+    const reduced = window.matchMedia
+      && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reduced || typeof document.startViewTransition !== "function" || layoutAnimating) {
+      mutate();
+      return;
+    }
+    layoutAnimating = true;
+    try {
+      let settled = false;
+      let mutated = false;
+      let timer = 0;
+      const applyNow = () => {
+        if (mutated) return;
+        mutated = true;
+        mutate();
+      };
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        if (timer) window.clearTimeout(timer);
+        // A skipped transition can drop its update callback; never lose the
+        // layout change even when the browser declines to animate it.
+        applyNow();
+        layoutAnimating = false;
+      };
+      timer = window.setTimeout(done, 700);
+      const transition = document.startViewTransition(() => {
+        applyNow();
+        void document.body.offsetWidth;
+      });
+      if (transition && transition.finished
+          && typeof transition.finished.then === "function") {
+        transition.finished.then(done, done);
+      } else {
+        done();
+      }
+    } catch (error) {
+      layoutAnimating = false;
+      mutate();
+    }
+  }
+
+  function setPaneSides(swapped, options = {}) {
+    const next = Boolean(swapped);
+    if (next === paneSidesSwapped()) return;
+    Studio.store.set("ide-panes-swapped", next);
+    withLayoutAnimation(applyPaneSides);
+    if (!options.silent) {
+      Studio.toast(next ? "Explorer moved right and agent moved left."
+        : "Panels restored to their default sides.", "success");
+    }
+  }
+
+  function setLayoutMode(mode) {
+    if (!layout) return;
+    const view = layout.read();
+    if (!view || view.mode === mode) return;
+    withLayoutAnimation(() => layout.setMode(mode));
+  }
+
+  function setTerminalDock(side, options = {}) {
+    const next = side === "right" ? "right" : "bottom";
+    if (next === terminalDock()) return;
+    if (next === "right" && teamSide() === "right" && activeProject()
+        && activeProject().teamOpen) {
+      Studio.store.set("ide-team-side", "bottom");
+      applyTeamSide(activeProject());
+    }
+    Studio.store.set("ide-terminal-side", next);
+    withLayoutAnimation(() => applyTerminalSide(activeProject()));
+    if (!options.silent) Studio.toast(`Terminal docked at the ${next}.`, "success");
+  }
+
+  function setBrowserDock(side, options = {}) {
+    const next = side === "right" ? "right" : "bottom";
+    if (next === browserDock()) return;
+    Studio.store.set("ide-browser-side", next);
+    withLayoutAnimation(() => {
+      if (Studio.browserPanel) Studio.browserPanel.applySide();
+    });
+    if (!options.silent) Studio.toast(`Browser docked at the ${next}.`, "success");
+  }
+
+  function resizePane(name, value) {
+    if (!layout) return;
+    layout.setSize(name, value);
+  }
+
+  function setTerminalPanelSize(value) {
+    const side = terminalDock();
+    const right = side === "right";
+    const wanted = Number(value);
+    const size = clampTerminalSize(right,
+      Number.isFinite(wanted) ? wanted : (right ? 420 : 240));
+    Studio.store.set(right ? "ide-right-dock-width" : "ide-terminal-height", size);
+    paintTerminalSize(right, size);
+    paintTerminalGrip(right, size);
+  }
+
+  function setBrowserPanelSize(value) {
+    if (Studio.browserPanel) Studio.browserPanel.setSize(browserDock(), value);
+  }
+
+  function resetPanelSizes() {
+    withLayoutAnimation(() => {
+      if (layout) layout.reset();
+      Studio.store.remove("ide-right-dock-width");
+      Studio.store.remove("ide-terminal-height");
+      Studio.store.remove("ide-terminal-width");
+      Studio.store.remove("ide-browser-width");
+      applyTerminalSize();
+      if (Studio.browserPanel) Studio.browserPanel.resetSize();
+    });
+  }
+
+  function togglePaneSides() {
+    setPaneSides(!paneSidesSwapped());
+  }
+
+  function toggleTerminalDock() {
+    setTerminalDock(terminalDock() === "right" ? "bottom" : "right");
+  }
+
+  function panelController(id) {
+    return Studio.panels ? Studio.panels.get(id) : null;
+  }
+
+  function panelFloatItem(id, label) {
+    const controller = panelController(id);
+    if (!controller) return null;
+    return {
+      label: controller.floating ? `Dock ${label} back` : `Float ${label}`,
+      icon: controller.floating ? "fit" : "external",
+      onSelect: () => controller.toggleFloat(),
+    };
+  }
+
+  function panelCollapseItem(id, label) {
+    const controller = panelController(id);
+    if (!controller) return null;
+    return {
+      label: controller.collapsed ? `Expand ${label}` : `Collapse ${label}`,
+      icon: "chevron-down",
+      onSelect: () => controller.toggleCollapsed(),
+    };
+  }
+
+  function openPanelControls(anchor, panel) {
+    if (!anchor) return;
+    const view = layout && layout.read();
+    const swapped = paneSidesSwapped();
+    const items = [];
+    let label = "Panel";
+    if (panel === "sidebar") {
+      label = "Explorer";
+      items.push(
+        { heading: "Explorer panel" },
+        { label: swapped ? "Move explorer to the left" : "Move explorer to the right",
+          icon: swapped ? "chevron-left" : "chevron-right",
+          hint: view && view.stacked ? "Side by side only" : null,
+          disabled: Boolean(view && view.stacked),
+          onSelect: () => setPaneSides(!swapped) },
+        "separator",
+        { label: "Compact width", icon: "sidebar", hint: "180 px",
+          onSelect: () => resizePane("sidebar", 180) },
+        { label: "Comfortable width", icon: "sidebar", hint: "232 px",
+          onSelect: () => resizePane("sidebar", 232) },
+        { label: "Wide", icon: "sidebar", hint: "360 px",
+          onSelect: () => resizePane("sidebar", 360) },
+        "separator",
+        panelFloatItem("ide-sidebar", "explorer"),
+        { label: "More layout options…", icon: "layout",
+          onSelect: () => openLayoutMenu(anchor) },
+        { label: "Hide explorer", icon: "x", hint: "Ctrl+B",
+          onSelect: () => togglePane("sidebar") },
+      );
+    } else if (panel === "agent") {
+      label = "Agent";
+      const stacked = Boolean(view && view.stacked);
+      items.push(
+        { heading: "Agent panel" },
+        { label: swapped ? "Move agent to the left" : "Move agent to the right",
+          icon: swapped ? "chevron-left" : "chevron-right",
+          hint: view && view.stacked ? "Side by side only" : null,
+          disabled: Boolean(view && view.stacked),
+          onSelect: () => setPaneSides(!swapped) },
+        { label: "Stack below editor", icon: "table",
+          hint: stacked ? "On" : null, onSelect: () => setLayoutMode("stacked") },
+        { label: "Show side by side", icon: "sidebar",
+          hint: !stacked && view && view.mode === "columns" ? "On" : null,
+          onSelect: () => setLayoutMode("columns") },
+        "separator",
+        { label: stacked ? "Compact height" : "Compact width", icon: "chat",
+          hint: stacked ? "240 px" : "300 px",
+          onSelect: () => resizePane("agent", stacked ? 240 : 300) },
+        { label: stacked ? "Comfortable height" : "Comfortable width", icon: "chat",
+          hint: stacked ? "340 px" : "380 px",
+          onSelect: () => resizePane("agent", stacked ? 340 : 380) },
+        { label: stacked ? "Tall" : "Wide", icon: "chat",
+          hint: stacked ? "480 px" : "520 px",
+          onSelect: () => resizePane("agent", stacked ? 480 : 520) },
+        "separator",
+        panelFloatItem("ide-agent", "agent panel"),
+        { label: "Hide agent panel", icon: "x", hint: "Ctrl+Shift+B",
+          onSelect: () => togglePane("agent") },
+      );
+    } else if (panel === "browser") {
+      label = "Browser";
+      const side = browserDock();
+      const right = side === "right";
+      items.push(
+        { heading: "Browser panel" },
+        { label: right ? "Dock browser below the editor" : "Dock browser to the right",
+          icon: right ? "chevron-down" : "chevron-right",
+          onSelect: () => setBrowserDock(right ? "bottom" : "right") },
+        "separator",
+        { label: right ? "Compact width" : "Compact height", icon: "globe",
+          hint: right ? "280 px" : "240 px",
+          onSelect: () => setBrowserPanelSize(right ? 280 : 240) },
+        { label: right ? "Comfortable width" : "Comfortable height", icon: "globe",
+          hint: right ? "420 px" : "360 px",
+          onSelect: () => setBrowserPanelSize(right ? 420 : 360) },
+        { label: right ? "Wide" : "Tall", icon: "globe",
+          hint: right ? "560 px" : "520 px",
+          onSelect: () => setBrowserPanelSize(right ? 560 : 520) },
+        "separator",
+        panelFloatItem("ide-browser", "browser"),
+        panelCollapseItem("ide-browser", "browser"),
+        { label: "Hide browser", icon: "x",
+          onSelect: () => { if (Studio.browserPanel) Studio.browserPanel.hide(); } },
+      );
+    } else if (panel === "team") {
+      label = "Team";
+      const side = teamSide();
+      const right = side === "right";
+      items.push(
+        { heading: "Team panel" },
+        { label: right ? "Dock team below the editor" : "Dock team to the right",
+          icon: right ? "chevron-down" : "chevron-right",
+          onSelect: () => setTeamDock(right ? "bottom" : "right") },
+        "separator",
+        { label: right ? "Compact width" : "Compact height", icon: "phone",
+          hint: right ? "280 px" : "180 px",
+          onSelect: () => setTeamPanelSize(right ? 280 : 180) },
+        { label: right ? "Comfortable width" : "Comfortable height", icon: "phone",
+          hint: right ? "380 px" : "320 px",
+          onSelect: () => setTeamPanelSize(right ? 380 : 320) },
+        { label: right ? "Wide" : "Tall", icon: "phone",
+          hint: right ? "560 px" : "460 px",
+          onSelect: () => setTeamPanelSize(right ? 560 : 460) },
+        "separator",
+        panelFloatItem("ide-team", "team panel"),
+        panelCollapseItem("ide-team", "team panel"),
+        { label: "Hide team panel", icon: "x",
+          onSelect: () => toggleTeam(activeProject(), false) },
+      );
+    } else if (panel === "terminal") {
+      label = "Terminal";
+      const side = terminalDock();
+      const right = side === "right";
+      items.push(
+        { heading: "Terminal panel" },
+        { label: right ? "Dock terminal below the editor" : "Dock terminal to the right",
+          icon: right ? "chevron-down" : "chevron-right",
+          onSelect: () => setTerminalDock(right ? "bottom" : "right") },
+        "separator",
+        { label: right ? "Compact width" : "Compact height", icon: "terminal",
+          hint: right ? "280 px" : "160 px",
+          onSelect: () => setTerminalPanelSize(right ? 280 : 160) },
+        { label: right ? "Comfortable width" : "Comfortable height", icon: "terminal",
+          hint: right ? "420 px" : "240 px",
+          onSelect: () => setTerminalPanelSize(right ? 420 : 240) },
+        { label: right ? "Wide" : "Tall", icon: "terminal",
+          hint: right ? "560 px" : "380 px",
+          onSelect: () => setTerminalPanelSize(right ? 560 : 380) },
+        "separator",
+        panelFloatItem("ide-terminal", "terminal"),
+        panelCollapseItem("ide-terminal", "terminal"),
+        { label: "Hide terminal", icon: "x",
+          onSelect: () => toggleTerminal(activeProject(), false) },
+      );
+    } else {
+      label = "Editor";
+      const mode = view ? view.mode : "auto";
+      items.push(
+        { heading: "Editor layout" },
+        { label: "Auto · stack when narrow", icon: "layout",
+          hint: mode === "auto" ? "On" : null, onSelect: () => setLayoutMode("auto") },
+        { label: "Side by side", icon: "sidebar",
+          hint: mode === "columns" ? "On" : null, onSelect: () => setLayoutMode("columns") },
+        { label: "Stacked · agent below", icon: "table",
+          hint: mode === "stacked" ? "On" : null, onSelect: () => setLayoutMode("stacked") },
+        "separator",
+        { label: swapped ? "Restore explorer/agent sides" : "Swap explorer and agent sides",
+          icon: "layout", hint: view && view.stacked ? "Side by side only" : null,
+          disabled: Boolean(view && view.stacked),
+          onSelect: () => setPaneSides(!swapped) },
+        { label: terminalDock() === "right" ? "Dock terminal at the bottom"
+            : "Dock terminal to the right",
+          icon: "terminal", onSelect: toggleTerminalDock },
+        { label: browserDock() === "right" ? "Dock browser at the bottom"
+            : "Dock browser to the right",
+          icon: "globe", onSelect: () => setBrowserDock(browserDock() === "right"
+            ? "bottom" : "right") },
+        { label: teamSide() === "right" ? "Dock team at the bottom"
+            : "Dock team to the right",
+          icon: "phone", onSelect: () => setTeamDock(teamSide() === "right"
+            ? "bottom" : "right") },
+        "separator",
+        { label: state.focusMode ? "Exit focus mode" : "Focus mode", icon: "fit",
+          hint: "Ctrl+Alt+Z", onSelect: toggleFocusMode },
+        { label: "Reset panel layout", icon: "refresh", onSelect: resetPanelSizes },
+      );
+    }
+    Studio.overlay.menu(anchor, items, { label: `${label} panel controls`, align: "end" });
+  }
+
   function openLayoutMenu(anchor) {
     if (!layout) return;
     const view = layout.read();
@@ -9263,12 +10183,23 @@
     Studio.overlay.menu(anchor, [
       { heading: "Pane layout" },
       { label: "Auto · stack when narrow", icon: "layout", hint: active("auto"),
-        onSelect: () => layout.setMode("auto") },
+        onSelect: () => setLayoutMode("auto") },
       { label: "Side by side", icon: "sidebar", hint: active("columns"),
-        onSelect: () => layout.setMode("columns") },
+        onSelect: () => setLayoutMode("columns") },
       { label: "Stacked · editor above agent", icon: "table", hint: active("stacked"),
-        onSelect: () => layout.setMode("stacked") },
+        onSelect: () => setLayoutMode("stacked") },
       "separator",
+      { label: Studio.store.get("ide-panes-swapped", false)
+          ? "Restore panel sides" : "Swap panel sides",
+        icon: "layout", hint: view.stacked ? "Side by side only" : "Explorer right · agent left",
+        disabled: view.stacked,
+        onSelect: togglePaneSides },
+      { label: "Terminal dock", icon: "terminal",
+        hint: terminalDock() === "right" ? "Right" : "Bottom",
+        onSelect: toggleTerminalDock },
+      { label: "Browser dock", icon: "globe",
+        hint: browserDock() === "right" ? "Right" : "Bottom",
+        onSelect: () => setBrowserDock(browserDock() === "right" ? "bottom" : "right") },
       { label: sidebarAuto ? "Explorer folded for space" : view.sidebar.collapsed ? "Show explorer" : "Hide explorer",
         icon: "sidebar", hint: sidebarAuto ? null : "Ctrl+B", disabled: sidebarAuto,
         title: sidebarAuto ? "Widen the window or reset the layout to make room" : null,
@@ -9281,7 +10212,7 @@
         icon: "fit", hint: state.focusMode ? "On" : "Ctrl+Alt+Z",
         onSelect: toggleFocusMode },
       "separator",
-      { label: "Reset panel sizes", icon: "refresh", onSelect: () => layout.reset() },
+      { label: "Reset panel layout", icon: "refresh", onSelect: resetPanelSizes },
     ], { label: "Layout options", align: "end" });
   }
 
@@ -9338,6 +10269,10 @@
       { label: "Layout options…", icon: "layout", onSelect: () => openLayoutMenu(anchor) },
       { label: "Terminal", icon: "terminal", hint: "Ctrl+`", disabled: !project,
         onSelect: () => toggleTerminal(project) },
+      { label: "Team room", icon: "phone", hint: project && project.teamOpen ? "On" : "Ctrl+Alt+T",
+        disabled: !project, onSelect: () => toggleTeam(project) },
+      { label: "MCP & ACP integrations…", icon: "server",
+        onSelect: () => Studio.views.go("settings", { tab: "integrations" }) },
       { label: state.focusMode ? "Exit focus mode" : "Focus mode", icon: "fit",
         hint: state.focusMode ? "On" : "Ctrl+Alt+Z", onSelect: toggleFocusMode },
       { label: "Problems in this file", icon: "alert", disabled: !tab,
@@ -9492,6 +10427,10 @@
       for (const [id, name] of Object.entries({
         "ide-sidebar-toggle": "sidebar", "ide-agent-toggle": "chat",
         "ide-terminal-toggle": "terminal", "ide-terminal-close": "x",
+        "ide-team-toggle": "phone", "ide-team-close": "x", "ide-team-layout": "layout",
+        "ide-sidebar-layout": "layout", "ide-sidebar-hide": "x",
+        "ide-editor-layout": "layout", "ide-editor-focus": "fit",
+        "ide-agent-layout": "layout", "ide-terminal-layout": "layout",
         "ide-focus-toggle": "fit",
         "ide-agent-collapse": "chevron-right", "ide-voice": "mic", "ide-voice-auto": "volume",
         "ide-follow-agent": "eye", "ide-new-file": "plus", "ide-more": "more",
@@ -9500,8 +10439,10 @@
         "ide-session-menu": "more", "ide-context-add": "pin",
         "ide-prompt-menu": "sparkle", "ide-delete-session": "trash", "ide-search-run": "search",
         "ide-use-selection": "edit", "ide-image": "paperclip", "ide-fast": "bolt",
+        "ide-terminal-ai": "sparkle",
         "ide-3d-close": "x",
       })) putIcon(id, name);
+      if (Studio.browserPanel) Studio.browserPanel.mount();
       const graphToggle = $("ide-3d-toggle");
       if (graphToggle && !graphToggle.children.length) {
         graphToggle.append(icon("graph", "small"), h("span", { text: "3D" }));
@@ -9556,7 +10497,28 @@
       $("ide-sidebar-toggle").addEventListener("click", () => togglePane("sidebar"));
       $("ide-agent-toggle").addEventListener("click", () => togglePane("agent"));
       $("ide-agent-collapse").addEventListener("click", () => togglePane("agent"));
+      $("ide-sidebar-layout").addEventListener("click", event =>
+        openPanelControls(event.currentTarget, "sidebar"));
+      $("ide-sidebar-hide").addEventListener("click", () => togglePane("sidebar"));
+      $("ide-editor-layout").addEventListener("click", event =>
+        openPanelControls(event.currentTarget, "editor"));
+      $("ide-editor-focus").addEventListener("click", () => toggleFocusMode());
+      $("ide-agent-layout").addEventListener("click", event =>
+        openPanelControls(event.currentTarget, "agent"));
+      $("ide-terminal-layout").addEventListener("click", event =>
+        openPanelControls(event.currentTarget, "terminal"));
+      const browserLayout = $("ide-browser-layout");
+      if (browserLayout) {
+        browserLayout.addEventListener("click", event =>
+          openPanelControls(event.currentTarget, "browser"));
+      }
       $("ide-terminal-toggle").addEventListener("click", () => toggleTerminal(activeProject()));
+      $("ide-team-toggle").addEventListener("click", () => toggleTeam(activeProject()));
+      $("ide-team-close").addEventListener("click", () => toggleTeam(activeProject(), false));
+      $("ide-team-layout").addEventListener("click", event =>
+        openPanelControls(event.currentTarget, "team"));
+      wireTeamResize();
+      Studio.shortcut("mod+alt+t", () => toggleTeam(activeProject()));
       $("ide-terminal-close").addEventListener("click", () => toggleTerminal(activeProject(), false));
       $("ide-terminal-clear").addEventListener("click", () => clearTerminal(activeProject()));
       $("ide-terminal-form").addEventListener("submit", event => {
@@ -9564,8 +10526,30 @@
         void runTerminal(activeProject());
       });
       $("ide-terminal-stop").addEventListener("click", () => stopTerminal(activeProject()));
+      wireTerminalResize();
+      $("ide-terminal-ai").addEventListener("click", () => {
+        const project = activeProject();
+        const request = $("ide-terminal-input").value
+          .replace(/^\?\s*/, "").replace(/^ai(?:\s+|$)/i, "").trim();
+        if (!project) return Studio.toast("Open a project first.", "info");
+        if (!request) return Studio.toast("Describe the command you want.", "info");
+        setTerminalInput(project, "");
+        void suggestTerminalCommand(project, request);
+      });
       $("ide-terminal-input").addEventListener("keydown", event => {
         terminalHistoryKey(activeProject(), event);
+      });
+      $("ide-terminal-input").addEventListener("input", () => {
+        const project = activeProject();
+        if (project) project.terminalDraft = $("ide-terminal-input").value;
+      });
+      $("ide-terminal-output").addEventListener("scroll", () => {
+        const project = activeProject();
+        const output = $("ide-terminal-output");
+        if (!project || !output || !output.clientHeight) return;
+        project.terminalScrollTop = output.scrollTop;
+        project.terminalFollow = output.scrollHeight - output.scrollTop
+          - output.clientHeight < 24;
       });
       $("ide-focus-toggle").addEventListener("click", toggleFocusMode);
       applyFocusMode();
@@ -9629,7 +10613,7 @@
       $("ide-use-selection").addEventListener("click", insertEditorSelection);
       $("ide-image").addEventListener("click", () => {
         const project = activeProject();
-        if (project) chooseImages(project);
+        if (project) chooseAttachments(project);
       });
       $("ide-effort").addEventListener("change", event => {
         const project = activeProject();
@@ -9646,24 +10630,38 @@
       });
       $("ide-message").addEventListener("paste", event => {
         const project = activeProject();
-        const files = Array.from(event.clipboardData && event.clipboardData.files || [])
-          .filter(file => /^image\//.test(file.type));
+        const files = Array.from(event.clipboardData && event.clipboardData.files || []);
         if (!project || !files.length) return;
         event.preventDefault();
-        addImageFiles(project, files);
+        void addAttachmentFiles(project, files);
+      });
+      const composer = $("ide-message").closest(".ide-compose");
+      let dragDepth = 0;
+      const hasFiles = event => Boolean(event.dataTransfer
+        && Array.from(event.dataTransfer.types || []).includes("Files"));
+      $("ide-agent").addEventListener("dragenter", event => {
+        if (!hasFiles(event)) return;
+        event.preventDefault();
+        dragDepth += 1;
+        composer.classList.add("dragging");
       });
       $("ide-agent").addEventListener("dragover", event => {
-        if (event.dataTransfer && Array.from(event.dataTransfer.types || []).includes("Files")) {
-          event.preventDefault();
-        }
+        if (!hasFiles(event)) return;
+        event.preventDefault();
+        if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+      });
+      $("ide-agent").addEventListener("dragleave", () => {
+        dragDepth = Math.max(0, dragDepth - 1);
+        if (!dragDepth) composer.classList.remove("dragging");
       });
       $("ide-agent").addEventListener("drop", event => {
         const project = activeProject();
-        const files = Array.from(event.dataTransfer && event.dataTransfer.files || [])
-          .filter(file => /^image\//.test(file.type));
+        const files = Array.from(event.dataTransfer && event.dataTransfer.files || []);
         if (!project || !files.length) return;
         event.preventDefault();
-        addImageFiles(project, files);
+        dragDepth = 0;
+        composer.classList.remove("dragging");
+        void addAttachmentFiles(project, files);
       });
       $("ide-voice").addEventListener("click", () => toggleDictation(activeProject()));
       $("ide-follow-agent").addEventListener("click", toggleFollowAgent);
@@ -9855,6 +10853,10 @@
         if (Studio.views.current !== "ide" || !layout) return false;
         togglePane("agent");
       });
+      Studio.shortcut("mod+shift+g", () => {
+        if (Studio.views.current !== "ide" || dialogOpen()) return false;
+        if (Studio.browserPanel) Studio.browserPanel.toggle();
+      });
       Studio.shortcut("mod+`", () => {
         if (Studio.views.current !== "ide" || dialogOpen()) return false;
         toggleTerminal(activeProject());
@@ -9982,6 +10984,8 @@
         if (project) scrollTranscript(project, true);
       });
       setupLayout();
+      setupPanels();
+      applyPaneSides();
       if (Studio.voice) {
         Studio.voice.status().then(value => {
           state.voiceStatus = value;
@@ -9992,6 +10996,9 @@
       Studio.on("models", () => {
         if (!state.loaded) return;
         fillModelSelect();
+        // Saving settings can enable or disable shell access; refresh the badge,
+        // terminal controls and output without reopening the project.
+        void loadOverview({ restore: false }).catch(() => { /* keep the last view */ });
       });
     },
 
@@ -10020,10 +11027,28 @@
         followRun(project, project.runId, project.lastSeq);
       }
       if (project) startWorkspaceWatch(project);
+      const terminalOutput = $("ide-terminal-output");
+      if (project && terminalOutput) {
+        // The view was hidden, so the live scroll position was never measurable.
+        requestAnimationFrame(() => {
+          terminalOutput.scrollTop = project.terminalFollow === false
+            ? Math.min(project.terminalScrollTop || 0, terminalOutput.scrollHeight)
+            : terminalOutput.scrollHeight;
+        });
+      }
+      if (Studio.browserPanel) Studio.browserPanel.activate();
+      const teamProject = activeProject();
+      if (Studio.store.get("ide-open-team", false)) {
+        Studio.store.remove("ide-open-team");
+        if (teamProject) toggleTeam(teamProject, true);
+      } else if (teamProject && teamProject.teamOpen && Studio.teamPanel) {
+        Studio.teamPanel.activate();
+      }
     },
 
     deactivate() {
       state.viewActive = false;
+      if (Studio.browserPanel) Studio.browserPanel.deactivate();
       stopWorkspaceWatch();
       document.body.classList.remove("ide-focus");
       for (const project of state.data.values()) {

@@ -86,6 +86,7 @@ class ChatSwarmRequest:
     web: bool
     os_access: bool
     permissions: dict = field(default_factory=dict)
+    skills: str = ""
 
 
 class _SwarmJob:
@@ -100,9 +101,10 @@ class _SwarmJob:
 class ChatSwarm:
     """Validate and run Chat agent swarms, with per-conversation tools."""
 
-    def __init__(self, root: Path, gateway, settings=None):
+    def __init__(self, root: Path, gateway, settings=None, skills=None):
         self.root = Path(root).resolve()
         self.gateway = gateway
+        self.skills = skills
         self._settings = settings if callable(settings) else (lambda: settings or {})
         self._lock = threading.Lock()
         self._jobs: set[_SwarmJob] = set()
@@ -130,8 +132,13 @@ class ChatSwarm:
                 {"model": leader_model, "messages": messages})
             leader_model = str(leader_entry.get("id") or leader_model)
         system_prompt = text(config, "system_prompt", "", MAX_SYSTEM_CHARS)
+        try:
+            loaded_skills = self.skills.index() if self.skills is not None else ""
+        except Exception:  # noqa: BLE001 - a broken skill must not block a swarm
+            loaded_skills = ""
         os_access = self.os_access
-        access = resolve_tool_access(config, self.root, os_access=os_access)
+        access = resolve_tool_access(config, self.root, os_access=os_access,
+                                     skills=bool(loaded_skills))
         try:
             settings = self._settings()
         except Exception:  # noqa: BLE001 - a settings failure keeps the safe default
@@ -176,7 +183,8 @@ class ChatSwarm:
             leader_model=leader_model,
             goal=_goal(messages),
             briefing=_briefing(messages[:-1], system_prompt, workspace, tools),
-            system=_guidance(system_prompt, tools, access.web, os_access),
+            system=_guidance(system_prompt, tools, access.web, os_access)
+                   + ("\n\n" + loaded_skills if loaded_skills else ""),
             strategy=strategy,
             rounds=rounds,
             limits=limits,
@@ -188,6 +196,7 @@ class ChatSwarm:
             web=access.web,
             os_access=os_access,
             permissions=permissions,
+            skills=loaded_skills,
         )
 
     def read_file(self, chat_id: str, relative: str) -> dict:
@@ -327,6 +336,7 @@ class ChatSwarm:
             job.events.put(_event_value(payload))
 
         try:
+            skill_options = {"skills": self.skills} if self.skills is not None else {}
             coordinator = SwarmCoordinator(
                 gateway=self.gateway,
                 swarm_id=f"chat-swarm-{uuid.uuid4().hex[:10]}",
@@ -338,7 +348,8 @@ class ChatSwarm:
                 executor=(_executor(self.root, request.workspace, request.tools,
                                     job.cancelled, request.os_access,
                                     run_id="chat-swarm",
-                                    permissions=request.permissions)
+                                    permissions=request.permissions,
+                                    **skill_options)
                           if request.tools and request.workspace is not None else None),
                 limits=request.limits,
                 allow_write=request.allow_write,

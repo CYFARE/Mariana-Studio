@@ -61,6 +61,8 @@
       if (options.input) {
         input.value = options.value || "";
         input.placeholder = options.placeholder || "";
+        input.type = options.type === "password" ? "password" : "text";
+        input.autocomplete = options.type === "password" ? "new-password" : "off";
       }
 
       function finish(result) {

@@ -138,7 +138,7 @@ class LiveRun:
             self.nodes[fields.get("node")] = "running"
             self.current_node = fields.get("node")
         elif kind == "node_finished":
-            self.nodes[fields.get("node")] = "ok"
+            self.nodes[fields.get("node")] = str(fields.get("status") or "ok")
         elif kind == "node_failed":
             self.nodes[fields.get("node")] = "error"
         elif kind in {"breakpoint", "paused", "input_requested"}:
@@ -258,6 +258,17 @@ class LiveRun:
             self.paused = False
             self.single_step = False
             self.awaiting_input = None
+            node = self.current_node
+            if node and self.nodes.get(node) in {"running", "paused"}:
+                # Close the in-flight step before the run ends; otherwise a
+                # cancelled run keeps advertising a spinner forever.
+                outcome = "error" if status == "failed" else "cancelled"
+                self._append("node_finished", {
+                    "node": node, "status": outcome,
+                    "message": error or status.title(),
+                })
+            self.current_node = None
+            self.waiting_node = None
             # Append the terminal event and flip the status under one lock: a
             # waiter that sees ``finished`` therefore also sees the event, and
             # no worker event can land after it.

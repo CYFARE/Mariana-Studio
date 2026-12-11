@@ -50,6 +50,14 @@ def test_update_routes_check_and_apply(tmp_path):
         assert status["local_version"] == "9.9.9"
 
 
+def test_restart_route_refuses_to_replace_the_test_process(tmp_path, monkeypatch):
+    monkeypatch.setenv("MARIANA_NO_RESTART", "1")
+    with studio(tmp_path) as (server, base):
+        status, error = request_error(base + "/api/system/restart", {})
+        assert status == 409
+        assert "MARIANA_NO_RESTART" in error["error"]
+
+
 def test_apply_route_rejects_an_up_to_date_checkout(tmp_path):
     (tmp_path / "VERSION.txt").write_text("2.3.0", encoding="utf-8")
     with studio(tmp_path) as (server, base):

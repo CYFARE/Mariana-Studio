@@ -48,6 +48,11 @@ class ScriptedGateway:
                                                           "completion_tokens": 3},
                "elapsed": 0.01}
 
+    def chat(self, config):
+        self.calls.append(copy.deepcopy(config))
+        reply = self.replies.pop(0) if self.replies else "ls -la"
+        return {"reply": reply, "name": "Fake coder", "model": "fake-coder"}
+
 
 class BlockingGateway(ScriptedGateway):
     """Hold the first stream open until the test releases it."""
@@ -322,6 +327,96 @@ def test_every_skill_is_exposed_automatically_in_the_prompt(service):
     assert "skill-13" in prompt and prompt.count("- skill-") == 14
     briefing = service._swarm_briefing(workspace["id"], [])
     assert "available automatically" in briefing and "skill-13" in briefing
+
+
+def test_skill_tags_are_read_from_front_matter():
+    assert ide_module._skill_tags(
+        "---\nname: Ship\ntags: [Shipping, tests]\n---\nBody") == ["shipping", "tests"]
+    assert ide_module._skill_tags(
+        "---\nkeywords: review; quality\n---\nBody") == ["review", "quality"]
+    assert ide_module._skill_tags("# No front matter\ntags: nope") == []
+
+
+def test_a_large_skill_collection_is_a_searchable_graph(service):
+    workspace = make_workspace(service)
+    root = service.workspace_path(workspace["id"]) / ".agents" / "skills"
+    for index in range(60):
+        directory = root / f"skill-{index:02d}"
+        directory.mkdir(parents=True)
+        topic = "release automation" if index == 7 else "spreadsheet summary"
+        (directory / "SKILL.md").write_text(
+            f"---\nname: Skill {index}\ndescription: Handles {topic} workflow {index}\n"
+            f"tags: group-{index % 5}\n---\nBODY-{index}: private instructions.\n",
+            encoding="utf-8",
+        )
+
+    tools = service._tools_for_mode("edit", workspace["id"])
+    assert {"skill.search", "skill.read"} <= {tool["id"] for tool in tools}
+    prompt = service._system_prompt(
+        workspace["id"], "edit", tools, service.workspace_path(workspace["id"]), None)
+    assert "60 skills" in prompt and "skill.search" in prompt and "skill.read" in prompt
+    assert "- group-0" in prompt
+    assert "BODY-" not in prompt
+    assert "All skills below are available automatically" not in prompt
+
+    graph = service._skill_scan(workspace["id"])[1]
+    results = graph.search("release automation", limit=5)
+    assert results[0]["id"] == "skill-07"
+    assert "reason" in results[0]
+
+
+def test_a_run_searches_the_skill_graph_then_reads_one_skill(service):
+    workspace = make_workspace(service)
+    root = service.workspace_path(workspace["id"]) / ".agents" / "skills"
+    for index in range(30):
+        directory = root / f"skill-{index:02d}"
+        directory.mkdir(parents=True)
+        topic = "release automation" if index == 7 else "spreadsheet summary"
+        (directory / "SKILL.md").write_text(
+            f"---\nname: Skill {index}\ndescription: Handles {topic} workflow {index}\n"
+            f"---\nBODY-{index:02d}: instructions for {topic}.\n",
+            encoding="utf-8",
+        )
+
+    service.gateway = ScriptedGateway([
+        json.dumps({"tool": "skill.search", "input": {"query": "release automation"}}),
+        json.dumps({"tool": "skill.read", "input": {"name": "skill-07"}}),
+        '{"final": "Used the release skill."}',
+    ])
+    started = service.start_run(workspace["id"], {
+        "message": "Ship a release", "mode": "edit",
+    })
+    final = run_until_finished(service, started["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+    results = [event for event in final["events"] if event["type"] == "tool_result"]
+    assert [result["ok"] for result in results] == [True, True]
+    assert results[0]["output"]["skills"][0]["id"] == "skill-07"
+    assert "BODY-07" in results[1]["output"]["content"]
+    assert "BODY-00" not in results[1]["output"]["content"]
+    tools = next(event for event in final["events"] if event["type"] == "run_started")["tools"]
+    assert "skill.search" in tools and "skill.read" in tools
+
+
+def test_skill_metadata_is_cached_and_invalidated_by_an_edit(service):
+    workspace = make_workspace(service)
+    directory = (service.workspace_path(workspace["id"])
+                 / ".agents" / "skills" / "release")
+    directory.mkdir(parents=True)
+    path = directory / "SKILL.md"
+    path.write_text(
+        "---\nname: Release flow\ndescription: Old description\n---\nBody.\n",
+        encoding="utf-8",
+    )
+    records = service._skill_records(workspace["id"])
+    assert records[0]["description"] == "Old description"
+    assert service._skill_records(workspace["id"]) is records  # cached metadata
+
+    path.write_text(
+        "---\nname: Release flow\ndescription: New description with more text\n---\nBody.\n",
+        encoding="utf-8",
+    )
+    updated = service._skill_records(workspace["id"])
+    assert updated[0]["description"] == "New description with more text"
 
 
 def test_reading_a_skill_through_a_run_returns_its_instructions(service, tmp_path):
@@ -2200,6 +2295,27 @@ def test_terminal_stream_runs_a_command_and_strips_ansi(tmp_path, monkeypatch):
         instance.close()
 
 
+def test_terminal_suggestion_returns_one_command_without_running_it(tmp_path, monkeypatch):
+    monkeypatch.delenv("MARIANA_AGENT_ALLOW_SHELL", raising=False)
+    gateway = ScriptedGateway(["```sh\n$ find . -type f -size +10M\n```"])
+    instance = IdeService(tmp_path, gateway, skills_roots=[],
+                          settings=lambda: {"allow_os_access": True})
+    try:
+        workspace = make_workspace(instance)
+        result = instance.suggest_command(
+            workspace["id"], "find the largest files", cwd="",
+            history="total 0\n")
+        assert result["command"] == "find . -type f -size +10M"
+        assert result["model"] == "Fake coder"
+        call = gateway.calls[0]
+        assert "find the largest files" in call["messages"][-1]["content"]
+        assert "POSIX shell" in call["system_prompt"]
+        with pytest.raises(BadRequestError, match="Describe the command"):
+            instance.suggest_command(workspace["id"], "   ")
+    finally:
+        instance.close()
+
+
 def test_terminal_cd_stays_inside_the_workspace(tmp_path, monkeypatch):
     monkeypatch.delenv("MARIANA_AGENT_ALLOW_SHELL", raising=False)
     monkeypatch.delenv("MARIANA_AGENT_ALLOW_OS", raising=False)
@@ -2342,6 +2458,74 @@ def test_closing_the_service_stops_a_running_terminal_command(tmp_path, monkeypa
     thread.join(timeout=5)
     assert not thread.is_alive()
     assert not instance._terminal_runs
+
+
+def test_terminal_cd_handles_quoted_escaped_and_commented_paths(tmp_path, monkeypatch):
+    monkeypatch.delenv("MARIANA_AGENT_ALLOW_SHELL", raising=False)
+    monkeypatch.delenv("MARIANA_AGENT_ALLOW_OS", raising=False)
+    instance = IdeService(tmp_path, ScriptedGateway([]), skills_roots=[],
+                          settings=lambda: {"allow_os_access": True})
+    try:
+        workspace = make_workspace(instance)
+        root = instance.workspace_path(workspace["id"])
+        (root / "a[b]").mkdir()
+        (root / "my dir").mkdir()
+        (root / "pkg").mkdir()
+        for command, expected in (("cd 'a[b]'", "a[b]"),
+                                  ("cd my\\ dir", "my dir"),
+                                  ("cd pkg # comment", "pkg")):
+            events = [event for event in instance.terminal_stream(
+                workspace["id"], command) if event is not None]
+            assert events[-1]["type"] == "done" and events[-1]["ok"] is True
+            assert events[-1]["cwd"] == expected
+        empty = [event for event in instance.terminal_stream(
+            workspace["id"], 'cd ""') if event is not None]
+        assert empty[-1]["ok"] is False
+        assert "folder" in empty[-1]["warning"]
+    finally:
+        instance.close()
+
+
+def test_terminal_does_not_warn_when_only_the_agent_tail_is_truncated(
+        tmp_path, monkeypatch):
+    monkeypatch.delenv("MARIANA_AGENT_ALLOW_SHELL", raising=False)
+    monkeypatch.delenv("MARIANA_AGENT_ALLOW_OS", raising=False)
+    instance = IdeService(tmp_path, ScriptedGateway([]), skills_roots=[],
+                          settings=lambda: {"allow_os_access": True})
+    try:
+        workspace = make_workspace(instance)
+        code = "import sys; sys.stdout.write('x' * 100_000)"
+        command = f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}"
+        events = [event for event in instance.terminal_stream(
+            workspace["id"], command) if event is not None]
+        text = "".join(event.get("text", "") for event in events
+                       if event.get("type") == "output")
+        assert len(text) >= 100_000
+        assert events[-1]["type"] == "done"
+        assert events[-1]["truncated"] is False
+    finally:
+        instance.close()
+
+
+def test_terminal_text_strips_escape_sequences_outside_csi():
+    assert ide_module._terminal_text("\x1b(Bplain\x1bMtail") == "plaintail"
+    assert ide_module._terminal_text("\x9b31mred\x9b0m") == "red"
+
+
+def test_terminal_suggestion_uses_the_requested_model(tmp_path, monkeypatch):
+    monkeypatch.delenv("MARIANA_AGENT_ALLOW_SHELL", raising=False)
+    monkeypatch.delenv("MARIANA_AGENT_ALLOW_OS", raising=False)
+    gateway = ScriptedGateway(["find . -name '*.py'"])
+    instance = IdeService(tmp_path, gateway, skills_roots=[],
+                          settings=lambda: {"allow_os_access": True})
+    try:
+        workspace = make_workspace(instance)
+        result = instance.suggest_command(
+            workspace["id"], "find python files", model="coder-x")
+        assert result["command"] == "find . -name '*.py'"
+        assert gateway.calls[0]["model"] == "coder-x"
+    finally:
+        instance.close()
 
 
 def test_terminal_reports_a_disabled_shell(tmp_path, monkeypatch):
@@ -3459,6 +3643,100 @@ def test_editing_a_message_rewinds_the_conversation_and_the_model_history(servic
             "session_id": first["session"]["id"], "message": "Nope", "rewind_to": 99})
 
 
+def test_editing_a_turn_after_a_tool_call_keeps_the_completed_turn(service):
+    workspace = make_workspace(service, "rewind-tools")
+    service.gateway = ScriptedGateway([
+        '{"tool": "file.tree", "input": {}}',
+        '{"final": "First answer."}',
+        '{"final": "Second answer."}',
+        '{"final": "Edited answer."}',
+    ])
+    first = service.start_run(workspace["id"], {"message": "First task", "mode": "edit"})
+    run_until_finished(service, first["run"]["id"])
+    second = service.start_run(workspace["id"], {
+        "session_id": first["session"]["id"], "message": "Second task", "mode": "edit",
+    })
+    run_until_finished(service, second["run"]["id"])
+
+    transcript = service.get_session(
+        first["session"]["id"], include_messages=True)["transcript"]
+    rewind_to = next(index for index, item in enumerate(transcript)
+                     if item.get("role") == "user" and item.get("text") == "Second task")
+    edited = service.start_run(workspace["id"], {
+        "session_id": first["session"]["id"], "message": "Edited second task",
+        "mode": "edit", "rewind_to": rewind_to,
+    })
+    final = run_until_finished(service, edited["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+    session = service.get_session(first["session"]["id"], include_messages=True)
+    messages = session["messages"]
+    # The observation belongs to the first turn; rewinding the second turn must
+    # keep both the tool result and the first answer, without a dangling call.
+    assert messages[0] == {"role": "user", "content": "First task"}
+    assert any(item.get("tool_result") for item in messages if item.get("role") == "user")
+    assert "First answer." in [item.get("content") for item in messages
+                              if item.get("role") == "assistant"]
+    user_turns = [item.get("content") for item in messages
+                  if item.get("role") == "user" and not item.get("tool_result")]
+    assert user_turns == ["First task", "Edited second task"]
+
+
+def test_declining_a_structured_question_resolves_the_run(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        json.dumps({"tool": "ask_user", "input": {
+            "question": "Pick one", "options": ["a.py", "b.py"],
+        }}),
+        '{"final": "No option was chosen."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Ask", "mode": "edit"})
+    run_id = started["run"]["id"]
+    request = wait_for(lambda: next((
+        event for event in service.get_run(run_id)["events"]
+        if event["type"] == "elicitation_request"
+    ), None), timeout=5.0)
+    assert service.answer_elicitation(run_id, request["request_id"], "")["answered"]
+    final = run_until_finished(service, run_id)
+    assert final["status"] == "completed", final.get("error")
+
+
+def test_a_denied_write_leaves_no_phantom_review_entry(tmp_path):
+    gateway = ProfileGateway([
+        '{"tool": "file.write", "input": {"path": "blocked.py", "content": "x"}}',
+        '{"final": "The write was denied."}',
+    ])
+    service = IdeService(tmp_path, gateway, skills_roots=[], settings=lambda: {
+        "agent_profiles": {
+            "locked": {"permission_default": "deny", "tools": ["file.write"]},
+        },
+    })
+    try:
+        workspace = make_workspace(service)
+        started = service.start_run(workspace["id"], {
+            "message": "Write blocked.py", "mode": "edit", "profile": "locked",
+        })
+        run_until_finished(service, started["run"]["id"])
+        review = service.review(started["session"]["id"])
+        assert review["files"] == []
+    finally:
+        service.close()
+
+
+def test_reverting_the_only_hunk_of_a_created_file_deletes_it(service):
+    workspace = make_workspace(service, "created")
+    service.gateway = ScriptedGateway([
+        '{"tool": "file.write", "input": {"path": "new.py", "content": "NEW = 1\\n"}}',
+        '{"final": "Created new.py."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Create", "mode": "edit"})
+    run_until_finished(service, started["run"]["id"])
+    review = service.review(started["session"]["id"])
+    assert review["files"][0]["existed"] is False
+    service.revert_hunks(started["session"]["id"], "new.py", [0])
+    assert not (service.workspace_path(workspace["id"]) / "new.py").exists()
+    assert service.review(started["session"]["id"])["files"] == []
+
+
 def test_continuing_a_session_seeds_the_first_task_with_its_summary(service):
     workspace = make_workspace(service, "continue")
     service.gateway = ScriptedGateway(['{"final": "The greeting returns a friendly line."}'])
@@ -3736,8 +4014,12 @@ def test_effort_fast_and_images_reach_the_run(service):
     image = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"0" * 24).decode()
     started = service.start_run(workspace["id"], {
         "message": "Look at this", "mode": "ask", "effort": "high", "fast": True,
-        "attachments": [{"name": "diagram.png",
-                         "data_url": f"data:image/png;base64,{image}"}],
+        "attachments": [
+            {"name": "diagram.png",
+             "data_url": f"data:image/png;base64,{image}"},
+            {"name": "notes.md", "kind": "text", "mime": "text/markdown",
+             "text": "# Notes\nRead the first line."},
+        ],
     })
     final = run_until_finished(service, started["run"]["id"])
     assert final["status"] == "completed"
@@ -3747,10 +4029,13 @@ def test_effort_fast_and_images_reach_the_run(service):
     parts = config["messages"][-1]["content"]
     assert parts[0] == {"type": "text", "text": "Look at this"}
     assert parts[1]["image_url"]["url"].startswith("data:image/png;base64,")
+    assert parts[2]["type"] == "text"
+    assert "notes.md" in parts[2]["text"] and "Read the first line." in parts[2]["text"]
 
     summary = service.get_session(started["session"]["id"], include_messages=True)
     assert summary["effort"] == "high" and summary["fast"] is True
     assert summary["transcript"][0]["attachments"][0]["mime"] == "image/png"
+    assert summary["transcript"][0]["attachments"][1]["kind"] == "text"
     assert summary["titled"] is False
 
     with pytest.raises(BadRequestError, match="PNG, JPEG"):
@@ -4278,6 +4563,21 @@ def test_worktree_creation_needs_a_committed_repository(service):
     assert service.list_worktrees(workspace["id"]) == []
 
 
+def test_removing_a_worktree_is_refused_while_its_terminal_runs(service):
+    workspace = make_workspace(service)
+    _init_git_repo(service.workspace_path(workspace["id"]))
+    created = service.create_worktree(workspace["id"], label="terminal")
+    worktree_id = created["worktree"]["id"]
+    service._terminal_runs[worktree_id] = {
+        (threading.Event(), threading.current_thread())}
+    try:
+        with pytest.raises(ConflictError, match="terminal"):
+            service.remove_worktree(worktree_id, force=True)
+    finally:
+        service._terminal_runs.pop(worktree_id, None)
+        service.remove_worktree(worktree_id, force=True)
+
+
 def test_delegation_is_removed_from_a_nested_child(service):
     workspace = make_workspace(service)
     service.gateway = ScriptedGateway([
@@ -4583,3 +4883,47 @@ def test_memory_can_be_forgotten_one_item_or_cleared(service):
         service.forget_memory(workspace["id"], items[0]["id"])
     service.clear_memory(workspace["id"])
     assert service.memory_snapshot(workspace["id"])["count"] == 0
+
+
+class FakeMcp:
+    def tools(self):
+        return [{
+            "id": "mcp:fake:echo", "type": "mcp:fake:echo", "label": "Echo",
+            "description": "Echo text", "params": [{"key": "text", "label": "Text",
+                                                    "type": "text"}],
+            "input_schema": {}, "server": "fake", "name": "echo",
+            "enabled": True, "config": {},
+        }]
+
+    def call_tool(self, name, arguments):
+        return {"tool": name, "text": f"echo:{arguments.get('text', '')}",
+                "content": [], "is_error": False}
+
+
+class FakeAcp:
+    def configs(self):
+        return [{"id": "fake", "name": "Fake ACP", "enabled": True}]
+
+    def prompt(self, agent, task, timeout=120):
+        return {"agent": agent, "reply": f"acp:{task}", "stop_reason": "end_turn"}
+
+
+def test_mcp_tools_and_acp_agents_are_available_to_the_ide_agent(tmp_path):
+    service = IdeService(
+        tmp_path, ScriptedGateway([]), skills_roots=[],
+        settings=lambda: {"tool_permissions": {"default": "allow", "tools": {}}},
+        mcp=FakeMcp(), acp=FakeAcp(),
+    )
+    tools = service._tools_for_mode("ask", None)
+    ids = {tool["id"] for tool in tools}
+    assert "mcp:fake:echo" in ids and "acp.prompt" in ids
+    mcp_tool = next(tool for tool in tools if tool["id"] == "mcp:fake:echo")
+    observation, ok, change, _ = service._execute_defined_tool(
+        None, None, {}, mcp_tool, "mcp:fake:echo", {"text": "hi"})
+    assert ok is True and observation["text"] == "echo:hi" and change is None
+
+    acp_tool = next(tool for tool in tools if tool["id"] == "acp.prompt")
+    observation, ok, change, _ = service._execute_defined_tool(
+        None, None, {}, acp_tool, "acp.prompt", {"agent": "fake", "task": "review"})
+    assert ok is True and observation["reply"] == "acp:review" and change is None
+    service.close()

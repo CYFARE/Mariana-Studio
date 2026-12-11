@@ -116,19 +116,28 @@ def test_a_failed_check_backs_off_and_a_forced_check_still_runs(tmp_path):
     assert len(calls) == 2
 
 
-def test_apply_refuses_a_dirty_checkout_before_starting_a_job(tmp_path):
+def test_apply_stashes_a_dirty_checkout_instead_of_refusing(tmp_path):
     service, registry = make_service(tmp_path)
     checked(service)
+    commands = []
 
     def dirty(command, on_line=None):
+        commands.append(command)
         if "--porcelain" in command:
             return 0, " M mariana/cli.py\n"
-        return 0, "main\n"
+        if "--abbrev-ref" in command:
+            return 0, "main\n"
+        return 0, ""
 
     service.run_git = dirty
-    with pytest.raises(ConflictError, match="cannot be updated"):
-        service.apply()
-    assert not [job for job in registry.list() if job.get("kind") == "update"]
+    applied = service.apply()
+    assert applied["started"] is True
+    job = wait_for(lambda: next(
+        (item for item in registry.list()
+         if item.get("kind") == "update" and not item.get("active")), None))
+    assert job["status"] == "completed"
+    assert any(command[:3] == ["git", "stash", "push"] for command in commands)
+    assert ["git", "stash", "pop"] in commands
 
 
 def test_apply_requires_a_finished_check_and_an_available_release(tmp_path):

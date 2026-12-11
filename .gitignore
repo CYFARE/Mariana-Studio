@@ -9,9 +9,27 @@ __pycache__/
 .pytest_cache/
 
 # Runtime data (see AGENTS.md §1); these directories are created on demand.
-trained-model/
-models/
-datasets/
-exports/
-backups/
-agent-workspace/
+# Anchor them to the repository root: `mariana/studio/models/` is source code.
+/trained-model/
+/models/
+/datasets/
+/exports/
+/backups/
+/agent-workspace/
+
+# Logs and local credentials must never be committed.
+*.log
+logs/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+id_rsa*
+id_ed25519*
+credentials.json
+.netrc
+.pypirc

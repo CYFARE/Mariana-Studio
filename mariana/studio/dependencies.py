@@ -20,6 +20,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from .browser import browser_runtime_ready
 from .errors import BadRequestError, UnavailableError
 
 REQUIREMENTS_ROOT = Path(__file__).resolve().parents[2]
@@ -42,6 +43,7 @@ class RequirementGroup:
     description: str
     file: str
     required: bool = False
+    browser: bool = False
 
 
 GROUPS = (
@@ -49,6 +51,9 @@ GROUPS = (
     RequirementGroup("finetune", "Fine-tuning", "Transformers chat, adapters and training", "requirements-finetune.txt"),
     RequirementGroup("export", "Export toolchain", "GGUF, ONNX and safetensors conversion", "requirements-export.txt"),
     RequirementGroup("data", "Dataset tooling", "Hugging Face downloads and Parquet corpus support", "requirements-data.txt"),
+    RequirementGroup("browser", "Embedded browser",
+                     "Playwright and a Chromium build for the IDE browser panel",
+                     "requirements-browser.txt", browser=True),
 )
 _BY_ID = {group.id: group for group in GROUPS}
 
@@ -101,13 +106,14 @@ class DependencyManager:
     """Requirement detection and one-at-a-time pip installation."""
 
     def __init__(self, root: Path, registry, settings: Callable[[], dict],
-                 requirements_root: Path | None = None):
+                 requirements_root: Path | None = None, browser_ready=None):
         self.root = Path(root).resolve()
         self.registry = registry
         self.settings = settings
         self.requirements_root = Path(requirements_root or REQUIREMENTS_ROOT).resolve()
         self._lock = threading.RLock()
         self._cache: tuple[float, dict] | None = None
+        self._browser_ready = browser_ready or browser_runtime_ready
 
     # -- detection --------------------------------------------------------
     def _installed(self, distribution: str) -> str | None:
@@ -121,6 +127,17 @@ class DependencyManager:
         for group in GROUPS:
             packages, error = _packages(self.requirements_root / group.file)
             absent = []
+            runtime = None
+            runtime_ready = True
+            if group.browser and not error:
+                runtime_ready = bool(self._browser_ready())
+                runtime = {
+                    "ready": runtime_ready,
+                    "label": "Chromium build",
+                    "reason": "" if runtime_ready else (
+                        "No system Chrome/Chromium or matching Playwright browser "
+                        "was found; the installer downloads one."),
+                }
             if error:
                 errors.append(group.id)
             else:
@@ -129,12 +146,14 @@ class DependencyManager:
                     if not package["installed"]:
                         absent.append(package["name"])
                 missing_packages.extend(absent)
-                if absent:
+                if absent or (runtime is not None and not runtime_ready):
                     missing.append(group.id)
             groups.append({
                 "id": group.id, "title": group.title, "description": group.description,
                 "file": group.file, "required": group.required,
                 "packages": packages, "missing": absent, "error": error,
+                "runtime": runtime,
+                "runtime_missing": bool(runtime is not None and not runtime_ready),
             })
         return {"groups": groups, "missing": missing, "errors": errors,
                 "missing_packages": list(dict.fromkeys(missing_packages)),
@@ -214,11 +233,33 @@ class DependencyManager:
                     raise RuntimeError(
                         f"pip could not install {group.title} with {sys.executable}. {detail}"
                     )
+                if group.browser:
+                    self._install_browser(job)
                 job.update(current=index + 1)
             job.update(stage="Refreshing feature detection")
             return {"groups": [group.id for group in groups]}
         finally:
             self.invalidate()
+
+    def _install_browser(self, job) -> None:
+        """Download Playwright's matching Chromium unless a system browser exists."""
+        if self._browser_ready():
+            job.log("A system Chrome/Chromium or matching Playwright browser is available; "
+                    "skipping the browser download.")
+            return
+        job.check_cancelled()
+        job.update(stage="Downloading Chromium", group="browser")
+        command = [sys.executable, "-m", "playwright", "install", "chromium"]
+        code = self.registry.run_process(job, command, cwd=self.root)
+        job.check_cancelled()
+        if code != 0:
+            detail = self._failure_detail(job)
+            raise RuntimeError(
+                "Playwright installed, but the Chromium download failed. Run "
+                "`python -m playwright install chromium` manually, or install "
+                f"Chrome/Chromium. {detail}"
+            )
+        job.log("Chromium is ready for the IDE browser panel.")
 
     def install(self, groups: list[str] | None = None) -> dict:
         """Start one pip job for the selected groups (default: every missing group)."""

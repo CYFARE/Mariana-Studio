@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 
+from mariana.studio import browser as browser_module
 from tests.helpers import read_events, request, request_error, studio, wait_for
 
 
@@ -450,6 +451,41 @@ def test_worktree_routes_create_list_and_remove(tmp_path):
         removed = request(base + f"/api/ide/worktrees/{worktree_id}?force=1", method="DELETE")
         assert removed["removed"] is True
         assert request(base + f"/api/ide/worktrees?workspace={workspace['id']}")["worktrees"] == []
+
+
+def test_browser_panel_routes_report_availability_and_install_hint(tmp_path, monkeypatch):
+    with studio(tmp_path) as (_, base):
+        monkeypatch.setattr(browser_module, "playwright_available", lambda: False)
+        status = request(base + "/api/ide/browser")["browser"]
+        assert status["available"] is False
+        assert "pip install playwright" in status["reason"]
+        assert request(base + "/api/ide")["browser"]["available"] is False
+
+        code, body = request_error(base + "/api/ide/browser/start", {})
+        assert code == 503 and body["code"] == "unavailable"
+        code, body = request_error(base + "/api/ide/browser/frame")
+        assert code == 409 and body["code"] == "conflict"
+        code, body = request_error(base + "/api/ide/browser/open",
+                                   {"url": "javascript:alert(1)"})
+        assert code == 400 and body["code"] == "bad_request"
+        code, body = request_error(base + "/api/ide/browser/open",
+                                   {"url": "https://about:blank"})
+        assert code == 400 and "port" in body["error"]
+        code, body = request_error(base + "/api/ide/browser/open",
+                                   {"url": "https://example.com/" + "a" * 3_000})
+        assert code == 400 and body["code"] == "bad_request"
+        code, body = request_error(base + "/api/ide/browser/input",
+                                   {"kind": "key", "key": ""})
+        assert code == 400 and body["code"] == "bad_request"
+        code, body = request_error(base + "/api/ide/browser/action",
+                                   {"action": "evaluate"})
+        assert code == 400 and body["code"] == "bad_request"
+        code, body = request_error(base + "/api/ide/browser/context",
+                                   {"action": "evaluate"})
+        assert code == 400 and body["code"] == "bad_request"
+        code, body = request_error(base + "/api/ide/browser/session",
+                                   {"action": "steal"})
+        assert code == 400 and body["code"] == "bad_request"
 
 
 def test_memory_routes_read_forget_and_clear(tmp_path):
