@@ -9,7 +9,9 @@
         <button id="ide-quick-open" class="icon-button small" type="button" aria-label="Quick open a file" title="Quick open (Ctrl+P)"></button>
       </div>
       <span class="spacer"></span>
+      <button id="ide-browser-toggle" class="icon-button small" type="button" aria-label="Browser panel" aria-controls="ide-browser" aria-pressed="false" title="Authenticated browser panel (Ctrl+Shift+G)"></button>
       <button id="ide-terminal-toggle" class="icon-button small" type="button" aria-label="Toggle terminal" aria-controls="ide-terminal" aria-pressed="false" title="Toggle terminal (Ctrl+`)"></button>
+      <button id="ide-team-toggle" class="icon-button small" type="button" aria-label="Team room" aria-controls="ide-team" aria-pressed="false" title="Team room: voice, video, screen share and remote desktops"></button>
       <button id="ide-agent-toggle" class="icon-button small" type="button" aria-label="Toggle agent panel" aria-controls="ide-agent" aria-pressed="true" title="Toggle agent panel (Ctrl+Shift+B)"></button>
       <button id="ide-focus-toggle" class="icon-button small" type="button" aria-label="Focus mode" aria-pressed="false" title="Focus mode (Ctrl+Alt+Z)"></button>
       <button id="ide-save" class="button small primary" type="button" title="Save the open file (Ctrl+S)">Save</button>
@@ -20,11 +22,21 @@
 
     <div id="ide-body" class="ide-body">
       <aside id="ide-sidebar" class="ide-sidebar">
-        <div class="tabs ide-sidebar-tabs" role="tablist" aria-label="IDE explorer">
-          <button type="button" role="tab" data-tab="files" aria-controls="ide-files-panel" aria-selected="true">Files</button>
-          <button type="button" role="tab" data-tab="search" aria-controls="ide-search-panel" aria-selected="false">Search</button>
-          <button type="button" role="tab" data-tab="outline" aria-controls="ide-outline-panel" aria-selected="false">Outline</button>
-          <button type="button" role="tab" data-tab="sessions" aria-controls="ide-sessions-panel" aria-selected="false">Chats</button>
+        <div class="ide-sidebar-head">
+          <div class="tabs ide-sidebar-tabs" role="tablist" aria-label="IDE explorer">
+            <button type="button" role="tab" data-tab="files" aria-controls="ide-files-panel" aria-selected="true">Files</button>
+            <button type="button" role="tab" data-tab="search" aria-controls="ide-search-panel" aria-selected="false">Search</button>
+            <button type="button" role="tab" data-tab="outline" aria-controls="ide-outline-panel" aria-selected="false">Outline</button>
+            <button type="button" role="tab" data-tab="sessions" aria-controls="ide-sessions-panel" aria-selected="false">Chats</button>
+          </div>
+          <div class="ide-panel-tools ide-sidebar-tools" role="toolbar"
+            aria-label="Explorer panel controls">
+            <button id="ide-sidebar-layout" class="icon-button small" type="button"
+              aria-label="Move or resize explorer" aria-haspopup="menu"
+              title="Move or resize explorer"></button>
+            <button id="ide-sidebar-hide" class="icon-button small" type="button"
+              aria-label="Hide explorer" title="Hide explorer (Ctrl+B)"></button>
+          </div>
         </div>
         <div id="ide-files-panel" role="tabpanel" class="ide-panel">
           <div class="row">
@@ -65,18 +77,85 @@
         aria-label="Resize explorer" aria-controls="ide-sidebar ide-editor-column" tabindex="0"></div>
 
       <div id="ide-editor-column" class="ide-editor-column">
-        <div id="ide-file-tabs" class="ide-file-tabs" role="tablist" aria-label="Open files"></div>
+        <div class="ide-editor-head">
+          <div id="ide-file-tabs" class="ide-file-tabs" role="tablist" aria-label="Open files"></div>
+          <div class="ide-panel-tools" role="toolbar" aria-label="Editor panel controls">
+            <button id="ide-editor-layout" class="icon-button small" type="button"
+              aria-label="Move, resize or stack editor panels" aria-haspopup="menu"
+              title="Move, resize or stack editor panels"></button>
+            <button id="ide-editor-focus" class="icon-button small" type="button"
+              aria-label="Focus mode" aria-pressed="false" title="Focus mode (Ctrl+Alt+Z)"></button>
+          </div>
+        </div>
         <div id="ide-file-bar" class="ide-file-bar hidden">
           <nav id="ide-breadcrumbs" class="ide-breadcrumbs hidden" aria-label="File path"></nav>
           <div id="ide-view-bar" class="ide-view-bar hidden" role="toolbar" aria-label="File view"></div>
         </div>
         <div id="ide-file-notice" class="ide-file-notice hidden" role="status"></div>
         <div id="ide-editor-host" class="ide-editor-host" role="tabpanel" aria-label="Editor"></div>
+        <section id="ide-browser" class="ide-browser hidden" aria-label="Authenticated browser">
+          <span id="ide-browser-grip" class="ide-panel-splitter ide-browser-grip"
+            role="separator" aria-orientation="horizontal" tabindex="0"
+            aria-label="Resize browser" aria-controls="ide-browser"
+            title="Browser: drag to resize · double-click or Enter to hide"></span>
+          <header class="ide-browser-head">
+            <div class="ide-browser-nav" role="group" aria-label="Page navigation">
+              <button id="ide-browser-back" class="icon-button small" type="button"
+                aria-label="Back" title="Back"></button>
+              <button id="ide-browser-forward" class="icon-button small" type="button"
+                aria-label="Forward" title="Forward"></button>
+              <button id="ide-browser-reload" class="icon-button small" type="button"
+                aria-label="Reload page" title="Reload page"></button>
+            </div>
+            <form id="ide-browser-form" class="ide-browser-form">
+              <label class="sr-only" for="ide-browser-url">Address</label>
+              <input id="ide-browser-url" type="text" inputmode="url" autocomplete="off"
+                autocapitalize="off" spellcheck="false" placeholder="https://…"
+                aria-label="Browser address">
+              <button id="ide-browser-go" class="button small" type="submit">Go</button>
+            </form>
+            <span id="ide-browser-agent" class="badge ide-browser-agent">Agent off</span>
+            <button id="ide-browser-layout" class="icon-button small" type="button"
+              aria-label="Move or resize browser panel" aria-haspopup="menu"
+              title="Move or resize browser panel"></button>
+            <button id="ide-browser-menu" class="icon-button small" type="button"
+              aria-label="Browser actions" aria-haspopup="menu" title="Browser actions"></button>
+            <button id="ide-browser-close" class="icon-button small" type="button"
+              aria-label="Hide browser panel" title="Hide browser panel"></button>
+          </header>
+          <div class="ide-browser-meta">
+            <span id="ide-browser-status" class="ide-browser-status muted tiny"
+              role="status">Not open</span>
+            <span id="ide-browser-note" class="ide-browser-note muted tiny">Sign in here; the session stays local.</span>
+          </div>
+          <div id="ide-browser-stage" class="ide-browser-stage">
+            <div id="ide-browser-viewport" class="ide-browser-viewport" tabindex="0"
+              role="application" aria-label="Shared browser page. Click to focus and type; Tab moves focus out."
+              aria-describedby="ide-browser-help">
+              <img id="ide-browser-frame" class="hidden" alt="Current page in the shared browser"
+                draggable="false">
+              <p id="ide-browser-help" class="sr-only">Type and click to use the page. The coding
+                agent shares this browser session. Press Tab to leave the page.</p>
+            </div>
+            <div id="ide-browser-empty" class="empty compact ide-browser-empty">
+              <h3 id="ide-browser-empty-title" class="ide-browser-empty-title"></h3>
+              <p id="ide-browser-empty-text"></p>
+              <button id="ide-browser-start" class="button small primary" type="button">Open browser</button>
+            </div>
+          </div>
+        </section>
         <section id="ide-terminal" class="ide-terminal hidden" aria-label="Terminal">
+          <span id="ide-terminal-grip" class="ide-panel-splitter ide-terminal-grip"
+            role="separator" aria-orientation="horizontal" tabindex="0"
+            aria-label="Resize terminal" aria-controls="ide-terminal"
+            title="Terminal: drag to resize · double-click or Enter to hide"></span>
           <header class="ide-terminal-head">
             <span class="ide-terminal-title">Terminal</span>
             <span id="ide-terminal-cwd" class="ide-terminal-cwd muted tiny" title="Working directory">.</span>
             <span class="spacer"></span>
+            <button id="ide-terminal-layout" class="icon-button small" type="button"
+              aria-label="Move or resize terminal panel" aria-haspopup="menu"
+              title="Move or resize terminal panel"></button>
             <button id="ide-terminal-clear" class="button small ghost" type="button"
               title="Clear terminal output">Clear</button>
             <button id="ide-terminal-close" class="icon-button small" type="button"
@@ -88,10 +167,29 @@
             <label class="ide-terminal-prompt" for="ide-terminal-input" aria-hidden="true">$</label>
             <input id="ide-terminal-input" type="text" autocomplete="off" autocapitalize="off"
               spellcheck="false" aria-label="Terminal command"
-              placeholder="Type a command and press Enter" disabled>
+              placeholder="Type a command, or ask with ? (e.g. ? find the largest files)" disabled>
+            <button id="ide-terminal-ai" class="icon-button small" type="button"
+              aria-label="Write this command with AI" title="Ask the model to write this command; review it before running"></button>
             <button id="ide-terminal-run" class="button small" type="submit" disabled>Run</button>
             <button id="ide-terminal-stop" class="button small danger hidden" type="button">Stop</button>
           </form>
+        </section>
+        <section id="ide-team" class="ide-terminal ide-team hidden" aria-label="Team room">
+          <span id="ide-team-grip" class="ide-panel-splitter ide-terminal-grip ide-team-grip"
+            role="separator" aria-orientation="horizontal" tabindex="0"
+            aria-label="Resize team panel" aria-controls="ide-team"
+            title="Team: drag to resize · double-click or Enter to hide"></span>
+          <header class="ide-terminal-head ide-team-head">
+            <span class="ide-terminal-title">Team</span>
+            <span id="ide-team-status" class="ide-terminal-cwd muted tiny" role="status">Offline</span>
+            <span class="spacer"></span>
+            <button id="ide-team-layout" class="icon-button small" type="button"
+              aria-label="Move or resize team panel" aria-haspopup="menu"
+              title="Move or resize team panel"></button>
+            <button id="ide-team-close" class="button small ghost" type="button"
+              title="Hide the team panel">Hide</button>
+          </header>
+          <div id="ide-team-body" class="ide-team-body"></div>
         </section>
         <footer class="ide-statusbar">
           <span id="ide-status-file" class="truncate muted">No file open</span>
@@ -120,6 +218,9 @@
               <button id="ide-follow-agent" class="icon-button small" type="button" aria-label="Follow agent edits" aria-pressed="false"
                 title="Follow agent edits: open and scroll to each changed file"></button>
               <button id="ide-voice-auto" class="icon-button small" type="button" aria-label="Read replies aloud automatically" aria-pressed="false" title="Read replies aloud automatically"></button>
+              <button id="ide-agent-layout" class="icon-button small" type="button"
+                aria-label="Move, resize or stack agent panel" aria-haspopup="menu"
+                title="Move, resize or stack agent panel"></button>
               <button id="ide-agent-collapse" class="icon-button small" type="button" aria-label="Collapse agent panel" aria-controls="ide-agent" title="Collapse agent panel"></button>
               <button id="ide-session-menu" class="icon-button small" type="button" aria-label="Conversation actions" aria-haspopup="menu" title="Conversation actions"></button>
             </div>
@@ -175,14 +276,14 @@
           <div id="ide-queue" class="ide-queue hidden" role="list" aria-label="Queued messages"></div>
           <div id="ide-context-chips" class="ide-context-chips" role="group" aria-label="Pinned context"></div>
           <textarea id="ide-message" rows="3" aria-label="Coding task" placeholder="Describe a task. Ctrl+Enter sends; Shift+Enter adds a line." disabled></textarea>
-          <div id="ide-attachments" class="ide-attachments hidden" role="group" aria-label="Attached images"></div>
+          <div id="ide-attachments" class="ide-attachments hidden" role="group" aria-label="Attached files"></div>
           <div class="ide-context-line">
             <span id="ide-context" class="ide-context muted tiny"></span>
           </div>
           <div class="ide-compose-actions">
             <div class="ide-compose-group">
-              <button id="ide-image" class="icon-button small" type="button" aria-label="Attach images"
-                title="Attach images for vision models"></button>
+              <button id="ide-image" class="icon-button small" type="button" aria-label="Attach files"
+                title="Attach images or text files for the agent"></button>
               <button id="ide-use-selection" class="icon-button small" type="button" aria-label="Insert editor selection"
                 title="Insert the editor selection into the task"></button>
               <button id="ide-context-add" class="icon-button small" type="button" aria-label="Pin files or folders to the agent context"

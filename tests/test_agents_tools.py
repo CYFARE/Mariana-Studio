@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import urllib.request
 import zipfile
 import zlib
@@ -1067,6 +1068,171 @@ def test_browser_screenshot_falls_back_to_a_chromium_binary(tmp_path, monkeypatc
     assert (tmp_path / "agent-workspace" / "files" / "shots" / "page.png").is_file()
 
 
+class _FakeLocator:
+    def all(self):
+        return []
+
+
+class _FakePage:
+    url = "https://example.com/"
+
+    def goto(self, *args, **kwargs):
+        return None
+
+    def wait_for_load_state(self, *args, **kwargs):
+        return None
+
+    def wait_for_timeout(self, *args, **kwargs):
+        return None
+
+    def on(self, *args, **kwargs):
+        return None
+
+    def title(self):
+        return "Example page"
+
+    def inner_text(self, selector):
+        return "Rendered text"
+
+    def locator(self, selector):
+        return _FakeLocator()
+
+    def screenshot(self, path=None, **kwargs):
+        Path(path).write_bytes(png_bytes(3, 2))
+
+
+class _FakeBrowserContext:
+    def route(self, pattern, handler):
+        return None
+
+    def new_page(self):
+        return _FakePage()
+
+    def close(self):
+        return None
+
+
+class _FakeBrowser:
+    def new_context(self, **kwargs):
+        return _FakeBrowserContext()
+
+    def close(self):
+        return None
+
+
+class _FakePlaywright:
+    def __init__(self, chromium):
+        self.chromium = chromium
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _fake_playwright(monkeypatch, chromium):
+    """Install a fake ``playwright.sync_api`` module for a thrown-away browser."""
+    module = types.ModuleType("playwright.sync_api")
+    module.sync_playwright = lambda: _FakePlaywright(chromium)
+    parent = types.ModuleType("playwright")
+    parent.sync_api = module
+    monkeypatch.setitem(sys.modules, "playwright", parent)
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", module)
+    return chromium
+
+
+def test_browser_fetch_uses_a_system_channel_when_the_bundle_is_missing(
+        tmp_path, monkeypatch):
+    class Chromium:
+        def __init__(self):
+            self.calls = []
+
+        def launch(self, **options):
+            self.calls.append(options)
+            if options.get("channel") != "chrome":
+                raise RuntimeError(
+                    "Executable doesn't exist at ~/.cache/ms-playwright/chromium-1")
+            return _FakeBrowser()
+
+    chromium = _fake_playwright(monkeypatch, Chromium())
+    result = execute_ability(
+        {"id": "browser", "type": "browser.fetch", "config": {}},
+        {"url": "https://example.com/"}, {"agent": {"id": "test"}}, tmp_path,
+        os_access=True)
+    assert result["engine"] == "playwright"
+    assert result["title"] == "Example page" and result["text"] == "Rendered text"
+    assert chromium.calls[0]["channel"] == "chromium"
+    assert chromium.calls[-1]["channel"] == "chrome"
+    assert all("--disable-dev-shm-usage" in call["args"] for call in chromium.calls)
+
+
+def test_browser_act_reports_the_install_command_when_no_browser_starts(
+        tmp_path, monkeypatch):
+    class Chromium:
+        def launch(self, **options):
+            raise RuntimeError("Executable doesn't exist at ~/.cache/ms-playwright/chromium-1")
+
+    _fake_playwright(monkeypatch, Chromium())
+    with pytest.raises(ToolError, match="playwright install chromium"):
+        execute_ability(
+            {"id": "act", "type": "browser.act", "config": {}},
+            {"url": "https://example.com/",
+             "actions": [{"type": "click", "selector": "#go"}]},
+            {"agent": {"id": "test"}}, tmp_path, os_access=True)
+
+
+def test_browser_act_without_actions_falls_back_to_http_text(tmp_path, monkeypatch):
+    class Chromium:
+        def launch(self, **options):
+            raise RuntimeError("Executable doesn't exist at ~/.cache/ms-playwright/chromium-1")
+
+    _fake_playwright(monkeypatch, Chromium())
+    provider = mock_provider({
+        ("GET", "/page"): lambda handler, payload: (
+            200, b"<html><head><title>Page</title></head>"
+                 b"<body><p>Fallback text</p></body></html>",
+            {"Content-Type": "text/html"}),
+    })
+    with serving(provider) as base:
+        result = execute_ability(
+            {"id": "act", "type": "browser.act", "config": {}},
+            {"url": base + "/page"}, {"agent": {"id": "test"}}, tmp_path,
+            os_access=True)
+    assert result["engine"] == "http" and result["actions"] == []
+    assert "Fallback text" in result["text"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a POSIX script stands in for Chromium")
+def test_browser_screenshot_uses_a_binary_when_playwright_cannot_launch(
+        tmp_path, monkeypatch):
+    fake = tmp_path / "chromium"
+    fake.write_text(
+        "#!" + sys.executable + "\n"
+        "import pathlib, sys\n"
+        "for arg in sys.argv[1:]:\n"
+        "    if arg.startswith('--screenshot='):\n"
+        "        pathlib.Path(arg.split('=', 1)[1]).write_bytes(bytes.fromhex(\n"
+        f"            '{png_bytes(3, 2).hex()}'))\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("MARIANA_BROWSER_BIN", str(fake))
+
+    class Chromium:
+        def launch(self, **options):
+            raise RuntimeError("Executable doesn't exist at ~/.cache/ms-playwright/chromium-1")
+
+    _fake_playwright(monkeypatch, Chromium())
+    result = execute_ability(
+        {"id": "shot", "type": "browser.screenshot", "config": {}},
+        {"url": "http://127.0.0.1:1/", "path": "shots/page.png"},
+        {"agent": {"id": "test"}}, tmp_path, os_access=True)
+    assert result["ok"] is True and result["engine"] == "chromium"
+    assert result["width"] == 3 and result["height"] == 2
+    assert (tmp_path / "agent-workspace" / "files" / "shots" / "page.png").is_file()
+
+
 def test_vision_analyze_accepts_an_empty_question_and_uses_the_default(tmp_path):
     project = tmp_path / "project"
     project.mkdir()
@@ -1852,6 +2018,10 @@ def test_bare_string_inputs_map_to_the_primary_argument(tmp_path):
     ("vision.analyze", ["path", "question"]),
     ("browser.act", ["url"]),
     ("browser.screenshot", ["url"]),
+    ("browser.dom", ["selector"]),
+    ("browser.eval", ["expression"]),
+    ("browser.context", ["action"]),
+    ("browser.session", ["action"]),
     ("env.run", ["command"]),
     ("env.inspect", []),
     ("env.create", []),
@@ -1864,6 +2034,52 @@ def test_bare_string_inputs_map_to_the_primary_argument(tmp_path):
 ])
 def test_required_argument_contract_for_every_ability(tool, expected):
     assert missing_required_arguments(tool, {}) == expected
+
+
+class SharedPanel:
+    def __init__(self):
+        self.calls = []
+
+    def _result(self, **extra):
+        return {"ok": True, "engine": "panel", "shared": True,
+                "url": "https://example.com/", "title": "Example", **extra}
+
+    def dom(self, params, guard=None, allow_private=True):
+        self.calls.append(("dom", params, guard, allow_private))
+        return self._result(action=params.get("action"), selector=params.get("selector"))
+
+    def evaluate(self, params, guard=None, allow_private=True):
+        self.calls.append(("evaluate", params, guard, allow_private))
+        return self._result(result="Example")
+
+    def context(self, params, guard=None, allow_private=True):
+        self.calls.append(("context", params, guard, allow_private))
+        return self._result(context={}, pages=[])
+
+    def session(self, params, guard=None, allow_private=True):
+        self.calls.append(("session", params, guard, allow_private))
+        return self._result(cookies=0, storage={})
+
+
+def test_new_browser_abilities_require_the_shared_ide_panel(tmp_path):
+    cases = [
+        ("browser.dom", {"action": "query", "selector": "#x"}, "dom"),
+        ("browser.eval", {"expression": "document.title"}, "evaluate"),
+        ("browser.context", {"action": "info"}, "context"),
+        ("browser.session", {"action": "info"}, "session"),
+    ]
+    panel = SharedPanel()
+    for ability, payload, method in cases:
+        result = execute_ability(
+            {"id": method, "type": ability, "config": {}}, payload,
+            {"agent": {"id": "test"}}, tmp_path, os_access=True, browser=panel)
+        assert result["engine"] == "panel" and result["shared"] is True
+        assert panel.calls[-1][0] == method
+    for ability, payload, _method in cases:
+        with pytest.raises(ToolError, match="IDE browser panel"):
+            execute_ability(
+                {"id": "browser", "type": ability, "config": {}}, payload,
+                {"agent": {"id": "test"}}, tmp_path, os_access=True)
 
 
 def test_json_safe_bounds_a_large_result():

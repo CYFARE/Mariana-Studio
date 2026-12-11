@@ -46,6 +46,7 @@ from pathlib import Path
 from .aml import ABILITY_TYPES, evaluate_expression
 from .hotcache import HOT_CACHE, read_cached, read_text_cached
 from .permissions import CONFIRM, DENY, check_permission
+from .. import browser_runtime
 from ..workspace import ensure_workspace
 
 PRIVATE_BLOCKLIST = {"169.254.169.254", "metadata.google.internal"}
@@ -100,6 +101,19 @@ BROWSER_ACTIONS = frozenset({
     "hover", "scroll", "goto", "upload", "focus", "blur", "reload", "back",
     "forward",
 })
+BROWSER_DOM_ACTIONS = frozenset({
+    "query", "text", "html", "attribute", "value", "bbox", "set_text", "set_html",
+    "insert_html", "set_attribute", "remove_attribute", "fill", "select", "check",
+    "uncheck", "click", "focus", "blur", "scroll_into_view", "remove", "wait_for",
+})
+BROWSER_CONTEXT_ACTIONS = frozenset({
+    "info", "open", "switch", "close", "viewport", "headers", "offline", "media",
+})
+BROWSER_SESSION_ACTIONS = frozenset({
+    "info", "cookies", "set_cookie", "remove_cookie", "clear_cookies", "storage",
+    "set_storage", "remove_storage", "clear_storage", "save", "list", "restore",
+    "delete", "clear",
+})
 _SKIPPED_TAGS = frozenset({"script", "style", "noscript", "svg", "head", "template", "iframe"})
 _BLOCK_TAGS = frozenset({
     "p", "div", "br", "li", "ul", "ol", "tr", "table", "section", "article", "header", "footer",
@@ -115,7 +129,8 @@ class ToolError(ValueError):
 # a write may still have applied the change, and repeating it could duplicate it.
 WRITE_ABILITY_TYPES = frozenset({
     "file.write", "file.edit", "file.delete", "shell.exec", "env.create", "env.run",
-    "browser.act", "browser.screenshot", "code.verify", "download.fetch",
+    "browser.act", "browser.screenshot", "browser.dom", "browser.eval",
+    "browser.context", "browser.session", "code.verify", "download.fetch",
 })
 TOOL_ATTEMPTS = 2
 _RETRYABLE_MARKERS = (
@@ -242,6 +257,50 @@ _TOOL_ALIASES = {
         "max_chars": {"maxchars", "max_chars", "maxlength", "max_length"},
         "screenshot_path": {"screenshot_path", "screenshotpath", "image_path", "save_to"},
         "full_page": {"full_page", "fullpage", "full"},
+    },
+    "browser.dom": {
+        "action": {"action", "op", "operation"},
+        "selector": {"selector", "target", "css", "element"},
+        "value": {"value", "text", "content"},
+        "attribute": {"attribute", "attr", "name"},
+        "all": {"all", "all_matches", "every"},
+        "url": {"url", "uri", "link", "href", "endpoint", "address"},
+        "html_position": {"html_position", "position", "where"},
+        "max_chars": {"maxchars", "max_chars", "maxlength", "max_length"},
+        "timeout": {"timeout", "timeout_seconds", "seconds"},
+    },
+    "browser.eval": {
+        "expression": {"expression", "script", "code", "js", "javascript"},
+        "url": {"url", "uri", "link", "href", "endpoint", "address"},
+        "max_chars": {"maxchars", "max_chars", "maxlength", "max_length"},
+        "timeout": {"timeout", "timeout_seconds", "seconds"},
+    },
+    "browser.context": {
+        "action": {"action", "op", "operation"},
+        "index": {"index", "tab_index", "page_index", "tab"},
+        "url": {"url", "uri", "link", "href", "endpoint", "address"},
+        "width": {"width", "viewport_width"},
+        "height": {"height", "viewport_height"},
+        "headers": {"headers", "header"},
+        "offline": {"offline", "disconnected"},
+        "color_scheme": {"color_scheme", "colours", "colors", "theme"},
+        "reduced_motion": {"reduced_motion", "reducedmotion"},
+    },
+    "browser.session": {
+        "action": {"action", "op", "operation"},
+        "kind": {"kind", "storage", "storage_kind"},
+        "key": {"key", "storage_key", "storagekey"},
+        "value": {"value", "content", "text"},
+        "name": {"name", "cookie", "cookie_name"},
+        "url": {"url", "uri", "link", "href", "endpoint", "address"},
+        "domain": {"domain", "host"},
+        "path": {"path", "cookie_path"},
+        "same_site": {"same_site", "samesite"},
+        "http_only": {"http_only", "httponly"},
+        "secure": {"secure"},
+        "expires": {"expires", "expiry", "expiration"},
+        "snapshot": {"snapshot", "session", "label"},
+        "timeout": {"timeout", "timeout_seconds", "seconds"},
     },
     "browser.screenshot": {
         "url": {"url", "uri", "link", "href", "endpoint", "address"},
@@ -426,6 +485,8 @@ _TOOL_PRIMARY_ARGUMENT = {
     "download.fetch": "url",
     "code.outline": "path", "code.verify": "commands",
     "browser.act": "url", "browser.screenshot": "url",
+    "browser.dom": "selector", "browser.eval": "expression",
+    "browser.context": "action", "browser.session": "action",
     "file.read": "path", "file.write": "path", "file.edit": "path",
     "file.delete": "path", "file.list": "path", "file.tree": "path",
     "file.search": "query", "code.diagnostics": "path", "git.inspect": "path",
@@ -446,6 +507,8 @@ _REQUIRED_TOOL_INPUTS = {
     "http.fetch": ("url",), "browser.fetch": ("url",), "download.fetch": ("url",),
     "code.outline": ("path",), "code.verify": (),
     "browser.act": ("url",), "browser.screenshot": ("url",),
+    "browser.dom": ("selector",), "browser.eval": ("expression",),
+    "browser.context": ("action",), "browser.session": ("action",),
     "file.read": ("path",), "file.write": ("path", "content"),
     "file.edit": ("path", "old", "new"), "file.delete": ("path",),
     "file.search": ("query",), "sqlite.query": ("sql",),
@@ -466,13 +529,14 @@ _TOOL_INT_ARGUMENTS = frozenset({
     "start_line", "end_line", "limit", "max_results", "max_entries", "depth",
     "timeout", "max_chars", "max_rows", "max_agents", "max_steps", "max_seconds",
     "rounds", "max_tokens", "rows", "count", "max_files", "preview_chars",
-    "width", "height", "ms", "max_symbols", "max_commands",
+    "width", "height", "ms", "max_symbols", "max_commands", "index", "expires",
 })
 _TOOL_FLAG_ARGUMENTS = frozenset({
     "regex", "case_sensitive", "recursive", "replace_all", "staged", "header",
     "include_summary", "write", "memory", "ipc", "translate", "allow_free_text",
     "ocr", "full_page", "include_links", "include_forms", "include_aria",
     "install", "upgrade_pip", "shell", "screenshot", "fail_fast",
+    "all", "offline", "http_only", "secure",
 })
 _TOOL_LIST_ARGUMENTS = frozenset({"tasks", "agents", "tools", "writes", "headers", "params",
                                   "options", "actions", "commands"})
@@ -536,7 +600,8 @@ def _capture_stream(stream, captured: list,
     kept_chars = 0
     try:
         while True:
-            chunk = stream.readline() if on_chunk is not None else stream.read(65_536)
+            chunk = (stream.readline(65_536) if on_chunk is not None
+                     else stream.read(65_536))
             if not chunk:
                 break
             kept.append(chunk)
@@ -809,7 +874,7 @@ def execute_ability(ability: dict, node_input, context: dict, root: Path,
                     dry_run: bool = False, files_root: Path | None = None,
                     cancelled=None, deny: list[str | Path] | None = None,
                     os_access: bool = False, permissions: dict | None = None,
-                    confirm=None, on_output=None) -> dict:
+                    confirm=None, on_output=None, browser=None) -> dict:
     """Run one granted ability.
 
     ``root`` is the Studio root; files, memory and the shell are confined to
@@ -824,7 +889,10 @@ def execute_ability(ability: dict, node_input, context: dict, root: Path,
     is a tool permission policy; ``confirm`` is called for a ``confirm`` decision
     and must return true to run the ability.  A missing callback denies it.
     ``on_output`` receives ``(stream, chunk)`` for a long-running local command
-    so a caller can show live output before the ability returns.
+    so a caller can show live output before the ability returns.  ``browser`` is
+    an optional shared panel session (the IDE passes its persistent browser);
+    the browser abilities then read and drive that page instead of launching a
+    throw-away context, and ``url`` may be omitted to use the current page.
     """
     ability_type = ability.get("type")
     if ability_type not in ABILITY_TYPES:
@@ -843,12 +911,17 @@ def execute_ability(ability: dict, node_input, context: dict, root: Path,
             if primary:
                 params.setdefault(primary, node_input)
     if ability_type in {"http.fetch", "news.headlines", "browser.fetch", "browser.act",
-                       "browser.screenshot", "vision.analyze", "download.fetch"}:
+                       "browser.screenshot", "browser.dom", "browser.eval",
+                       "browser.context", "browser.session", "vision.analyze",
+                       "download.fetch"}:
         # Network reach is an author decision, never something a model can widen per call.
         params["allow_private"] = (
             _truthy((ability.get("config") or {}).get("allow_private"), False) or os_access
         )
     missing = missing_required_arguments(ability_type, params)
+    if (missing and browser is not None
+            and ability_type in {"browser.fetch", "browser.act", "browser.screenshot"}):
+        missing = [key for key in missing if key != "url"]
     if missing:
         raise ToolError(missing_required_message(ability_type, missing))
     if ability_type == "sqlite.query":
@@ -886,7 +959,8 @@ def execute_ability(ability: dict, node_input, context: dict, root: Path,
                 "permission": CONFIRM,
             }
     runner = _AbilityRunner(root, dry_run, files_root=files_root, cancelled=cancelled,
-                            deny=deny, os_access=os_access, on_output=on_output)
+                            deny=deny, os_access=os_access, on_output=on_output,
+                            browser=browser)
     result = getattr(runner, ability_type.replace(".", "_"))(params, context)
     result.setdefault("ability", ability.get("id"))
     result.setdefault("type", ability_type)
@@ -1127,7 +1201,7 @@ def _guarded_connection(base, allow_private: bool):
 class _AbilityRunner:
     def __init__(self, root: Path, dry_run: bool, files_root: Path | None = None,
                  cancelled=None, deny: list[str | Path] | None = None,
-                 os_access: bool = False, on_output=None):
+                 os_access: bool = False, on_output=None, browser=None):
         self.root = ensure_workspace(root)  # <root>/agent-workspace
         self.files = (Path(files_root).resolve() if files_root
                       else self.root / "files")
@@ -1137,6 +1211,13 @@ class _AbilityRunner:
         self.cancelled = cancelled
         self.os_access = bool(os_access)
         self.on_output = on_output
+        self.browser = browser
+
+    def _panel_guard(self, allow_private: bool):
+        """The URL check for private-address access, shared with the panel."""
+        if allow_private:
+            return None
+        return lambda target: self._validate_public_url(target, False)
 
     def _denied(self, path: Path) -> bool:
         for private in self.deny:
@@ -1240,6 +1321,29 @@ class _AbilityRunner:
         except ValueError:
             return str(path)
 
+    def _reject_write_symlink(self, candidate: Path) -> None:
+        """Refuse a write that would traverse a symlink inside the sandbox.
+
+        Swarm scope checks operate on the lexical target while the filesystem
+        resolves links, so writing through ``src/link`` could escape a member's
+        ``src`` scope.  Reads may still follow an in-sandbox link; a write must
+        name the real path.
+        """
+        try:
+            relative = candidate.relative_to(self.files)
+        except ValueError:
+            return
+        current = self.files
+        for part in relative.parts:
+            current = current / part
+            try:
+                if current.is_symlink():
+                    raise ToolError(
+                        f"Writing through the symlink {self._relative(current)!r} is not "
+                        "allowed; write the real path or remove the link")
+            except OSError:
+                continue
+
     def _sandbox_path(self, value: str, for_write: bool = False) -> Path:
         raw = self._clean_path(value)
         if not raw:
@@ -1254,6 +1358,8 @@ class _AbilityRunner:
                 alternative = self.files / raw[len(prefix):]
                 if alternative.exists() or (for_write and alternative.parent.exists()):
                     candidate = alternative
+        if for_write and not self.dry_run:
+            self._reject_write_symlink(candidate)
         try:
             candidate = candidate.resolve(strict=False)
         except ValueError as error:
@@ -1629,8 +1735,11 @@ class _AbilityRunner:
                 "settings, or start Studio with MARIANA_AGENT_ALLOW_OS=1."
             )
         url = str(params.get("url") or params.get("input") or "").strip()
-        if not url:
-            raise ToolError("browser.fetch needs a url")
+        shared = self.browser is not None
+        if not url and not shared:
+            raise ToolError(
+                "browser.fetch needs a url; in the IDE you can omit it to read the "
+                "page already open in the browser panel")
         self._check_cancelled()
         try:
             timeout = min(60.0, max(5.0, float(params.get("timeout") or 25)))
@@ -1641,11 +1750,25 @@ class _AbilityRunner:
         except (TypeError, ValueError, OverflowError):
             max_chars = 20_000
         allow_private = _truthy(params.get("allow_private"), False)
-        self._validate_public_url(url, allow_private, resolve=not self.dry_run)
+        if url:
+            self._validate_public_url(url, allow_private, resolve=not self.dry_run)
         if self.dry_run:
             return {"dry_run": True, "ok": True, "url": url, "title": "", "text": "",
                     "chars": 0, "truncated": False, "engine": "test",
-                    "note": "Headless browser skipped in test mode"}
+                    "shared": shared,
+                    "note": "Browser skipped in test mode"}
+        if shared:
+            try:
+                result = self.browser.fetch(
+                    url=url or None, guard=self._panel_guard(allow_private),
+                    allow_private=allow_private, timeout_ms=int(timeout * 1000),
+                    params={"max_chars": max_chars, "include_links": True,
+                            "include_forms": True, "include_aria": False},
+                )
+            except Exception as failure:  # noqa: BLE001 - the panel owns its errors
+                raise ToolError(str(failure)) from failure
+            result.update({"ok": True, "engine": "panel", "shared": True})
+            return result
         title, text, engine, problem = "", "", "", ""
         sync_playwright = None
         try:
@@ -1656,26 +1779,29 @@ class _AbilityRunner:
         if sync_playwright is not None:
             try:
                 with sync_playwright() as runtime:
-                    browser = runtime.chromium.launch(headless=True)
-                    try:
-                        browser_context = browser.new_context(user_agent=BROWSER_USER_AGENT)
-                        self._browser_route_guard(browser_context, allow_private)
+                    browser, launch_problem = self._launch_headless(runtime)
+                    if browser is None:
+                        problem = launch_problem
+                    else:
                         try:
-                            page = browser_context.new_page()
-                            page.goto(url, wait_until="domcontentloaded",
-                                      timeout=int(timeout * 1000))
+                            browser_context = browser.new_context(user_agent=BROWSER_USER_AGENT)
+                            self._browser_route_guard(browser_context, allow_private)
                             try:
-                                page.wait_for_load_state(
-                                    "networkidle", timeout=min(5_000, int(timeout * 1000)))
-                            except Exception:  # noqa: BLE001 - some pages never go idle
-                                pass
-                            title = str(page.title() or "")
-                            text = str(page.inner_text("body") or "")
-                            engine = "playwright"
+                                page = browser_context.new_page()
+                                page.goto(url, wait_until="domcontentloaded",
+                                          timeout=int(timeout * 1000))
+                                try:
+                                    page.wait_for_load_state(
+                                        "networkidle", timeout=min(5_000, int(timeout * 1000)))
+                                except Exception:  # noqa: BLE001 - some pages never go idle
+                                    pass
+                                title = str(page.title() or "")
+                                text = str(page.inner_text("body") or "")
+                                engine = "playwright"
+                            finally:
+                                browser_context.close()
                         finally:
-                            browser_context.close()
-                    finally:
-                        browser.close()
+                            browser.close()
             except Exception as failure:  # noqa: BLE001 - fall back to a Chromium binary
                 problem = f"Playwright failed: {failure}"
         if not text:
@@ -1733,15 +1859,8 @@ class _AbilityRunner:
 
     @staticmethod
     def _browser_binary() -> str:
-        override = os.environ.get("MARIANA_BROWSER_BIN", "").strip()
-        if override:
-            return override
-        for name in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable",
-                     "microsoft-edge", "microsoft-edge-stable"):
-            found = shutil.which(name)
-            if found:
-                return found
-        return ""
+        """A system Chrome/Chromium path for the dump-dom screenshot fallback."""
+        return browser_runtime.system_chromium()
 
     @staticmethod
     def _playwright_runtime():
@@ -1751,6 +1870,25 @@ class _AbilityRunner:
         except ImportError:
             return None
         return sync_playwright
+
+    @staticmethod
+    def _launch_headless(runtime) -> tuple[object | None, str]:
+        """Start a throwaway headless Chromium, falling back across installs.
+
+        Playwright's full Chromium in its new headless mode is tried first, then
+        the compact headless shell, then an installed Chrome or Edge.  Every
+        candidate carries the container-safe arguments, so the same call works
+        in Docker.  Returns ``(browser, problem)``; ``problem`` describes the
+        last failure when nothing started.
+        """
+        failures = []
+        for options in browser_runtime.headless_attempts(
+                os.environ.get("MARIANA_BROWSER_BIN", "").strip()):
+            try:
+                return runtime.chromium.launch(**options), ""
+            except Exception as failure:  # noqa: BLE001 - try the next browser
+                failures.append(failure)
+        return None, browser_runtime.launch_failure(failures)
 
     def _browser_route_guard(self, browser_context, allow_private: bool) -> None:
         """Abort every request a page makes to a private address.
@@ -2021,23 +2159,50 @@ class _AbilityRunner:
             raise ToolError("Browser automation requires OS access. Enable allow_os_access "
                             "in Models settings, or start Studio with MARIANA_AGENT_ALLOW_OS=1.")
         url = str(params.get("url") or params.get("input") or "").strip()
-        if not url:
-            raise ToolError("browser.act needs a url")
+        shared = self.browser is not None
+        if not url and not shared:
+            raise ToolError(
+                "browser.act needs a url; in the IDE you can omit it to drive the "
+                "page already open in the browser panel")
         self._check_cancelled()
         try:
             timeout = min(120.0, max(5.0, float(params.get("timeout") or 30)))
         except (TypeError, ValueError):
             timeout = 30.0
         allow_private = _truthy(params.get("allow_private"), False)
-        self._validate_public_url(url, allow_private, resolve=not self.dry_run)
+        if url:
+            self._validate_public_url(url, allow_private, resolve=not self.dry_run)
         actions = self._browser_actions(params, allow_private)
         screenshot_path = self._screenshot_path(params) if _truthy(params.get("screenshot"), False) else None
         if self.dry_run:
             return {"dry_run": True, "ok": True, "url": url, "engine": "test",
                     "actions": actions, "title": "", "text": "", "chars": 0,
+                    "shared": shared,
                     "screenshot": ({"path": self._relative(screenshot_path)}
                                    if screenshot_path else None),
                     "note": "Browser automation skipped in test mode"}
+        if shared:
+            try:
+                result = self.browser.act(
+                    actions, url=url or None, guard=self._panel_guard(allow_private),
+                    allow_private=allow_private,
+                    timeout_ms=min(120_000, int(timeout * 1000)),
+                    params={
+                        "max_chars": params.get("max_chars") or 20_000,
+                        "include_links": _truthy(params.get("include_links"), True),
+                        "include_forms": _truthy(params.get("include_forms"), True),
+                        "include_aria": _truthy(params.get("include_aria"), False),
+                    },
+                    screenshot_path=str(screenshot_path) if screenshot_path else None,
+                    full_page=_truthy(params.get("full_page"), False),
+                )
+            except Exception as failure:  # noqa: BLE001 - the panel owns its errors
+                raise ToolError(str(failure)) from failure
+            if result.pop("_screenshot_written", False) and screenshot_path is not None:
+                result["screenshot"] = self._screenshot_result(
+                    screenshot_path, params, "panel")
+            result.update({"engine": "panel", "shared": True})
+            return result
         sync_playwright = self._playwright_runtime()
         if sync_playwright is None:
             if actions or screenshot_path is not None:
@@ -2050,52 +2215,61 @@ class _AbilityRunner:
             fetched["engine"] = fetched.get("engine") or "http"
             fetched["actions"] = []
             return fetched
+        launch_problem = ""
         try:
             with sync_playwright() as runtime:
-                browser = runtime.chromium.launch(headless=True)
-                try:
-                    browser_context = browser.new_context(
-                        user_agent=BROWSER_USER_AGENT,
-                        viewport={"width": 1280, "height": 900})
-                    self._browser_route_guard(browser_context, allow_private)
+                browser, launch_problem = self._launch_headless(runtime)
+                if browser is not None:
                     try:
-                        page = browser_context.new_page()
-                        page.goto(url, wait_until="domcontentloaded",
-                                  timeout=int(timeout * 1000))
+                        browser_context = browser.new_context(
+                            user_agent=BROWSER_USER_AGENT,
+                            viewport={"width": 1280, "height": 900})
+                        self._browser_route_guard(browser_context, allow_private)
                         try:
-                            page.wait_for_load_state(
-                                "networkidle", timeout=min(5_000, int(timeout * 1000)))
-                        except Exception:  # noqa: BLE001 - some pages never go idle
-                            pass
-                        action_results = self._browser_perform(
-                            page, actions, min(15_000, int(timeout * 1000)))
-                        try:
-                            page.wait_for_timeout(200)
-                        except Exception:  # noqa: BLE001
-                            pass
-                        result = self._browser_snapshot(page, params)
-                        result.update({"ok": True, "engine": "playwright",
-                                       "actions": action_results})
-                        failed = next((item for item in action_results
-                                       if not item.get("ok")), None)
-                        if failed:
-                            result["ok"] = False
-                            result["error"] = (f"Action {failed['index'] + 1} "
-                                               f"({failed['type']}) failed: "
-                                               f"{failed.get('error') or 'unknown error'}")
-                        if screenshot_path is not None:
-                            shot = self._save_playwright_screenshot(
-                                page, screenshot_path, params)
-                            result["screenshot"] = shot
-                        return result
+                            page = browser_context.new_page()
+                            page.goto(url, wait_until="domcontentloaded",
+                                      timeout=int(timeout * 1000))
+                            try:
+                                page.wait_for_load_state(
+                                    "networkidle", timeout=min(5_000, int(timeout * 1000)))
+                            except Exception:  # noqa: BLE001 - some pages never go idle
+                                pass
+                            action_results = self._browser_perform(
+                                page, actions, min(15_000, int(timeout * 1000)))
+                            try:
+                                page.wait_for_timeout(200)
+                            except Exception:  # noqa: BLE001
+                                pass
+                            result = self._browser_snapshot(page, params)
+                            result.update({"ok": True, "engine": "playwright",
+                                           "actions": action_results})
+                            failed = next((item for item in action_results
+                                           if not item.get("ok")), None)
+                            if failed:
+                                result["ok"] = False
+                                result["error"] = (f"Action {failed['index'] + 1} "
+                                                   f"({failed['type']}) failed: "
+                                                   f"{failed.get('error') or 'unknown error'}")
+                            if screenshot_path is not None:
+                                shot = self._save_playwright_screenshot(
+                                    page, screenshot_path, params)
+                                result["screenshot"] = shot
+                            return result
+                        finally:
+                            browser_context.close()
                     finally:
-                        browser_context.close()
-                finally:
-                    browser.close()
+                        browser.close()
         except ToolError:
             raise
         except Exception as failure:  # noqa: BLE001 - a browser failure is actionable
             raise ToolError(f"Browser automation failed: {failure}") from failure
+        if actions or screenshot_path is not None:
+            raise ToolError(launch_problem or "No headless browser could be started")
+        fetched = self.browser_fetch({"url": url, "timeout": timeout,
+                                       "allow_private": allow_private}, context)
+        fetched["engine"] = fetched.get("engine") or "http"
+        fetched["actions"] = []
+        return fetched
 
     def _save_playwright_screenshot(self, page, path: Path, params: dict) -> dict:
         """Save one screenshot and return its local analysis."""
@@ -2113,15 +2287,19 @@ class _AbilityRunner:
             raise ToolError("Screenshots require OS access. Enable allow_os_access in Models "
                             "settings, or start Studio with MARIANA_AGENT_ALLOW_OS=1.")
         url = str(params.get("url") or params.get("input") or "").strip()
-        if not url:
-            raise ToolError("browser.screenshot needs a url")
+        shared = self.browser is not None
+        if not url and not shared:
+            raise ToolError(
+                "browser.screenshot needs a url; in the IDE you can omit it to capture "
+                "the page already open in the browser panel")
         self._check_cancelled()
         try:
             timeout = min(120.0, max(5.0, float(params.get("timeout") or 30)))
         except (TypeError, ValueError):
             timeout = 30.0
         allow_private = _truthy(params.get("allow_private"), False)
-        self._validate_public_url(url, allow_private, resolve=not self.dry_run)
+        if url:
+            self._validate_public_url(url, allow_private, resolve=not self.dry_run)
         actions = self._browser_actions(params, allow_private)
         path = self._screenshot_path(params)
         try:
@@ -2133,61 +2311,90 @@ class _AbilityRunner:
         if self.dry_run:
             return {"dry_run": True, "ok": True, "url": url, "path": self._relative(path),
                     "engine": "test", "actions": actions, "width": width, "height": height,
+                    "shared": shared,
                     "note": "Screenshot skipped in test mode"}
+        if shared:
+            try:
+                result = self.browser.shot(
+                    str(path), actions=actions, url=url or None,
+                    guard=self._panel_guard(allow_private), allow_private=allow_private,
+                    timeout_ms=min(120_000, int(timeout * 1000)),
+                    full_page=full_page,
+                )
+            except Exception as failure:  # noqa: BLE001 - the panel owns its errors
+                raise ToolError(str(failure)) from failure
+            shot = self._screenshot_result(path, params, "panel")
+            shot.update({
+                "ok": result.get("ok", True), "url": result.get("url") or url,
+                "title": result.get("title", ""), "actions": result.get("actions", []),
+                "engine": "panel", "shared": True, "full_page": full_page,
+            })
+            if result.get("error"):
+                shot["ok"] = False
+                shot["error"] = result["error"]
+            if params.get("width") or params.get("height"):
+                shot["note"] = ("The panel keeps its fixed viewport; width and height "
+                                "were not applied.")
+            return shot
         sync_playwright = self._playwright_runtime()
+        launch_problem = ""
         if sync_playwright is not None:
             try:
                 with sync_playwright() as runtime:
-                    browser = runtime.chromium.launch(headless=True)
-                    try:
-                        browser_context = browser.new_context(
-                            user_agent=BROWSER_USER_AGENT,
-                            viewport={"width": width, "height": height})
-                        self._browser_route_guard(browser_context, allow_private)
+                    browser, launch_problem = self._launch_headless(runtime)
+                    if browser is not None:
                         try:
-                            page = browser_context.new_page()
-                            self._browser_dialogs(page)
-                            page.goto(url, wait_until="domcontentloaded",
-                                      timeout=int(timeout * 1000))
+                            browser_context = browser.new_context(
+                                user_agent=BROWSER_USER_AGENT,
+                                viewport={"width": width, "height": height})
+                            self._browser_route_guard(browser_context, allow_private)
                             try:
-                                page.wait_for_load_state(
-                                    "networkidle", timeout=min(5_000, int(timeout * 1000)))
-                            except Exception:  # noqa: BLE001
-                                pass
-                            action_results = self._browser_perform(
-                                page, actions, min(15_000, int(timeout * 1000)))
-                            try:
-                                page.wait_for_timeout(200)
-                            except Exception:  # noqa: BLE001
-                                pass
-                            shot = self._save_playwright_screenshot(page, path, params)
-                            shot.update({"ok": True, "url": str(page.url or url),
-                                         "title": str(page.title() or ""),
-                                         "actions": action_results,
-                                         "full_page": full_page})
-                            failed = next((item for item in action_results
-                                           if not item.get("ok")), None)
-                            if failed:
-                                shot["ok"] = False
-                                shot["error"] = (f"Action {failed['index'] + 1} "
-                                                 f"({failed['type']}) failed: "
-                                                 f"{failed.get('error') or 'unknown error'}")
-                            return shot
+                                page = browser_context.new_page()
+                                self._browser_dialogs(page)
+                                page.goto(url, wait_until="domcontentloaded",
+                                          timeout=int(timeout * 1000))
+                                try:
+                                    page.wait_for_load_state(
+                                        "networkidle", timeout=min(5_000, int(timeout * 1000)))
+                                except Exception:  # noqa: BLE001
+                                    pass
+                                action_results = self._browser_perform(
+                                    page, actions, min(15_000, int(timeout * 1000)))
+                                try:
+                                    page.wait_for_timeout(200)
+                                except Exception:  # noqa: BLE001
+                                    pass
+                                shot = self._save_playwright_screenshot(page, path, params)
+                                shot.update({"ok": True, "url": str(page.url or url),
+                                             "title": str(page.title() or ""),
+                                             "actions": action_results,
+                                             "full_page": full_page})
+                                failed = next((item for item in action_results
+                                               if not item.get("ok")), None)
+                                if failed:
+                                    shot["ok"] = False
+                                    shot["error"] = (f"Action {failed['index'] + 1} "
+                                                     f"({failed['type']}) failed: "
+                                                     f"{failed.get('error') or 'unknown error'}")
+                                return shot
+                            finally:
+                                browser_context.close()
                         finally:
-                            browser_context.close()
-                    finally:
-                        browser.close()
+                            browser.close()
             except ToolError:
                 raise
-            except Exception as failure:  # noqa: BLE001
-                raise ToolError(f"Screenshot failed: {failure}") from failure
+            except Exception as failure:  # noqa: BLE001 - a binary can still screenshot
+                launch_problem = f"Playwright failed: {failure}"
         binary = self._browser_binary()
         if not binary:
-            raise ToolError("No headless browser is installed. Install Playwright with "
-                            "`playwright install chromium`, or set MARIANA_BROWSER_BIN.")
+            raise ToolError(launch_problem or
+                            ("No headless browser is installed. Install Playwright with "
+                             "`playwright install chromium`, or set MARIANA_BROWSER_BIN."))
         if actions:
+            detail = f" {launch_problem}" if launch_problem else ""
             raise ToolError("Actions need Playwright; a Chromium binary can only take a "
-                            "plain screenshot. Install Playwright to automate the page.")
+                            "plain screenshot. Install Playwright to automate the page."
+                            + detail)
         try:
             completed = subprocess.run(
                 [binary, "--headless=new", "--disable-gpu", "--no-sandbox",
@@ -2203,6 +2410,103 @@ class _AbilityRunner:
         shot = self._screenshot_result(path, params, "chromium")
         shot.update({"ok": True, "url": url, "full_page": False, "actions": []})
         return shot
+
+    def _panel_browser(self, method: str, **kwargs) -> dict:
+        """Call the IDE's shared browser panel from a browser ability."""
+        if not self.os_access:
+            raise ToolError(
+                "This browser ability requires OS access. Enable allow_os_access in "
+                "Models settings, or start Studio with MARIANA_AGENT_ALLOW_OS=1.")
+        if self.browser is None:
+            raise ToolError(
+                "This ability needs the IDE browser panel. Open the browser in the IDE "
+                "(Ctrl+Shift+G), sign in, and retry.")
+        try:
+            return getattr(self.browser, method)(**kwargs)
+        except Exception as failure:  # noqa: BLE001 - the panel owns its errors
+            raise ToolError(str(failure)) from failure
+
+    def browser_dom(self, params: dict, context: dict) -> dict:
+        """Read or change elements in the shared authenticated page."""
+        action = str(params.get("action") or "query").strip().lower()
+        if action not in BROWSER_DOM_ACTIONS:
+            raise ToolError("Unknown browser.dom action " + repr(action))
+        selector = str(params.get("selector") or params.get("input") or "").strip()
+        if not selector:
+            raise ToolError("browser.dom needs a selector")
+        if action in {"attribute", "set_attribute", "remove_attribute"} \
+                and not str(params.get("attribute") or "").strip():
+            raise ToolError(f"browser.dom {action} needs an attribute name")
+        url = str(params.get("url") or "").strip()
+        allow_private = _truthy(params.get("allow_private"), False)
+        if url:
+            self._validate_public_url(url, allow_private, resolve=not self.dry_run)
+        self._check_cancelled()
+        if self.dry_run:
+            return {"dry_run": True, "ok": True, "action": action, "selector": selector,
+                    "url": url, "engine": "test", "shared": self.browser is not None,
+                    "note": "DOM action skipped in test mode"}
+        return self._panel_browser(
+            "dom", params=dict(params), guard=self._panel_guard(allow_private),
+            allow_private=allow_private)
+
+    def browser_eval(self, params: dict, context: dict) -> dict:
+        """Evaluate one JavaScript expression in the shared authenticated page."""
+        expression = str(params.get("expression") or params.get("input") or "").strip()
+        if not expression:
+            raise ToolError("browser.eval needs an expression")
+        url = str(params.get("url") or "").strip()
+        allow_private = _truthy(params.get("allow_private"), False)
+        if url:
+            self._validate_public_url(url, allow_private, resolve=not self.dry_run)
+        self._check_cancelled()
+        if self.dry_run:
+            return {"dry_run": True, "ok": True, "url": url, "engine": "test",
+                    "shared": self.browser is not None,
+                    "expression": expression[:200],
+                    "note": "JavaScript evaluation skipped in test mode"}
+        return self._panel_browser(
+            "evaluate", params=dict(params), guard=self._panel_guard(allow_private),
+            allow_private=allow_private)
+
+    def browser_context(self, params: dict, context: dict) -> dict:
+        """Inspect or change tabs, viewport and emulation in the shared browser."""
+        action = str(params.get("action") or "info").strip().lower()
+        if action not in BROWSER_CONTEXT_ACTIONS:
+            raise ToolError("Unknown browser.context action " + repr(action))
+        url = str(params.get("url") or "").strip()
+        allow_private = _truthy(params.get("allow_private"), False)
+        if action == "open" and url:
+            self._validate_public_url(url, allow_private, resolve=not self.dry_run)
+        self._check_cancelled()
+        if self.dry_run:
+            return {"dry_run": True, "ok": True, "action": action, "url": url,
+                    "index": params.get("index", 0), "engine": "test",
+                    "shared": self.browser is not None,
+                    "note": "Context action skipped in test mode"}
+        return self._panel_browser(
+            "context", params=dict(params), guard=self._panel_guard(allow_private),
+            allow_private=allow_private)
+
+    def browser_session(self, params: dict, context: dict) -> dict:
+        """Inspect or change cookies, storage and session snapshots."""
+        action = str(params.get("action") or "info").strip().lower()
+        if action not in BROWSER_SESSION_ACTIONS:
+            raise ToolError("Unknown browser.session action " + repr(action))
+        url = str(params.get("url") or "").strip()
+        allow_private = _truthy(params.get("allow_private"), False)
+        if url:
+            # A cookie URL is a scope, not a fetch: validate its shape and the
+            # private-address policy, but do not require DNS to resolve it.
+            self._validate_public_url(url, allow_private, resolve=False)
+        self._check_cancelled()
+        if self.dry_run:
+            return {"dry_run": True, "ok": True, "action": action, "url": url,
+                    "engine": "test", "shared": self.browser is not None,
+                    "note": "Session action skipped in test mode"}
+        return self._panel_browser(
+            "session", params=dict(params), guard=self._panel_guard(allow_private),
+            allow_private=allow_private)
 
     def vision_analyze(self, params: dict, context: dict) -> dict:
         """Ask an OpenAI-compatible multimodal endpoint about an image in the sandbox.
@@ -4269,7 +4573,13 @@ class _AbilityRunner:
     def _stop_process(process: subprocess.Popen) -> None:
         """Kill a shell and its children; readers collect whatever was buffered."""
         if os.name == "nt":
-            process.kill()
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, timeout=10, check=False)
+            except (OSError, subprocess.SubprocessError):
+                process.kill()
         else:
             try:
                 os.killpg(process.pid, signal.SIGKILL)  # the shell and its children

@@ -6,6 +6,7 @@ raises :class:`~mariana.studio.errors.BadRequestError` naming the key.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
 
@@ -61,6 +62,20 @@ def device(config: dict, key: str = "device") -> str:
     if value not in DEVICES:
         raise BadRequestError("Unknown device")
     return value
+
+
+def bounded_int(value, default: int, minimum: int, maximum: int) -> int:
+    """A silent bounded integer: malformed input falls back to ``default``."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(minimum, min(maximum, number))
+
+
+def token_digest(value) -> str:
+    """The digest stored for a session or member token; never the token itself."""
+    return hashlib.sha256(str(value or "").encode("utf-8")).hexdigest()
 
 
 def safe_name(value: str, what: str = "Name") -> str:

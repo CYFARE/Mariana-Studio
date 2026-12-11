@@ -62,10 +62,10 @@ def test_ide_opens_a_folder_in_place_over_http(api):
 def test_amp_protocol_workflow(api):
     _, base, _ = api
     protocol = request(base + "/api/agents/protocol")
-    assert protocol["protocol"] == "AMP" and protocol["version"] == "1.19"
+    assert protocol["protocol"] == "AMP" and protocol["version"] == "1.20"
     assert "assistant_delta" in protocol["event_types"]
     assert "reasoning_delta" in protocol["event_types"]
-    assert protocol["aml_version"] == "1.19"
+    assert protocol["aml_version"] == "1.20"
     assert protocol["tool_calling"]["formats"] == ["json", "dsml", "native"]
     assert "swarm" in protocol["node_types"]
     assert protocol["swarm"]["node_type"] == "swarm"

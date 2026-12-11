@@ -83,7 +83,7 @@ def test_every_view_and_asset_is_assembled_without_inline_content():
     assert not any(tag == "script" and content.strip() for tag, content in re.findall(r"<(script)[^>]*>(.*?)</script>", page, re.S))
     assert not [item for item in parser.forbidden if item[1] is not None]
     assert not parser.stray_text, f"Visible text outside the page shell: {parser.stray_text}"
-    for name in ("home", "models", "train", "finetune", "chat", "agents", "ide", "deploy"):
+    for name in ("home", "models", "train", "finetune", "chat", "agents", "skills", "ide", "deploy"):
         assert f"{name}-view" in parser.ids
     for asset in parser.assets:
         assert asset.startswith("/") and not asset.startswith("//")
@@ -134,12 +134,98 @@ def test_ide_3d_agents_toggle_and_graph_panel_are_wired():
     assert '.ide-3d-phase[data-phase="cancelled"]' in css
 
 
+def test_lock_screen_and_floating_panels_are_wired():
+    page = render_index()
+    for dom_id in ("lock-screen", "lock-form", "lock-password", "lock-submit",
+                   "lock-signout", "lock-error", "lock-account", "shell-lock"):
+        assert f'id="{dom_id}"' in page, dom_id
+    assert '<dialog id="lock-screen" class="lock-dialog"' in page
+    assert 'aria-label="Lock Studio"' in page
+    scripts = re.findall(r'<script src="([^"]+)"', page)
+    assert "/js/panel.js" in scripts
+    assert scripts.index("/js/panel.js") < scripts.index("/js/browser-panel.js")
+    assert scripts.index("/js/panel.js") < scripts.index("/js/workbench.js")
+    assert scripts.index("/js/panel.js") < scripts.index("/js/views/ide.js")
+
+    auth = (WEB / "js/auth.js").read_text(encoding="utf-8")
+    for marker in ("function guardKey", "stopImmediatePropagation",
+                   'dialog.addEventListener("cancel"', "/api/auth/lock",
+                   "/api/auth/unlock", "Studio.overlay.closeAll", "studio:locked",
+                   "function setLocked", "body.classList.add(\"studio-locked\")"):
+        assert marker in auth, marker
+    panel = (WEB / "js/panel.js").read_text(encoding="utf-8")
+    for marker in ("Studio.panels", "function float(", "function dock(",
+                   "studio-resize-handle", "panel-collapsed", "mutation",
+                   "EDGES", "toggleCollapsed", "onFloat", "onDock"):
+        assert marker.lower() in panel.lower(), marker
+    ide = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    assert "function setupPanels" in ide and "Studio.panels.attach" in ide
+    workbench = (WEB / "js/workbench.js").read_text(encoding="utf-8")
+    assert 'Studio.panels.attach($("studio-dock")' in workbench
+    browser = (WEB / "js/browser-panel.js").read_text(encoding="utf-8")
+    assert "Studio.panels.get(\"ide-browser\")" in browser
+    css = (WEB / "css/workbench.css").read_text(encoding="utf-8")
+    for marker in (".studio-float {", ".studio-resize-handle[data-edge=\"se\"]",
+                   ".studio-float.collapsed", ".lock-dialog {",
+                   ".lock-dialog::backdrop", ".ide-body.sidebar-floating"):
+        assert marker in css, marker
+
+
+def test_ide_browser_panel_is_wired_to_the_shared_session():
+    page = render_index()
+    for dom_id in ("ide-browser-toggle", "ide-browser", "ide-browser-grip",
+                   "ide-browser-back", "ide-browser-forward", "ide-browser-reload",
+                   "ide-browser-form", "ide-browser-url", "ide-browser-go",
+                   "ide-browser-agent", "ide-browser-menu", "ide-browser-close",
+                   "ide-browser-status", "ide-browser-note", "ide-browser-stage",
+                   "ide-browser-viewport", "ide-browser-frame", "ide-browser-help",
+                   "ide-browser-empty", "ide-browser-empty-title",
+                   "ide-browser-empty-text", "ide-browser-start"):
+        assert f'id="{dom_id}"' in page, dom_id
+    assert 'id="ide-browser-empty" class="empty compact ide-browser-empty"' in page
+    assert 'id="ide-browser" class="ide-browser hidden"' in page
+    assert 'aria-controls="ide-browser"' in page
+    assert page.index('id="ide-editor-host"') < page.index('id="ide-browser"')
+    assert page.index('id="ide-browser"') < page.index('id="ide-terminal"')
+
+    scripts = re.findall(r'<script src="([^"]+)"', page)
+    assert scripts.index("/js/browser-panel.js") < scripts.index("/js/views/ide.js")
+    source = (WEB / "js/browser-panel.js").read_text(encoding="utf-8")
+    for marker in ("Studio.browserPanel", "function paintStatus", "function frameTick",
+                   "/api/ide/browser/frame", "navigator.clipboard.readText", "sendInput",
+                   "ensureRunning", "ide-browser-height", "image.onerror",
+                   "FRAME_VISIBLE_MS", "FRAME_IDLE_MS", "frameBoostUntil", "openTabsMenu",
+                   "saveSession", "restoreSession", "clearSiteData",
+                   "/api/ide/browser/context", "/api/ide/browser/session",
+                   "function flushClick", "frameToken",
+                   "const anchor = event.currentTarget;", "event.deltaMode",
+                   "state.navigating", "function normalizeUrl", "input.focus()",
+                   "state.urlDirty"):
+        assert marker in source, marker
+    # The overlay menu items run after the toolbar click handler returns, when
+    # event.currentTarget is already null; the element itself must be captured.
+    assert "openTabsMenu(event.currentTarget)" not in source
+    assert "restoreSession(event.currentTarget)" not in source
+    ide = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    assert "Studio.browserPanel.mount()" in ide
+    assert "Studio.browserPanel.activate()" in ide
+    assert "Studio.browserPanel.deactivate()" in ide
+    assert 'Studio.shortcut("mod+shift+g"' in ide
+    css = (WEB / "css/ide.css").read_text(encoding="utf-8")
+    for marker in (".ide-browser {", ".ide-browser-grip", ".ide-browser-viewport",
+                   ".ide-browser-empty", ".ide-browser-agent.on"):
+        assert marker in css, marker
+    dependencies = (WEB / "js/dependencies.js").read_text(encoding="utf-8")
+    assert "runtime_missing" in dependencies
+    assert "group.runtime" in dependencies
+
+
 def test_ide_terminal_panel_is_collapsed_by_default_and_streams_commands():
     page = render_index()
     for dom_id in ("ide-terminal-toggle", "ide-terminal", "ide-terminal-cwd",
                    "ide-terminal-clear", "ide-terminal-close", "ide-terminal-output",
                    "ide-terminal-form", "ide-terminal-input", "ide-terminal-run",
-                   "ide-terminal-stop"):
+                   "ide-terminal-stop", "ide-terminal-ai"):
         assert f'id="{dom_id}"' in page, dom_id
     assert 'id="ide-terminal" class="ide-terminal hidden"' in page
     assert 'id="ide-terminal-toggle" class="icon-button small"' in page
@@ -152,7 +238,12 @@ def test_ide_terminal_panel_is_collapsed_by_default_and_streams_commands():
         "function appendTerminal", "function toggleTerminal", "function runTerminal",
         "function stopTerminal", "function terminalEvent", "function terminalHistoryKey",
         "terminalUrl", "Studio.stream", "terminalHistory", "terminalController",
-        'Studio.shortcut("mod+`"', "SHELL_DISABLED_TEXT",
+        'Studio.shortcut("mod+`"', "SHELL_DISABLED_TEXT", "suggestTerminalCommand",
+        "terminal/suggest", "terminalSuggesting", "togglePaneSides", "terminal-right",
+        "addAttachmentFiles", "ide-attachment file", "terminalDraft",
+        "setTerminalInput", "terminalFollow", "terminalScrollTop", "paintTerminalGrip",
+        "event.isComposing", "loadOverview({ restore: false })",
+        "model: project.model || state.model || \"\"",
     ):
         assert marker in source, marker
     css = (WEB / "css/ide.css").read_text(encoding="utf-8")
@@ -166,7 +257,7 @@ def test_ide_agent_panel_has_clean_composer_and_empty_state_affordances():
     assert 'id="ide-session-title">New conversation' in page
     assert 'id="ide-queue" class="ide-queue hidden" role="list"' in page
     assert 'id="ide-context-chips" class="ide-context-chips" role="group" aria-label="Pinned context"' in page
-    assert 'id="ide-attachments" class="ide-attachments hidden" role="group" aria-label="Attached images"' in page
+    assert 'id="ide-attachments" class="ide-attachments hidden" role="group" aria-label="Attached files"' in page
     assert 'id="ide-budget-open"' in page
     assert 'aria-describedby="ide-budget-text"' in page
     assert 'id="ide-budget-track" class="ide-budget-track" aria-hidden="true"' in page
@@ -184,6 +275,71 @@ def test_ide_agent_panel_has_clean_composer_and_empty_state_affordances():
                   "send.disabled = !project || !project.id || sending || !draft",
                   "role: \"listitem\"", "project.sending", "updateSendButton(null);"):
         assert token in source, token
+
+
+def test_ide_every_panel_has_movable_animated_layout_controls():
+    page = render_index()
+    for dom_id in ("ide-sidebar-layout", "ide-sidebar-hide", "ide-editor-layout",
+                   "ide-editor-focus", "ide-agent-layout", "ide-browser-layout",
+                   "ide-terminal-layout"):
+        assert f'id="{dom_id}"' in page, dom_id
+    assert 'id="ide-browser-grip" class="ide-panel-splitter ide-browser-grip"' in page
+    assert 'id="ide-terminal-grip" class="ide-panel-splitter ide-terminal-grip"' in page
+
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in ("function openPanelControls", "function withLayoutAnimation",
+                   "document.startViewTransition", "function setPaneSides",
+                   "function setLayoutMode", "function setTerminalDock",
+                   "function setBrowserDock", "function resetPanelSizes",
+                   "function setTerminalPanelSize", "function setBrowserPanelSize"):
+        assert marker in source, marker
+
+    browser = (WEB / "js/browser-panel.js").read_text(encoding="utf-8")
+    for marker in ("function browserSide", "function applySide",
+                   "--ide-right-dock-width", '"layout": "layout"',
+                   "column.classList.toggle(\"browser-right\"", "SNAP_MARGIN",
+                   "closeFromSplitter", "function create(prefix"):
+        assert marker in browser, marker
+
+    css = (WEB / "css/ide.css").read_text(encoding="utf-8")
+    for marker in (".ide-panel-tools", ".ide-sidebar-tools", ".ide-editor-head",
+                   ".ide-panel-splitter", "--ide-right-dock-width",
+                   "--ide-sidebar-size .26s", ".ide-editor-column.browser-right",
+                   "view-transition-name: ide-editor", "prefers-reduced-motion"):
+        assert marker in css, marker
+
+
+def test_browser_panel_normalises_addresses_without_mangling_blank_pages():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: { $: () => null, api: async () => ({}) } }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const normalize = sandbox.window.Studio.browserPanel.normalizeUrl;
+console.log(JSON.stringify({
+  blank: normalize("about:blank"),
+  blankSpaced: normalize("  about:blank  "),
+  blankUpper: normalize("ABOUT:BLANK"),
+  full: normalize("https://example.com/a"),
+  host: normalize("example.com/path"),
+  port: normalize("example.com:8080/x"),
+  local: normalize("localhost:8765"),
+  loopback: normalize("127.0.0.1:8765/x"),
+  mailto: normalize("mailto:user@example.com"),
+}));
+"""
+    result = node_script(script, WEB / "js/browser-panel.js")
+    assert result == {
+        "blank": "about:blank",
+        "blankSpaced": "about:blank",
+        "blankUpper": "about:blank",
+        "full": "https://example.com/a",
+        "host": "https://example.com/path",
+        "port": "https://example.com:8080/x",
+        "local": "http://localhost:8765",
+        "loopback": "http://127.0.0.1:8765/x",
+        "mailto": "mailto:user@example.com",
+    }
 
 
 def test_agent_graph_model_visualises_parallel_swarm_thoughts_and_synergy():
@@ -1390,7 +1546,8 @@ console.log(JSON.stringify({
         "legacyDark": ["dark", "dark"],
     }
     boot = (WEB / "js/boot.js").read_text(encoding="utf-8")
-    for marker in ("System", "Light", "Dark", '"#i-monitor"', "themeMode"):
+    for marker in ("System", "Light", "Dark", "Paper", "Midnight", "Forest", "Rose",
+                   '"monitor"', '"moon"', '"book"', "themeMode"):
         assert marker in boot, marker
 
 
@@ -3646,7 +3803,7 @@ def test_updater_surfaces_preflight_backoff_and_periodic_checks():
     assert page.count('id="update-preflight"') == 1
     source = (WEB / "js/updates.js").read_text(encoding="utf-8")
     for marker in (
-        "status.preflight", 'update-preflight', "reasons", "Copy restart command",
+        "status.preflight", 'update-preflight', "reasons", "Restart Studio",
         'Checked ${checked}', '"Check again"', "retry_in", "notes.slice(0, 4000)",
     ):
         assert marker in source, marker
@@ -4225,6 +4382,25 @@ def test_chat_run_actions_are_safe_around_streaming_and_navigation():
     assert "const target = state.doc;" in chat
 
 
+def test_skills_marketplace_is_assembled_with_a_review_gate():
+    page = render_index()
+    for dom_id in ("skills-view", "skills-tabs", "skills-installed",
+                   "skills-marketplace", "skills-installed-grid",
+                   "skills-marketplace-grid", "skills-merge-bar"):
+        assert f'id="{dom_id}"' in page, dom_id
+    scripts = re.findall(r'<script src="([^"]+)"', page)
+    assert scripts.index("/js/views/agents.js") < scripts.index("/js/views/skills.js")
+    assert scripts.index("/js/views/skills.js") < scripts.index("/js/boot.js")
+    source = (WEB / "js/views/skills.js").read_text(encoding="utf-8")
+    for marker in ("/api/skills", "Review & load", "verdict", "Security:",
+                   "improve", "evaluate", "/merge", "skills-flag"):
+        assert marker in source, marker
+    css = (WEB / "css/views.css").read_text(encoding="utf-8")
+    for marker in (".skills-grid", ".skills-card", ".skills-flag", ".skills-preview"):
+        assert marker in css, marker
+    assert "<!-- include views/skills.html -->" not in page
+
+
 def test_ide_saves_watch_reloads_and_background_runs_are_state_safe():
     ide = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
     for marker in (
@@ -4244,3 +4420,52 @@ def test_ide_saves_watch_reloads_and_background_runs_are_state_safe():
         "if (project && !isActive(project)) return;",
     ):
         assert marker in ide, marker
+
+
+def test_highlight_nests_embedded_languages():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const H = sandbox.window.Studio.highlight;
+function lines(values, language) {
+  let state = null;
+  return values.map(line => {
+    const result = H.scanLine(line, state, language);
+    state = result.state;
+    return result.tokens.map(token => [line.slice(token.start, token.end), token.type]);
+  });
+}
+const json = lines(["<script type=\"application/json\">", "{\"a\": true}", "</script>"], "markup");
+const style = lines(["<div style=\"color: red\" onclick=\"go(1)\">x</div>"], "markup")[0];
+const template = lines(["const page = html`<div class=\"a\">", "  ${name}", "</div>`;"], "javascript");
+const jsx = lines(["const item = <Card title=\"x\">", "  {value}", "</Card>;"], "jsx");
+const markdown = lines(["```html", "<script>", "const x = 1;", "</script>", "```"], "markdown");
+console.log(JSON.stringify({
+  jsonTypes: json[1].map(item => item[1]),
+  jsonProperty: json[1].some(item => item[0] === "\"a\"" && item[1] === "property"),
+  styleHasCss: style.some(item => item[0] === "color" && item[1] === "type"),
+  onclickHasJs: style.some(item => item[0] === "go" && item[1] === "function"),
+  templateTag: template[0].some(item => item[0] === "div" && item[1] === "tag"),
+  templateExpression: template[1].some(item => item[0] === "${" && item[1] === "operator")
+    && template[1].some(item => item[0] === "name" && item[1] === null),
+  jsxTag: jsx[0].some(item => item[0] === "Card" && item[1] === "tag"),
+  jsxAttr: jsx[0].some(item => item[0] === "title" && item[1] === "attr"),
+  jsxExpression: jsx[1].some(item => item[0] === "value" && item[1] === null),
+  markdownScript: markdown[2].some(item => item[0] === "const" && item[1] === "keyword"),
+}));
+"""
+    result = node_script(script, WEB / "js/highlight.js")
+    assert result == {
+        "jsonTypes": ["property", "operator", "constant"],
+        "jsonProperty": True,
+        "styleHasCss": True,
+        "onclickHasJs": True,
+        "templateTag": True,
+        "templateExpression": True,
+        "jsxTag": True,
+        "jsxAttr": True,
+        "jsxExpression": True,
+        "markdownScript": True,
+    }

@@ -8,15 +8,16 @@ abstract: >-
   training, generation, and lossless AR export, plus a local Studio for
   training, chat, agents, and deployment. The zero-build Studio frontend keeps
   live streaming, token estimation, chart painting and syntax highlighting off
-  the full-document path. The repository includes whitepapers for Sprint-DRV,
-  SAINT, AXIOM, Next-Concept Modeling, the AML/AMP agent language and protocol,
-  and the swarm mission ledger.
+  the full-document path. The Studio also provides an authenticated browser
+  panel, a workbench dock, team rooms, and MCP/ACP integrations. The repository
+  includes whitepapers for Sprint-DRV, SAINT, AXIOM, Next-Concept Modeling, the
+  AML/AMP agent language and protocol, and the swarm mission ledger.
 authors:
   - name: "Mariana contributors"
 repository-code: "https://github.com/CYFARE/Mariana"
 license: AGPL-3.0-only
-version: "2.3.4"
-date-released: "2026-12-08"
+version: "2.3.5"
+date-released: "2026-12-11"
 keywords:
   - language-model
   - diffusion
@@ -28,6 +29,10 @@ keywords:
   - amp
   - swarm
   - multi-agent
+  - mcp
+  - acp
+  - browser-automation
+  - collaboration
   - frontend
   - performance
   - incremental-rendering

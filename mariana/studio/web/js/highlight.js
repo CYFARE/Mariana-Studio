@@ -114,6 +114,7 @@
       caseInsensitive: Boolean(config.caseInsensitive),
       capitalized: config.capitalized || null,
       scan: config.scan || null,
+      template: Boolean(config.template),
       lineCommentWrap: config.lineCommentWrap || null,
     };
   }
@@ -215,6 +216,11 @@
       pushToken(tokens, 0, end, "string");
       index = end;
       state = null;
+    } else if (state && state.kind === "template") {
+      const resumed = scanTemplate(text, 0, grammar, tokens, state);
+      index = resumed.index;
+      state = resumed.state;
+      if (state) return { tokens, state };
     } else if (state) {
       state = null;
     }
@@ -303,6 +309,13 @@
           index += lifetime[0].length;
           continue;
         }
+      }
+
+      if (grammar.template && code === 96) {
+        const template = scanTemplate(text, index, grammar, tokens, null);
+        index = template.index;
+        if (template.state) return { tokens, state: template.state };
+        continue;
       }
 
       if (grammar.stringStarts.has(code)) {
@@ -399,9 +412,348 @@
     return { tokens, state: null };
   }
 
+  /* -- nested languages ----------------------------------------------------- */
+
+  /* A nested scan runs the embedded grammar on a slice and shifts its token
+     ranges back into the parent line.  State is threaded through so an HTML
+     script, a Markdown fence or a tagged JS template can span lines. */
+  function scanNested(text, from, to, grammar, state, tokens) {
+    if (!grammar || to <= from) return state || null;
+    const chunk = text.slice(from, to);
+    const scan = grammar.scan || scanGeneric;
+    const inner = scan(chunk, state || null, grammar);
+    for (const token of inner.tokens) {
+      const start = token.start + from;
+      const end = Math.min(token.end + from, to);
+      if (end > start) tokens.push({ start, end, type: token.type });
+    }
+    return inner.state || null;
+  }
+
+  const EMBEDDED_TAGS = {
+    html: "markup", htm: "markup", xml: "markup", svg: "markup", vue: "markup",
+    css: "css", scss: "scss", sass: "scss", less: "scss",
+    sql: "sql", json: "json", jsonc: "jsonc", graphql: "graphql", gql: "graphql",
+    md: "markdown", markdown: "markdown", yaml: "yaml", yml: "yaml",
+    sh: "shell", bash: "shell", zsh: "shell", python: "python", py: "python",
+    go: "go", rust: "rust", java: "java", ruby: "ruby", php: "php",
+  };
+
+  function tagGrammar(tag) {
+    const id = EMBEDDED_TAGS[String(tag || "").toLowerCase()];
+    return id ? GRAMMARS[id] : null;
+  }
+
+  function nestedAttributeGrammar(name) {
+    const lower = String(name || "").toLowerCase();
+    if (lower === "style") return GRAMMARS.css;
+    if (lower.startsWith("on") || lower.startsWith("@") || lower.startsWith("x-on:")
+        || lower.startsWith("v-on:") || lower.startsWith("[on")) return GRAMMARS.javascript;
+    return null;
+  }
+
+  /* The closing brace of a template interpolation or JSX expression.  Strings
+     and nested braces are skipped; regex literals are deliberately treated as
+     ordinary text so a slash can never strand the scan. */
+  function findExpressionEnd(text, from) {
+    let depth = 0;
+    let index = from;
+    while (index < text.length) {
+      const char = text[index];
+      if (char === "\\") {
+        index += 2;
+        continue;
+      }
+      if (char === '"' || char === "'" || char === "`") {
+        const close = char;
+        index += 1;
+        while (index < text.length) {
+          if (text[index] === "\\") {
+            index += 2;
+            continue;
+          }
+          if (text[index] === close) {
+            index += 1;
+            break;
+          }
+          index += 1;
+        }
+        continue;
+      }
+      if (char === "{") {
+        depth += 1;
+        index += 1;
+        continue;
+      }
+      if (char === "}") {
+        if (depth === 0) return index;
+        depth -= 1;
+        index += 1;
+        continue;
+      }
+      index += 1;
+    }
+    return -1;
+  }
+
+  function scanExpression(text, from, to, grammar, tokens) {
+    if (to <= from) return;
+    const scan = (grammar && grammar.scan) || scanGeneric;
+    const base = grammar || GRAMMARS.javascript;
+    const inner = scan(text.slice(from, to), null, base);
+    for (const token of inner.tokens) {
+      tokens.push({ start: token.start + from, end: Math.min(token.end + from, to),
+        type: token.type });
+    }
+  }
+
+  /* A JavaScript template literal.  Tagged templates (html`…`, css`…`, sql`…`)
+     recursively highlight their content with that grammar; every template
+     highlights ${…} as JavaScript and keeps its state across lines. */
+  function scanTemplate(text, index, grammar, tokens, saved) {
+    const tag = saved ? saved.tag : previousWord(text, index).toLowerCase();
+    const nested = tagGrammar(tag);
+    let inner = saved ? saved.inner || null : null;
+    let phase = saved ? saved.phase || "content" : "content";
+    const length = text.length;
+    if (!saved) {
+      pushToken(tokens, index, index + 1, "punctuation");
+      index += 1;
+    }
+    const expressionGrammar = grammar.id === "jsx" ? GRAMMARS.javascript : grammar;
+    while (index < length) {
+      if (phase === "expr") {
+        const end = findExpressionEnd(text, index);
+        if (end < 0) {
+          scanExpression(text, index, length, expressionGrammar, tokens);
+          return { index: length,
+            state: { kind: "template", tag, inner, phase: "expr" } };
+        }
+        scanExpression(text, index, end, expressionGrammar, tokens);
+        pushToken(tokens, end, end + 1, "operator");
+        index = end + 1;
+        phase = "content";
+        continue;
+      }
+      let cursor = index;
+      while (cursor < length) {
+        const char = text[cursor];
+        if (char === "\\") {
+          cursor += 2;
+          continue;
+        }
+        if (char === "`" || (char === "$" && text[cursor + 1] === "{")) break;
+        cursor += 1;
+      }
+      if (cursor > index) {
+        if (nested) inner = scanNested(text, index, Math.min(cursor, length), nested, inner, tokens);
+        else pushToken(tokens, index, Math.min(cursor, length), "string");
+      }
+      if (cursor >= length) {
+        return { index: length,
+          state: { kind: "template", tag, inner, phase: "content" } };
+      }
+      if (text[cursor] === "`") {
+        pushToken(tokens, cursor, cursor + 1, "punctuation");
+        return { index: cursor + 1, state: null };
+      }
+      pushToken(tokens, cursor, cursor + 2, "operator");
+      index = cursor + 2;
+      phase = "expr";
+    }
+    return { index: length, state: { kind: "template", tag, inner, phase } };
+  }
+
+  /* -- JSX ---------------------------------------------------------------- */
+
+  function jsxBase(grammar) {
+    return grammar && grammar.id === "tsx" ? GRAMMARS.typescript : GRAMMARS.javascript;
+  }
+
+  function scanJsChunk(text, from, to, base, tokens) {
+    scanExpression(text, from, to, base, tokens);
+  }
+
+  function jsxTagStart(text, index) {
+    if (text[index] !== "<") return false;
+    const next = text[index + 1] || "";
+    if (!(next === ">" || next === "/" || /[A-Za-z_$]/.test(next))) return false;
+    if (text[index + 1] === "<" || text[index + 1] === "=") return false;
+    let previous = index - 1;
+    while (previous >= 0 && /\s/.test(text[previous])) previous -= 1;
+    if (previous < 0) return true;
+    const char = text[previous];
+    if (/[\w$)\]'"`]/.test(char)) {
+      const word = previousWord(text, index).toLowerCase();
+      return new Set(["return", "yield", "case", "else", "default", "await", "in",
+        "of", "throw"]).has(word);
+    }
+    return /[=([{,:;!&|?]/.test(char);
+  }
+
+  function parseJsxTag(text, index, tokens, base) {
+    const length = text.length;
+    let cursor = index;
+    if (text[cursor] !== "<") return { index: cursor, closing: false, selfClosing: true };
+    pushToken(tokens, cursor, cursor + 1, "punctuation");
+    cursor += 1;
+    let closing = false;
+    if (text[cursor] === "/") {
+      closing = true;
+      pushToken(tokens, cursor, cursor + 1, "punctuation");
+      cursor += 1;
+    }
+    if (text[cursor] === ">") {
+      pushToken(tokens, cursor, cursor + 1, "punctuation");
+      return { index: cursor + 1, closing, selfClosing: true };
+    }
+    const name = /^[A-Za-z_$][\w$.:-]*/.exec(text.slice(cursor));
+    if (name) {
+      pushToken(tokens, cursor, cursor + name[0].length, "tag");
+      cursor += name[0].length;
+    }
+    let selfClosing = closing;
+    while (cursor < length) {
+      const char = text[cursor];
+      if (/\s/.test(char)) {
+        cursor += 1;
+        continue;
+      }
+      if (char === ">") {
+        pushToken(tokens, cursor, cursor + 1, "punctuation");
+        return { index: cursor + 1, closing, selfClosing };
+      }
+      if (char === "/" && text[cursor + 1] === ">") {
+        pushToken(tokens, cursor, cursor + 2, "punctuation");
+        return { index: cursor + 2, closing, selfClosing: true };
+      }
+      if (char === "{") {
+        const end = findExpressionEnd(text, cursor + 1);
+        pushToken(tokens, cursor, cursor + 1, "operator");
+        if (end < 0) {
+          scanJsChunk(text, cursor + 1, length, base, tokens);
+          return { index: length, closing, selfClosing };
+        }
+        scanJsChunk(text, cursor + 1, end, base, tokens);
+        pushToken(tokens, end, end + 1, "operator");
+        cursor = end + 1;
+        continue;
+      }
+      if (char === '"' || char === "'") {
+        const end = findStringEnd(text, cursor + 1, { close: char, escape: "\\", multiline: false });
+        if (end < 0) {
+          pushToken(tokens, cursor, length, "string");
+          return { index: length, closing, selfClosing };
+        }
+        pushToken(tokens, cursor, end, "string");
+        cursor = end;
+        continue;
+      }
+      if (char === "=" || char === "/") {
+        pushToken(tokens, cursor, cursor + 1, "operator");
+        cursor += 1;
+        continue;
+      }
+      const attribute = /^[A-Za-z_$@:][\w$@:.-]*/.exec(text.slice(cursor));
+      if (attribute) {
+        pushToken(tokens, cursor, cursor + attribute[0].length, "attr");
+        cursor += attribute[0].length;
+        continue;
+      }
+      cursor += 1;
+    }
+    return { index: length, closing, selfClosing };
+  }
+
+  function scanJsxLine(text, state, grammar) {
+    const tokens = [];
+    const base = jsxBase(grammar);
+    const length = text.length;
+    let depth = state && state.kind === "jsx" ? Math.max(0, state.depth || 0) : 0;
+    let mode = depth > 0 ? "children" : "js";
+    let index = 0;
+    while (index < length) {
+      if (mode === "children") {
+        let cursor = index;
+        while (cursor < length && text[cursor] !== "<" && text[cursor] !== "{") cursor += 1;
+        if (cursor > index) pushToken(tokens, index, cursor, "string");
+        if (cursor >= length) {
+          index = cursor;
+          break;
+        }
+        if (text[cursor] === "{") {
+          const end = findExpressionEnd(text, cursor + 1);
+          pushToken(tokens, cursor, cursor + 1, "operator");
+          if (end < 0) {
+            scanJsChunk(text, cursor + 1, length, base, tokens);
+            index = length;
+            break;
+          }
+          scanJsChunk(text, cursor + 1, end, base, tokens);
+          pushToken(tokens, end, end + 1, "operator");
+          index = end + 1;
+          continue;
+        }
+        const parsed = parseJsxTag(text, cursor, tokens, base);
+        index = parsed.index;
+        if (parsed.closing) {
+          depth = Math.max(0, depth - 1);
+          if (depth === 0) mode = "js";
+        } else if (!parsed.selfClosing) {
+          depth += 1;
+          mode = "children";
+        }
+        continue;
+      }
+      let found = -1;
+      let cursor = index;
+      while (cursor < length) {
+        const at = text.indexOf("<", cursor);
+        if (at < 0) break;
+        if (jsxTagStart(text, at)) {
+          found = at;
+          break;
+        }
+        cursor = at + 1;
+      }
+      const end = found < 0 ? length : found;
+      if (end > index) scanJsChunk(text, index, end, base, tokens);
+      if (found < 0) {
+        index = length;
+        break;
+      }
+      const parsed = parseJsxTag(text, found, tokens, base);
+      index = parsed.index;
+      if (parsed.closing) {
+        depth = Math.max(0, depth - 1);
+        mode = depth > 0 ? "children" : "js";
+      } else if (!parsed.selfClosing) {
+        depth += 1;
+        mode = "children";
+      }
+    }
+    return { tokens, state: depth > 0 ? { kind: "jsx", depth } : null };
+  }
+
   /* -- markup --------------------------------------------------------------- */
 
   const RAW_TAGS = new Set(["script", "style", "textarea", "title"]);
+
+  function rawGrammar(tag, type) {
+    const name = String(tag || "").toLowerCase();
+    const kind = String(type || "").toLowerCase();
+    if (name === "style") return kind.includes("scss") || kind.includes("sass")
+      ? GRAMMARS.scss : GRAMMARS.css;
+    if (name === "script") {
+      if (kind.includes("json") || kind.includes("importmap")
+          || kind.includes("speculationrules")) return GRAMMARS.json;
+      if (kind.includes("typescript") || kind === "module-ts") return GRAMMARS.typescript;
+      if (kind.includes("css")) return GRAMMARS.css;
+      if (kind.includes("template") || kind.includes("html")) return GRAMMARS.markup;
+      return GRAMMARS.javascript;
+    }
+    return null;
+  }
 
   function scanTextEntities(text, from, to, tokens) {
     const pattern = /&(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]+);/g;
@@ -419,8 +771,10 @@
     let name = state ? state.name || "" : "";
     let closing = state ? Boolean(state.closing) : false;
     let rawTag = state ? state.rawTag || "" : "";
+    let rawType = state ? state.rawType || "" : "";
     let quote = state ? state.quote || "" : "";
     let expectValue = state ? Boolean(state.expectValue) : false;
+    let attribute = state ? state.attribute || "" : "";
     const resuming = Boolean(state);
     const length = text.length;
 
@@ -442,9 +796,13 @@
         const end = findStringEnd(text, index, { close: quote, escape: "\\" });
         if (end < 0) {
           pushToken(tokens, index, length, "string");
-          return { index: length, state: { kind: "tag", name, closing, rawTag, quote, expectValue } };
+          return { index: length,
+            state: { kind: "tag", name, closing, rawTag, rawType, quote, expectValue, attribute } };
         }
-        pushToken(tokens, index, end, "string");
+        pushValueTokens(text, index, end, attribute, tokens);
+        if (name.toLowerCase() === "script" && attribute.toLowerCase() === "type") {
+          rawType = text.slice(index + 1, end - 1);
+        }
         index = end;
         quote = "";
         expectValue = false;
@@ -452,7 +810,7 @@
       }
       if (char === ">") {
         pushToken(tokens, index, index + 1, "punctuation");
-        return { index: index + 1, state: null, raw: rawTag || null };
+        return { index: index + 1, state: null, raw: rawTag || null, rawType };
       }
       if (char === "/" && text[index + 1] === ">") {
         pushToken(tokens, index, index + 2, "punctuation");
@@ -466,9 +824,14 @@
         const end = findStringEnd(text, index + 1, { close: char, escape: "\\" });
         if (end < 0) {
           pushToken(tokens, index, length, "string");
-          return { index: length, state: { kind: "tag", name, closing, rawTag, quote: char, expectValue: false } };
+          return { index: length,
+            state: { kind: "tag", name, closing, rawTag, rawType, quote: char,
+                     expectValue: false, attribute } };
         }
-        pushToken(tokens, index, end, "string");
+        pushValueTokens(text, index, end, attribute, tokens);
+        if (name.toLowerCase() === "script" && attribute.toLowerCase() === "type") {
+          rawType = text.slice(index + 1, end - 1);
+        }
         index = end;
         expectValue = false;
         continue;
@@ -483,15 +846,19 @@
         const value = /^[^\s>]+/.exec(text.slice(index));
         if (value) {
           pushToken(tokens, index, index + value[0].length, "string");
+          if (name.toLowerCase() === "script" && attribute.toLowerCase() === "type") {
+            rawType = value[0];
+          }
           index += value[0].length;
           expectValue = false;
           continue;
         }
       }
-      const attribute = /^[^\s=/>]+/.exec(text.slice(index));
-      if (attribute) {
-        pushToken(tokens, index, index + attribute[0].length, "attr");
-        index += attribute[0].length;
+      const match = /^[^\s=/>]+/.exec(text.slice(index));
+      if (match) {
+        attribute = match[0];
+        pushToken(tokens, index, index + match[0].length, "attr");
+        index += match[0].length;
         continue;
       }
       if (char === "/" || char === "?") {
@@ -501,7 +868,21 @@
       index += 1;
     }
 
-    return { index: length, state: { kind: "tag", name, closing, rawTag, quote, expectValue } };
+    return { index: length,
+      state: { kind: "tag", name, closing, rawTag, rawType, quote, expectValue, attribute } };
+  }
+
+  function pushValueTokens(text, start, end, attribute, tokens) {
+    const nested = nestedAttributeGrammar(attribute);
+    if (!nested || end - start <= 2) {
+      // Ordinary values stay one string token, quotes included, exactly as the
+      // editor has always shown them.
+      pushToken(tokens, start, end, "string");
+      return;
+    }
+    pushToken(tokens, start, start + 1, "punctuation");
+    scanNested(text, start + 1, end - 1, nested, null, tokens);
+    pushToken(tokens, end - 1, end, "punctuation");
   }
 
   function scanMarkupLine(text, state, grammar) {
@@ -553,7 +934,7 @@
           state = {
             kind: "raw",
             tag: parsed.raw,
-            grammar: parsed.raw === "script" ? GRAMMARS.javascript : parsed.raw === "style" ? GRAMMARS.css : null,
+            grammar: rawGrammar(parsed.raw, parsed.rawType),
             lex: null,
           };
         }
@@ -607,7 +988,7 @@
           state = {
             kind: "raw",
             tag: parsed.raw,
-            grammar: parsed.raw === "script" ? GRAMMARS.javascript : parsed.raw === "style" ? GRAMMARS.css : null,
+            grammar: rawGrammar(parsed.raw, parsed.rawType),
             lex: null,
           };
         }
@@ -861,6 +1242,11 @@
 
   function scanMarkdownLine(text, state) {
     const tokens = [];
+    if (state && state.kind === "html") {
+      const inner = scanMarkupLine(text, state.html || null, GRAMMARS.markup);
+      return { tokens: inner.tokens,
+        state: inner.state ? { kind: "html", html: inner.state } : null };
+    }
     if (state && state.kind === "comment") {
       const close = text.indexOf("-->");
       if (close < 0) {
@@ -907,6 +1293,16 @@
       const close = text.indexOf("-->");
       pushToken(tokens, 0, text.length, "comment");
       return { tokens, state: close < 0 ? { kind: "comment" } : null };
+    }
+    if (/^ {4}\S/.test(text) && !/^\s{0,3}[-*+]\s/.test(text)) {
+      pushToken(tokens, 0, text.length, "code");
+      return { tokens, state: null };
+    }
+    if (/^ {0,3}<[A-Za-z!/][^>]*>?/.test(text)
+        && !/^ {0,3}<[A-Za-z][A-Za-z0-9+.-]*:/.test(text)) {
+      const inner = scanMarkupLine(text, null, GRAMMARS.markup);
+      return { tokens: inner.tokens,
+        state: inner.state ? { kind: "html", html: inner.state } : null };
     }
     if (/^\s{0,3}#{1,6}\s/.test(text)) {
       pushToken(tokens, 0, text.length, "heading");
@@ -1150,7 +1546,7 @@
     types: "Array BigInt Boolean Date Error Function Map Number Object Promise Proxy RegExp Set String Symbol WeakMap WeakSet JSON Math",
     constants: "true false null undefined NaN Infinity",
     builtins: "console document window globalThis process require module exports",
-    propertyKeys: true, capitalized: "type",
+    propertyKeys: true, capitalized: "type", template: true,
   });
 
   define({
@@ -1164,7 +1560,7 @@
     types: "any bigint boolean Date Error Function Map Number Object Promise Record Set string symbol unknown void Array BigInt JSON Math",
     constants: "true false null undefined NaN Infinity",
     builtins: "console document window globalThis process require module exports",
-    propertyKeys: true, capitalized: "type",
+    propertyKeys: true, capitalized: "type", template: true,
   });
 
   define({
@@ -1787,11 +2183,17 @@
 
   define({id: "text", label: "Plain text", scan: () => ({ tokens: [], state: null })});
 
+  /* JSX/TSX reuse the JavaScript grammar for expressions and add a small tag
+     scanner, so a component file highlights tags, attributes, child text and
+     embedded {"…"} expressions without a separate parser. */
+  GRAMMARS.jsx = { ...GRAMMARS.javascript, id: "jsx", label: "JSX", scan: scanJsxLine };
+  GRAMMARS.tsx = { ...GRAMMARS.typescript, id: "tsx", label: "TSX", scan: scanJsxLine };
+
   const ALIASES = {
     python: "python", python3: "python", py: "python", pyw: "python",
-    javascript: "javascript", js: "javascript", jsx: "javascript", mjs: "javascript", cjs: "javascript", node: "javascript",
-    javascriptreact: "javascript", typescriptreact: "typescript",
-    typescript: "typescript", ts: "typescript", tsx: "typescript", mts: "typescript", cts: "typescript",
+    javascript: "javascript", js: "javascript", jsx: "jsx", mjs: "javascript", cjs: "javascript", node: "javascript",
+    javascriptreact: "jsx", typescriptreact: "tsx",
+    typescript: "typescript", ts: "typescript", tsx: "tsx", mts: "typescript", cts: "typescript",
     json: "json", jsonc: "jsonc", "json with comments": "jsonc", json5: "jsonc",
     html: "markup", htm: "markup", xhtml: "markup", xml: "markup", svg: "markup", vue: "markup", svelte: "markup", astro: "markup",
     css: "css", scss: "scss", sass: "scss", less: "scss", stylus: "css", styl: "css",
@@ -1842,7 +2244,7 @@
   };
 
   const LANGUAGE_MENU = [
-    "text", "python", "javascript", "typescript", "json", "jsonc", "markup", "css", "scss",
+    "text", "python", "javascript", "jsx", "typescript", "tsx", "json", "jsonc", "markup", "css", "scss",
     "markdown", "mermaid", "yaml", "toml", "ini", "shell", "powershell", "batch", "sql", "go", "rust",
     "java", "kotlin", "scala", "groovy", "c", "cpp", "csharp", "objc", "swift", "dart", "ruby", "php",
     "lua", "r", "julia", "haskell", "elixir", "erlang", "clojure", "elm", "ocaml", "fsharp",

@@ -117,9 +117,10 @@
     }
     const target = releaseVersion(status);
     if (!await Studio.confirm({
-      title: "Update Mariana Studio?",
-      message: `Studio will fetch version ${target} from GitHub and fast-forward this git checkout. `
-        + "Running jobs are not restarted; save your work and restart the server afterwards.",
+      title: `Update Mariana Studio${target ? ` to ${target}` : ""}?`,
+      message: "Studio will fetch the latest release and fast-forward this git checkout. "
+        + "Uncommitted tracked changes are stashed automatically and restored afterwards. "
+        + "Running jobs keep using the current code until you restart.",
       confirmLabel: "Update now",
     })) return;
     state.applying = true;
@@ -150,7 +151,9 @@
       state.hiddenJob = null;
       if (job.status === "completed") {
         const version = job.result && job.result.version ? ` ${job.result.version}` : "";
-        toast(`Mariana Studio${version} installed. Restart the server to use it.`, "success", 9000);
+        const warning = job.result && job.result.warning ? String(job.result.warning) : "";
+        if (warning) toast(warning, "error", 15000);
+        else toast(`Mariana Studio${version} installed. Restart Studio to use it.`, "success", 9000);
         refresh().catch(() => render());
       } else if (job.status === "failed") {
         toast(job.error || "The update failed.", "error");
@@ -158,6 +161,49 @@
       show();
     }
     render();
+  }
+
+  async function waitForRestart(target) {
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      // Give the server time to replace its process before the first probe;
+      // otherwise a same-version restart can reload the page into the old one.
+      await new Promise(resolve => setTimeout(resolve, attempt === 0 ? 1200 : 700));
+      try {
+        const response = await fetch("/api/health", { cache: "no-store" });
+        if (!response.ok) continue;
+        const data = await response.json();
+        if (target && data.version && data.version !== target) continue;
+        window.location.reload();
+        return;
+      } catch (error) {
+        /* the process is still replacing itself */
+      }
+    }
+    window.location.reload();
+  }
+
+  async function restart() {
+    if (state.restarting) return;
+    if (!await Studio.confirm({
+      title: "Restart Mariana Studio?",
+      message: "The server restarts with the same host, port and flags. Running jobs and agent runs are stopped. This page reconnects automatically.",
+      confirmLabel: "Restart now",
+    })) return;
+    state.restarting = true;
+    try {
+      await api("/api/system/restart", { body: {} });
+      state.applying = false;
+      const target = (state.job && state.job.result && state.job.result.version)
+        || (state.status && (state.status.local_version || state.status.latest_version))
+        || "";
+      $("update-title").textContent = "Restarting Mariana Studio…";
+      $("update-subtitle").textContent = "The page will reload when the new process is ready.";
+      $("update-actions").replaceChildren();
+      await waitForRestart(target);
+    } catch (error) {
+      state.restarting = false;
+      toast(error.message, "error");
+    }
   }
 
   function percentOf(job) {
@@ -183,9 +229,10 @@
     }
     if ((job && job.status === "completed") || (status && status.restart_required)) {
       const version = status && status.local_version ? status.local_version : "the new version";
+      const warning = job && job.result && job.result.warning ? String(job.result.warning) : "";
       return {
-        title: "Update installed",
-        subtitle: `Restart Mariana Studio to run ${version}. Stop the server (Ctrl+C) and start it again with python mariana.py studio.`,
+        title: warning ? "Update installed — local changes kept" : "Update installed",
+        subtitle: warning || `Restart Mariana Studio to run ${version}.`,
         tone: "completed", percent: 100, stage: "Restart required",
       };
     }
@@ -225,7 +272,9 @@
       const git = status.git || {};
       const canUpdate = Boolean(git.checkout && git.available);
       const hint = canUpdate
-        ? "Update with git, then restart the server."
+        ? "Update with git, then restart Studio."
+          + (status.preflight && status.preflight.will_stash
+            ? ` ${status.preflight.dirty_count || 1} local file(s) will be stashed and restored.` : "")
         : git.checkout
           ? "git is not installed; install it or download the release from GitHub."
           : "Download the release from GitHub, then restart the server.";
@@ -288,7 +337,7 @@
       h("strong", { text: "Resolve before updating" }),
       h("span", { text: blockers.join("; ") + "." }),
       h("span", { class: "muted tiny",
-        text: "Commit or stash tracked changes, switch from a detached HEAD, then check again." }),
+        text: "Detached checkouts need a branch (git switch main). Local tracked changes are stashed and restored automatically." }),
     ] : []);
 
     const percent = Math.max(0, Math.min(100, Number(data.percent) || 0));
@@ -308,11 +357,8 @@
       }));
     } else if ((job && job.status === "completed"
       && !(job.result && job.result.updated === false)) || (status && status.restart_required)) {
-      actions.append(Studio.ui.button("Restart later", { small: true, kind: "primary", onclick: dismiss }));
-      actions.append(Studio.ui.button("Copy restart command", {
-        small: true, kind: "ghost",
-        onclick: () => Studio.copy("python mariana.py studio", "Restart command copied"),
-      }));
+      actions.append(Studio.ui.button("Restart Studio", { small: true, kind: "primary", onclick: restart }));
+      actions.append(Studio.ui.button("Restart later", { small: true, kind: "ghost", onclick: dismiss }));
     } else if (status && status.checking) {
       actions.append(Studio.ui.button("Hide", { small: true, kind: "ghost", onclick: hide }));
     } else if (job && job.status === "failed") {

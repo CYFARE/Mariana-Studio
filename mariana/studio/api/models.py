@@ -30,14 +30,57 @@ def describe_model(app, request):
 
 @router.get("/api/models/providers")
 def list_providers(app, request):
-    """Provider presets for the add-endpoint dialog."""
+    """Provider presets for the add-endpoint dialog, with sign-in status."""
     return {"providers": app.gateway.providers()}
+
+
+@router.get("/api/models/auth")
+def list_provider_auth(app, request):
+    """Public sign-in state for every provider that supports direct login."""
+    return {"providers": app.gateway.auth.public()}
+
+
+@router.post("/api/models/auth/{provider}/start")
+def start_provider_auth(app, request):
+    """Begin a browser or device sign-in and return the user-facing instructions."""
+    return {"session": app.gateway.auth.start(request.params["provider"])}
+
+
+@router.post("/api/models/auth/{provider}/poll")
+def poll_provider_auth(app, request):
+    """Poll a device sign-in; returns pending or complete."""
+    return app.gateway.auth.poll(
+        request.params["provider"], request.json.get("session_id", ""))
+
+
+@router.post("/api/models/auth/{provider}/complete")
+def complete_provider_auth(app, request):
+    """Exchange the authorization code from a browser sign-in for tokens."""
+    body = request.json
+    return {"provider": app.gateway.auth.complete(
+        request.params["provider"], body.get("session_id", ""), body.get("code", ""))}
+
+
+@router.post("/api/models/auth/{provider}/logout")
+def logout_provider_auth(app, request):
+    """Forget the stored sign-in for this provider."""
+    return {"provider": app.gateway.auth.logout(request.params["provider"])}
+
+
+@router.get("/api/models/auth/{provider}/models")
+def list_provider_login_models(app, request):
+    """Live models for a signed-in provider, plus its curated fallback."""
+    return {
+        "provider": request.params["provider"],
+        "models": app.gateway.models_for_provider(
+            request.params["provider"], refresh=request.flag("refresh")),
+    }
 
 
 @router.post("/api/models/providers/models")
 def list_provider_models(app, request):
     """Ask a server which models it offers."""
-    return {"models": app.gateway.provider_models(request.json)}
+    return {"models": app.gateway.provider_models(request.json, refresh=request.flag("refresh"))}
 
 
 @router.post("/api/models/endpoints")

@@ -47,10 +47,23 @@
     });
   }
 
+  function noteAuth(response, error) {
+    if (typeof window.dispatchEvent !== "function") return;
+    if (response.status === 401) {
+      window.dispatchEvent(new CustomEvent("studio:unauthorized"));
+    } else if (response.status === 423 || (error && error.code === "locked")) {
+      window.dispatchEvent(new CustomEvent("studio:locked"));
+    }
+  }
+
   /* JSON request.  Rejects with ApiError carrying .status and .code. */
   async function api(path, options = {}) {
     const response = await request(path, options);
-    if (!response.ok) throw await readError(response);
+    if (!response.ok) {
+      const error = await readError(response);
+      noteAuth(response, error);
+      throw error;
+    }
     const type = response.headers.get("Content-Type") || "";
     return type.includes("json") ? response.json() : response.text();
   }
@@ -60,7 +73,11 @@
      ``error`` event, so a dropped connection is not mistaken for success. */
   async function stream(path, body, options = {}) {
     const response = await request(path, { body, signal: options.signal, accept: "text/event-stream" });
-    if (!response.ok) throw await readError(response);
+    if (!response.ok) {
+      const error = await readError(response);
+      noteAuth(response, error);
+      throw error;
+    }
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";

@@ -2,6 +2,195 @@
 
 All notable changes to Mariana Studio are recorded here, newest first.
 
+## v2.3.5 — 2026-12-11
+
+### Security
+
+- Removed the bundled Google OAuth client secret from
+  `mariana/studio/models/auth.py`. Gemini sign-in now reads
+  `MARIANA_GEMINI_CLIENT_ID` and `MARIANA_GEMINI_CLIENT_SECRET` from the
+  environment, never writes them to disk, and explains the configuration when
+  they are absent. This prevents GitHub push protection from blocking the
+  release and keeps a shared credential out of the repository. See
+  `docs/provider-login.md`.
+
+### Studio
+
+- Added the Studio-wide **Workbench** dock: a project terminal, the shared
+  authenticated browser and a Mariana assistant available from every workspace,
+  including Skills. The assistant can read the open page and terminal output;
+  the browser can capture the page as Markdown or draft a reviewed skill from it.
+  Terminal sessions stream `start`/`output`/`done` events, keep a per-session
+  folder, stop whole process groups and offer model-written commands for review.
+- Added a unified **Settings** workspace for appearance, workbench, MCP/ACP,
+  team, access control, models, updates and about. One validated document, one
+  save; write-only TURN credentials are reported as presence flags. See
+  `docs/settings.md`.
+- Added optional **user access control** for RDP and publicly reachable
+  deployments: enabling sign-in seeds the default `admin`/`admin` account,
+  administrators create, edit and remove accounts and roles, and every signed-in
+  account can use the workspaces. PBKDF2 passwords, HttpOnly sessions and a
+  sign-in gate; there is no lockout or read-only role policy. See
+  `docs/access-control.md`.
+- Added the **Team** panel to the IDE with the same dock, resize, side and hide
+  controls as the other panels: presence, chat, peer-to-peer WebRTC voice, video
+  and screen sharing, STUN/TURN configuration, and VNC/RDP viewer brokers with
+  platform capability detection. Media never passes through the server. See
+  `docs/team.md`.
+- Added **MCP** server support (stdio JSON-RPC, initialize handshake, tool,
+  resource and prompt discovery) and **ACP** agent support. MCP tools appear to
+  the IDE agent as `mcp:<server>:<tool>`; external agents appear as
+  `acp.prompt`. Settings starts/stops each process and shows its tools. Mariana
+  can also act as an ACP agent through `scripts/acp_server.py`. See
+  `docs/integrations.md`.
+- The syntax highlighter now tokenizes nested languages instead of falling back
+  to plain text: HTML `<script>`/`<style>` with JSON/TypeScript variants, CSS and
+  JavaScript attribute values, JavaScript template expressions and tagged
+  `html`/`css`/`sql`/`json`/`graphql` templates, JSX/TSX tags and expressions,
+  and Markdown fences plus embedded HTML. State survives line boundaries. See
+  `docs/syntax-highlighting.md`.
+- The dependency installer now includes an **Embedded browser** group. It
+  installs `playwright` and then downloads the matching Chromium build with a
+  fixed `python -m playwright install chromium` step, skipping the download when
+  a system Chrome, Chromium or Edge is available. The installer detects the
+  browser revision Playwright actually expects, so a stale cached build does
+  not masquerade as ready.
+- The IDE has an authenticated browser panel (`Ctrl+Shift+G`). It runs a
+  persistent real browser with its own profile, streams the live viewport into a
+  resizable dock, and forwards clicks and typing so you can sign in while the
+  coding agent works. `browser.fetch`, `browser.act` and `browser.screenshot`
+  use that same session and may omit `url` to work on the current page, under
+  the existing OS-access opt-in. The profile lives in
+  `agent-workspace/browser/profile`; cookie values are never returned to the
+  model. The browser menu can open, switch and close tabs, save or restore a
+  named session snapshot, and clear cookies and current-site storage. See
+  `docs/ide.md`.
+- Model providers now support direct sign-in alongside API keys. Claude Pro/Max
+  uses the Anthropic OAuth code flow, Kimi Code uses the device flow, and Google
+  Gemini uses the Gemini CLI OAuth flow with the Code Assist transport. Tokens
+  are stored write-only in `agent-workspace/provider-auth.json`; endpoints only
+  reference the provider, refresh before expiry and report signed-out state.
+  See `docs/provider-login.md`.
+- Saving a provider or completing a direct sign-in now fetches the live model
+  list from the provider (OpenAI-compatible `/models`, Ollama tags, Anthropic or
+  Gemini) and fills the model field; fetched lists are cached for five minutes
+  and refreshed on demand. Provider sessions persist across restarts and refresh
+  automatically until the user signs out.
+- Chat and the IDE agent accept up to eight image or text-file attachments by
+  picker, paste or drag-and-drop, with a compact attachment strip. Chat already
+  supported images; the IDE now also accepts UTF-8 code and text files, which
+  travel as named `<attached-file>` text parts.
+- The IDE terminal can turn a natural-language request into one command for
+  review (`? …`, `ai …`, or the sparkle button). The suggestion is never run
+  automatically and goes through the normal shell opt-in when confirmed.
+- Every IDE panel now has a compact layout control at its top right. The menus
+  move the explorer and agent left or right, stack the agent below the editor,
+  dock the browser and terminal bottom or right (both can share the right
+  column), apply compact/comfortable/wide size presets, open the full layout
+  menu and hide the panel. The browser and terminal dividers are full-edge
+  splitters like the explorer and agent: drag, arrow keys, double-click or
+  Enter to hide, Home to hide and End to widen; the right dock shares one
+  width. Moves morph with the View Transitions API where supported; resizes
+  animate through registered size properties; pointer drags stay 1:1 and
+  reduced-motion preferences disable the animation. The browser can now dock
+  beside the editor as well as below it.
+- IDE panels can be resized, collapsed, stacked, swapped (explorer right, agent
+  left) and the terminal docked bottom or right; the choice is remembered.
+- Added Paper, Forest, Rose and Midnight themes alongside System, Light and
+  Dark, with a picker in the theme menu and Models → Runtimes & settings. See
+  `docs/themes.md`.
+- The updater now stashes tracked local changes before a fast-forward and
+  restores them afterwards; a conflicting restore keeps the work in `git stash`
+  with an actionable warning. Update-complete now offers **Restart Studio**,
+  which re-execs the server with the same host, port and flags.
+- Added the Skills workspace: an open-source catalog with a model-backed security
+  review (URLs, IPs, FQDNs, prompt injection, destructive actions, exfiltration,
+  obfuscation), install/uninstall, load/unload, evaluate, improve and merge.
+  Enabled skills guide Chat, swarms and the IDE agent. See
+  `docs/skills-marketplace.md`.
+- Skills are now retrieved from a cached metadata graph instead of injecting
+  every installed skill body into the prompt. Up to 24 enabled skills keep the
+  direct list; a larger collection (tested with 10,000) enters the prompt as a
+  bounded index (about 1,800 characters) and the model calls `skill.search`,
+  then `skill.read` for the ids that fit. The graph uses BM25 with one-hop tag
+  expansion, reads only skill metadata, and is cached in memory and in
+  `agent-workspace/skills/.graph.json`, rebuilding when a skill file changes.
+  Chat Solo, Chat Swarm and the IDE expose `skill.search`; reads still require
+  a safe review of the exact current text.
+- Team rooms can use twelve connection methods: automatic WebRTC, direct LAN,
+  SIP/VoIP, Bluetooth PAN, LoRa/packet radio, satellite, MANET mesh, Reticulum,
+  Yggdrasil, ZeroTier/Tailscale, Tor and serial/AX.25. Each method has a media
+  hint and ICE profile; Settings chooses the default and an allow-list. See
+  `docs/team.md`.
+- Access-control sessions no longer expire. Sessions are persisted as SHA-256
+  digests and survive a Studio restart. The topbar lock button shows an opaque,
+  top-layer lock screen while jobs and streams keep running; the server answers
+  every other API route with `423 Locked` until the account password unlocks it.
+  See `docs/access-control.md`.
+- IDE and workbench panels can float into draggable windows, collapse to their
+  title bar, and resize from all four sides and corners while floating. Position,
+  size and state are remembered per panel. See `docs/ide.md` and
+  `docs/workbench.md`.
+
+### Fixes
+
+- The IDE browser panel no longer prefixes `about:blank` into the invalid
+  `https://about:blank`, and the server rejects malformed hosts and ports with a
+  clear 400 before Playwright sees them. Address submissions are serialized, a
+  typed address is not overwritten by the status poll, and a failed navigation
+  keeps the attempted URL in the focused field, so repeated Enter cannot queue
+  reloads or replace the text with the old page.
+- The IDE browser panel now runs its Playwright browser headless by default, so
+  a separate Chrome window no longer competes with the dock; set
+  `MARIANA_BROWSER_HEADLESS=0` to request a headed window. A closed session is
+  reported as such with an **Open browser** action instead of the raw
+  `Page.screenshot` protocol error, and the empty-state overlay is centered in
+  the panel.
+- Headless Chromium now prefers Playwright's full build in the new headless mode
+  over the old headless shell, falls back to an installed Chrome or Edge, and
+  adds `--disable-dev-shm-usage` for containers. `browser.fetch`, `browser.act`
+  and `browser.screenshot` use the same launch policy outside the panel, so they
+  keep rendering when the Playwright download is missing but a system browser is
+  installed; a missing build now names the exact `playwright install chromium`
+  or `install-deps` command instead of surfacing a raw protocol error. See
+  `docs/ide.md`.
+- Browser frames no longer allocate a Blob and object URL several times a
+  second; the panel loads the same-origin JPEG directly and boosts its cadence
+  after input. The browser worker prioritises input, navigation and agent calls
+  over screenshots, and frame metadata skips a redundant title round trip.
+- Team signalling is filtered per recipient, unauthenticated room reads hide
+  signalling entirely, unchanged media heartbeats publish nothing, and stale
+  presence pruning and transport probing are throttled.
+- Editing a message after a tool-using turn keeps the completed turn and its
+  observation instead of truncating the model history mid-turn. Declining a
+  structured question resolves the run immediately, **Allow for this thread**
+  actually grants the tool, a denied write leaves no phantom review entry, and
+  reverting every hunk of a created file deletes it.
+- Skill review sends the whole bounded body instead of silently cutting the
+  tail, installed reviews survive later proposals, uninstall reports a folder it
+  could not remove, and the skill graph drops edited or deleted bodies.
+- A metadata-only chat save (pin, rename, model change) no longer rewrites the
+  2,000-message read window back to disk and delete older history. A failed
+  message edit, delete, pin or rename rolls the UI back instead of leaving a
+  state the server never accepted. Stop now returns from a blocked Solo tool
+  promptly: tools run in a worker, the stream emits keep-alives while waiting,
+  and the cancellation signal reaches the executor.
+- Cancelling an agent run closes its in-flight node, and a leader's unmatched
+  unmet criteria no longer promote every open criterion to done. AML cycle
+  validation is iterative, so very long valid flows do not hit the recursion
+  limit. Writes through a symlink inside the workspace are refused.
+
+### Agents
+
+- AML 1.20 and AMP 1.20 add four browser abilities: `browser.dom` (query and
+  mutate elements, attributes, HTML and form values), `browser.eval` (evaluate
+  one JavaScript expression), `browser.context` (tabs, viewport, headers,
+  offline and media emulation) and `browser.session` (redacted cookies and
+  storage, set/clear site data, and named session snapshots). They use the IDE's
+  shared authenticated panel, require OS access, and are additive: existing
+  documents and routes are unchanged. See `docs/ide.md` and
+  `docs/whitepapers/aml-amp.md`.
+
 ## v2.3.4 — 2026-12-08
 
 ### Training

@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import threading
+import time
 
 import pytest
 
 from mariana.studio.chat_solo import ChatSolo, _AnswerStream
 from mariana.studio.errors import BadRequestError
 from mariana.studio.chat_tools import READ_TOOLS, WEB_TOOLS, WRITE_TOOLS
+from mariana.studio.skills import SkillStore
 
 
 class SoloGateway:
@@ -623,6 +626,44 @@ def test_cancellation_ends_the_solo_stream_with_an_error(tmp_path):
     assert rest[-1]["code"] == "cancelled"
 
 
+def test_stop_while_a_tool_is_blocking_returns_without_waiting_for_it(tmp_path, monkeypatch):
+    gateway = SoloGateway([
+        json.dumps({"tool": "file.read", "input": {"path": "notes.txt"}}),
+        json.dumps({"final": "never reached"}),
+    ])
+    service = ChatSolo(tmp_path, gateway)
+    workspace = tmp_path / "agent-workspace" / "files" / "chats" / "chat-slowtool1"
+    workspace.mkdir(parents=True)
+    (workspace / "notes.txt").write_text("hello", encoding="utf-8")
+    entered = threading.Event()
+
+    def slow_executor(root, workspace, tools, cancelled, os_access=False, **kwargs):
+        def execute(member, tool_id, arguments):
+            entered.set()
+            cancelled.wait(5)
+            return {"error": "stopped"}, False
+        return execute
+
+    monkeypatch.setattr("mariana.studio.chat_solo.tool_executor", slow_executor)
+    request = service.prepare(chat_config(
+        chat_id="chat-slowtool1", tools={"files": True}))
+    cancelled = threading.Event()
+    iterator = service.stream(request, cancelled)
+    assert next(iterator)["type"] == "start"
+    tool_start = next(iterator)
+    while tool_start is not None and tool_start.get("type") != "tool_start":
+        tool_start = next(iterator)
+    # Advance the generator into the worker; it yields a keep-alive while the
+    # tool blocks, so one next() is enough to start it.
+    assert next(iterator) is None
+    assert entered.wait(5)
+    cancelled.set()
+    started = time.monotonic()
+    rest = [event for event in iterator if event is not None]
+    assert time.monotonic() - started < 2.0
+    assert rest[-1]["type"] == "error" and rest[-1]["code"] == "cancelled"
+
+
 def test_close_cancels_a_running_solo_loop(tmp_path):
     service = ChatSolo(tmp_path, SoloGateway())
     workspace = tmp_path / "agent-workspace" / "files" / "chats" / "chat-tool14"
@@ -654,3 +695,59 @@ def test_chat_runs_the_loop_to_completion(tmp_path):
     plain = service.chat(chat_config())
     assert plain == {"reply": "plain", "usage": {"completion_tokens": 1}}
     assert gateway.chat_requests[-1]["model"] == "fake"
+
+
+def write_installed_skill(store, skill_id, name, description, body, *, tags=()):
+    folder = store.directory / skill_id
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "SKILL.md").write_text(body, encoding="utf-8")
+    (folder / "skill.json").write_text(json.dumps({
+        "id": skill_id, "name": name, "description": description,
+        "tags": list(tags), "enabled": True, "version": "1.0.0",
+    }), encoding="utf-8")
+    digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    reviews = {}
+    if store.reviews_path.is_file():
+        reviews = json.loads(store.reviews_path.read_text(encoding="utf-8"))
+    reviews[skill_id] = {
+        digest: {"digest": digest, "verdict": "safe", "summary": "ok", "flags": []}
+    }
+    store.reviews_path.write_text(json.dumps(reviews), encoding="utf-8")
+
+
+def test_skill_search_and_read_load_only_the_chosen_skill(tmp_path):
+    gateway = SoloGateway([
+        json.dumps({"tool": "skill.search", "input": {"query": "release automation"}}),
+        json.dumps({"tool": "skill.read", "input": {"name": "release-06"}}),
+        json.dumps({"final": "Used the release skill."}),
+    ])
+    store = SkillStore(tmp_path, gateway)
+    for index in range(60):
+        topic = ("release automation" if index % 6 == 0
+                 else "spreadsheet summary" if index % 3 == 0 else "code review")
+        write_installed_skill(
+            store, f"skill-{index:02d}", f"Skill {index}", f"Handles {topic}",
+            f"BODY-{index}: follow these instructions for {topic}.",
+            tags=[f"group-{index % 4}"],
+        )
+    write_installed_skill(
+        store, "release-06", "Release six", "Ship release candidates",
+        "RELEASE-BODY: tag, verify, publish and report.", tags=["release"])
+
+    service = ChatSolo(tmp_path, gateway, skills=store)
+    events = read_events(service, chat_config(
+        chat_id="chat-skill01", tools={"files": True}))
+
+    assert events[-1]["type"] == "done" and events[-1]["reply"] == "Used the release skill."
+    ends = [event for event in events if event["type"] == "tool_end"]
+    assert [event["tool"] for event in ends] == ["skill.search", "skill.read"]
+    assert all(event["ok"] for event in ends)
+
+    # The first prompt carries the graph index, never the skill bodies.
+    first = gateway.requests[0]["system_prompt"]
+    assert "skill.search" in first and "skill.read" in first
+    assert "BODY-" not in first and "RELEASE-BODY" not in first
+    # The search result named the release skill and the read loaded only its body.
+    assert "release-06" in json.dumps(gateway.requests[1]["messages"])
+    assert "RELEASE-BODY" in json.dumps(gateway.requests[2]["messages"])
+    assert "BODY-0" not in json.dumps(gateway.requests[2]["messages"])

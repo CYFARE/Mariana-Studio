@@ -12,6 +12,7 @@ from ...device import describe, pick_device
 from ..app import NAME
 from ..errors import BadRequestError
 from ..http import EventStream, Router
+from ..settings import redact
 from ..training import TECHNIQUES
 
 router = Router()
@@ -127,16 +128,26 @@ def browse(app, request):
 
 @router.get("/api/settings")
 def read_settings(app, request):
-    """Current Studio settings."""
-    return {"settings": app.settings.get()}
+    """Current Studio settings; secrets are reported as presence flags only."""
+    return {"settings": redact(app.settings.get())}
 
 
 @router.put("/api/settings")
 def update_settings(app, request):
-    """Change settings; model discovery is refreshed because its inputs changed."""
-    settings = app.settings.update(request.json)
+    """Change settings; enabling sign-in seeds the default administrator."""
+    body = request.json
+    settings = app.settings.update(body)
+    # Enabling access control provisions admin/admin if the account list is
+    # empty, so Studio is never locked without a way back in.
+    app.auth.ensure_default()
     app.gateway.invalidate()
-    return {"settings": settings}
+    return {"settings": redact(settings)}
+
+
+@router.post("/api/system/restart")
+def restart_studio(app, request):
+    """Restart the Studio process to load an installed update."""
+    return app.updates.restart()
 
 
 @router.get("/api/routes")

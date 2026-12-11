@@ -10,6 +10,9 @@ import subprocess
 import pytest
 
 from mariana import __version__, update
+from mariana.studio.errors import ConflictError
+from mariana.studio.jobs import JobRegistry
+from mariana.studio.updates import UpdateService
 from mariana.update import (
     UpdateError,
     apply_update,
@@ -19,6 +22,7 @@ from mariana.update import (
     preflight_update,
     version_tuple,
 )
+from tests.helpers import wait_for
 
 RELEASE = {
     "tag": "9.9.9",
@@ -113,7 +117,7 @@ def test_apply_update_fast_forwards_a_clean_checkout(tmp_path):
     outcome = apply_update(tmp_path, runner=runner, on_step=lambda index, label: steps.append(label))
     assert outcome == {
         "previous_version": "2.3.0", "version": "9.9.9", "branch": "main",
-        "updated": True, "restart_required": True,
+        "updated": True, "restart_required": True, "stashed": False, "restored": True,
     }
     assert ["git", "fetch", "--tags", "--prune", "origin"] in commands
     assert ["git", "merge", "--ff-only", "origin/main"] in commands
@@ -159,14 +163,85 @@ def test_apply_update_fast_forwards_a_real_checkout(tmp_path):
     assert outcome["branch"] == "main" and outcome["updated"] is True
 
 
-def test_apply_update_refuses_uncommitted_changes(tmp_path):
+def test_apply_update_stashes_and_restores_uncommitted_changes(tmp_path):
     (tmp_path / ".git").mkdir()
+    (tmp_path / "VERSION.txt").write_text("2.3.0", encoding="utf-8")
+    commands = []
 
-    def dirty(command, on_line=None):
-        return 0, " M mariana/cli.py"
+    def runner(command, on_line=None):
+        commands.append(command)
+        if "--porcelain" in command:
+            return 0, " M mariana/cli.py"
+        if "--abbrev-ref" in command:
+            return 0, "main\n"
+        if command[:3] == ["git", "stash", "push"]:
+            return 0, "Saved working directory"
+        if "fetch" in command:
+            return 0, "From github.com/CYFARE/Mariana-Studio"
+        if "merge" in command:
+            (tmp_path / "VERSION.txt").write_text("9.9.9", encoding="utf-8")
+            return 0, "Fast-forward"
+        if command[:3] == ["git", "stash", "pop"]:
+            return 0, "Dropped refs/stash@{0}"
+        raise AssertionError(command)
 
-    with pytest.raises(UpdateError, match="uncommitted changes"):
-        apply_update(tmp_path, runner=dirty)
+    outcome = apply_update(tmp_path, runner=runner)
+    assert outcome["version"] == "9.9.9"
+    assert outcome["stashed"] is True and outcome["restored"] is True
+    assert "warning" not in outcome
+    assert any(command[:3] == ["git", "stash", "push"] for command in commands)
+    assert ["git", "stash", "pop"] in commands
+
+
+def test_apply_update_does_not_pop_an_unrelated_stash_when_nothing_was_saved(tmp_path):
+    (tmp_path / ".git").mkdir()
+    commands = []
+
+    def runner(command, on_line=None):
+        commands.append(command)
+        if "--porcelain" in command:
+            return 0, " M mariana/cli.py"
+        if "--abbrev-ref" in command:
+            return 0, "main\n"
+        if command[:3] == ["git", "stash", "push"]:
+            return 0, "No local changes to save"
+        if "fetch" in command:
+            return 0, "Fetched"
+        if "merge" in command:
+            return 0, "Already up to date"
+        if command[:3] == ["git", "stash", "pop"]:
+            raise AssertionError("must not pop an unrelated stash")
+        raise AssertionError(command)
+
+    outcome = apply_update(tmp_path, runner=runner)
+    assert outcome["stashed"] is False and outcome["restored"] is True
+    assert not any(command[:3] == ["git", "stash", "pop"] for command in commands)
+
+
+def test_apply_update_keeps_a_conflicting_stash_and_reports_it(tmp_path):
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "VERSION.txt").write_text("2.3.0", encoding="utf-8")
+
+    def runner(command, on_line=None):
+        if "--porcelain" in command:
+            return 0, " M VERSION.txt"
+        if "--abbrev-ref" in command:
+            return 0, "main\n"
+        if command[:3] == ["git", "stash", "push"]:
+            return 0, "Saved working directory"
+        if "fetch" in command:
+            return 0, "Fetched"
+        if "merge" in command:
+            (tmp_path / "VERSION.txt").write_text("9.9.9", encoding="utf-8")
+            return 0, "Fast-forward"
+        if command[:3] == ["git", "stash", "pop"]:
+            return 1, "CONFLICT (content): Merge conflict in VERSION.txt"
+        raise AssertionError(command)
+
+    outcome = apply_update(tmp_path, runner=runner)
+    assert outcome["version"] == "9.9.9" and outcome["updated"] is True
+    assert outcome["restored"] is False
+    assert "git stash" in outcome["warning"] and "CONFLICT" in outcome["warning"]
 
 
 def test_preflight_reports_clean_dirty_and_detached_checkouts(tmp_path):
@@ -187,8 +262,9 @@ def test_preflight_reports_clean_dirty_and_detached_checkouts(tmp_path):
         return 0, "main\n"
 
     result = preflight_update(tmp_path, runner=dirty)
-    assert result["ok"] is False and result["dirty"] == ["mariana/cli.py"]
-    assert result["dirty_count"] == 1 and "uncommitted" in result["reasons"][0]
+    assert result["ok"] is True and result["dirty"] == ["mariana/cli.py"]
+    assert result["dirty_count"] == 1 and result["will_stash"] is True
+    assert result["reasons"] == []
 
     def detached(command, on_line=None):
         return 0, "" if "--porcelain" in command else "HEAD\n"
@@ -213,6 +289,20 @@ def test_apply_update_refuses_a_detached_head(tmp_path):
 def test_apply_update_requires_a_git_checkout(tmp_path):
     with pytest.raises(UpdateError, match="not a git checkout"):
         apply_update(tmp_path, runner=lambda command, on_line=None: (0, ""))
+
+
+def test_restart_reuses_the_original_command_and_can_be_disabled(tmp_path, monkeypatch):
+    service = UpdateService(tmp_path, JobRegistry(), lambda: {})
+    started = []
+    monkeypatch.setattr(service, "_restart_process", lambda: started.append(True))
+    result = service.restart()
+    assert result["restarting"] is True
+    assert result["command"].endswith("studio") or "pytest" in result["command"]
+    wait_for(lambda: started)
+
+    monkeypatch.setenv("MARIANA_NO_RESTART", "1")
+    with pytest.raises(ConflictError, match="MARIANA_NO_RESTART"):
+        service.restart()
 
 
 def test_cli_check_reports_without_updating(tmp_path, monkeypatch, capsys):

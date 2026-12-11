@@ -13,7 +13,9 @@ from __future__ import annotations
 import json
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import (
+    FIRST_COMPLETED, ThreadPoolExecutor, TimeoutError as FutureTimeout, wait,
+)
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -89,14 +91,16 @@ class ChatSoloRequest:
     max_seconds: float
     options: dict = field(default_factory=dict)
     permissions: dict = field(default_factory=dict)
+    skills: str = ""
 
 
 class ChatSolo:
     """Validate and run Chat's single-model tool loop."""
 
-    def __init__(self, root: Path, gateway, settings=None):
+    def __init__(self, root: Path, gateway, settings=None, skills=None):
         self.root = Path(root).resolve()
         self.gateway = gateway
+        self.skills = skills
         self._settings = settings if callable(settings) else (lambda: settings or {})
         self._lock = threading.Lock()
         self._cancellations: set[threading.Event] = set()
@@ -118,7 +122,12 @@ class ChatSolo:
         if not model:
             raise BadRequestError("Choose a model before using chat tools")
         entry, _ = self.gateway.prepare({"model": model, "messages": messages})
-        access = resolve_tool_access(config, self.root, os_access=self.os_access)
+        try:
+            loaded_skills = self.skills.index() if self.skills is not None else ""
+        except Exception:  # noqa: BLE001 - a broken skill must not block chat
+            loaded_skills = ""
+        access = resolve_tool_access(config, self.root, os_access=self.os_access,
+                                     skills=bool(loaded_skills))
         try:
             settings = self._settings()
         except Exception:  # noqa: BLE001 - a settings failure keeps the safe default
@@ -144,6 +153,7 @@ class ChatSolo:
             options={key: value for key, value in config.items()
                      if key in PASSTHROUGH},
             permissions=permissions,
+            skills=loaded_skills,
         )
 
     # -- streaming -------------------------------------------------------
@@ -173,7 +183,8 @@ class ChatSolo:
             yield from self.gateway.stream(request.options | {
                 "model": request.model,
                 "messages": request.messages,
-                "system_prompt": request.system_prompt,
+                "system_prompt": (request.system_prompt
+                                  + ("\n\n" + request.skills if request.skills else "")),
             }, cancelled)
             return
         started = time.monotonic()
@@ -185,9 +196,10 @@ class ChatSolo:
         history.extend({"role": message["role"], "content": message["content"]}
                        for message in request.messages if message["role"] != "system")
         allowed = {tool["id"]: tool for tool in request.tools}
+        skill_options = {"skills": self.skills} if self.skills is not None else {}
         execute = tool_executor(self.root, request.workspace, request.tools, cancelled,
                                 request.os_access, run_id="chat-solo",
-                                permissions=request.permissions)
+                                permissions=request.permissions, **skill_options)
         activity: list[dict] = []
         changed_files: list[str] = []
         signatures: dict[str, int] = {}
@@ -214,7 +226,8 @@ class ChatSolo:
             model_config = {
                 **request.options, "model": request.model,
                 "messages": [_trimmed(message) for message in history],
-                "system_prompt": request.system,
+                "system_prompt": (request.system
+                                  + ("\n\n" + request.skills if request.skills else ""))[:24_000],
             }
             final: dict = {}
             reasoning_seen = False
@@ -407,21 +420,42 @@ class ChatSolo:
         parallel = (len(prepared) > 1 and not cancelled.is_set()
                     and all(item["parallel"] for item in prepared))
         if parallel:
-            with ThreadPoolExecutor(
-                    max_workers=min(MAX_PARALLEL_TOOLS, len(prepared)),
-                    thread_name_prefix="chat-solo-tool") as pool:
-                futures = {
-                    pool.submit(self._execute_call, request, item, execute, cache,
-                                cache_lock, revision, cancelled): index
-                    for index, item in enumerate(prepared)
-                }
-                for future in as_completed(futures):
-                    index = futures[future]
-                    try:
-                        outcomes[index] = future.result()
-                    except Exception as failure:  # noqa: BLE001 - report like a tool failure
-                        outcomes[index] = self._failed_call(prepared[index], failure)
-                    yield self._tool_end(outcomes[index])
+            pool = ThreadPoolExecutor(
+                max_workers=min(MAX_PARALLEL_TOOLS, len(prepared)),
+                thread_name_prefix="chat-solo-tool")
+            futures = {
+                pool.submit(self._execute_call, request, item, execute, cache,
+                            cache_lock, revision, cancelled): index
+                for index, item in enumerate(prepared)
+            }
+            pending = set(futures)
+            try:
+                while pending:
+                    if cancelled.is_set():
+                        for future in pending:
+                            index = futures[future]
+                            future.cancel()
+                            outcomes[index] = self._failed_call(
+                                prepared[index], "Stopped before this tool call finished.")
+                            yield self._tool_end(outcomes[index])
+                        pending.clear()
+                        break
+                    done, pending = wait(
+                        pending, timeout=1.0, return_when=FIRST_COMPLETED)
+                    if not done:
+                        # Keep the SSE connection warm and let the server notice a
+                        # disconnected Stop while a tool is still running.
+                        yield None
+                        continue
+                    for future in done:
+                        index = futures[future]
+                        try:
+                            outcomes[index] = future.result()
+                        except Exception as failure:  # noqa: BLE001 - report like a tool failure
+                            outcomes[index] = self._failed_call(prepared[index], failure)
+                        yield self._tool_end(outcomes[index])
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
             for outcome in outcomes:
                 activity.append(outcome["record"])
                 changed_files.extend(outcome["changed"])
@@ -435,11 +469,28 @@ class ChatSolo:
                     outcome = self._failed_call(
                         item, "Stopped before this tool call finished.")
                 else:
+                    pool = ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix="chat-solo-tool")
+                    future = pool.submit(self._execute_call, request, item, execute,
+                                         cache, cache_lock, revision, cancelled)
                     try:
-                        outcome = self._execute_call(request, item, execute, cache,
-                                                     cache_lock, revision, cancelled)
+                        while True:
+                            if cancelled.is_set():
+                                future.cancel()
+                                outcome = self._failed_call(
+                                    item, "Stopped before this tool call finished.")
+                                break
+                            try:
+                                outcome = future.result(timeout=1.0)
+                                break
+                            except FutureTimeout:
+                                # A single slow tool must not freeze the stream;
+                                # None is an SSE keep-alive, ignored by chat().
+                                yield None
                     except Exception as failure:  # noqa: BLE001
                         outcome = self._failed_call(item, failure)
+                    finally:
+                        pool.shutdown(wait=False, cancel_futures=True)
                 if outcome["may_write"]:
                     revision[0] += 1
                     with cache_lock:

@@ -97,6 +97,7 @@ def test_device_profiles_and_extras_are_validated():
         setup.requirements_for("tpu")
 
     assert setup.parse_extras("export, data") == ["data", "export"]
+    assert setup.parse_extras("browser") == ["browser"]
     assert setup.parse_extras("all") == list(setup.EXTRAS)
     assert setup.parse_extras("") == []
     with pytest.raises(setup.SetupError, match="Unknown optional group"):
@@ -497,3 +498,38 @@ def test_run_installs_the_profile_and_optional_groups(tmp_path, monkeypatch, cap
     assert ("venv", Path("/chosen/python"), True, "3.14.2") in calls
     output = capsys.readouterr().out
     assert "Verified: torch 9.9" in output
+
+
+def test_run_downloads_chromium_for_the_browser_group(tmp_path, monkeypatch, capsys):
+    calls = []
+
+    monkeypatch.setattr(setup, "repository_root", lambda: tmp_path)
+    monkeypatch.setattr(
+        setup, "_choose_interpreter",
+        lambda requested, install, no_pyenv: (
+            Path("/chosen/python"), "3.14.2", "pyenv 3.14.2"),
+    )
+    monkeypatch.setattr(
+        setup, "create_venv", lambda *args, **kwargs: Path("/venv/python"))
+    monkeypatch.setattr(setup, "upgrade_pip", lambda python: None)
+    monkeypatch.setattr(
+        setup, "install_requirements",
+        lambda python, path: calls.append(("requirements", path.name)),
+    )
+    monkeypatch.setattr(
+        setup, "install_browser",
+        lambda python: calls.append(("chromium", str(python))),
+    )
+    monkeypatch.setattr(
+        setup, "verify_environment",
+        lambda python: {"torch": "9.9", "numpy": "1.0", "cuda": False},
+    )
+
+    args = setup.build_parser().parse_args(["--device", "cpu", "--extras", "browser"])
+    assert setup.run(args) == 0
+    assert calls == [
+        ("requirements", "requirements-cpu.txt"),
+        ("requirements", "requirements-browser.txt"),
+        ("chromium", "/venv/python"),
+    ]
+    assert "Verified: torch 9.9" in capsys.readouterr().out

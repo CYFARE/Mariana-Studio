@@ -30,6 +30,9 @@ See [`whitepapers/`](whitepapers/) for the index and citation details.
 | [latent-language.md](latent-language.md) | SAINT commands, metrics, ablations, and limitations. |
 | [axiom.md](axiom.md) | AXIOM commands, profiles, corpus cache, generation decoding, metrics, and limits. |
 | [ncm.md](ncm.md) | NCM training/inference recipes, controls, and evaluation requirements. |
+| [provider-login.md](provider-login.md) | Direct sign-in for subscription plans (Claude, Kimi, Gemini): flows, credential storage, Gemini Code Assist project setup and how to add a provider. |
+| [skills-marketplace.md](skills-marketplace.md) | The open-source skills marketplace, the model-backed security review gate, installed-skill storage, the cached metadata skill graph and `skill.search`/`skill.read`, evaluate/improve/merge and the HTTP routes. |
+| [themes.md](themes.md) | The Light, Dark, Paper, Forest, Rose and Midnight palettes, how themes are stored and how to add one. |
 | [distillation.md](distillation.md) | Sequence-level distillation from a local or cloud teacher. |
 | [export.md](export.md) | GGUF, ONNX and safetensors export, plus llama.cpp, Ollama and ONNX Runtime runners. |
 | [update.md](update.md) | CLI and Studio update checks against GitHub releases, the git fast-forward, and restart rules. |
@@ -39,6 +42,12 @@ See [`whitepapers/`](whitepapers/) for the index and citation details.
 | [agentic.md](agentic.md) | Studio Agents workspace, AML/AMP quick loop, and security. |
 | [fast-transfers.md](fast-transfers.md) | `download.fetch`: parallel range downloads, resume manifests, checksum verification, and help-derived Linux/Windows native tool commands. |
 | [ide.md](ide.md) | The coding workspace and its `/api/ide` protocol. |
+| [workbench.md](workbench.md) | The Studio-wide terminal, browser and assistant dock, floating and collapsible panels, page capture, downloads and skill drafting. |
+| [settings.md](settings.md) | The unified settings document, sections, validation, redaction and API. |
+| [access-control.md](access-control.md) | Optional sign-in gate, default admin account, account and role management, non-expiring sessions, the lock screen, enforcement and recovery. |
+| [integrations.md](integrations.md) | MCP servers and ACP agents: configuration, lifecycle, IDE tools, routes and the Mariana ACP agent. |
+| [team.md](team.md) | Team rooms, connection methods (LAN, VoIP, Bluetooth, radio, satellite, MANET, Reticulum and more), presence, chat, WebRTC calls, screen sharing, VNC/RDP brokers and limits. |
+| [syntax-highlighting.md](syntax-highlighting.md) | Nested-language tokenization for HTML, JavaScript templates, JSX/TSX and Markdown. |
 | [architecture.md](architecture.md) | Studio runtime topology, request lifecycle, trust boundaries, persistence, concurrency and observability. |
 | [web-acceleration.md](web-acceleration.md) | Optional WebGPU/WASM chart acceleration, the static asset cache, and how to rebuild `chart.wasm`. |
 | [frontend-performance.md](frontend-performance.md) | Streaming Markdown, token estimation, chart painting and highlighter hot paths: measured results and the rules that keep them fast. |

@@ -16,7 +16,9 @@ import re
 from collections.abc import Callable, Iterable
 from urllib.parse import parse_qs, unquote, urlparse
 
-from .errors import BadRequestError, MethodNotAllowedError, NotFoundError, TooLargeError
+from .errors import (
+    BadRequestError, MethodNotAllowedError, NotFoundError, StudioError, TooLargeError,
+)
 
 MAX_BODY_BYTES = 1_000_000          # default limit for a JSON request body
 HARD_BODY_LIMIT = 16_000_000        # the transport never reads more than this
@@ -117,6 +119,27 @@ class EventStream:
     def __init__(self, events: Iterable, heartbeat: float = 15.0):
         self.events = events
         self.heartbeat = heartbeat
+
+
+def guarded_stream(events: Iterable, cancelled, code: str = "server_error") -> EventStream:
+    """Wrap a producer so a failure after the headers is reported in-band.
+
+    Once an SSE response has started there is no status line left to change, so
+    a service error becomes one final ``error`` event.  The producer's
+    ``finally`` still runs through ``cancelled``.
+    """
+    def emit():
+        try:
+            yield from events
+        except StudioError as error:
+            yield {"type": "error", **error.payload()}
+        except Exception as error:  # noqa: BLE001 - the stream has already started
+            yield {"type": "error", "error": str(error) or type(error).__name__,
+                   "code": code}
+        finally:
+            cancelled.set()
+
+    return EventStream(emit())
 
 
 def created(value) -> Response:

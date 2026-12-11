@@ -1,10 +1,10 @@
 # AML and AMP: a portable language and protocol for local agent automation
 
-**Whitepaper · Mariana v2.3.4 · 2026-12-08**
+**Whitepaper · Mariana v2.3.5 · 2026-12-11**
 
 | | |
 | --- | --- |
-| Status | Implemented; AML 1.19 and AMP 1.19 |
+| Status | Implemented; AML 1.20 and AMP 1.20 |
 | Canonical specifications | [`mariana/agents/specs/AML.md`](../../mariana/agents/specs/AML.md), [`mariana/agents/specs/AMP.md`](../../mariana/agents/specs/AMP.md) |
 | Guide | [agentic.md](../agentic.md) |
 | Live specifications | `GET /api/agents/spec/aml`, `GET /api/agents/spec/amp` |
@@ -42,7 +42,10 @@ verification, plus optional aria2c/axel acceleration whose command is assembled
 only from flags the installed binary documents in its own `--help`. AML 1.19
 adds hierarchical swarm teams: a member may name a team lead, leads review
 their own subagents, and the default model/tool concurrency rises so a large
-first wave can call the provider together.
+first wave can call the provider together. AML 1.20 adds direct DOM reads and
+mutations, page JavaScript evaluation, tab/context control, and redacted
+cookie/storage plus named session snapshots for the IDE's persistent
+authenticated browser panel.
 
 This paper describes the design, the document and execution models, the
 security boundary, and the tradeoffs. The canonical specifications remain the
@@ -92,7 +95,7 @@ name, nodes, and edges:
 
 ```json
 {
-  "aml": "1.19",
+  "aml": "1.20",
   "kind": "agent",
   "id": "daily-digest",
   "name": "Daily digest",
@@ -211,6 +214,7 @@ implemented set includes:
 | Area | Abilities |
 | --- | --- |
 | Web | `http.fetch`, `news.headlines`, `browser.fetch` |
+| Browser panel | `browser.act`, `browser.screenshot`, `browser.dom`, `browser.eval`, `browser.context`, `browser.session` |
 | Transfer | `download.fetch` (parallel ranges, resume, checksum; optional aria2c/axel) |
 | Files | `file.read`, `file.write`, `file.list`, `file.edit`, `file.search`, `file.tree`, `file.delete` |
 | Code and data | `code.diagnostics`, `sqlite.query`, `csv.read`, `git.inspect` |
@@ -222,7 +226,13 @@ localhost/private/link-local/reserved addresses by default. `download.fetch`
 writes only inside the same sandbox, verifies size and optional SHA-256, and
 uses a native Linux/Windows tool (aria2c, axel, lftp, BITS, PowerShell, curl,
 wget/wget2, bitsadmin or certutil) only after parsing its own help; a sensitive header
-keeps the transfer on the built-in path. `sqlite.query` is
+keeps the transfer on the built-in path. The IDE's browser abilities share one
+persistent Playwright profile: the user can sign in, the agent can read and
+manipulate the same page, manage tabs and context settings, and save or restore
+named session snapshots. `browser.session` redacts cookie and storage values;
+`browser.eval` is intentionally explicit because arbitrary same-origin
+JavaScript can read page-visible storage. The **Embedded browser** requirement
+group installs Playwright and its matching Chromium build. `sqlite.query` is
 read-only unless the ability config sets `write: true`, and `ATTACH` is denied.
 `git.inspect` runs fixed read-only status, diff, and log commands. `shell.exec`
 requires server-wide OS access; a document cannot grant it to itself. Every call
@@ -473,10 +483,12 @@ executable code. It is defense in depth, not a claim of multi-tenant isolation.
   `ATTACH` is denied and queries have deadlines. Git inspection uses fixed
   read-only arguments with external diffs, text conversion, pager, and fsmonitor
   disabled.
-- **OS access.** Shell commands, private-network HTTP, and `browser.fetch` are a
-  server-wide opt-in (`allow_os_access`, `MARIANA_AGENT_ALLOW_OS=1`, or
-  `MARIANA_AGENT_ALLOW_SHELL=1`). A node input or an imported document cannot
-  widen that permission.
+- **OS access.** Shell commands, private-network HTTP, and every `browser.*`
+  ability are a server-wide opt-in (`allow_os_access`,
+  `MARIANA_AGENT_ALLOW_OS=1`, or `MARIANA_AGENT_ALLOW_SHELL=1`). A node input or
+  an imported document cannot widen that permission. Browser session snapshots
+  live under the browser profile with owner-only permissions, and session
+  results redact cookie and storage values.
 - **Secrets.** Endpoint keys are write-only at the API boundary; the response
   exposes `has_api_key`, never the key.
 - **Swarms.** IPC is run-scoped. Recipients, message kinds, sizes, quotas, and
@@ -555,9 +567,9 @@ behind them.
 
 ## References
 
-1. Mariana. *Agent Management Language (AML) v1.19.*
+1. Mariana. *Agent Management Language (AML) v1.20.*
    [`mariana/agents/specs/AML.md`](../../mariana/agents/specs/AML.md).
-2. Mariana. *Agent Management Protocol (AMP) v1.19.*
+2. Mariana. *Agent Management Protocol (AMP) v1.20.*
    [`mariana/agents/specs/AMP.md`](../../mariana/agents/specs/AMP.md).
 3. Mariana. *Agents in Mariana Studio: AML and AMP.*
    [`docs/agentic.md`](../agentic.md).
@@ -574,7 +586,7 @@ behind them.
   author      = {{Mariana contributors}},
   institution = {Mariana},
   year        = {2026},
-  version     = {2.3.4},
+  version     = {2.3.5},
   url         = {https://github.com/CYFARE/Mariana/blob/main/docs/whitepapers/aml-amp.md}
 }
 ```

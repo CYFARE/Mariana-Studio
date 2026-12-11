@@ -109,7 +109,8 @@
     return JSON.stringify({
       missing: status ? status.missing : [],
       errors: status ? status.errors || [] : [],
-      groups: status ? status.groups.map(group => [group.id, group.missing.length, Boolean(group.error)]) : [],
+      groups: status ? status.groups.map(group => [group.id, group.missing.length,
+        Boolean(group.error), Boolean(group.runtime_missing)]) : [],
       preparing: state.preparing,
       dismissed: state.dismissed,
       job: job ? [job.id, job.status, job.error, job.meta ? job.meta.group : "",
@@ -217,11 +218,15 @@
         if (view.active && selected.has(group.id)) groupTone = currentGroup === group.id ? "installing" : "queued";
         else groupTone = "missing";
       }
-      const detail = group.error
+      const runtimeNote = group.runtime && !group.runtime.ready
+        ? (group.runtime.reason || `${group.runtime.label} missing`) : "";
+      const detail = group.error || runtimeNote
         || (group.missing.length ? `Missing: ${group.missing.join(", ")}` : "Installed");
       return h("span", {
         class: `install-group ${groupTone}`.trim(), title: detail,
-        text: `${group.title}${group.missing.length ? ` · ${group.missing.length}` : ""}${group.error ? " · missing file" : ""}`,
+        text: `${group.title}${group.missing.length ? ` · ${group.missing.length}` : ""}`
+          + `${group.runtime_missing ? " · browser" : ""}`
+          + `${group.error ? " · missing file" : ""}`,
       });
     }));
 

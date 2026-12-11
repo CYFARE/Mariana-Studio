@@ -75,7 +75,7 @@ and `--help` paths always work without the venv.
 | `--device cpu` | `requirements-cpu.txt`, the small CPU-only wheel. |
 | `--device cuda` | `requirements-cuda.txt`, the CUDA wheel (identical to the default on purpose). |
 | `--device xpu` | `requirements-xpu.txt`, the Intel Arc / XPU wheel. |
-| `--extras LIST` | Comma-separated optional groups: `data`, `export`, `finetune`, or `all`. |
+| `--extras LIST` | Comma-separated optional groups: `data`, `export`, `finetune`, `browser`, or `all`. |
 | `--recreate` | Delete and rebuild an existing virtual environment. Refuses to delete a directory that is not a venv. |
 | `--install-pyenv` | Clone pyenv into `PYENV_ROOT` (or `~/.pyenv`) when it is missing. |
 | `--no-pyenv` | Ignore pyenv and use an installed interpreter, for CI or a distro-managed Python. |
@@ -137,10 +137,13 @@ On Windows, add `%USERPROFILE%\.pyenv\pyenv-win\bin` and
 | `data` | `requirements-data.txt` | Hugging Face datasets, Hub client, Parquet |
 | `export` | `requirements-export.txt` | GGUF, ONNX, ONNX Runtime, safetensors |
 | `finetune` | `requirements-finetune.txt` | Transformers and safetensors |
+| `browser` | `requirements-browser.txt` | Playwright and the matching Chromium build for the IDE browser panel |
 
 Only one device profile is installed at a time. Optional groups are installed
 after the core runtime; if one fails, setup reports the failure, keeps the
 working core environment and exits successfully so training can still start.
+The `browser` group also runs `python -m playwright install chromium`; Studio's
+Dependencies view can install the same group later if it was skipped.
 
 ## What setup verifies
 

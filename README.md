@@ -11,7 +11,7 @@
   <strong>A one-stop research and development studio for language models.</strong>
 </p>
 <p align="center">
-  <a href="VERSION.txt"><img src="https://img.shields.io/badge/version-2.3.4-4c64c5?labelColor=2f343e" alt="Version 2.3.4"></a>
+  <a href="VERSION.txt"><img src="https://img.shields.io/badge/version-2.3.5-4c64c5?labelColor=2f343e" alt="Version 2.3.5"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-4c64c5?labelColor=2f343e" alt="License: AGPL-3.0"></a>
   <img src="https://img.shields.io/badge/python-3.10%2B-4c64c5?labelColor=2f343e&logo=python&logoColor=white" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/devices-CUDA%20%7C%20XPU%20%7C%20MPS%20%7C%20CPU-4c64c5?labelColor=2f343e" alt="CUDA, XPU, MPS and CPU">
@@ -101,12 +101,17 @@ flowchart LR
 | | Workspace | What it does |
 | :-: | --- | --- |
 | 🏠 | **Home** | Live GPU, memory, disk and job telemetry, recent work and quick actions. |
-| 🧠 | **Models** | Discover and download checkpoints, GGUF/ONNX models, Hugging Face repos, Ollama and llama.cpp models, and OpenAI-compatible endpoints. |
+| 🧠 | **Models** | Discover and download checkpoints, GGUF/ONNX models, Hugging Face repos, Ollama and llama.cpp models, and OpenAI-compatible endpoints. Claude, Kimi and Gemini plans can also be connected with a direct sign-in instead of an API key. |
 | 📈 | **Train** | Corpus inspection, Smart Options, Sprint-DRV/Legacy/NCM training, the AXIOM corpus codec, live loss, pause/save and a direct handoff to Chat. |
 | 🎛️ | **Fine-tune** | LoRA, final-layer or full fine-tuning for Mariana and Hugging Face models, with dataset discovery and a validated plan. |
 | 💬 | **Chat** | Persistent streaming chats with local or remote models, images and file previews, dictation, a context meter, and a leader-planned agent swarm or Solo mode. |
 | 🤖 | **Agents** | Canvas-first AML/AMP agent designer with debugger, schedules, templates and live runs. |
-| 💻 | **IDE** | Agentic coding in project workspaces with skills, diagnostics, snapshots, revert and Ask/Edit/Auto modes. |
+| 💻 | **IDE** | Agentic coding in project workspaces with skills, diagnostics, snapshots, revert and Ask/Edit/Auto modes. Panels resize, stack, swap sides and dock the terminal, browser and team room from top-right controls; the terminal accepts natural-language commands for review. MCP servers and ACP agents appear as agent tools, and VNC/RDP launch from the team panel. |
+| 🧰 | **Workbench** | A Studio-wide dock available in every workspace: a persistent project terminal, the shared authenticated browser, and a Mariana assistant that can read the open page and terminal output. Panels float, collapse, dock and resize from every side. Capture a page as Markdown or draft a reviewed skill from it, including from Skills. |
+| 🎛️ | **Unified settings** | One validated Settings workspace for appearance, workbench, MCP/ACP, team, access control, models, updates and about, with write-only secrets and admin-only writes. |
+| 🔐 | **Access control** | Optional local sign-in gate for RDP or publicly reachable Studio: seeded `admin`/`admin`, admin-managed accounts and roles, PBKDF2 passwords, non-expiring HttpOnly sessions, and a server-enforced lock screen that leaves running jobs and streams untouched. |
+| 👥 | **Team** | IDE team rooms with presence, chat, peer-to-peer voice/video/screen sharing over WebRTC, and platform VNC/RDP viewer brokers. Rooms can use LAN, SIP/VoIP, Bluetooth PAN, LoRa/packet radio, satellite, MANET, Reticulum, Yggdrasil, ZeroTier/Tailscale, Tor or serial links. |
+| 🧩 | **Skills** | An open-source skill marketplace with a model-backed security review before load, plus evaluate, improve and merge. A cached metadata graph lets the model search 10,000 installed skills and load only the ones a task needs. |
 | 🚀 | **Deploy** | GGUF/ONNX/safetensors export, Ollama registration and an OpenAI-compatible local API. |
  
 ## Quick start
@@ -155,7 +160,8 @@ Python as externally managed keep working. The `mariana.py` wrapper also selects
 - **`setup --device cpu|cuda|xpu`** picks a requirements profile. Smaller
   CPU-only and Intel Arc installs use `requirements-cpu.txt` and
   `requirements-xpu.txt`.
-- **`setup --extras export,data,finetune`** adds optional tool groups.
+- **`setup --extras export,data,finetune,browser`** adds optional tool groups;
+  `browser` installs Playwright and the Chromium build used by the IDE browser panel.
 - **`--device cuda|xpu|mps|cpu`** overrides device selection, which is otherwise
   automatic: **CUDA → Intel XPU → Apple MPS → CPU**, with per-device mixed
   precision.
@@ -228,6 +234,10 @@ Runner commands and caveats are in [docs/export.md](docs/export.md).
 | Maximise CUDA training throughput | [CUDA training](docs/cuda-training.md) · [Sprint-DRV](docs/fast-training.md) |
 | Keep the Studio frontend fast | [Frontend performance](docs/frontend-performance.md) |
 | Build agents or use the coding IDE | [Agents](docs/agentic.md) · [IDE](docs/ide.md) |
+| Add skills or change the palette | [Skills](docs/skills-marketplace.md) · [Themes](docs/themes.md) |
+| Use the global terminal, browser or assistant | [Workbench](docs/workbench.md) |
+| Configure Studio, accounts or MCP/ACP | [Settings](docs/settings.md) · [Access control](docs/access-control.md) · [Integrations](docs/integrations.md) |
+| Run a team call, screen share or remote desktop | [Team](docs/team.md) |
 | Export and serve | [Export guide](docs/export.md) |
 | Update the checkout | [Update guide](docs/update.md) |
 | Run MoE + MTP + SAINT on a small GPU | [Low-VRAM training](docs/low-vram.md) |

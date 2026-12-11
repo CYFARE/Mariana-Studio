@@ -1,4 +1,4 @@
-"""Agent Management Language (AML) v1.19.
+"""Agent Management Language (AML) v1.20.
 
 AML is a portable JSON (or YAML, when PyYAML is available) document that
 describes an agent as a directed flowchart plus abilities, schedules and run
@@ -22,10 +22,10 @@ from datetime import datetime, timedelta
 
 from .schema import schema_errors, validate_value
 
-AML_VERSION = "1.19"
+AML_VERSION = "1.20"
 SUPPORTED_VERSIONS = ("1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7", "1.8",
                       "1.9", "1.10", "1.11", "1.12", "1.13", "1.14", "1.15", "1.16", "1.17",
-                      "1.18", "1.19")
+                      "1.18", "1.19", "1.20")
 # The leader may plan a large team, but the runtime still governs how many model
 # and tool calls run at once.  Sixty-four keeps the thread and memory footprint
 # bounded on a laptop while covering broad repository-wide audits.
@@ -359,10 +359,13 @@ ABILITY_TYPES = {
         ],
     },
     "browser.fetch": {
-        "label": "Headless browser", "icon": "🌐",
-        "description": ("Render a page in a headless browser and return its visible text. "
-                        "Requires OS access; uses Playwright or Chromium and falls back "
-                        "to HTTP text when neither is installed."),
+        "label": "Read a page in a browser", "icon": "🌐",
+        "description": ("Read a page in a real browser and return its visible text, links "
+                        "and form controls. In the IDE it reads the shared authenticated "
+                        "browser panel and url may be omitted to use the current page; "
+                        "otherwise it uses a headless page. Requires OS access; uses "
+                        "Playwright or Chromium and falls back to HTTP text when neither "
+                        "is installed."),
         "danger": True,
         "config": {"url": "", "timeout": 25, "max_chars": 20_000, "allow_private": False},
         "params": [
@@ -377,7 +380,9 @@ ABILITY_TYPES = {
         "label": "Automate a page", "icon": "🖱",
         "description": ("Drive a page with bounded actions (click, fill, press, wait, "
                         "scroll, goto) and return the resulting text, links and form "
-                        "fields. Requires Playwright and OS access."),
+                        "fields. In the IDE it drives the shared authenticated browser "
+                        "panel and url may be omitted to act on the current page. "
+                        "Requires Playwright and OS access."),
         "danger": True,
         "config": {"url": "", "actions": [], "timeout": 30, "max_chars": 20_000,
                    "include_links": True, "include_forms": True, "include_aria": False,
@@ -405,11 +410,141 @@ ABILITY_TYPES = {
             {"key": "full_page", "label": "Full-page screenshot", "type": "boolean"},
         ],
     },
+    "browser.dom": {
+        "label": "Manipulate the DOM", "icon": "🧩",
+        "description": ("Read or change elements on the shared authenticated page: text, "
+                        "HTML, attributes, form values, clicks and insertions. In the IDE "
+                        "it uses the browser panel; requires OS access."),
+        "danger": True,
+        "config": {"action": "query", "selector": "", "value": "", "attribute": "",
+                   "all": False, "html_position": "beforeend", "max_chars": 20_000,
+                   "timeout": 30, "allow_private": False},
+        "params": [
+            {"key": "action", "label": "Action", "type": "select", "options": [
+                ["query", "Query elements"], ["text", "Read text"], ["html", "Read HTML"],
+                ["attribute", "Read attribute"], ["value", "Read form value"],
+                ["bbox", "Read position"], ["set_text", "Set text"],
+                ["set_html", "Set inner HTML"], ["insert_html", "Insert HTML"],
+                ["set_attribute", "Set attribute"],
+                ["remove_attribute", "Remove attribute"], ["fill", "Fill a form field"],
+                ["select", "Select an option"], ["check", "Check"], ["uncheck", "Uncheck"],
+                ["click", "Click"], ["focus", "Focus"], ["blur", "Blur"],
+                ["scroll_into_view", "Scroll into view"], ["remove", "Remove element"],
+                ["wait_for", "Wait for a selector"],
+            ]},
+            {"key": "selector", "label": "CSS / Playwright selector", "type": "text"},
+            {"key": "value", "label": "Value", "type": "text", "rows": 4},
+            {"key": "attribute", "label": "Attribute", "type": "text"},
+            {"key": "all", "label": "Apply to every match", "type": "boolean"},
+            {"key": "html_position", "label": "Insert position", "type": "select",
+             "options": [["beforeend", "Inside, at the end"], ["afterbegin", "Inside, at the start"],
+                         ["beforebegin", "Before the element"], ["afterend", "After the element"]]},
+            {"key": "max_chars", "label": "Maximum result characters", "type": "number",
+             "min": 500, "max": 200_000, "step": 500},
+            {"key": "timeout", "label": "Timeout (seconds)", "type": "number",
+             "min": 5, "max": 120, "step": 1},
+        ],
+    },
+    "browser.eval": {
+        "label": "Run page JavaScript", "icon": "⚡",
+        "description": ("Evaluate one JavaScript expression in the shared authenticated "
+                        "page and return its JSON result. Powerful: it can read page "
+                        "storage and call same-origin APIs. Requires OS access."),
+        "danger": True,
+        "config": {"expression": "", "max_chars": 20_000, "timeout": 30,
+                   "allow_private": False},
+        "params": [
+            {"key": "expression", "label": "JavaScript expression", "type": "text",
+             "rows": 6},
+            {"key": "max_chars", "label": "Maximum result characters", "type": "number",
+             "min": 500, "max": 200_000, "step": 500},
+            {"key": "timeout", "label": "Timeout (seconds)", "type": "number",
+             "min": 5, "max": 120, "step": 1},
+        ],
+    },
+    "browser.context": {
+        "label": "Manage tabs and context", "icon": "🗂",
+        "description": ("Inspect tabs, open/switch/close pages, and change viewport, extra "
+                        "headers, offline or media emulation in the shared browser. "
+                        "Requires Playwright and OS access."),
+        "danger": True,
+        "config": {"action": "info", "index": 0, "url": "", "width": 1280,
+                   "height": 800, "headers": {}, "offline": False,
+                   "color_scheme": "no-preference", "reduced_motion": "no-preference",
+                   "timeout": 30, "allow_private": False},
+        "params": [
+            {"key": "action", "label": "Action", "type": "select", "options": [
+                ["info", "Context and tabs"], ["open", "Open a tab"],
+                ["switch", "Switch tab"], ["close", "Close tab"],
+                ["viewport", "Set viewport"], ["headers", "Set extra headers"],
+                ["offline", "Set offline"], ["media", "Emulate media"],
+            ]},
+            {"key": "index", "label": "Tab index", "type": "number", "min": 0, "max": 19},
+            {"key": "url", "label": "URL for a new tab", "type": "template", "rows": 1},
+            {"key": "width", "label": "Viewport width", "type": "number",
+             "min": 320, "max": 3840, "step": 10},
+            {"key": "height", "label": "Viewport height", "type": "number",
+             "min": 200, "max": 2160, "step": 10},
+            {"key": "headers", "label": "Extra HTTP headers", "type": "json", "rows": 3},
+            {"key": "offline", "label": "Offline", "type": "boolean"},
+            {"key": "color_scheme", "label": "Colour scheme", "type": "select",
+             "options": [["no-preference", "No preference"], ["light", "Light"],
+                         ["dark", "Dark"]]},
+            {"key": "reduced_motion", "label": "Reduced motion", "type": "select",
+             "options": [["no-preference", "No preference"], ["reduce", "Reduce"]]},
+            {"key": "timeout", "label": "Timeout (seconds)", "type": "number",
+             "min": 5, "max": 120, "step": 1},
+        ],
+    },
+    "browser.session": {
+        "label": "Manage cookies and sessions", "icon": "🔐",
+        "description": ("Inspect redacted cookies and storage, set cookies/local or session "
+                        "storage, save and restore named session snapshots, or clear site "
+                        "data. Cookie and storage values are never returned. Requires "
+                        "Playwright and OS access."),
+        "danger": True,
+        "config": {"action": "info", "kind": "local", "key": "", "value": "",
+                   "name": "", "url": "", "domain": "", "path": "/",
+                   "same_site": "Lax", "http_only": False, "secure": False,
+                   "expires": -1, "snapshot": "", "timeout": 30,
+                   "allow_private": False},
+        "params": [
+            {"key": "action", "label": "Action", "type": "select", "options": [
+                ["info", "Session summary"], ["cookies", "List cookies (redacted)"],
+                ["set_cookie", "Set cookie"], ["remove_cookie", "Remove cookie"],
+                ["clear_cookies", "Clear cookies"],
+                ["storage", "List storage keys (redacted)"],
+                ["set_storage", "Set storage item"],
+                ["remove_storage", "Remove storage item"],
+                ["clear_storage", "Clear current storage"],
+                ["save", "Save session snapshot"], ["list", "List snapshots"],
+                ["restore", "Restore session snapshot"], ["delete", "Delete snapshot"],
+                ["clear", "Clear cookies and current storage"],
+            ]},
+            {"key": "kind", "label": "Storage kind", "type": "select", "options": [
+                ["local", "localStorage"], ["session", "sessionStorage"]]},
+            {"key": "key", "label": "Storage key", "type": "text"},
+            {"key": "value", "label": "Value", "type": "text", "rows": 3},
+            {"key": "name", "label": "Cookie name", "type": "text"},
+            {"key": "url", "label": "Cookie URL scope", "type": "template", "rows": 1},
+            {"key": "domain", "label": "Cookie domain", "type": "text"},
+            {"key": "path", "label": "Cookie path", "type": "text"},
+            {"key": "same_site", "label": "SameSite", "type": "select", "options": [
+                ["Lax", "Lax"], ["Strict", "Strict"], ["None", "None"]]},
+            {"key": "http_only", "label": "HttpOnly", "type": "boolean"},
+            {"key": "secure", "label": "Secure", "type": "boolean"},
+            {"key": "expires", "label": "Expiry (unix seconds, -1 session)", "type": "number"},
+            {"key": "snapshot", "label": "Snapshot name", "type": "text"},
+            {"key": "timeout", "label": "Timeout (seconds)", "type": "number",
+             "min": 5, "max": 120, "step": 1},
+        ],
+    },
     "browser.screenshot": {
         "label": "Screenshot a page", "icon": "📷",
         "description": ("Capture a page, optionally after actions, save it in the sandbox "
-                        "and analyse the image locally. Requires OS access; actions need "
-                        "Playwright."),
+                        "and analyse the image locally. In the IDE it captures the shared "
+                        "authenticated browser panel; url may be omitted for the current "
+                        "page. Requires OS access; actions need Playwright."),
         "danger": True,
         "config": {"url": "", "path": "", "actions": [], "timeout": 30,
                    "width": 1280, "height": 900, "full_page": False, "ocr": False,
@@ -1422,7 +1557,8 @@ def _validate_swarm_node(node: dict, data: dict, ability_types: dict[str, str], 
                            and ability_types.get(ability_id) in
                            {"file.write", "file.edit", "file.delete", "shell.exec",
                             "env.create", "env.run", "browser.act",
-                            "browser.screenshot", "download.fetch"}}
+                            "browser.screenshot", "browser.dom", "browser.eval",
+                            "browser.context", "browser.session", "download.fetch"}}
         if not write_abilities:
             warning(f"Swarm node {node_id} allows writing, but no write ability is granted",
                     node=node_id, field="write")
@@ -1524,24 +1660,31 @@ def _reachable(nodes: dict, edges: list[dict], start_id: str | None) -> set[str]
 
 
 def _has_cycle(nodes: dict, edges: list[dict]) -> bool:
+    """Cycle check without recursion: long valid flows must not hit the limit."""
     outgoing: dict[str, list[str]] = {}
     for edge in edges:
         outgoing.setdefault(edge["from"], []).append(edge["to"])
-    visiting, done = set(), set()
-
-    def visit(node):
-        if node in visiting:
-            return True
-        if node in done:
-            return False
-        visiting.add(node)
-        if any(visit(child) for child in outgoing.get(node, [])):
-            return True
-        visiting.discard(node)
-        done.add(node)
-        return False
-
-    return any(visit(node) for node in nodes)
+    state: dict[str, int] = {}  # 0 unseen, 1 on the stack, 2 done
+    for root in nodes:
+        if state.get(root, 0):
+            continue
+        state[root] = 1
+        stack = [(root, iter(outgoing.get(root, [])))]
+        while stack:
+            node, children = stack[-1]
+            try:
+                child = next(children)
+            except StopIteration:
+                state[node] = 2
+                stack.pop()
+                continue
+            child_state = state.get(child, 0)
+            if child_state == 1:
+                return True
+            if child_state == 0:
+                state[child] = 1
+                stack.append((child, iter(outgoing.get(child, []))))
+    return False
 
 
 # ---------------------------------------------------------------------------

@@ -379,6 +379,12 @@ def _clean_swarm(raw) -> dict | None:
             "error": _swarm_text(item.get("error"), 600),
             "note": _swarm_text(item.get("note"), 600),
         }
+        # Keep the cleaning idempotent: a second pass over a stored card (a
+        # field-only save re-reads and re-cleans) must not add empty keys.
+        for key in ("label", "role", "task", "output", "text", "summary",
+                    "error", "note"):
+            if not agent[key]:
+                agent.pop(key)
         if item.get("lastTool"):
             agent["lastTool"] = _swarm_text(item["lastTool"], 80)
         if "ok" in item:
@@ -499,7 +505,8 @@ def _clean_swarm(raw) -> dict | None:
     if len(json.dumps(entry, ensure_ascii=False, allow_nan=False, default=str)) > MAX_SWARM_CHARS:
         for agent in agents:
             agent.pop("text", None)
-            agent["output"] = agent["output"][:2_000]
+            if "output" in agent:
+                agent["output"] = agent["output"][:2_000]
         entry["reviews"] = reviews[:6]
         entry["messages"] = messages[:10]
         entry["memory"] = memory[:10]
@@ -522,11 +529,16 @@ def _clean_swarm(raw) -> dict | None:
             # first trim.  Keep every member's identity and status rather than
             # throwing the whole card away.
             for agent in agents:
-                agent["output"] = agent["output"][:500]
-                agent["task"] = agent["task"][:300]
-                agent["summary"] = agent["summary"][:200]
-                agent["error"] = agent["error"][:200]
-                agent["note"] = agent["note"][:200]
+                if "output" in agent:
+                    agent["output"] = agent["output"][:500]
+                if "task" in agent:
+                    agent["task"] = agent["task"][:300]
+                if "summary" in agent:
+                    agent["summary"] = agent["summary"][:200]
+                if "error" in agent:
+                    agent["error"] = agent["error"][:200]
+                if "note" in agent:
+                    agent["note"] = agent["note"][:200]
         if (len(json.dumps(entry, ensure_ascii=False, allow_nan=False, default=str))
                 > MAX_SWARM_CHARS):
             for agent in agents:
@@ -772,7 +784,13 @@ class ChatStore:
         chats.sort(key=lambda item: (not item["pinned"], -(item["updated"] or 0)))
         return chats
 
-    def get(self, chat_id: str) -> dict:
+    def _load_raw(self, chat_id: str) -> dict:
+        """The stored document without the read-window truncation.
+
+        A field-only save must preserve messages outside the 2,000-message read
+        window; the window exists so a huge legacy file stays usable, not so a
+        pin or rename silently deletes its oldest history.
+        """
         path = self._path(chat_id)
         try:
             too_large = path.stat().st_size > MAX_STORED_BYTES
@@ -786,7 +804,10 @@ class ChatStore:
         data = read_json(path)
         if not isinstance(data, dict):
             raise NotFoundError("Conversation not found")
-        return _read_document(data, chat_id)
+        return data
+
+    def get(self, chat_id: str) -> dict:
+        return _read_document(self._load_raw(chat_id), chat_id)
 
     def save(self, document: dict, chat_id: str | None = None) -> dict:
         """Create a conversation, or replace the fields given for an existing one."""
@@ -799,7 +820,22 @@ class ChatStore:
             self._path(target_id)  # validate the identifier before taking the lock
         with self._lock_for(target_id):
             if chat_id:
-                current = self.get(target_id)
+                current = self._load_raw(target_id)
+                current["id"] = target_id
+                if not isinstance(current.get("messages"), list):
+                    current["messages"] = []
+                if not isinstance(current.get("settings"), dict):
+                    current["settings"] = {}
+                else:
+                    current["settings"] = _clean_settings(current["settings"])
+                if "titled" not in current:
+                    # Legacy documents omitted the flag.  A title that differs
+                    # from the derived one was chosen by the user and must not
+                    # be replaced by a field-only save.
+                    derived = _title_from(_read_messages(current.get("messages")))
+                    current["titled"] = bool(current.get("title")) and (
+                        current.get("title") not in {"", "New chat"}
+                        and current.get("title") != derived)
             else:
                 current = {"id": target_id, "created": now, "messages": [],
                            "title": "", "titled": False, "pinned": False}
@@ -818,7 +854,7 @@ class ChatStore:
                 current["title"] = title
                 current["titled"] = True
             elif not current.get("titled"):
-                current["title"] = _title_from(current["messages"])
+                current["title"] = _title_from(_read_messages(current.get("messages")))
             current["updated"] = now
             try:
                 json.dumps(current, ensure_ascii=False, allow_nan=False, default=str)
@@ -829,7 +865,9 @@ class ChatStore:
                 ) from None
             write_json(self._path(current["id"]), current, indent=None)
             self._listing.pop(self._path(current["id"]), None)
-            return current
+            # The disk keeps the full history; the API still returns the bounded
+            # view every caller expects.
+            return _read_document(current, current["id"])
 
     def delete(self, chat_id: str) -> None:
         path = self._path(chat_id)

@@ -474,7 +474,11 @@ def test_reading_a_legacy_conversation_keeps_the_newest_messages(tmp_path):
 
     # A field-only save must not write the truncated oldest window back.
     kept = store.save({"pinned": True}, "chat-overflow1")
+    assert kept["messages"][0]["content"] == "m5"
     assert kept["messages"][-1]["content"] == "m2004"
+    stored = json.loads((folder / "chat-overflow1.json").read_text(encoding="utf-8"))
+    assert len(stored["messages"]) == 2_005
+    assert stored["messages"][0]["content"] == "m0"
 
 
 def test_a_full_swarm_card_keeps_every_member_when_it_must_be_trimmed(tmp_path):
@@ -517,7 +521,7 @@ def test_large_tool_activity_is_trimmed_instead_of_discarded(tmp_path):
 def test_concurrent_saves_for_one_conversation_do_not_lose_a_message(tmp_path):
     store = ChatStore(tmp_path)
     chat = store.save({"messages": [{"role": "user", "content": "first"}]})
-    original_get = store.get
+    original_get = store._load_raw
     first_entered = threading.Event()
     second_entered = threading.Event()
     release = threading.Event()
@@ -531,7 +535,7 @@ def test_concurrent_saves_for_one_conversation_do_not_lose_a_message(tmp_path):
             second_entered.set()
         return current
 
-    store.get = blocking_get
+    store._load_raw = blocking_get
     first = threading.Thread(target=store.save, args=(
         {"messages": [{"role": "user", "content": "first"},
                      {"role": "assistant", "content": "one"}]}, chat["id"]))
@@ -549,7 +553,7 @@ def test_concurrent_saves_for_one_conversation_do_not_lose_a_message(tmp_path):
         release.set()
         first.join(5)
         second.join(5)
-        store.get = original_get
+        store._load_raw = original_get
 
     assert not first.is_alive() and not second.is_alive()
     saved = store.get(chat["id"])

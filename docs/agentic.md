@@ -7,9 +7,9 @@
 Mariana Studio's **Agents** workspace is a visual and programmatic automation suite.
 It has two public specifications:
 
-- [Agent Management Language (AML) v1.19](../mariana/agents/specs/AML.md) — the
+- [Agent Management Language (AML) v1.20](../mariana/agents/specs/AML.md) — the
   portable agent/flow document.
-- [Agent Management Protocol (AMP) v1.19](../mariana/agents/specs/AMP.md) — the
+- [Agent Management Protocol (AMP) v1.20](../mariana/agents/specs/AMP.md) — the
   HTTP/JSON protocol for creating, validating, running, testing, debugging and
   scheduling AML agents.
 
@@ -57,7 +57,7 @@ For the coding workspace and its dedicated `/api/ide` protocol, see
 
 ## Coding, browser and environment abilities
 
-AML 1.14–1.19 add the abilities a long coding task needs beyond reading
+AML 1.14–1.20 add the abilities a long coding task needs beyond reading
 and editing text:
 
 - `file.inspect` is type-aware metadata for any file. It reports the MIME type,
@@ -99,7 +99,16 @@ and editing text:
   `browser.screenshot` saves a page image in the sandbox and returns its path,
   dimensions and local analysis. Both require Playwright and OS access; the
   Playwright path also aborts private-address requests made by page JavaScript,
-  not only the URL the model supplied.
+  not only the URL the model supplied. In the IDE, `browser.fetch`,
+  `browser.act` and `browser.screenshot` use the user's persistent browser
+  panel instead of a throw-away context, and `url` may be omitted to work on
+  the authenticated page already open. Cookies stay in the panel's profile and
+  are never returned to the model. See `docs/ide.md`.
+- `browser.dom`, `browser.eval`, `browser.context` and `browser.session` add
+  direct DOM reads and mutations, page JavaScript, tabs/viewport/headers/media
+  context control, and redacted cookie/storage plus named session snapshots.
+  They use the same shared IDE panel and require OS access. See `docs/ide.md`
+  for the complete action list and the security notes.
 - `download.fetch` moves large public files into the sandbox. The built-in path
   uses parallel HTTP `Range` requests over one preallocated `.part` file, resumes
   completed ranges from a small manifest, verifies size and optional SHA-256, and
@@ -195,7 +204,10 @@ dropped, so the rest of the chain keeps its order.
 Members update their plans as they work, and a member that tries to finish with
 open steps gets one chance to complete or justify them. After a review round the
 leader reports open gaps, which feed the next revision and the synthesis. The
-swarm card shows each plan, the criteria and any gap that remained. When a run
+leader's `unmet_criteria` list is an explicit verdict: every entry must match a
+criterion before the remaining open criteria are marked done. An unmatched entry
+leaves them open rather than reporting a failed criterion as complete. The swarm
+card shows each plan, the criteria and any gap that remained. When a run
 ends without a leader synthesis (the time budget or a leader failure), Chat
 replies with a compact report instead of the raw member hand-offs: the outcome,
 one headline per agent that delivered, the agents that did not finish, and a
@@ -227,8 +239,8 @@ bounded state under `todos`, `graph`, `trace`, `traces`, `trace_agents`,
 ### Latency and cache reuse
 
 A swarm reuses work instead of repeating it. Known read-only tools (file
-list/read/search/tree/inspect, diagnostics, `git.inspect`, CSV/skill reads and
-the web/browser fetchers) keep a bounded, in-memory result cache for the run.
+list/read/search/tree/inspect, diagnostics, `git.inspect`, CSV and skill search/reads,
+and the web/browser fetchers) keep a bounded, in-memory result cache for the run.
 Concurrent identical calls are single-flight: one member executes, the others
 wait and reuse the result. Independent reads in one batched tool call run in
 parallel up to eight at a time; writes stay ordered and serialised. A successful

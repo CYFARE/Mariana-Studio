@@ -8,9 +8,10 @@ training architecture is described separately in
 
 ## Design goals
 
-1. **Local-first and fail-closed.** One process on one machine, no account
-   system, no cloud dependency. Anything reachable from the network without
-   authentication is a deliberate, explicit decision.
+1. **Local-first and fail-closed.** One process on one machine, no required
+   account system, no cloud dependency. Anything reachable from the network
+   without authentication is a deliberate, explicit decision; optional access
+   control exists for RDP and public hosting.
 2. **Dependencies point downward.** Transport depends on handlers, handlers
    depend on services, and services never import HTTP types.
 3. **Bounded work.** Every run, stream, cache, queue and graph has a size or a
@@ -98,10 +99,11 @@ is inspectable, starts without a toolchain and cannot silently pull remote code.
 | Boundary | Control |
 | --- | --- |
 | Another web page → the server | Loopback `Host`, same-origin `Origin`, `Sec-Fetch-Site`, JSON content type on writes, no CORS; DNS rebinding blocked. |
-| Remote network → the server | Loopback bind by default. A non-loopback bind requires `--allow-remote` or `MARIANA_ALLOW_REMOTE=1`; the warning is explicit because there is no authentication. |
+| Remote network → the server | Loopback bind by default. A non-loopback bind requires `--allow-remote` or `MARIANA_ALLOW_REMOTE=1`; enable optional access control in Settings → Access so the bind asks for a sign-in. |
 | Browser → rendered markup | Strict CSP, no inline script/style/handlers, DOM built with `textContent`/`Studio.h`; `innerHTML` only after the Markdown renderer escapes. |
 | Agent/imported document → filesystem | Resolved workspace paths, symlink and `..` checks, per-ability write scopes, opt-in OS access, denied private subtrees. |
 | Agent → network | `http.fetch`/`news.headlines`/`browser.fetch` block loopback, private, link-local, metadata and reserved addresses unless the ability opts in; redirects and the connected peer are checked. |
+| Agent → authenticated browser | The IDE panel shares one persistent Playwright profile with the user. Browser abilities require the same OS-access opt-in, the panel exposes frames and page text but never cookie values, and the user can stop the browser at any time. |
 | Model/checkpoint file → process | `mariana/checkpoint.py` loads with `weights_only=True`; a checkpoint containing arbitrary Python objects is rejected with an actionable error. |
 | API response → browser | API keys are write-only (`has_api_key`, never the key); error responses carry no traceback. |
 | Remote endpoint | User-configured only; a saved endpoint is not a permission grant for agent tools. |
@@ -174,9 +176,10 @@ fixed cardinality.
 
 ## Known limits and next steps
 
-- **Authentication.** Remote exposure still relies on an external proxy. A
-  token-based bind is the next hardening step if remote use becomes a supported
-  first-class mode.
+- **Authentication.** Access control is an optional local sign-in gate
+  (`admin`/`admin` by default) with admin-managed accounts. It has no lockout,
+  rate limiting or external identity provider; expose Studio only behind a
+  trusted network or reverse proxy.
 - **Large modules.** `studio/ide.py`, `agents/swarm.py` and `agents/tools.py`
   are cohesive but large. The next split is by responsibility (editor, agent
   loop, swarm phases) with the same public service API.

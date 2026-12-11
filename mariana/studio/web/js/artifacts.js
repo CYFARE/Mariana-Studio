@@ -251,21 +251,12 @@
     }
   }
 
-  function saveBlob(blob, name) {
-    const url = URL.createObjectURL(blob);
-    const link = h("a", { href: url, download: name });
-    document.body.append(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }
-
   function download(artifact) {
     if (!artifact) return;
     const name = filenameFor(artifact);
     if (artifact.data_url && !artifact.source) {
       const blob = blobFromDataUrl(artifact.data_url);
-      if (blob) saveBlob(blob, name);
+      if (blob) Studio.downloadBlob(name, blob);
       else Studio.toast("This image could not be prepared for download.", "error");
       return;
     }

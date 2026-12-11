@@ -18,12 +18,24 @@ body[data-view="ide"] #ide-view.fill {
   height: 26px; padding: 0 6px; font-size: var(--text-xs); }
 .ide-toolbar .icon-button.small { width: 26px; height: 26px; }
 .ide-toolbar .button.small { min-height: 26px; padding: 2px 10px; }
+@property --ide-sidebar-size { syntax: "<length>"; inherits: true; initial-value: 232px; }
+@property --ide-agent-size { syntax: "<length>"; inherits: true; initial-value: 360px; }
+@property --ide-agent-height { syntax: "<length>"; inherits: true; initial-value: 320px; }
+@property --ide-terminal-height { syntax: "<length>"; inherits: true; initial-value: 240px; }
+@property --ide-right-dock-width { syntax: "<length>"; inherits: true; initial-value: 420px; }
+@property --ide-browser-height { syntax: "<length>"; inherits: true; initial-value: 360px; }
+
 .ide-body { --ide-split: 6px; --ide-sidebar-size: 232px; --ide-agent-size: 360px; --ide-agent-height: 320px;
   display: grid;
   grid-template-columns: var(--ide-sidebar-size) var(--ide-split) minmax(0, 1fr) var(--ide-split) var(--ide-agent-size);
   grid-template-rows: minmax(0, 1fr);
   grid-template-areas: "sidebar side-split editor agent-split agent";
-  flex: 1; min-height: 0; }
+  flex: 1; min-height: 0;
+  transition: --ide-sidebar-size .26s cubic-bezier(.2, .8, .2, 1),
+    --ide-agent-size .26s cubic-bezier(.2, .8, .2, 1),
+    --ide-agent-height .26s cubic-bezier(.2, .8, .2, 1); }
+.ide-body.resizing, .ide-body.layout-resizing { transition: none; }
+.ide-body.resizing .ide-editor-column { transition: none; }
 .ide-body.no-sidebar { grid-template-columns: 0 var(--ide-split) minmax(0, 1fr) var(--ide-split) var(--ide-agent-size); }
 .ide-body.no-agent { grid-template-columns: var(--ide-sidebar-size) var(--ide-split) minmax(0, 1fr) var(--ide-split) 0; }
 .ide-body.no-sidebar.no-agent { grid-template-columns: 0 var(--ide-split) minmax(0, 1fr) var(--ide-split) 0; }
@@ -37,6 +49,31 @@ body[data-view="ide"] #ide-view.fill {
 .ide-body.stacked.no-sidebar { grid-template-columns: 0 var(--ide-split) minmax(0, 1fr); }
 .ide-body.stacked.no-agent { grid-template-rows: minmax(0, 1fr) var(--ide-split) 0; }
 .ide-body.no-sidebar > .ide-sidebar, .ide-body.no-agent > .ide-agent { display: none; }
+/* Swap the side panes: explorer on the right, agent on the left.  Stacked
+   layouts keep the explorer on the left because the agent already moved below. */
+.ide-body.panes-swapped {
+  grid-template-columns: var(--ide-agent-size) var(--ide-split) minmax(0, 1fr)
+    var(--ide-split) var(--ide-sidebar-size);
+  grid-template-areas: "agent agent-split editor side-split sidebar"; }
+.ide-body.panes-swapped.no-sidebar {
+  grid-template-columns: var(--ide-agent-size) var(--ide-split) minmax(0, 1fr)
+    var(--ide-split) 0; }
+.ide-body.panes-swapped.no-agent {
+  grid-template-columns: 0 var(--ide-split) minmax(0, 1fr)
+    var(--ide-split) var(--ide-sidebar-size); }
+.ide-body.panes-swapped.no-sidebar.no-agent {
+  grid-template-columns: 0 var(--ide-split) minmax(0, 1fr) var(--ide-split) 0; }
+.ide-body.stacked.panes-swapped {
+  grid-template-columns: var(--ide-sidebar-size) var(--ide-split) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) var(--ide-split) var(--ide-agent-height);
+  grid-template-areas:
+    "sidebar side-split editor"
+    "sidebar side-split agent-split"
+    "sidebar side-split agent"; }
+.ide-body.stacked.panes-swapped.no-sidebar {
+  grid-template-columns: 0 var(--ide-split) minmax(0, 1fr); }
+.ide-body.stacked.panes-swapped.no-agent {
+  grid-template-rows: minmax(0, 1fr) var(--ide-split) 0; }
 /* Focus mode hides both side panes without collapsing them, so their widths,
    scroll positions and rendered content return exactly as they were. */
 body.ide-focus .ide-body,
@@ -76,6 +113,27 @@ body.ide-focus #ide-split-agent { display: none !important; }
 body.pane-resizing-x, body.pane-resizing-x * { cursor: col-resize !important; user-select: none; }
 body.pane-resizing-y, body.pane-resizing-y * { cursor: row-resize !important; user-select: none; }
 
+/* Browser and terminal dividers use the same full-edge bar as the explorer and
+   agent splitters.  Dragging is 1:1; keyboard steps animate through the
+   registered length properties. */
+.ide-panel-splitter { position: relative; z-index: 3; display: block; flex: none;
+  width: 100%; height: var(--ide-split); cursor: row-resize; touch-action: none;
+  background: transparent; }
+.ide-panel-splitter::before { content: ""; position: absolute; top: 50%; left: 0; right: 0;
+  height: 2px; transform: translateY(-50%); background: var(--border);
+  border-radius: var(--radius-pill); transition: background .12s, height .12s; }
+.ide-panel-splitter::after { content: ""; position: absolute; top: 50%; left: 50%;
+  width: 18px; height: 2px; transform: translate(-50%, -50%); opacity: 0;
+  pointer-events: none; border-radius: var(--radius-pill);
+  background: repeating-linear-gradient(to right, var(--subtle) 0 2px, transparent 2px 5px);
+  transition: opacity .12s; }
+.ide-panel-splitter:hover::before, .ide-panel-splitter:focus-visible::before,
+.ide-panel-splitter.dragging::before { height: 3px; background: var(--accent); }
+.ide-panel-splitter.snap::before { background: var(--warning); }
+.ide-panel-splitter:hover::after, .ide-panel-splitter:focus-visible::after { opacity: .7; }
+.ide-panel-splitter:focus-visible { outline: none; box-shadow: var(--focus-ring);
+  border-radius: var(--radius-pill); }
+
 /* -- project tabs ---------------------------------------------------------- */
 .ide-project-tabs { display: flex; align-items: stretch; gap: 1px; flex: none; min-height: 28px;
   padding: 2px 6px; overflow-x: auto; background: var(--panel);
@@ -93,9 +151,13 @@ body.pane-resizing-y, body.pane-resizing-y * { cursor: row-resize !important; us
 .ide-project-empty { display: flex; align-items: center; padding: 0 var(--space-2); }
 
 /* -- explorer ------------------------------------------------------------- */
-.ide-sidebar { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden;
+.ide-sidebar { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden;
   background: var(--ide-sidebar-bg); grid-area: sidebar; contain: content; }
+.ide-sidebar-head { display: flex; align-items: stretch; flex: none; min-width: 0;
+  border-bottom: 1px solid var(--border); }
+.ide-sidebar-head > .tabs { flex: 1 1 auto; min-width: 0; border-bottom: 0; }
 .ide-sidebar-tabs { flex: none; padding: 0 6px; }
+.ide-sidebar-tools { align-self: center; padding: 0 4px 0 2px; }
 .ide-sidebar-tabs [role="tab"] { min-height: 28px; padding: 5px 8px; font-size: var(--text-xs); }
 .ide-panel { display: flex; flex-direction: column; gap: var(--space-1); min-height: 0;
   padding: 6px; overflow: auto; }
@@ -181,7 +243,21 @@ body.pane-resizing-y, body.pane-resizing-y * { cursor: row-resize !important; us
 
 /* -- editor --------------------------------------------------------------- */
 .ide-editor-column { display: flex; flex-direction: column; min-width: 0; min-height: 0;
-  background: var(--editor-bg); grid-area: editor; }
+  background: var(--editor-bg); grid-area: editor;
+  transition: --ide-terminal-height .26s cubic-bezier(.2, .8, .2, 1),
+    --ide-browser-height .26s cubic-bezier(.2, .8, .2, 1),
+    --ide-right-dock-width .26s cubic-bezier(.2, .8, .2, 1); }
+.ide-editor-column.resizing { transition: none; }
+.ide-body.resizing .ide-editor-column,
+.ide-editor-column.resizing .ide-browser,
+.ide-editor-column.resizing .ide-terminal { transition: none; }
+.ide-editor-head { display: flex; align-items: stretch; flex: none; min-width: 0;
+  background: var(--tab-bar-bg); border-bottom: 1px solid var(--border); }
+.ide-editor-head > .ide-file-tabs { flex: 1 1 auto; min-width: 0; border-bottom: 0;
+  background: transparent; }
+.ide-editor-head > .ide-panel-tools { align-self: center; padding: 0 4px 0 2px; }
+.ide-panel-tools { display: flex; align-items: center; gap: 1px; flex: none; }
+.ide-panel-tools .icon-button.small { width: 24px; height: 24px; }
 .ide-file-tabs { display: flex; align-items: stretch; gap: 0; flex: none; min-height: 30px;
   padding: 0 2px; overflow-x: auto; background: var(--tab-bar-bg);
   border-bottom: 1px solid var(--border); }
@@ -258,11 +334,155 @@ body.pane-resizing-y, body.pane-resizing-y * { cursor: row-resize !important; us
 .ide-file-tab:focus-within .ide-tab-close { opacity: 1; }
 .ide-editor-host { flex: 1; min-height: 0; overflow: hidden; }
 .ide-editor-host .empty { height: 100%; justify-content: center; }
+
+/* -- authenticated browser panel ------------------------------------------- */
+/* The browser docks under the editor or beside it, like the terminal: the user
+   can keep reading code and watching the page the agent is working on. */
+.ide-browser { position: relative; display: flex; flex-direction: column; flex: none;
+  height: var(--ide-browser-height, clamp(240px, 38vh, 460px)); min-height: 0;
+  border-top: 0; background: var(--editor-bg); }
+.ide-browser.hidden { display: none; }
+.ide-browser-head { display: flex; align-items: center; gap: var(--space-1); flex: none;
+  min-height: 32px; padding: 2px 6px; background: var(--panel-soft);
+  border-bottom: 1px solid var(--border); }
+.ide-browser-grip { flex: none; }
+.ide-browser-nav { display: flex; gap: 1px; flex: none; }
+.ide-browser-head .icon-button.small { width: 26px; height: 26px; }
+.ide-browser-form { display: flex; align-items: center; gap: var(--space-1);
+  flex: 1 1 auto; min-width: 0; margin: 0; }
+.ide-browser-form input { flex: 1 1 auto; min-width: 0; height: 26px; min-height: 26px;
+  padding: 0 8px; font-family: var(--font-mono); font-size: var(--text-xs); }
+.ide-browser-form .button.small { min-height: 26px; padding: 2px 9px; }
+.ide-browser-agent { flex: none; }
+.ide-browser-agent.on { color: var(--success); background: var(--success-soft);
+  border-color: var(--success-border); }
+.ide-browser-meta { display: flex; align-items: center; gap: var(--space-2); flex: none;
+  min-width: 0; padding: 2px 8px; border-bottom: 1px solid var(--border);
+  background: var(--panel-soft); }
+.ide-browser-status, .ide-browser-note { overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; }
+.ide-browser-status { flex: 1 1 auto; min-width: 0; }
+.ide-browser-note { flex: 0 1 auto; max-width: 52%; }
+.ide-browser-stage { position: relative; display: flex; flex: 1 1 auto; min-height: 0;
+  align-items: center; justify-content: center; overflow: hidden; background: var(--log-bg); }
+.ide-browser-viewport { display: flex; width: 100%; height: 100%; min-height: 0;
+  align-items: center; justify-content: center; outline: none; }
+.ide-browser-viewport:focus-visible {
+  box-shadow: inset 0 0 0 3px var(--accent-soft), inset 0 0 0 1px var(--accent-strong); }
+.ide-browser-viewport img { max-width: 100%; max-height: 100%; object-fit: contain;
+  user-select: none; -webkit-user-drag: none; }
+.ide-browser-viewport img.hidden { display: none; }
+.ide-browser-empty { position: absolute; inset: 0; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: var(--space-2);
+  padding: var(--space-4); text-align: center; }
+.ide-browser-empty.hidden, .ide-browser-stage.live .ide-browser-empty { display: none; }
+.ide-browser-empty-title { margin: 0; font-size: var(--text-sm); font-weight: 650;
+  color: var(--text); }
+.ide-browser-empty p { max-width: 64ch; margin: 0; font-size: var(--text-xs);
+  color: var(--muted); }
+@media (max-width: 980px) {
+  .ide-browser-note { display: none; }
+}
 /* A collapsed terminal is one toolbar icon away; when open it takes a fixed
    slice of the editor column and scrolls its own bounded output. */
-.ide-terminal { display: flex; flex-direction: column; flex: none;
-  height: clamp(170px, 30vh, 340px); min-height: 0; border-top: 1px solid var(--border);
-  background: var(--log-bg); }
+/* The terminal can dock under the editor (default) or beside it.  The class is
+   only present while the panel is open, so a closed terminal leaves no gap. */
+.ide-editor-column.terminal-right {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(220px, min(var(--ide-right-dock-width, 420px), 70%));
+  grid-template-rows: auto auto auto minmax(0, 1fr) auto auto;
+  grid-template-areas:
+    "tabs terminal"
+    "filebar terminal"
+    "notice terminal"
+    "editor terminal"
+    "browser terminal"
+    "status status"; }
+.ide-editor-column.terminal-right > .ide-editor-head { grid-area: tabs; }
+.ide-editor-column.terminal-right > .ide-file-bar { grid-area: filebar; }
+.ide-editor-column.terminal-right > .ide-file-notice { grid-area: notice; }
+.ide-editor-column.terminal-right > .ide-editor-host { grid-area: editor; }
+.ide-editor-column.terminal-right > .ide-browser { grid-area: browser; }
+.ide-editor-column.terminal-right > .ide-statusbar { grid-area: status; }
+.ide-editor-column.terminal-right > .ide-terminal {
+  grid-area: terminal; height: auto; min-height: 0; border-top: 0;
+  border-left: 0; }
+.ide-editor-column.terminal-right .ide-terminal-head {
+  padding-left: calc(var(--ide-split) + 4px); }
+
+/* The browser can dock under the editor or beside it.  With both docks on the
+   right, the browser takes the upper right and the terminal the lower right. */
+.ide-editor-column.browser-right {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(220px, min(var(--ide-right-dock-width, 420px), 70%));
+  grid-template-rows: auto auto auto minmax(0, 1fr) auto auto;
+  grid-template-areas:
+    "tabs browser"
+    "filebar browser"
+    "notice browser"
+    "editor browser"
+    "terminal browser"
+    "status status"; }
+.ide-editor-column.browser-right > .ide-editor-head { grid-area: tabs; }
+.ide-editor-column.browser-right > .ide-file-bar { grid-area: filebar; }
+.ide-editor-column.browser-right > .ide-file-notice { grid-area: notice; }
+.ide-editor-column.browser-right > .ide-editor-host { grid-area: editor; }
+.ide-editor-column.browser-right > .ide-terminal { grid-area: terminal; }
+.ide-editor-column.browser-right > .ide-browser {
+  grid-area: browser; height: auto; min-height: 0; border-top: 0;
+  border-left: 0; transition: none; }
+.ide-editor-column.browser-right > .ide-statusbar { grid-area: status; }
+.ide-editor-column.browser-right .ide-browser-head {
+  padding-left: calc(var(--ide-split) + 4px); }
+.ide-editor-column.browser-right .ide-browser-grip,
+.ide-editor-column.terminal-right .ide-terminal-grip {
+  position: absolute; inset: 0 auto 0 0; width: var(--ide-split); height: auto;
+  cursor: col-resize; }
+.ide-editor-column.browser-right .ide-browser-grip::before,
+.ide-editor-column.terminal-right .ide-terminal-grip::before {
+  top: 0; right: auto; bottom: 0; left: 50%; width: 2px; height: auto;
+  transform: translateX(-50%); transition: background .12s, width .12s; }
+.ide-editor-column.browser-right .ide-browser-grip:hover::before,
+.ide-editor-column.browser-right .ide-browser-grip:focus-visible::before,
+.ide-editor-column.browser-right .ide-browser-grip.dragging::before,
+.ide-editor-column.terminal-right .ide-terminal-grip:hover::before,
+.ide-editor-column.terminal-right .ide-terminal-grip:focus-visible::before,
+.ide-editor-column.terminal-right .ide-terminal-grip.dragging::before {
+  width: 3px; height: auto; }
+.ide-editor-column.browser-right .ide-browser-grip::after,
+.ide-editor-column.terminal-right .ide-terminal-grip::after {
+  top: 50%; left: 50%; width: 2px; height: 18px;
+  background: repeating-linear-gradient(to bottom, var(--subtle) 0 2px, transparent 2px 5px); }
+.ide-editor-column.browser-right.terminal-right {
+  grid-template-rows: auto auto auto minmax(0, 1fr) minmax(120px, var(--ide-terminal-height, 30%)) auto;
+  grid-template-areas:
+    "tabs browser"
+    "filebar browser"
+    "notice browser"
+    "editor browser"
+    "editor terminal"
+    "status status"; }
+
+.ide-terminal { position: relative; display: flex; flex-direction: column; flex: none;
+  height: var(--ide-terminal-height, clamp(170px, 30vh, 340px)); min-height: 0;
+  border-top: 0; background: var(--log-bg); }
+
+/* Named snapshots let a dock or side change morph the real panels instead of
+   cross-fading the whole page.  Panels keep their DOM and scroll positions. */
+#ide-sidebar { view-transition-name: ide-sidebar; }
+#ide-editor-column { view-transition-name: ide-editor; }
+#ide-agent { view-transition-name: ide-agent; }
+#ide-browser { view-transition-name: ide-browser; }
+#ide-terminal { view-transition-name: ide-terminal; }
+::view-transition-group(*) { animation-duration: .26s;
+  animation-timing-function: cubic-bezier(.2, .8, .2, 1); }
+::view-transition-old(*), ::view-transition-new(*) { animation-duration: .2s; }
+@media (prefers-reduced-motion: reduce) {
+  .ide-body, .ide-editor-column, .ide-browser, .ide-terminal { transition: none; }
+  ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) {
+    animation-duration: .001ms !important; }
+}
+.ide-terminal-grip { flex: none; }
 .ide-terminal.hidden { display: none; }
 .ide-terminal-head { display: flex; align-items: center; gap: var(--space-2); flex: none;
   min-height: 28px; padding: 0 6px; background: var(--panel-soft);
@@ -702,7 +922,7 @@ body.pane-resizing-y, body.pane-resizing-y * { cursor: row-resize !important; us
   border-radius: var(--radius-sm); font-size: var(--text-sm); white-space: pre-wrap;
   overflow-wrap: anywhere; }
 .ide-compose { display: flex; flex-direction: column; gap: 4px; flex: none;
-  padding: 6px 8px 8px; border-top: 1px solid var(--border); }
+  position: relative; padding: 6px 8px 8px; border-top: 1px solid var(--border); }
 .ide-compose textarea { min-height: 52px; max-height: 180px; padding: 4px 6px;
   font-size: var(--text-sm); resize: none; }
 .ide-context-line { display: flex; min-width: 0; }
@@ -761,8 +981,15 @@ body.pane-resizing-y, body.pane-resizing-y * { cursor: row-resize !important; us
 .ide-attachments { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .ide-attachment { position: relative; width: 58px; height: 58px; overflow: hidden;
   border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel-soft); }
-.ide-attachment img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.ide-attachment.image img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.ide-attachment.file { width: auto; max-width: 190px; height: 30px; display: flex;
+  align-items: center; padding: 0 24px 0 8px; }
+.ide-attachment-file { display: flex; align-items: center; gap: 5px; min-width: 0;
+  font-size: var(--text-xs); color: var(--muted); }
+.ide-attachment-file .icon { flex: none; color: var(--subtle); }
 .ide-attachment button { position: absolute; top: 2px; right: 2px; min-width: 18px; min-height: 18px; }
+.ide-compose.dragging { outline: 2px dashed var(--accent); outline-offset: -4px;
+  border-radius: var(--radius); }
 .review-add { background: var(--success-soft); border-radius: 2px; }
 .review-del { background: var(--danger-soft); border-radius: 2px; }
 .ide-thread-group { margin-bottom: var(--space-3); }
@@ -978,4 +1205,107 @@ body.pane-resizing-y, body.pane-resizing-y * { cursor: row-resize !important; us
   .ide-view-bar { max-width: none; }
   .ide-view-meta { display: none; }
   .ide-statusbar #ide-status-file { max-width: 34%; }
+}
+
+/* -- team panel ----------------------------------------------------------- */
+.ide-team {
+  height: var(--ide-team-height, clamp(220px, 36vh, 420px));
+  background: var(--panel-soft);
+}
+.ide-team.hidden { display: none; }
+.ide-team-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2);
+}
+.team-lobby, .team-room { display: flex; flex-direction: column; gap: var(--space-2); }
+.team-row { display: flex; align-items: center; gap: var(--space-1); flex-wrap: wrap; }
+.team-room-head { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
+.team-videos {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: var(--space-1);
+  min-height: 90px;
+}
+.team-video {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--log-bg);
+  border: 1px solid var(--border);
+}
+.team-video video { width: 100%; height: 100%; object-fit: cover; background: var(--log-bg); }
+.team-video span {
+  position: absolute; left: 6px; bottom: 4px; padding: 1px 6px;
+  border-radius: var(--radius-sm); background: var(--backdrop); color: var(--panel);
+  font-size: var(--text-xs);
+}
+.team-members { display: flex; flex-wrap: wrap; gap: var(--space-1); }
+.team-member {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 1px 8px; border: 1px solid var(--border); border-radius: 999px;
+  background: var(--panel); font-size: var(--text-xs);
+}
+.team-chat {
+  display: flex; flex-direction: column; gap: 2px; min-height: 70px; max-height: 160px;
+  overflow: auto; padding: var(--space-1); border: 1px solid var(--border);
+  border-radius: var(--radius-sm); background: var(--panel);
+}
+.team-chat p { margin: 0; font-size: var(--text-sm); overflow-wrap: anywhere; }
+.team-chat strong { color: var(--muted); font-weight: 600; }
+.team-controls { display: flex; align-items: center; gap: var(--space-1); flex-wrap: wrap; }
+.team-controls .button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent-strong); }
+.team-note { margin: 0; color: var(--muted); font-size: var(--text-xs); }
+.ide-editor-column.team-right:not(.terminal-right) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(220px, min(var(--ide-team-width, 380px), 60%));
+  grid-template-rows: auto auto auto minmax(0, 1fr) auto auto auto;
+  grid-template-areas:
+    "tabs team"
+    "filebar team"
+    "notice team"
+    "editor team"
+    "browser team"
+    "terminal team"
+    "status status";
+}
+.ide-editor-column.team-right:not(.terminal-right) > .ide-editor-head { grid-area: tabs; }
+.ide-editor-column.team-right:not(.terminal-right) > .ide-file-bar { grid-area: filebar; }
+.ide-editor-column.team-right:not(.terminal-right) > .ide-file-notice { grid-area: notice; }
+.ide-editor-column.team-right:not(.terminal-right) > .ide-editor-host { grid-area: editor; }
+.ide-editor-column.team-right:not(.terminal-right) > .ide-browser { grid-area: browser; }
+.ide-editor-column.team-right:not(.terminal-right) > .ide-terminal { grid-area: terminal; }
+.ide-editor-column.team-right:not(.terminal-right) > .ide-statusbar { grid-area: status; }
+.ide-editor-column.team-right:not(.terminal-right) > .ide-team {
+  grid-area: team; height: auto; min-height: 0; border-top: 0; border-left: 0;
+}
+.ide-editor-column.team-right:not(.terminal-right) .ide-team-head {
+  padding-left: calc(var(--ide-split) + 4px);
+}
+.ide-editor-column.team-right:not(.terminal-right) .ide-team-grip {
+  position: absolute; inset: 0 auto 0 0; width: var(--ide-split); height: auto;
+  cursor: col-resize;
+}
+.ide-editor-column.team-right:not(.terminal-right) .ide-team-grip::before {
+  top: 0; right: auto; bottom: 0; left: 50%; width: 2px; height: auto;
+  transform: translateX(-50%);
+}
+.ide-editor-column.team-right:not(.terminal-right) .ide-team-grip::after {
+  top: 50%; left: 50%; width: 2px; height: 18px;
+  background: repeating-linear-gradient(to bottom, var(--subtle) 0 2px, transparent 2px 5px);
+}
+.ide-editor-column.browser-right.team-right:not(.terminal-right) {
+  grid-template-rows: auto auto auto minmax(0, 1fr) minmax(180px, var(--ide-team-height, 30%)) auto;
+  grid-template-areas:
+    "tabs browser"
+    "filebar browser"
+    "notice browser"
+    "editor browser"
+    "terminal team"
+    "status status";
 }

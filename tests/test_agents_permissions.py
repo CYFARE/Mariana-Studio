@@ -167,6 +167,37 @@ def test_browser_actions_are_visible_to_permission_rules():
     }, policy)[0] == ALLOW
 
 
+def test_new_browser_control_values_are_visible_to_permission_rules():
+    dom_policy = {
+        "default": ALLOW,
+        "tools": {"browser.dom": {
+            "default": ALLOW,
+            "always_deny": [{"pattern": "#delete-account"}],
+        }},
+    }
+    assert check_permission("browser.dom", {
+        "action": "click", "selector": "#delete-account",
+    }, dom_policy)[0] == DENY
+    assert check_permission("browser.dom", {
+        "action": "click", "selector": "#search",
+    }, dom_policy)[0] == ALLOW
+
+    session_policy = {
+        "default": ALLOW,
+        "tools": {"browser.session": {
+            "default": ALLOW,
+            "always_deny": [{"pattern": "evil\\.example"}],
+        }},
+    }
+    assert check_permission("browser.session", {
+        "action": "set_cookie", "name": "session", "value": "secret",
+        "url": "https://evil.example/",
+    }, session_policy)[0] == DENY
+    assert check_permission("browser.session", {
+        "action": "info",
+    }, session_policy)[0] == ALLOW
+
+
 def test_hardcoded_deny_wins_over_an_allow_policy(tmp_path):
     policy = {"default": ALLOW, "tools": {"shell.exec": {"default": ALLOW}}}
     result = execute_ability(

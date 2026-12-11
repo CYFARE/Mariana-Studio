@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import threading
+
 import pytest
 
-from mariana.studio.errors import BadRequestError, MethodNotAllowedError, NotFoundError, TooLargeError
-from mariana.studio.http import EventStream, Request, Response, Router, accepted, created
+from mariana.studio.errors import (
+    BadRequestError, MethodNotAllowedError, NotFoundError, TooLargeError,
+)
+from mariana.studio.http import (
+    EventStream, Request, Response, Router, accepted, created, guarded_stream,
+)
 
 
 def test_literal_segments_win_over_parameters_and_values_are_decoded():
@@ -98,3 +104,30 @@ def test_response_helpers():
     text = Response.text("# title", "text/markdown; charset=utf-8")
     assert text.content_type.startswith("text/markdown") and text.body == b"# title"
     assert list(EventStream(iter([{"a": 1}])).events) == [{"a": 1}]
+
+
+def test_guarded_stream_reports_a_post_header_failure_in_band():
+    cancelled = threading.Event()
+
+    def producer():
+        yield {"type": "start"}
+        raise BadRequestError("The provider rejected that request")
+
+    events = list(guarded_stream(producer(), cancelled).events)
+    assert events[0] == {"type": "start"}
+    assert events[-1] == {
+        "type": "error", "error": "The provider rejected that request",
+        "code": "bad_request",
+    }
+    assert cancelled.is_set()
+
+
+def test_guarded_stream_wraps_an_unexpected_failure_with_the_server_code():
+    cancelled = threading.Event()
+
+    def producer():
+        yield {"type": "start"}
+        raise RuntimeError("boom")
+
+    events = list(guarded_stream(producer(), cancelled).events)
+    assert events[-1] == {"type": "error", "error": "boom", "code": "server_error"}

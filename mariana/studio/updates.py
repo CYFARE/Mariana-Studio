@@ -9,6 +9,8 @@ previous code.
 
 from __future__ import annotations
 
+import os
+import sys
 import threading
 import time
 from pathlib import Path
@@ -175,6 +177,7 @@ class UpdateService:
             "checking": checking,
             "auto_check": auto,
             "restart_required": self._restart_required or local != __version__,
+            "restart_command": f"{sys.executable} {' '.join(sys.argv)}",
             "git": {"available": git_available(), "checkout": is_git_checkout(self.root)},
             "releases_url": RELEASES_URL,
             "job": latest_job,
@@ -207,8 +210,8 @@ class UpdateService:
             preflight = preflight_update(self.root, runner=self.run_git)
             if not preflight.get("ok"):
                 reasons = ", ".join(preflight.get("reasons") or ["the checkout is not ready"])
-                raise ConflictError(f"The checkout cannot be updated: {reasons}. Commit or stash "
-                                    "tracked changes, switch to a branch, then try again.")
+                raise ConflictError(f"The checkout cannot be updated: {reasons}. Switch from a "
+                                    "detached HEAD to a branch (git switch main), then try again.")
             release = result.get("release") or {}
             job = self.registry.create("update", "Update Mariana Studio", meta={
                 "from": result.get("local_version"),
@@ -249,11 +252,44 @@ class UpdateService:
             self._result = None
             self._checked_at = 0.0
             self._restart_required = bool(outcome.get("updated"))
-        job.update(
-            stage="Update installed — restart Studio" if outcome.get("updated") else "Already up to date",
-            current=3, total=3,
-        )
+        warning = str(outcome.get("warning") or "").strip()
+        stage = "Update installed — restart Studio" if outcome.get("updated") else "Already up to date"
+        if warning:
+            stage = "Update installed — local changes kept in git stash"
+        job.update(stage=stage, current=3, total=3)
+        if warning:
+            job.update(warning=warning)
         return outcome
+
+    # -- lifecycle -------------------------------------------------------
+    def restart(self) -> dict:
+        """Replace the running Studio process with a fresh one.
+
+        The response is sent before the process image is replaced, so the
+        browser can show its reconnect notice.  ``sys.argv`` is reused, which
+        keeps the original host, port and browser flags.
+        """
+        if os.environ.get("MARIANA_NO_RESTART") == "1":
+            raise ConflictError(
+                "Restart is disabled in this environment (MARIANA_NO_RESTART=1); "
+                "stop and start Studio by hand.")
+        with self._lock:
+            if self._closed:
+                raise ConflictError("Studio is shutting down; start it again by hand")
+        command = [sys.executable, *sys.argv]
+        thread = threading.Thread(
+            target=self._restart_process, name="studio-restart", daemon=True)
+        thread.start()
+        return {"restarting": True, "command": " ".join(command)}
+
+    def _restart_process(self) -> None:
+        time.sleep(0.8)  # let the HTTP response and its SSE close reach the browser
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except Exception:  # noqa: BLE001 - flushing must not block the restart
+            pass
+        os.execv(sys.executable, [sys.executable, *sys.argv])
 
     # -- lifecycle -------------------------------------------------------
     def close(self) -> None:

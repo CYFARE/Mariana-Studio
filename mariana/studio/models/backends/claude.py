@@ -30,6 +30,10 @@ DEFAULT_MODEL = "claude-opus-5-5"
 DEFAULT_MAX_TOKENS = 16000
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
+# The Messages API accepts a subscription OAuth token as a bearer credential
+# only for clients that identify as the CLI and opt into the OAuth beta.
+OAUTH_BETA = "oauth-2025-04-20"
+OAUTH_USER_AGENT = "claude-cli/2.1.0 (external, cli)"
 # Models whose refusals can be re-run server-side on a fallback model.
 FALLBACK_MODELS = frozenset({
     "claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-5", "claude-opus-5",
@@ -45,19 +49,39 @@ def _sdk():
     return anthropic
 
 
-def client_for(endpoint: dict):
+def client_for(endpoint: dict, token: str = ""):
     """Build a client; with no stored key the SDK resolves credentials itself
-    (``ANTHROPIC_API_KEY``, ``ANTHROPIC_AUTH_TOKEN``, or an ``ant auth login`` profile)."""
+    (``ANTHROPIC_API_KEY``, ``ANTHROPIC_AUTH_TOKEN``, or an ``ant auth login`` profile).
+
+    ``token`` is a subscription OAuth access token from Studio's provider login.
+    """
     anthropic = _sdk()
     arguments = {}
-    key = resolve_key(endpoint)
-    if key:
-        arguments["api_key"] = key
+    headers = dict(endpoint.get("headers") or {})
+    if token:
+        arguments["auth_token"] = token
+        headers.setdefault("anthropic-beta", OAUTH_BETA)
+        headers.setdefault("user-agent", OAUTH_USER_AGENT)
+        headers.setdefault("x-app", "cli")
+    else:
+        key = resolve_key(endpoint)
+        if key:
+            arguments["api_key"] = key
     if endpoint.get("base_url"):
         arguments["base_url"] = endpoint["base_url"]
-    if endpoint.get("headers"):
-        arguments["default_headers"] = dict(endpoint["headers"])
-    return anthropic.Anthropic(**arguments)
+    if headers:
+        arguments["default_headers"] = headers
+    try:
+        return anthropic.Anthropic(**arguments)
+    except TypeError:
+        # Older SDKs have no ``auth_token`` argument; a bearer default header is
+        # equivalent for the Messages API.
+        if not token:
+            raise
+        arguments.pop("auth_token", None)
+        headers.setdefault("Authorization", f"Bearer {token}")
+        arguments["default_headers"] = headers
+        return anthropic.Anthropic(**arguments)
 
 
 def _content_blocks(content):
@@ -105,8 +129,8 @@ def _friendly(anthropic, error) -> Exception:
     """Translate SDK exceptions (most specific first) into actionable Studio errors."""
     if isinstance(error, anthropic.AuthenticationError):
         return UnavailableError(
-            "Anthropic rejected the credentials. Set ANTHROPIC_API_KEY, run `ant auth login`, "
-            "or store a key on this endpoint."
+            "Anthropic rejected the credentials. Sign in again in Models → Add provider, "
+            "set ANTHROPIC_API_KEY, run `ant auth login`, or store a key on this endpoint."
         )
     if isinstance(error, anthropic.PermissionDeniedError):
         return UpstreamError(f"This credential may not use the model: {error.message}")
@@ -201,7 +225,11 @@ def stream(gateway, entry, request):
         endpoint.get("refusal_fallback", True) and model in FALLBACK_MODELS
         and not request.options.get("disable_fallback")
     )
-    client = client_for(endpoint)
+    token = ""
+    if endpoint.get("auth") == "oauth":
+        provider = endpoint.get("auth_provider") or endpoint.get("provider") or "anthropic"
+        token = gateway.auth.access_token(provider)
+    client = client_for(endpoint, token=token)
     attempts = [True, False] if use_fallback else [False]
     final = None
     index = 0
@@ -287,7 +315,7 @@ def stream(gateway, entry, request):
     yield done(**result)
 
 
-def list_models(endpoint: dict) -> list[dict]:
+def list_models(endpoint: dict, token: str = "") -> list[dict]:
     """Models visible to this credential, with context and output limits."""
     anthropic = _sdk()
     try:
@@ -295,7 +323,7 @@ def list_models(endpoint: dict) -> list[dict]:
             {"id": model.id, "name": getattr(model, "display_name", "") or model.id,
              "context_length": getattr(model, "max_input_tokens", None),
              "max_output_tokens": getattr(model, "max_tokens", None)}
-            for model in client_for(endpoint).models.list()
+            for model in client_for(endpoint, token=token).models.list()
         ]
     except (anthropic.APIStatusError, anthropic.APIConnectionError) as error:
         raise _friendly(anthropic, error) from error

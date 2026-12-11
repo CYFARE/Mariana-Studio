@@ -299,13 +299,15 @@
     function onKey(event, name) {
       if (!snapshot) return;
       const vertical = snapshot.bounds[name].axis === "y";
+      const swapped = root.classList.contains("panes-swapped")
+        && !root.classList.contains("stacked");
       const step = event.shiftKey ? LARGE_STEP : MIN_STEP;
       const grow = name === "sidebar"
-        ? (vertical ? "ArrowDown" : "ArrowRight")
-        : (vertical ? "ArrowUp" : "ArrowLeft");
+        ? (vertical ? "ArrowDown" : swapped ? "ArrowLeft" : "ArrowRight")
+        : (vertical ? "ArrowUp" : swapped ? "ArrowRight" : "ArrowLeft");
       const shrink = name === "sidebar"
-        ? (vertical ? "ArrowUp" : "ArrowLeft")
-        : (vertical ? "ArrowDown" : "ArrowRight");
+        ? (vertical ? "ArrowUp" : swapped ? "ArrowRight" : "ArrowLeft")
+        : (vertical ? "ArrowDown" : swapped ? "ArrowLeft" : "ArrowRight");
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault();
         toggle(name);
@@ -336,7 +338,9 @@
       const vertical = bounds.axis === "y";
       const start = vertical ? event.clientY : event.clientX;
       const startSize = currentSize(name);
-      const sign = name === "sidebar" ? 1 : -1;
+      const swapped = root.classList.contains("panes-swapped")
+        && !root.classList.contains("stacked");
+      const sign = name === "sidebar" ? (swapped ? -1 : 1) : (swapped ? 1 : -1);
       const folded = startSize <= 0;
       const hiddenClass = name === "sidebar" ? "no-sidebar" : "no-agent";
       let opening = !folded;

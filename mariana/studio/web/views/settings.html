@@ -1,0 +1,227 @@
+<section id="settings-view" class="view hidden" aria-label="Settings">
+  <div class="settings-shell card">
+    <header class="settings-head">
+      <div class="grow">
+        <h2>Settings</h2>
+        <p class="muted small">One place for Studio-wide appearance, workbench, integrations, team, access control and release behaviour. Changes save together.</p>
+      </div>
+      <span id="settings-role" class="badge">Loading</span>
+      <button id="settings-refresh" class="button small" type="button">Refresh</button>
+      <button id="settings-save" class="button small primary" type="button">Save changes</button>
+    </header>
+
+    <div class="settings-body">
+      <nav id="settings-tabs" class="tabs settings-tabs" role="tablist" aria-label="Settings sections">
+        <button type="button" role="tab" data-tab="appearance" aria-controls="settings-appearance" aria-selected="true">Appearance</button>
+        <button type="button" role="tab" data-tab="workbench" aria-controls="settings-workbench" aria-selected="false">Workbench</button>
+        <button type="button" role="tab" data-tab="integrations" aria-controls="settings-integrations" aria-selected="false">MCP &amp; ACP</button>
+        <button type="button" role="tab" data-tab="team" aria-controls="settings-team" aria-selected="false">Team</button>
+        <button type="button" role="tab" data-tab="access" aria-controls="settings-access" aria-selected="false">Access</button>
+        <button type="button" role="tab" data-tab="models" aria-controls="settings-models" aria-selected="false">Models &amp; agents</button>
+        <button type="button" role="tab" data-tab="about" aria-controls="settings-about" aria-selected="false">About</button>
+      </nav>
+
+      <div class="settings-panels">
+        <section id="settings-appearance" class="settings-panel" role="tabpanel" aria-label="Appearance">
+          <div class="settings-grid">
+            <label class="field"><span>Colour theme</span>
+              <select id="settings-theme">
+                <option value="system">System</option>
+                <option value="light">Light</option>
+                <option value="dark">Dark</option>
+                <option value="paper">Paper</option>
+                <option value="forest">Forest</option>
+                <option value="rose">Rose</option>
+                <option value="midnight">Midnight</option>
+              </select>
+              <small>Applies immediately; saved with the rest of Studio's settings.</small>
+            </label>
+            <label class="field"><span>Density</span>
+              <select id="settings-density">
+                <option value="comfortable">Comfortable</option>
+                <option value="compact">Compact</option>
+              </select>
+            </label>
+            <label class="field"><span>Interface scale (%)</span>
+              <input id="settings-font-scale" type="number" min="80" max="160" step="5">
+            </label>
+
+            <label class="check"><input id="settings-reduce-motion" type="checkbox"> Reduce motion everywhere</label>
+          </div>
+        </section>
+
+        <section id="settings-workbench" class="settings-panel hidden" role="tabpanel" aria-label="Workbench">
+          <div class="settings-grid">
+            <label class="field"><span>Terminal shell</span>
+              <input id="settings-terminal-shell" type="text" placeholder="Default shell for this system" spellcheck="false">
+            </label>
+            <label class="field"><span>Terminal font size</span>
+              <input id="settings-terminal-font-size" type="number" min="10" max="28">
+            </label>
+            <label class="field"><span>Browser home page</span>
+              <input id="settings-browser-home" type="url" placeholder="https://…" spellcheck="false">
+            </label>
+            <label class="field"><span>Assistant model</span>
+              <select id="settings-assistant-model"><option value="">Default chat model</option></select>
+            </label>
+            <label class="check"><input id="settings-keep-terminals" type="checkbox"> Keep terminal sessions between visits</label>
+            <label class="check"><input id="settings-allow-os" type="checkbox"> Allow OS access (terminal commands, shell tools, VNC/RDP launchers)</label>
+            <label class="field span-2"><span>Assistant instructions</span>
+              <textarea id="settings-assistant-instructions" rows="4" placeholder="Studio-specific guidance for the workbench assistant"></textarea>
+            </label>
+          </div>
+          <div id="settings-workbench-status" class="settings-status" role="status"></div>
+        </section>
+
+        <section id="settings-integrations" class="settings-panel hidden" role="tabpanel" aria-label="MCP and ACP">
+          <div class="settings-section-head">
+            <div><h3>MCP servers</h3>
+              <p class="muted small">Local <em>Model Context Protocol</em> servers become IDE tools. Start a server to discover its tools; commands run as argument vectors, never through a shell.</p></div>
+            <button id="settings-mcp-add" class="button small" type="button">Add server</button>
+          </div>
+          <div id="settings-mcp-list" class="settings-command-list"></div>
+          <div id="settings-mcp-status" class="settings-status" role="status"></div>
+
+          <div class="settings-section-head">
+            <div><h3>ACP agents</h3>
+              <p class="muted small">External <em>Agent Client Protocol</em> agents appear as an <code>acp.prompt</code> tool in the IDE. Approval requests are denied unless you opt in below.</p></div>
+            <button id="settings-acp-add" class="button small" type="button">Add agent</button>
+          </div>
+          <div id="settings-acp-list" class="settings-command-list"></div>
+          <div id="settings-acp-status" class="settings-status" role="status"></div>
+        </section>
+
+        <section id="settings-team" class="settings-panel hidden" role="tabpanel" aria-label="Team">
+          <div class="settings-grid">
+            <label class="check"><input id="settings-team-enabled" type="checkbox"> Enable team rooms</label>
+            <label class="field"><span>Display name</span>
+              <input id="settings-team-name" type="text" maxlength="80" placeholder="Your name in calls">
+            </label>
+            <label class="field span-2"><span>STUN servers</span>
+              <textarea id="settings-team-stun" rows="2" placeholder="stun:stun.example.org:3478 (one per line)" spellcheck="false"></textarea>
+            </label>
+            <label class="field"><span>TURN server</span>
+              <input id="settings-team-turn-url" type="text" placeholder="turn:turn.example.org:3478" spellcheck="false">
+            </label>
+            <label class="field"><span>TURN username</span>
+              <input id="settings-team-turn-user" type="text" maxlength="200" spellcheck="false">
+            </label>
+            <label class="field"><span>TURN credential</span>
+              <input id="settings-team-turn-credential" type="password" maxlength="1000" placeholder="Unchanged" autocomplete="new-password">
+            </label>
+            <label class="field"><span>Default connection method</span>
+              <select id="settings-team-transport"><option value="auto">Automatic</option></select>
+            </label>
+            <label class="field"><span>Enabled methods</span>
+              <input id="settings-team-transports" type="text" placeholder="auto, lan, voip, radio, bluetooth, satellite, manet, reticulum, yggdrasil, zerotier, tor, serial" spellcheck="false">
+              <small>Comma-separated. Empty allows every method.</small>
+            </label>
+</small>            <label class="field"><span>Max rooms</span></span>
+              <input id="settings-team-max-rooms" type="number" min="1" max="64">
+            </label>
+            <label class="field"><span>Max members per room</span>
+              <input id="</span>settings-team-max-members" type="number" min="2" max="64">
+            </label>
+          </div>
+          <div class="settings-callout">
+            <h4>Voice, video and screen sharing</h4>
+            <p class="muted small">Calls are peer-to-peer WebRTC and work across operating systems. A room can use direct LAN candidates, STUN/TURN, a VoIP bridge, Bluetooth PAN, LoRa or packet radio, satellite, a MANET, Reticulum, Yggdrasil, ZeroTier/Tailscale, Tor or a serial link. Studio detects local tooling and tells you what each method still needs.</p>
+            <div id="settings-team-methods" class="settings-status" role="status"></div>
+            <div id="settings-remote-capabilities" class="settings-status" role="status"></div>
+          </div>
+          <div class="row wrap">
+            <button id="settings-open-team" class="button small" type="button">Open the IDE team panel</button>
+            <button id="settings-team-save-hint" class="button small ghost" type="button">Save team settings first</button>
+          </div>
+          <div id="settings-team-status" class="settings-status" role="status"></div>
+        </section>
+
+        <section id="settings-access" class="settings-panel hidden" role="tabpanel" aria-label="Access control">
+          <div class="settings-grid">
+            <label class="check"><input id="settings-auth-enabled" type="checkbox"> Require sign-in (user access control)</label>
+          </div>
+          <div class="settings-callout">
+            <h4>Sign-in gate</h4>
+            <p class="muted small">Use this when Studio can be reached from another machine or an RDP session. Sessions never time out; use the lock button in the top bar to hide the workspace while jobs keep running. Every account can use the workspaces; only administrators manage accounts and Studio settings. The default account is <code>admin</code> / <code>admin</code> — change its password after enabling sign-in.</p>
+          </div>
+          <div class="settings-callout">
+            <h4>Accounts</h4>
+            <p class="muted small">Administrators create, edit and remove accounts and change roles. Signing out or disabling an account ends its sessions immediately.</p>
+            <div id="settings-users" class="settings-users"></div>
+            <form id="settings-user-form" class="settings-inline-form">
+              <input id="settings-user-username" type="text" placeholder="username" aria-label="New username" autocomplete="off" spellcheck="false" required>
+              <input id="settings-user-display" type="text" placeholder="Display name (optional)" aria-label="New display name" autocomplete="off">
+              <input id="settings-user-password" type="password" placeholder="Password" aria-label="New password" autocomplete="new-password" required>
+              <select id="settings-user-role" aria-label="New account role">
+                <option value="operator">Operator</option>
+                <option value="admin">Administrator</option>
+                <option value="viewer">Viewer</option>
+              </select>
+              <button id="settings-user-add" class="button small primary" type="submit">Add account</button>
+            </form>
+            <p id="settings-user-status" class="settings-status" role="status"></p>
+          </div>
+          <div class="settings-callout">
+            <h4>Your password</h4>
+            <form id="settings-password-form" class="settings-inline-form">
+              <input id="settings-password-current" type="password" placeholder="Current password" aria-label="Current password" autocomplete="current-password" required>
+              <input id="settings-password-new" type="password" placeholder="New password" aria-label="New password" autocomplete="new-password" required>
+              <button id="settings-password-change" class="button small" type="submit">Change password</button>
+            </form>
+            <p id="settings-password-status" class="settings-status" role="status"></p>
+          </div>
+        </section>
+
+        <section id="settings-models" class="settings-panel hidden" role="tabpanel" aria-label="Models and agents">
+          <div class="settings-grid">
+            <label class="check"><input id="settings-discover-local" type="checkbox"> Discover local models automatically</label>
+            <label class="field"><span>Ollama URL</span>
+              <input id="settings-ollama-url" type="text" placeholder="http://127.0.0.1:11434" spellcheck="false">
+            </label>
+            <label class="field"><span>GGUF runtime</span>
+              <select id="settings-gguf-runtime">
+                <option value="auto">Auto</option>
+                <option value="llama-server">llama-server</option>
+                <option value="llama-cpp-python">llama-cpp-python</option>
+              </select>
+            </label>
+            <label class="field"><span>Idle unload (minutes, 0 = never)</span>
+              <input id="settings-idle-unload" type="number" min="0" max="1440">
+            </label>
+            <label class="field"><span>Compact context at (%)</span>
+              <input id="settings-compaction" type="number" min="50" max="95">
+            </label>
+            <label class="check"><input id="settings-check-updates" type="checkbox"> Check for updates on startup</label>
+            <label class="check"><input id="settings-auto-install" type="checkbox"> Install missing optional dependencies on startup</label>
+            <label class="check"><input id="settings-global-instructions" type="checkbox"> Use global AGENTS.md instructions</label>
+            <label class="field span-2"><span>Extra model folders</span>
+              <textarea id="settings-model-dirs" rows="3" placeholder="/home/me/models (one per line)" spellcheck="false"></textarea>
+            </label>
+          </div>
+          <div class="settings-callout">
+            <h4>Agent policy</h4>
+            <p class="muted small">Tool permissions, named agent profiles and provider accounts keep their focused editors in Models and the IDE, so the security-sensitive rules stay next to the run they affect.</p>
+            <div class="row wrap">
+              <button id="settings-open-models" class="button small" type="button">Open Models and runtimes</button>
+              <button id="settings-open-ide-agent" class="button small ghost" type="button">Open the IDE agent</button>
+            </div>
+          </div>
+        </section>
+
+        <section id="settings-about" class="settings-panel hidden" role="tabpanel" aria-label="About">
+          <div id="settings-about-body" class="settings-about"></div>
+          <div class="row wrap">
+            <button id="settings-update-check" class="button small" type="button">Check for updates</button>
+            <button id="settings-open-updates" class="button small ghost" type="button">Open update panel</button>
+          </div>
+        </section>
+      </div>
+    </div>
+    <footer class="settings-foot">
+      <span id="settings-message" class="muted small" role="status"></span>
+      <span class="spacer"></span>
+      <button id="settings-revert" class="button small" type="button">Discard changes</button>
+      <button id="settings-save-foot" class="button small primary" type="button">Save changes</button>
+    </footer>
+  </div>
+</section>

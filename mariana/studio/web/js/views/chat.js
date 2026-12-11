@@ -862,6 +862,7 @@
           Studio.voice.stopSpeaking();
           state.spokenMessage = null;
         }
+        const previous = target.messages.slice();
         target.messages.splice(position, 1);
         if (state.doc === target) {
           renderMessages({ keepScroll: true });
@@ -870,6 +871,13 @@
         try {
           await saveChat(target);
         } catch (error) {
+          // A failed save must not leave the UI in a state the server never
+          // accepted; a later unrelated save would otherwise persist the loss.
+          target.messages = previous;
+          if (state.doc === target) {
+            renderMessages({ keepScroll: true });
+            refreshPreviewSelection();
+          }
           Studio.toast(error.message, "error");
         }
       });
@@ -899,9 +907,15 @@
       if (!target.messages.includes(message)) return;
       const replacement = { role: "user", content };
       if ((message.attachments || []).length) replacement.attachments = message.attachments;
+      const previous = target.messages;
       target.messages = target.messages.slice(0, target.messages.indexOf(message)).concat(replacement);
       const saved = await Studio.run(() => saveChat(target));
-      if (!saved || state.doc !== target) return;
+      if (!saved) {
+        target.messages = previous;
+        if (state.doc === target) renderMessages({ keepScroll: true });
+        return;
+      }
+      if (state.doc !== target) return;
       renderMessages();
       refreshPreviewSelection();
       generate();
@@ -2977,10 +2991,31 @@
         } catch (error) { Studio.toast(error.message, "error"); }
       } },
       { label: "Duplicate conversation", icon: "copy", disabled: !doc || !doc.id || state.streaming, onSelect: duplicateChat },
-      { label: doc && doc.pinned ? "Unpin conversation" : "Pin conversation", icon: "pin", disabled: !doc || !doc.id, onSelect: async () => { doc.pinned = !doc.pinned; await Studio.run(() => saveChat(doc)); if (state.doc === doc) updateHeader(); } },
+      { label: doc && doc.pinned ? "Unpin conversation" : "Pin conversation", icon: "pin", disabled: !doc || !doc.id, onSelect: async () => {
+        const previous = doc.pinned;
+        doc.pinned = !doc.pinned;
+        try {
+          await saveChat(doc);
+          if (state.doc === doc) updateHeader();
+        } catch (error) {
+          doc.pinned = previous;
+          Studio.toast(error.message, "error");
+        }
+      } },
       { label: "Rename", icon: "edit", disabled: !doc || !doc.id, onSelect: async () => {
         const title = await Studio.prompt({ title: "Rename conversation", label: "Title", value: doc.title });
-        if (title) { doc.title = title; doc.titled = true; await Studio.run(() => saveChat(doc)); if (state.doc === doc) updateHeader(); }
+        if (!title) return;
+        const previous = { title: doc.title, titled: doc.titled };
+        doc.title = title;
+        doc.titled = true;
+        try {
+          await saveChat(doc);
+          if (state.doc === doc) updateHeader();
+        } catch (error) {
+          Object.assign(doc, previous);
+          if (state.doc === doc) updateHeader();
+          Studio.toast(error.message, "error");
+        }
       } },
       { label: "Export JSON", icon: "download", disabled: !doc, onSelect: () => Studio.download(`${(doc.title || "mariana-chat").replace(/[^a-z0-9._-]+/gi, "-")}.json`, JSON.stringify(doc, null, 2)) },
       { label: "Import JSON", icon: "upload", onSelect: () => {
