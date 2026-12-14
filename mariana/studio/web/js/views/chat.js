@@ -2386,16 +2386,20 @@
       }
       if (!completed && !assistant.error && controller.signal.aborted) cancelAssistant();
     } catch (error) {
-      if (error.name === "AbortError") {
-        cancelAssistant();
-      } else {
-        assistant.error = error.message;
-        assistant.content = assistant.content || error.message;
-        if (assistant.swarm) {
-          assistant.swarm.meta.finished = true;
-          assistant.swarm.meta.ok = false;
-          assistant.swarm.meta.status = "failed";
-          assistant.swarm.meta.error = error.message;
+      /* A stop or transport failure after the terminal event must not cancel
+         or relabel the answer that already arrived. */
+      if (!completed) {
+        if (error.name === "AbortError") {
+          cancelAssistant();
+        } else {
+          assistant.error = error.message;
+          assistant.content = assistant.content || error.message;
+          if (assistant.swarm) {
+            assistant.swarm.meta.finished = true;
+            assistant.swarm.meta.ok = false;
+            assistant.swarm.meta.status = "failed";
+            assistant.swarm.meta.error = error.message;
+          }
         }
       }
     } finally {
@@ -2425,6 +2429,9 @@
         }
         return;
       }
+      /* The save is asynchronous: the user may have opened another conversation
+         while it was in flight. Never touch that chat's preview or audio. */
+      if (!ownsUi()) return;
       refreshPreviewSelection();
       const changed = assistant.swarm && Array.isArray(assistant.swarm.meta.changedFiles)
         ? assistant.swarm.meta.changedFiles : [];
@@ -2565,11 +2572,15 @@
       }
       if (!completed && !assistant.error && controller.signal.aborted) cancelAssistant();
     } catch (error) {
-      if (error.name === "AbortError") {
-        cancelAssistant();
-      } else {
-        assistant.error = error.message;
-        assistant.content = assistant.content || error.message;
+      /* A stop or transport failure after the terminal event must not discard
+         the answer that already arrived. */
+      if (!completed) {
+        if (error.name === "AbortError") {
+          cancelAssistant();
+        } else {
+          assistant.error = error.message;
+          assistant.content = assistant.content || error.message;
+        }
       }
     } finally {
       delete assistant.pending;
@@ -2607,6 +2618,9 @@
         }
         return;
       }
+      /* The save is asynchronous: the user may have opened another conversation
+         while it was in flight. Never touch that chat's preview or audio. */
+      if (!ownsUi()) return;
       refreshPreviewSelection();
       const changed = (assistant.tools && Array.isArray(assistant.tools.changed_files)
         ? assistant.tools.changed_files : [])

@@ -20,6 +20,7 @@ from mariana.ncm import MultiscaleTokenizer, NCMConfig, NCMGenerator, cli
 from mariana.ncm.cli import build_parser, cfg_from_args, load_generator, prepare_prompt
 from mariana.ncm.generator import CodebookHead
 from mariana.ncm.layers import mbr_select
+from mariana.ncm.tokenizer import masked_ce
 from mariana.ncm.train import free_running_metrics, save_checkpoint
 
 
@@ -29,7 +30,7 @@ def tiny_cfg(**overrides):
         latent_dim=16, dim=32, n_heads=4, codebook_size=16,
         encoder_layers=1, decoder_layers=1, refiner_layers=1,
         generator_layers=1, mlp_mult=2, self_condition=1.0,
-        nested_dropout=0.5, corruption=0.2,
+        nested_dropout=0.5, corruption=0.2, robust_recon=0.0,
     )
     values.update(overrides)
     return NCMConfig(**values)
@@ -61,7 +62,9 @@ def test_config_and_cli():
     )
     args = build_parser().parse_args(["tokenizer", "--ctx", "512"])
     assert cfg_from_args(args).levels == (1, 4, 9, 16, 25, 36, 49, 64, 96, 128, 192, 256, 384, 512)
-    assert cfg_from_args(args).corruption == 0.5
+    assert cfg_from_args(args).corruption == 0.7
+    assert cfg_from_args(args).self_condition == 0.5
+    assert cfg_from_args(args).robust_recon == 0.5
     assert NCMConfig(ctx_len=1).levels == (1,)
     assert NCMConfig(ctx_len=2).levels == (1, 2)
     assert NCMConfig(ctx_len=512).levels == cfg_from_args(args).levels
@@ -242,6 +245,205 @@ def test_generator_loss_uses_ncm_level_weights():
         torch.testing.assert_close(losses["code"], expected)
 
 
+def test_sampled_levels_match_the_packed_forward():
+    cfg, _, generator = make_models(tiny_cfg(self_condition=0.0))
+    generator.eval()
+    prompt, target = make_batch(cfg)
+    codes = generator.tokenizer.encode(target)
+    levels = [0, 2]
+    with torch.no_grad():
+        packed = generator(prompt, codes)
+        sampled = generator.forward_levels(prompt, codes, levels=levels)
+    assert len(sampled) == len(levels)
+    for level, logits in zip(levels, sampled):
+        torch.testing.assert_close(logits, packed[level], atol=1e-5, rtol=1e-5)
+
+
+def test_sampled_loss_reweights_to_the_full_level_objective():
+    for alpha in (0.0, 0.5, 1.0):
+        cfg, _, generator = make_models(tiny_cfg(
+            level_alpha=alpha, self_condition=0.0, corruption=0.0,
+            prompt_dropout=0.0,
+        ))
+        generator.eval()
+        prompt, target = make_batch(cfg)
+        codes = generator.tokenizer.encode(target)
+        levels = [0, 2]
+        with torch.no_grad():
+            logits = generator(prompt, codes)
+            losses = generator.loss(prompt, codes, active_levels=levels)
+            all_levels = torch.stack([
+                F.cross_entropy(
+                    level_logits.reshape(-1, cfg.codebook_size),
+                    codes[level].reshape(-1),
+                )
+                for level, level_logits in enumerate(logits)
+            ])
+            lengths = torch.tensor(cfg.levels, dtype=all_levels.dtype)
+            weights = lengths ** (1.0 - alpha)
+            weights = weights / weights.sum()
+            expected = (cfg.n_levels / len(levels)) * (
+                weights[levels] * all_levels[levels]
+            ).sum()
+        torch.testing.assert_close(losses["code"], expected)
+        sampled_keys = {key for key in losses if key.startswith("l")}
+        assert sampled_keys == {"l0", "l2"}
+
+
+def test_sampled_self_conditioning_trains_the_prompt_path():
+    cfg, _, generator = make_models(tiny_cfg(
+        self_condition=1.0, corruption=0.0, prompt_dropout=0.0,
+    ))
+    generator.train()
+    prompt, target = make_batch(cfg)
+    codes = generator.tokenizer.encode(target)
+    losses = generator.loss(prompt, codes, active_levels=[0, 2])
+    assert float(losses["self"]) == 1.0
+    assert torch.isfinite(losses["consistency"])
+    losses["total"].backward()
+    assert generator.latent_proj.weight.grad is not None
+    assert all(p.grad is None for p in generator.tokenizer.parameters())
+
+
+def test_sampled_forward_masks_padded_prompts():
+    cfg, _, generator = make_models(tiny_cfg(self_condition=0.0))
+    generator.eval()
+    prompt, target = make_batch(cfg)
+    prompt[0, :-2] = cfg.pad_token
+    codes = generator.tokenizer.encode(target)
+    levels = [1, 3]
+    with torch.no_grad():
+        packed = generator(prompt, codes)
+        sampled = generator.forward_levels(prompt, codes, levels=levels)
+    for level, logits in zip(levels, sampled):
+        torch.testing.assert_close(logits, packed[level], atol=1e-5, rtol=1e-5)
+
+
+def test_level_sampling_validates_the_request():
+    cfg, _, generator = make_models(tiny_cfg(byte_weight=0.5))
+    prompt, target = make_batch(cfg)
+    codes = generator.tokenizer.encode(target)
+    with pytest.raises(ValueError, match="every level"):
+        generator.loss(prompt, codes, target=target, active_levels=[0])
+    cfg.byte_weight = 0.0
+    with pytest.raises(ValueError, match="at least one"):
+        generator.loss(prompt, codes, active_levels=[])
+    with pytest.raises(ValueError, match=r"in \[0,"):
+        generator.loss(prompt, codes, active_levels=[cfg.n_levels])
+
+
+def test_level_sampling_reaches_the_training_loop():
+    import random
+
+    from mariana.ncm.train import run_training
+
+    cfg, _, generator = make_models(tiny_cfg(
+        self_condition=0.0, corruption=0.0, prompt_dropout=0.0,
+    ))
+    prompt, target = make_batch(cfg, batch=4)
+    rows = torch.cat((prompt, target), dim=1)
+    calls = []
+    original = generator.forward_levels
+
+    def record(*args, **kwargs):
+        levels = kwargs.get("levels")
+        if levels is None and len(args) >= 3:
+            levels = args[2]
+        calls.append(list(levels or []))
+        return original(*args, **kwargs)
+
+    with tempfile.TemporaryDirectory() as directory:
+        args = build_parser().parse_args([
+            "generator", "--steps", "2", "--batch", "2", "--eval-every", "2",
+            "--log-every", "1", "--device", "cpu", "--sample-levels", "2",
+        ])
+        random.seed(3)
+        with patch.object(generator, "forward_levels", side_effect=record):
+            run_training(
+                generator, rows, rows, cfg, args, torch.device("cpu"),
+                os.path.join(directory, "sampled.pt"), "generator",
+            )
+    assert len(calls) == 2
+    assert all(len(levels) == 2 and levels == sorted(set(levels)) for levels in calls)
+
+
+def test_run_training_rejects_invalid_level_sampling():
+    from mariana.ncm.train import run_training
+
+    cfg, _, generator = make_models(tiny_cfg(byte_weight=0.5))
+    rows = torch.randint(0, 256, (4, cfg.prefix_len + cfg.ctx_len))
+    with tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, "invalid.pt")
+        args = build_parser().parse_args([
+            "generator", "--steps", "1", "--batch", "2", "--device", "cpu",
+            "--sample-levels", "2",
+        ])
+        with pytest.raises(ValueError, match="byte-weight"):
+            run_training(
+                generator, rows, rows, cfg, args, torch.device("cpu"), path,
+                "generator",
+            )
+        cfg.byte_weight = 0.0
+        args.sample_levels = cfg.n_levels + 1
+        with pytest.raises(ValueError, match="between 0"):
+            run_training(
+                generator, rows, rows, cfg, args, torch.device("cpu"), path,
+                "generator",
+            )
+        args.sample_levels = 2
+        with pytest.raises(ValueError, match="generator option"):
+            run_training(
+                generator, rows, rows, cfg, args, torch.device("cpu"), path,
+                "tokenizer",
+            )
+
+
+def test_integrated_ncm_forwards_robust_reconstruction():
+    args = mariana_parse_args([
+        "train", "--ncm", "--ncm-robust-recon", "0.25", "--no-gen",
+    ])
+    with patch("mariana.cli._run_ncm") as dispatch:
+        mariana_cmd_train(args)
+    argv = dispatch.call_args.args[0]
+    assert argv[argv.index("--robust-recon") + 1] == "0.25"
+
+
+def test_level_sampling_resamples_each_accumulation_slot():
+    import random
+
+    from mariana.ncm.train import run_training
+
+    cfg, _, generator = make_models(tiny_cfg(
+        self_condition=0.0, corruption=0.0, prompt_dropout=0.0,
+    ))
+    prompt, target = make_batch(cfg, batch=4)
+    rows = torch.cat((prompt, target), dim=1)
+    calls = []
+    original = generator.forward_levels
+
+    def record(*args, **kwargs):
+        levels = kwargs.get("levels")
+        if levels is None and len(args) >= 3:
+            levels = args[2]
+        calls.append(list(levels or []))
+        return original(*args, **kwargs)
+
+    with tempfile.TemporaryDirectory() as directory:
+        args = build_parser().parse_args([
+            "generator", "--steps", "1", "--grad-accum", "2", "--batch", "2",
+            "--eval-every", "1", "--log-every", "1", "--device", "cpu",
+            "--sample-levels", "2",
+        ])
+        random.seed(5)
+        with patch.object(generator, "forward_levels", side_effect=record):
+            run_training(
+                generator, rows, rows, cfg, args, torch.device("cpu"),
+                os.path.join(directory, "sampled-accum.pt"), "generator",
+            )
+    assert len(calls) == 2
+    assert all(len(levels) == 2 for levels in calls)
+
+
 def test_legacy_checkpoint_retains_cosine_head():
     cfg = tiny_cfg()
     values = cfg.to_dict()
@@ -387,6 +589,29 @@ def test_new_training_options_validate_and_reach_the_parser():
     ])
     assert args.prefix_noise == 0.5 and args.prefix_dropout == 0.25
     assert args.byte_weight == 0.5 and args.free_byte_weight == 0.25
+
+
+def test_robust_tokenizer_reconstruction_is_trainable():
+    cfg = tiny_cfg(robust_recon=0.5)
+    tokenizer = MultiscaleTokenizer(cfg).train()
+    _, target = make_batch(cfg)
+    losses = tokenizer(target)
+    assert torch.isfinite(losses["robust"])
+    assert float(losses["robust"].detach()) > 0
+    expected = (
+        losses["recon"] + losses["vq"]
+        + cfg.refiner_weight * losses["refine"]
+        + cfg.robust_recon * losses["robust"]
+    )
+    torch.testing.assert_close(losses["total"], expected)
+    losses["total"].backward()
+    assert tokenizer.quantizer.up_refiners[0].conv.weight.grad is not None
+    assert tokenizer.decoder[0].gate.weight.grad is not None
+
+    tokenizer.eval()
+    with torch.no_grad():
+        evaluated = tokenizer(target)
+    assert float(evaluated["robust"]) == 0.0
 
 
 def test_rms_norm_accepts_mixed_precision_inputs():
@@ -758,6 +983,16 @@ def test_sampling_rejects_invalid_constraints():
     assert torch.equal(sample_logits(logits, temperature=0), logits.argmax(-1))
 
 
+def test_integrated_ncm_forwards_level_sampling():
+    args = mariana_parse_args([
+        "train", "--ncm", "--ncm-sample-levels", "4", "--no-gen",
+    ])
+    with patch("mariana.cli._run_ncm") as dispatch:
+        mariana_cmd_train(args)
+    argv = dispatch.call_args.args[0]
+    assert argv[argv.index("--sample-levels") + 1] == "4"
+
+
 def test_integrated_ncm_forwards_performance_flags():
     args = mariana_parse_args([
         "train", "--ncm", "--compile", "--ncm-cache-codes", "--no-gen",
@@ -788,12 +1023,29 @@ def test_ncm_stages_share_the_same_source_partition():
     assert calls == [(192, 808), (192, 192), (128, 808), (128, 192)]
 
 
-def test_all_level_vq_matches_reference_objective_and_legacy_default():
-    cfg = tiny_cfg(nested_dropout=0.0, refiner_layers=0, all_level_vq=True)
+def test_codebook_updates_do_not_change_the_batch_that_measured_them():
+    cfg = tiny_cfg(nested_dropout=0.0, refiner_layers=0)
     tokenizer = MultiscaleTokenizer(cfg).train()
     _, target = make_batch(cfg)
     z, _ = tokenizer.encode_z(target)
-    selected, full, codes, vq, _ = tokenizer.quantizer(z, 0.0)
+    quantizer = tokenizer.quantizer
+    before = [embedding.weight.detach().clone() for embedding in quantizer.embeddings]
+    codes, partials, _, _ = quantizer._quantize(z, True)
+    after = [embedding.weight.detach() for embedding in quantizer.embeddings]
+    assert any(not torch.equal(a, b) for a, b in zip(before, after))
+    with torch.no_grad():
+        for embedding, weight in zip(quantizer.embeddings, before):
+            embedding.weight.copy_(weight)
+    reference = quantizer.reconstruct_prefixes(codes)
+    torch.testing.assert_close(torch.stack(partials, dim=1), reference)
+
+
+def test_all_level_vq_matches_reference_objective_and_legacy_default():
+    cfg = tiny_cfg(nested_dropout=0.0, refiner_layers=0, all_level_vq=True)
+    tokenizer = MultiscaleTokenizer(cfg).eval()
+    _, target = make_batch(cfg)
+    z, _ = tokenizer.encode_z(target)
+    selected, full, codes, vq, _, _ = tokenizer.quantizer(z, 0.0)
     partials = tokenizer.quantizer.reconstruct_prefixes(codes)
     expected = torch.stack([
         cfg.commitment * F.mse_loss(z, partials[:, level].detach())
@@ -809,6 +1061,11 @@ def test_all_level_vq_matches_reference_objective_and_legacy_default():
     assert legacy.all_level_vq is False
     assert cfg.all_level_vq is True
 
+    values = cfg.to_dict()
+    values.pop("robust_recon")
+    legacy = NCMConfig.from_checkpoint({"format": 2, "cfg": values})
+    assert legacy.robust_recon == 0.0
+
 
 def test_nested_reconstruction_skips_duplicate_and_batches_selected_decode():
     cfg = tiny_cfg(nested_dropout=0.0, refiner_layers=0)
@@ -819,10 +1076,51 @@ def test_nested_reconstruction_skips_duplicate_and_batches_selected_decode():
         assert decode.call_count == 1
 
     tokenizer.cfg.nested_dropout = 0.5
-    with patch.object(tokenizer, "decode_latent", wraps=tokenizer.decode_latent) as decode:
+    real_forward = tokenizer.quantizer.forward
+    captured = {}
+
+    def capture(*args, **kwargs):
+        result = real_forward(*args, **kwargs)
+        captured["truncated"] = result[-1]
+        return result
+
+    with patch.object(tokenizer.quantizer, "forward", side_effect=capture), \
+            patch.object(tokenizer, "decode_latent", wraps=tokenizer.decode_latent) as decode:
         tokenizer(target)
         assert decode.call_count == 1
-        assert decode.call_args.args[0].shape[0] == 2 * target.shape[0]
+        truncated = int(captured["truncated"].sum())
+        assert 0 <= truncated <= target.shape[0]
+        assert decode.call_args.args[0].shape[0] == target.shape[0] + truncated
+        assert decode.call_args.args[0].shape[0] <= 2 * target.shape[0]
+
+
+def test_nested_reconstruction_matches_the_full_two_pass_reference():
+    cfg = tiny_cfg(nested_dropout=0.5, refiner_layers=0)
+    tokenizer = MultiscaleTokenizer(cfg).train()
+    _, target = make_batch(cfg)
+    real_forward = tokenizer.quantizer.forward
+    captured = {}
+
+    def capture(*args, **kwargs):
+        result = real_forward(*args, **kwargs)
+        captured["result"] = result
+        return result
+
+    with patch.object(tokenizer.quantizer, "forward", side_effect=capture):
+        losses = tokenizer(target)
+    selected, full, _, _, _, _ = captured["result"]
+    valid = target != cfg.pad_token
+    paired = tokenizer.decode_latent(
+        torch.cat((full, selected), dim=0), torch.cat((valid, valid), dim=0),
+    )
+    full_logits, selected_logits = paired.split(target.shape[0], dim=0)
+    full_loss = masked_ce(full_logits, target, valid, cfg.pad_token)
+    selected_loss = masked_ce(selected_logits, target, valid, cfg.pad_token)
+    expected = (
+        cfg.full_recon_weight * full_loss
+        + (1.0 - cfg.full_recon_weight) * selected_loss
+    )
+    torch.testing.assert_close(losses["recon"], expected)
 
 
 def test_completed_resume_starts_and_preserves_additional_lr_cycle():

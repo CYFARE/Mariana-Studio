@@ -20,6 +20,7 @@ import sysconfig
 from pathlib import Path
 
 NOGIL_VENV = ".venv-nogil"
+NOGIL_MARKER = ".mariana-nogil.json"
 NOGIL_ENV = "MARIANA_NOGIL"
 NOGIL_ACTIVE = "MARIANA_NOGIL_ACTIVE"
 NOGIL_PYTHON_ENV = "MARIANA_NOGIL_PYTHON"
@@ -252,6 +253,18 @@ def configured_nogil_venv(root: Path | str | None = None) -> Path:
     return Path(root or repository_root()) / NOGIL_VENV
 
 
+def nogil_lane_ready(venv: Path | str | None = None) -> bool:
+    """Whether an installer left the lane ready; missing markers mean usable."""
+    if venv is None:
+        return True
+    try:
+        value = json.loads(
+            (Path(venv) / NOGIL_MARKER).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    return not (isinstance(value, dict) and value.get("ready") is False)
+
+
 def nogil_python(root: Path | str | None = None,
                  verify: bool = True) -> Path | None:
     """The first usable free-threaded interpreter, or ``None``.
@@ -265,7 +278,9 @@ def nogil_python(root: Path | str | None = None,
     candidates: list[Path] = []
     if override:
         candidates.append(Path(override).expanduser())
-    candidates.append(venv_python(configured_nogil_venv(root)))
+    venv = configured_nogil_venv(root)
+    venv_interpreter = venv_python(venv)
+    candidates.append(venv_interpreter)
     if not verify:
         for name in ("python3.14t", "python3.13t", "python3t"):
             found = shutil.which(name)
@@ -278,6 +293,8 @@ def nogil_python(root: Path | str | None = None,
         if key in seen or not candidate.is_file():
             continue
         seen.add(key)
+        if candidate == venv_interpreter and not override and not nogil_lane_ready(venv):
+            continue  # setup marked a half-installed lane as not selectable
         if not verify:
             return candidate
         info = interpreter_info(candidate, env=env)

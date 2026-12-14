@@ -44,6 +44,13 @@ def test_cache_roots_include_the_configured_path_and_the_user_cache(monkeypatch,
     assert tmp_path / "home" / ".cache" / "ms-playwright" in roots
 
 
+def test_cache_roots_survive_a_container_without_a_home(monkeypatch):
+    monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    monkeypatch.setattr(browser_runtime, "_home_directory", lambda: None)
+    assert browser_runtime.cache_roots() == []
+
+
 def test_an_embedded_cache_layout_is_probed_instead_of_the_user_cache(monkeypatch, tmp_path):
     package = tmp_path / "playwright"
     package.mkdir()

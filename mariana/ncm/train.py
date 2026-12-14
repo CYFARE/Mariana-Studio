@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import os
+import random
 import time
 
 import torch
@@ -179,6 +180,26 @@ def run_training(model, train_ids, val_ids, cfg, args, device, checkpoint, stage
         raise ValueError("--warmup must be non-negative")
     if not math.isfinite(args.lr) or args.lr <= 0:
         raise ValueError("--lr must be finite and positive")
+    sample_levels = int(getattr(args, "sample_levels", 0) or 0)
+    if stage != "generator" and sample_levels:
+        raise ValueError("--sample-levels is a generator option; tokenizer training uses every level")
+    if not 0 <= sample_levels <= cfg.n_levels:
+        raise ValueError(
+            f"--sample-levels must be between 0 and {cfg.n_levels} "
+            "(0 trains every level)"
+        )
+    if 0 < sample_levels < cfg.n_levels and (
+        cfg.byte_weight > 0 or cfg.free_byte_weight > 0
+    ):
+        raise ValueError(
+            "--sample-levels needs --byte-weight 0 and --free-byte-weight 0; "
+            "both byte auxiliaries reconstruct the full hierarchy"
+        )
+    if 0 < sample_levels < cfg.n_levels:
+        print(
+            f"Level sampling: {sample_levels}/{cfg.n_levels} levels per micro-batch "
+            "(uniform, reweighted; unbiased for the full level objective)"
+        )
     pin = device.type == "cuda"
     train_loader = DataLoader(
         TensorDataset(train_ids), batch_size=args.batch, shuffle=True,
@@ -262,7 +283,7 @@ def run_training(model, train_ids, val_ids, cfg, args, device, checkpoint, stage
             model.forward, mode=getattr(args, "compile_mode", "default"),
         )
 
-    def losses_for(batch, training=True):
+    def losses_for(batch, training=True, active_levels=None):
         with amp.autocast():
             if stage == "tokenizer":
                 rows = batch[0].to(device, non_blocking=True).long()
@@ -280,7 +301,9 @@ def run_training(model, train_ids, val_ids, cfg, args, device, checkpoint, stage
                 prompt, target = rows[:, :cfg.prefix_len], rows[:, cfg.prefix_len:]
                 with torch.no_grad():
                     codes = model.tokenizer.encode(target)
-            return model.loss(prompt, codes, target=target)
+            return model.loss(
+                prompt, codes, target=target, active_levels=active_levels,
+            )
 
     steps_per_epoch = max(1, math.ceil(len(train_loader) / args.grad_accum))
     print(
@@ -306,7 +329,12 @@ def run_training(model, train_ids, val_ids, cfg, args, device, checkpoint, stage
             except StopIteration:
                 iterator = iter(train_loader)
                 batch = next(iterator)
-            losses = losses_for(batch)
+            # Resample per micro-batch: accumulation then averages independent
+            # level estimates instead of repeating one subset.
+            active_levels = None
+            if 0 < sample_levels < cfg.n_levels:
+                active_levels = sorted(random.sample(range(cfg.n_levels), sample_levels))
+            losses = losses_for(batch, active_levels=active_levels)
             amp.scale_backward(losses["total"] / args.grad_accum)
             for key, value in losses.items():
                 metrics[key] = metrics.get(key, 0.0) + value.detach() / args.grad_accum

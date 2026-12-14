@@ -30,6 +30,7 @@ import argparse
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -117,6 +118,15 @@ def _python(venv: Path) -> Path:
     return venv / ("Scripts/python.exe" if windows else "bin/python")
 
 
+def _is_inside(path: Path, folder: Path) -> bool:
+    """True when ``path`` is inside ``folder`` after resolving symlinks."""
+    try:
+        Path(path).resolve().relative_to(Path(folder).resolve())
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def _run(command: list[str], *, timeout: float | None = None, check: bool = False,
          env: dict | None = None, capture: bool = False) -> subprocess.CompletedProcess:
     return subprocess.run(
@@ -130,9 +140,29 @@ def _uv() -> str | None:
     return shutil.which("uv")
 
 
-def _uv_find(request: str) -> Path | None:
+def _ensure_uv(install: bool = True) -> str | None:
+    """Find uv, installing it through the project setup helper when allowed."""
+    found = _uv()
+    if found:
+        return found
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    try:
+        from mariana.setup import ensure_uv
+    except Exception as error:  # noqa: BLE001 - the script stays usable without it
+        print(f"Could not load the uv bootstrap from mariana.setup: {error}")
+        return None
+    try:
+        path = ensure_uv(install=install)
+    except Exception as error:  # noqa: BLE001 - report the actionable message
+        print(f"Could not install uv automatically: {error}")
+        return None
+    return str(path) if path is not None else None
+
+
+def _uv_find(request: str, uv: str | None = None) -> Path | None:
     """Ask uv for an already-installed interpreter without downloading one."""
-    uv = _uv()
+    uv = uv or _uv()
     if uv is None:
         return None
     try:
@@ -149,28 +179,43 @@ def _uv_find(request: str) -> Path | None:
 def find_nogil_interpreter(install: bool = False) -> Path | None:
     """Find a free-threaded CPython, optionally installing one with uv."""
     configured = os.environ.get("MARIANA_NOGIL_PYTHON")
-    if configured and Path(configured).expanduser().is_file():
-        return Path(configured).expanduser()
+    if configured:
+        candidate = Path(configured).expanduser()
+        if not candidate.is_file():
+            found = shutil.which(configured)
+            if found:
+                candidate = Path(found)
+        if candidate.is_file():
+            return candidate
     for name in ("python3.14t", "python3.13t", "python3t"):
         found = shutil.which(name)
         if found:
             return Path(found)
+    uv = _ensure_uv(install) if install else _uv()
     for request in ("3.14t", "3.13t"):
-        found = _uv_find(request)
+        found = _uv_find(request, uv)
         if found:
             return found
     if install:
-        uv = _uv()
         if uv is None:
-            print("uv is not installed, so no free-threaded interpreter can be "
-                  "downloaded automatically. Install CPython with free-threading "
-                  "(python3.14t) and pass MARIANA_NOGIL_PYTHON=/path/to/python3.14t.")
+            print("uv is not installed and could not be installed automatically, "
+                  "so no free-threaded interpreter can be downloaded. Install "
+                  "CPython with free-threading (python3.14t) and pass "
+                  "MARIANA_NOGIL_PYTHON=/path/to/python3.14t.")
             return None
         print("Installing a free-threaded CPython with uv…")
-        result = _run([uv, "python", "install", "3.14t"])
-        if result.returncode != 0:
-            return None
-        return _uv_find("3.14t")
+        for request in ("3.14t", "3.13t"):
+            try:
+                result = _run([uv, "python", "install", request])
+            except (OSError, subprocess.TimeoutExpired) as error:
+                print(f"uv could not install {request}: {error}")
+                continue
+            if result.returncode != 0:
+                continue
+            found = _uv_find(request, uv)
+            if found:
+                return found
+        return None
     return None
 
 
@@ -245,12 +290,19 @@ def _install(python: Path, profile: str, extras: list[str], dev: bool,
     print("Installing into the free-threaded lane:")
     print("  " + " ".join(command))
     result = _run(command, timeout=None)
+    if result.returncode != 0 and uv:
+        print("uv could not install the requirements; retrying with python -m pip.")
+        command = [str(python), "-m", "pip", "install",
+                   "--disable-pip-version-check", *packages]
+        if reinstall:
+            command.insert(4, "--force-reinstall")
+        result = _run(command, timeout=None)
     if result.returncode != 0:
         raise SystemExit("The free-threaded install failed; see the output above.")
 
 
 def _write_marker(venv: Path, info: dict, profile: str, extras: list[str],
-                  torch_info: dict | None = None) -> None:
+                  torch_info: dict | None = None, ready: bool = True) -> None:
     marker = {
         "python": info.get("path"),
         "version": info.get("version"),
@@ -259,9 +311,24 @@ def _write_marker(venv: Path, info: dict, profile: str, extras: list[str],
         "profile": profile,
         "extras": extras,
         "torch": torch_info,
+        "ready": bool(ready),
+        "source": "venv_matrix",
         "created": time.time(),
     }
-    (venv / MARKER).write_text(json.dumps(marker, indent=2) + "\n", encoding="utf-8")
+    temporary = None
+    try:
+        marker_path = venv / MARKER
+        temporary = marker_path.with_name(marker_path.name + ".tmp")
+        temporary.write_text(json.dumps(marker, indent=2) + "\n", encoding="utf-8")
+        os.replace(temporary, marker_path)
+    except OSError as error:
+        print(f"Warning: could not write {marker_path}: {error}")
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _read_marker(venv: Path) -> dict | None:
@@ -272,31 +339,110 @@ def _read_marker(venv: Path) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
+def _pip_available(python: Path) -> bool:
+    try:
+        result = _run([str(python), "-m", "pip", "--version"],
+                      timeout=30, capture=True)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
+def _ensure_pip(python: Path, uv: str | None) -> bool:
+    """Make ``python -m pip`` usable even for a uv-created venv."""
+    if _pip_available(python):
+        return True
+    print("Seeding pip into the free-threaded lane…")
+    try:
+        if uv:
+            _run([uv, "pip", "install", "--python", str(python),
+                  "pip", "setuptools", "wheel"])
+        if not _pip_available(python):
+            _run([str(python), "-m", "ensurepip", "--upgrade"])
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"Warning: could not seed pip: {error}")
+    return _pip_available(python)
+
+
+def _remove_existing_venv(venv: Path) -> None:
+    """Remove a lane, unlinking a symlink instead of following it to its target."""
+    if venv.is_symlink():
+        try:
+            venv.unlink()
+        except OSError as error:
+            raise SystemExit(
+                f"Could not remove the symlink at {venv}: {error}. Remove it yourself "
+                "and run the command again."
+            ) from None
+        return
+    _remove_tree(venv)
+
+
+def _remove_tree(venv: Path) -> None:
+    try:
+        shutil.rmtree(venv)
+        return
+    except OSError:
+        pass
+    for folder, _, files in os.walk(venv):
+        for name in [folder, *(str(Path(folder) / item) for item in files)]:
+            try:
+                os.chmod(name, stat.S_IREAD | stat.S_IWRITE | stat.S_IEXEC)
+            except OSError:
+                pass
+    try:
+        shutil.rmtree(venv)
+    except OSError as error:
+        raise SystemExit(
+            f"Could not remove {venv}: {error}. Close Studio or any terminal "
+            "using it, then run the command again."
+        ) from None
+
+
 def command_create(args: argparse.Namespace) -> int:
     venv = Path(args.venv).expanduser() if args.venv else NOGIL_VENV
     python = _python(venv)
-    if args.recreate and venv.exists():
+    if (_is_inside(venv, GIL_VENV) or _is_inside(GIL_VENV, venv)
+            or venv.resolve() == GIL_VENV.resolve()):
+        raise SystemExit(
+            "Refusing to use the GIL environment for the free-threaded lane; "
+            "pass a separate --venv path or set MARIANA_NOGIL_VENV.")
+    install_requested = bool(args.install or args.install_python)
+    uv = _ensure_uv(install_requested)
+    if args.recreate and (venv.exists() or venv.is_symlink()):
         if venv.resolve() == ROOT.resolve():
             raise SystemExit("Refusing to recreate the repository root")
-        if not (venv / "pyvenv.cfg").is_file():
+        if not venv.is_symlink() and not (venv / "pyvenv.cfg").is_file():
             raise SystemExit(f"Refusing to remove {venv}: it is not a virtual environment")
         print(f"Removing {venv} …")
-        shutil.rmtree(venv)
+        _remove_existing_venv(venv)
     if not python.is_file():
-        interpreter = find_nogil_interpreter(install=args.install_python or args.install)
+        interpreter = find_nogil_interpreter(install=install_requested)
         if interpreter is None:
             print("No free-threaded CPython was found. Run with "
                   "`--install-python` (uses uv) or install python3.14t.")
             return 2
         print(f"Creating {venv} from {interpreter} …")
-        uv = _uv()
-        if uv:
-            result = _run([uv, "venv", "--python", str(interpreter), str(venv)])
-        else:
-            result = _run([str(interpreter), "-m", "venv", str(venv)])
+        try:
+            result = None
+            if uv:
+                result = _run([uv, "venv", "--python", str(interpreter),
+                               "--seed", str(venv)])
+                if result.returncode != 0:
+                    print("uv could not create the environment; trying python -m venv.")
+                    result = _run([str(interpreter), "-m", "venv", str(venv)])
+            else:
+                result = _run([str(interpreter), "-m", "venv", str(venv)])
+        except (OSError, subprocess.TimeoutExpired) as error:
+            print(f"Creating the free-threaded virtual environment failed: {error}")
+            return 2
         if result.returncode != 0 or not python.is_file():
             print("Creating the free-threaded virtual environment failed.")
             return 2
+    if not _ensure_pip(python, uv):
+        print("The free-threaded environment has no pip; recreate it with "
+              "`create --install --recreate`.")
+        return 2
     info = _interpreter_info(python)
     if not info or not info.get("free_threaded"):
         print(f"{python} is not a free-threaded CPython build.")
@@ -308,6 +454,10 @@ def command_create(args: argparse.Namespace) -> int:
     extras = list(args.extras or [])
     torch_info = _torch_info(python) if args.install else None
     if args.install:
+        # Invalidate the old marker before pip runs: an interrupted or failed
+        # install must never leave a lane that a previous run verified marked
+        # still ready.
+        _write_marker(venv, info, args.profile, extras, torch_info, ready=False)
         # A CPU-only torch already satisfies `torch>=2.5`, so a plain install
         # will not replace it when the requested profile is GPU-capable.  Force
         # the download when the lane currently has no accelerator or the caller
@@ -320,8 +470,24 @@ def command_create(args: argparse.Namespace) -> int:
                  reinstall=args.reinstall or switch_gpu)
         info = _interpreter_info(python) or info
         torch_info = _torch_info(python)
-    _write_marker(venv, info, args.profile, extras, torch_info)
-    print(_color("Free-threaded lane ready.", GREEN))
+        ready = bool(torch_info and torch_info.get("torch"))
+        _write_marker(venv, info, args.profile, extras, torch_info, ready=ready)
+    elif (_read_marker(venv) or {}).get("ready") is True:
+        # `create` without --install verifies and repairs the environment; it
+        # must not downgrade the marker left by an earlier successful install.
+        ready = True
+        print("Keeping the existing verified lane marker; pass `--install` to refresh it.")
+    else:
+        ready = False
+        _write_marker(venv, info, args.profile, extras, None, ready=False)
+    if ready:
+        print(_color("Free-threaded lane ready.", GREEN))
+    elif args.install:
+        print(_color("The lane is installed but torch is not importable, so it is not "
+                     "marked ready; inspect the output above.", YELLOW))
+    else:
+        print("Free-threaded environment prepared; pass `--install` to install the "
+              "requirements and mark it ready.")
     print(f"  venv      {venv}")
     print(f"  python    {info.get('version')} ({info.get('path')})")
     print(f"  profile   {args.profile}"
@@ -383,6 +549,11 @@ def command_status(args: argparse.Namespace) -> int:
               + (f" + {', '.join(marker.get('extras') or [])}"
                  if marker.get("extras") else ""))
     if nogil and nogil.get("free_threaded") and not nogil.get("gil_enabled"):
+        if marker and marker.get("ready") is False:
+            print(_color(
+                "  Default: unavailable until setup or create --install repairs the lane",
+                YELLOW))
+            return 0
         print(_color("  Default: the free-threaded lane is used when verified", GREEN))
         print("  Force GIL: python mariana.py --gil studio")
         if nogil_torch and nogil_torch.get("torch") and not _accelerator(nogil_torch):

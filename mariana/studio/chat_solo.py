@@ -267,6 +267,8 @@ class ChatSolo:
             reply = str(final.get("reply") or "")
             last_reply = reply
             final_reason = str(final.get("finish_reason") or "stop")
+            final_notice = str(final.get("notice") or "")
+            final_served_by = str(final.get("served_by") or "")
             reply_empty = (bool(final.get("empty")) or not reply.strip()
                            or reply.strip() in EMPTY_REPLIES)
             if reply_empty and final_reason in LENGTH_FINISH_REASONS:
@@ -276,7 +278,7 @@ class ChatSolo:
                     "Maximum output tokens in conversation settings or choose a model that "
                     "returns visible text.",
                     activity, changed_files, thoughts, usage, started, finish_reason="length",
-                    rounds=step)
+                    rounds=step, notice=final_notice, served_by=final_served_by)
                 return
             action, calls = parse_model_action(reply)
             if action is None:
@@ -288,18 +290,20 @@ class ChatSolo:
                         "was not run. Raise Maximum output tokens in conversation settings, "
                         "or ask it to continue in a follow-up.",
                         activity, changed_files, thoughts, usage, started,
-                        finish_reason="length", rounds=step)
+                        finish_reason="length", rounds=step,
+                        notice=final_notice, served_by=final_served_by)
                     return
                 if answer:
                     yield self._finish(request, answer, activity, changed_files,
                                        thoughts, usage, started, finish_reason=final_reason,
-                                       rounds=step)
+                                       rounds=step, notice=final_notice,
+                                       served_by=final_served_by)
                     return
                 if repairs >= MAX_ACTION_REPAIRS:
                     yield self._finish(
                         request, _fallback_text(last_reply, activity), activity,
                         changed_files, thoughts, usage, started, finish_reason="stop",
-                        rounds=step)
+                        rounds=step, notice=final_notice, served_by=final_served_by)
                     return
                 repairs += 1
                 history.append({"role": "assistant", "content": reply[:12_000]})
@@ -324,7 +328,8 @@ class ChatSolo:
                     yield self._finish(
                         request, answer or _fallback_text("", activity), activity,
                         changed_files, thoughts, usage, started,
-                        finish_reason=final_reason, rounds=step)
+                        finish_reason=final_reason, rounds=step,
+                        notice=final_notice, served_by=final_served_by)
                     return
                 if plan:
                     history.append({"role": "assistant", "content": reply})
@@ -343,7 +348,8 @@ class ChatSolo:
                     )})
                     continue
                 yield self._finish(request, _fallback_text(last_reply, activity), activity,
-                                   changed_files, thoughts, usage, started, rounds=step)
+                                   changed_files, thoughts, usage, started, rounds=step,
+                                   notice=final_notice, served_by=final_served_by)
                 return
             observations = yield from self._run_tools(
                 request, calls, step, allowed, execute, signatures, activity,
@@ -556,13 +562,24 @@ class ChatSolo:
         elapsed = max(time.monotonic() - started, 0.0)
         changed: list[str] = []
         may_write = tool_id in WRITE_ABILITY_TYPES
-        if ok and tool_id in CHAT_WRITE_TOOLS:
-            has_change = not (isinstance(observation, dict)
-                              and observation.get("changed") is False)
-            path = (str(observation.get("path") or tool_input.get("path") or "")
-                    if isinstance(observation, dict) else "")
-            if has_change and path:
+        if ok and may_write and isinstance(observation, dict):
+            marker = (observation.get("written") or observation.get("changed")
+                      or observation.get("deleted"))
+            path = observation.get("path")
+            if marker and not (isinstance(path, str) and path):
+                # file.write/file.edit report a change but not always a path; the
+                # requested path stands in only when a change actually happened.
+                path = (tool_input.get("path")
+                        if tool_id in CHAT_WRITE_TOOLS and isinstance(tool_input, dict)
+                        else "")
+            if marker and isinstance(path, str) and path:
                 changed.append(path)
+            change = observation.get("change")
+            if isinstance(change, dict) and isinstance(change.get("path"), str):
+                if change["path"]:
+                    changed.append(change["path"])
+            if isinstance(observation.get("changed_files"), list):
+                changed.extend(str(item) for item in observation["changed_files"] if item)
         if ok and isinstance(observation, dict):
             screenshot = observation.get("screenshot")
             if isinstance(screenshot, dict) and isinstance(screenshot.get("path"), str):
@@ -608,7 +625,8 @@ class ChatSolo:
 
     def _finish(self, request: ChatSoloRequest, reply: str, activity: list[dict],
                 changed_files: list[str], thoughts: list[str], usage: dict,
-                started: float, *, finish_reason: str = "stop", rounds: int = 0) -> dict:
+                started: float, *, finish_reason: str = "stop", rounds: int = 0,
+                notice: str = "", served_by: str = "") -> dict:
         elapsed = max(time.monotonic() - started, 1e-6)
         completion = int(usage.get("completion_tokens") or 0)
         calls = activity[:MAX_ACTIVITY_CALLS]
@@ -634,8 +652,15 @@ class ChatSolo:
         reasoning = strip_reasoning_markup("".join(thoughts))
         if reasoning:
             payload["reasoning"] = reasoning
+        notices = []
+        if notice:
+            notices.append(str(notice))
         if changed_files:
-            payload["notice"] = "Files changed: " + ", ".join(changed_files[:8])
+            notices.append("Files changed: " + ", ".join(changed_files[:8]))
+        if notices:
+            payload["notice"] = " · ".join(notices)[:400]
+        if served_by:
+            payload["served_by"] = str(served_by)[:200]
         bounded = event_value(payload)
         if isinstance(bounded, dict):
             # The tool activity is bounded like every other event, but the answer
@@ -868,7 +893,7 @@ def _text(value) -> str:
 def _instructions(system_prompt: str, access) -> str:
     """The conversation instructions plus the Solo tool protocol."""
     guidance = tool_guidance(system_prompt, access.tools, access.web, access.os_access,
-                             audience="solo")
+                             audience="solo", files=access.files)
     if not access.tools:
         return guidance
     names = ", ".join(tool["id"] for tool in access.tools)

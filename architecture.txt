@@ -16,6 +16,9 @@ NCM checkpoints and export paths remain separate from DRV-LM.
 │   ├── Optional sparse-MoE FFN (top-k=2 of moe_experts=4, Switch-style
 │   │   load-balancing loss w=0.01) — off by default (--moe); exact grouped
 │   │   CUDA AMP GEMMs + fused gate/up projections with reference fallback
+│   ├── Optional QuietAttention (--quiet-attention): softmax1 with one
+│   │   implicit zero key/value, so a head can abstain; changes the trained
+│   │   function, so existing checkpoints are unaffected but new runs need it
 │   └── Layout: n_pre + (n_core shared × max_loops) + n_post blocks
 │       (default 2 + 2×2 + 2 = 8 flattened layers, dim 256, 4 heads)
 │
@@ -129,6 +132,9 @@ NCM checkpoints and export paths remain separate from DRV-LM.
 │   │   thought count, early inference exit, per-row action/content masks
 │   ├── Hierarchical memory: masked mean/max child-block pooling → parent policy
 │   │   and codebook; parent grammar + parent-to-child reconstruction objectives
+│   ├── SAINT v2 (--latent-v2, opt-in): thought-prefix training, parent-only
+│   │   hierarchy dropout, zero-gated parent→child slot modulation, and
+│   │   parent-code reconstruction; v1 checkpoints keep their exact layout
 │   ├── Continuous reasoning: per-thought variational Gaussian slots, KL budget,
 │   │   residual self-attention/FFN refinement, discrete/continuous channel dropout
 │   ├── Grammar: permuted associative recall plus key/operator/key composition

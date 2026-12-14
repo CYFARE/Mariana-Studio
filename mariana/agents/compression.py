@@ -23,6 +23,11 @@ import re
 MAX_ANCHORS = 32
 MARKER = "[CRAFT]"
 _URL = re.compile(r"https?://[^\s<>)\"']+")
+_SPACE = re.compile(r"\s+")
+_DIGIT = re.compile(r"\d")
+_WORDS = re.compile(r"\W+")
+_TOOL_TAG = re.compile(r'"tool"\s*:\s*"([\w.-]+)"')
+_INVOKE_TAG = re.compile(r'invoke\s+name\s*=\s*"([\w.-]+)"', re.I)
 _PATH = re.compile(
     r"(?<![\w/.-])(?:\.{0,2}/)?(?:[\w.-]+/)+[\w.-]+\.[A-Za-z0-9]{1,12}"
     r"(?::\d+(?:-\d+)?)?")
@@ -61,7 +66,7 @@ def _dedupe(values) -> list[str]:
     result, seen = [], set()
     for value in values:
         text = str(value or "").strip()
-        key = re.sub(r"\s+", " ", text).strip().lower()
+        key = _SPACE.sub(" ", text).strip().lower()
         if not text or key in seen:
             continue
         seen.add(key)
@@ -78,7 +83,7 @@ def extract_anchors(value, limit: int = MAX_ANCHORS) -> list[str]:
     anchors: list[str] = []
 
     def add(item: str, cap: int = 180) -> None:
-        item = re.sub(r"\s+", " ", str(item or "")).strip(" \t-*#>")
+        item = _SPACE.sub(" ", str(item or "")).strip(" \t-*#>")
         if 2 <= len(item) <= cap:
             anchors.append(item)
 
@@ -123,7 +128,7 @@ def _units(text: str) -> list[str]:
     units = []
     for item in raw:
         cleaned = str(item or "").strip()
-        if not cleaned or set(cleaned) <= {"-", "*", "=", "_", " "}:
+        if not cleaned or not cleaned.strip("-*= _"):
             continue
         if _BOILERPLATE.match(cleaned) and len(cleaned) < 40:
             continue
@@ -132,7 +137,7 @@ def _units(text: str) -> list[str]:
 
 
 def _goal_terms(goal: str) -> list[str]:
-    return [word.lower() for word in re.split(r"\W+", str(goal or "")) if len(word) >= 3]
+    return [word.lower() for word in _WORDS.split(str(goal or "")) if len(word) >= 3]
 
 
 def _score(unit: str, terms: list[str], index: int, total: int) -> float:
@@ -142,7 +147,7 @@ def _score(unit: str, terms: list[str], index: int, total: int) -> float:
     score += 4.0 * (_ERROR.search(unit) is not None)
     score += 3.0 * (_DECISION.search(unit) is not None)
     score += 2.0 * (sum(lowered.count(term) for term in terms))
-    score += 1.5 * (any(ch.isdigit() for ch in unit))
+    score += 1.5 * (_DIGIT.search(unit) is not None)
     if total > 1:
         score += 2.0 * (index / max(1, total - 1))
     if len(unit) > 500:
@@ -173,15 +178,24 @@ def _clip(text: str, budget: int) -> str:
     return text[:head].rstrip() + "…" + text[-tail:].lstrip()
 
 
-def compress_text(value, budget: int, goal: str = "", prefix: bool = True) -> str:
-    """Compress prose/code to ``budget`` characters while keeping anchors."""
+def compress_text(value, budget: int, goal: str = "", prefix: bool = True, *,
+                  anchors=None) -> str:
+    """Compress prose/code to ``budget`` characters while keeping anchors.
+
+    ``anchors`` may carry an already-extracted list (for example from a caller
+    that stores the anchors beside the text); ``None`` extracts them here.
+    """
     text = _text(value)
     budget = max(0, int(budget))
     if budget <= 0:
         return ""
     if len(text) <= budget:
         return text
-    anchors = extract_anchors(text, limit=min(16, max(3, budget // 140)))
+    anchor_limit = min(16, max(3, budget // 140))
+    if anchors is None:
+        anchors = extract_anchors(text, limit=anchor_limit)
+    else:
+        anchors = list(anchors)[:anchor_limit]
     header = ""
     if anchors:
         header = "[anchors] " + " | ".join(anchors)
@@ -302,8 +316,8 @@ def compact_turns(messages, budget: int, goal: str = "") -> str:
         content = str(message.get("content") or "")
         raw += len(content)
         text_parts.append(content)
-        tools.extend(re.findall(r'"tool"\s*:\s*"([\w.-]+)"', content))
-        tools.extend(re.findall(r'invoke\s+name\s*=\s*"([\w.-]+)"', content, re.I))
+        tools.extend(_TOOL_TAG.findall(content))
+        tools.extend(_INVOKE_TAG.findall(content))
     tools = _dedupe(tools)[:12]
     combined = "\n".join(text_parts)
     anchors = extract_anchors(combined, limit=16)

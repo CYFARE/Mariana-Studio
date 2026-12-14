@@ -977,6 +977,41 @@ def _truthy(value, default: bool = False) -> bool:
     return bool(value)
 
 
+_HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+# The HTTP client owns framing and routing fields.  A model-supplied Host or
+# Content-Length could target an internal virtual host or desynchronise the body.
+_MANAGED_HEADERS = frozenset({
+    "host", "content-length", "transfer-encoding", "connection", "upgrade",
+    "te", "trailer", "proxy-authorization", "proxy-authenticate",
+})
+
+
+def _request_headers(value) -> dict:
+    """Validate model-supplied HTTP headers and reject client-managed fields."""
+    if value in (None, ""):
+        return {}
+    if not isinstance(value, dict):
+        raise ToolError("headers must be a JSON object")
+    if len(value) > 50:
+        raise ToolError("headers may contain at most 50 entries")
+    cleaned = {}
+    for key, item in value.items():
+        name = str(key or "").strip()
+        text = str(item if item is not None else "")
+        if not name or len(name) > 100 or not _HEADER_NAME.fullmatch(name):
+            raise ToolError("Every custom header name must be a valid HTTP token")
+        if name.lower() in _MANAGED_HEADERS:
+            raise ToolError(f"The {name} header is managed by the HTTP client")
+        if len(text) > 4_000 or any(
+                (ord(char) < 0x20 and char != "\t") or ord(char) == 0x7f
+                for char in text):
+            raise ToolError(
+                "Custom header values cannot contain control characters and must "
+                "stay under 4,000 characters")
+        cleaned[name] = text
+    return cleaned
+
+
 _SHELL_READ_ONLY = frozenset({
     "ls", "cat", "head", "tail", "grep", "egrep", "fgrep", "rg", "find", "wc",
     "pwd", "tree", "stat", "file", "du", "df", "which", "whereis", "echo",
@@ -1047,6 +1082,20 @@ def _write_text_atomic(path: Path, text: str, encoding: str = "utf-8") -> None:
     finally:
         temporary.unlink(missing_ok=True)
     HOT_CACHE.invalidate(str(path))
+
+
+_MEMORY_LOCKS: dict[str, threading.Lock] = {}
+_MEMORY_LOCKS_GUARD = threading.Lock()
+
+
+def _memory_lock(path: Path) -> threading.Lock:
+    """The one lock serialising a memory file's read-modify-write cycles."""
+    key = str(path)
+    with _MEMORY_LOCKS_GUARD:
+        lock = _MEMORY_LOCKS.get(key)
+        if lock is None:
+            lock = _MEMORY_LOCKS[key] = threading.Lock()
+        return lock
 
 
 def _pyflakes_issues(text: str, relative: str) -> list[dict]:
@@ -1344,7 +1393,8 @@ class _AbilityRunner:
             except OSError:
                 continue
 
-    def _sandbox_path(self, value: str, for_write: bool = False) -> Path:
+    def _sandbox_path(self, value: str, for_write: bool = False,
+                      create_parents: bool = True) -> Path:
         raw = self._clean_path(value)
         if not raw:
             raise ToolError("A file path is required")
@@ -1386,7 +1436,7 @@ class _AbilityRunner:
             )
         if self._denied(candidate):
             raise ToolError("This folder is private to Mariana Studio")
-        if for_write and not self.dry_run:
+        if for_write and not self.dry_run and create_parents:
             try:
                 candidate.parent.mkdir(parents=True, exist_ok=True)
             except OSError as error:
@@ -1420,8 +1470,7 @@ class _AbilityRunner:
         method = str(params.get("method") or "GET").upper()
         if method not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
             raise ToolError("Unsupported HTTP method")
-        headers = params.get("headers") if isinstance(params.get("headers"), dict) else {}
-        headers = {str(k): str(v) for k, v in headers.items()}
+        headers = _request_headers(params.get("headers"))
         # A browser-like identity avoids needless 403s from public publishers while
         # still keeping the caller's explicit headers authoritative.
         headers.setdefault("User-Agent", BROWSER_USER_AGENT)
@@ -1545,7 +1594,7 @@ class _AbilityRunner:
                                     MAX_PROJECT_COMMAND_SECONDS, "download.fetch timeout")
         resume = _truthy(params.get("resume"), True)
         overwrite = _truthy(params.get("overwrite"), False)
-        headers = params.get("headers") if isinstance(params.get("headers"), dict) else {}
+        headers = _request_headers(params.get("headers"))
         if self.dry_run:
             available = transfer.installed_tools() if self.os_access else []
             return {
@@ -2629,6 +2678,14 @@ class _AbilityRunner:
 
     def _validate_public_url(self, url: str, allow_private: bool,
                              resolve: bool = True) -> None:
+        # Different URL parsers disagree about backslashes (Chrome treats them
+        # as path separators), so an authority-smuggling URL could pass a host
+        # check here and still reach a different host in a browser.  This is a
+        # shape rule, not a private-address rule, so it applies to every call.
+        if "\\" in str(url):
+            raise ToolError("URLs cannot contain backslashes; use forward slashes")
+        if any(ord(char) < 0x20 or ord(char) == 0x7f for char in str(url)):
+            raise ToolError("URLs cannot contain control characters")
         try:
             parsed = urllib.parse.urlparse(url)
             port = parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -3011,7 +3068,10 @@ class _AbilityRunner:
 
     def file_edit(self, params: dict, context: dict) -> dict:
         """Replace one exact block; refusing ambiguity is safer than guessing."""
-        path = self._sandbox_path(str(params.get("path") or params.get("input") or ""))
+        path = self._sandbox_path(
+            str(params.get("path") or params.get("input") or ""),
+            for_write=True, create_parents=False,
+        )
         relative = self._relative(path)
         if not path.is_file():
             raise ToolError(f"File not found: {relative}")
@@ -3307,7 +3367,10 @@ class _AbilityRunner:
         return {"entries": entries, "truncated": truncated, "depth": depth}
 
     def file_delete(self, params: dict, context: dict) -> dict:
-        path = self._sandbox_path(str(params.get("path") or params.get("input") or ""))
+        path = self._sandbox_path(
+            str(params.get("path") or params.get("input") or ""),
+            for_write=True, create_parents=False,
+        )
         relative = self._relative(path)
         if not path.is_file():
             raise ToolError(f"File not found: {relative}")
@@ -3717,34 +3780,36 @@ class _AbilityRunner:
     def memory(self, params: dict, context: dict) -> dict:
         action = str(params.get("action") or "get").lower()
         key = str(params.get("key") or "")
-        data = self._memory(context)
-        if action == "list":
-            return {"keys": sorted(data), "values": data}
-        if not key:
-            raise ToolError("Memory action needs a key")
-        if action == "get":
-            return {"key": key, "value": data.get(key), "found": key in data}
-        if action == "delete":
-            if self.dry_run:
-                return {"dry_run": True, "key": key, "deleted": key in data}
-            sentinel = object()
-            existed = data.pop(key, sentinel) is not sentinel
-            self._write_memory(context, data)
-            return {"key": key, "deleted": existed}
-        if action == "set":
-            value = params.get("value", params.get("input"))
-            if self.dry_run:
-                return {"dry_run": True, "key": key, "value": value}
-            data[key] = value
-            self._write_memory(context, data)
-            return {"key": key, "value": value, "stored": True}
-        raise ToolError("Memory action must be get, set, list, or delete")
+        path = self._memory_path(context)
+        # Concurrent set/delete calls share one JSON file; serialise the whole
+        # read-modify-write so a later writer keeps the keys an earlier one added.
+        with _memory_lock(path):
+            data = self._memory(context)
+            if action == "list":
+                return {"keys": sorted(data), "values": data}
+            if not key:
+                raise ToolError("Memory action needs a key")
+            if action == "get":
+                return {"key": key, "value": data.get(key), "found": key in data}
+            if action == "delete":
+                if self.dry_run:
+                    return {"dry_run": True, "key": key, "deleted": key in data}
+                sentinel = object()
+                existed = data.pop(key, sentinel) is not sentinel
+                self._write_memory(context, data)
+                return {"key": key, "deleted": existed}
+            if action == "set":
+                value = params.get("value", params.get("input"))
+                if self.dry_run:
+                    return {"dry_run": True, "key": key, "value": value}
+                data[key] = value
+                self._write_memory(context, data)
+                return {"key": key, "value": value, "stored": True}
+            raise ToolError("Memory action must be get, set, list, or delete")
 
     def _write_memory(self, context: dict, data: dict) -> None:
         path = self._memory_path(context)
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-        temporary.replace(path)
+        _write_text_atomic(path, json.dumps(data, indent=2, ensure_ascii=False))
 
     def math_eval(self, params: dict, context: dict) -> dict:
         expression = str(params.get("expression") or params.get("input") or "")
@@ -4700,7 +4765,9 @@ def json_safe(value, limit: int = MAX_OUTPUT_CHARS):
         encoded = json.dumps(str(value), ensure_ascii=False)
     if len(encoded) > limit:
         return {"truncated": True, "chars": len(encoded), "preview": encoded[:limit]}
-    return json.loads(encoded)
+    # Python's encoder writes NaN/Infinity, which are not valid JSON and break
+    # strict clients.  Decode our own text with a constant hook that nulls them.
+    return json.loads(encoded, parse_constant=lambda _token: None)
 
 
 def _sqlite_cell(value):

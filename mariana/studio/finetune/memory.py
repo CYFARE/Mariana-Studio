@@ -143,6 +143,18 @@ def auto_tune(parameters: int, *, vram: int | None, method: str, precision: str,
             f"Micro-batch reduced to {batch} with accumulation {grad_accum} "
             f"(effective {batch * grad_accum}) to fit the GPU.")
 
+    if not fits(plan, vram) and block_size > 64:
+        # Context is the last lever: keep the requested batch and checkpointing
+        # first, then shorten blocks, because a shorter context is visible to
+        # the objective while accumulation is not.
+        while block_size > 64 and not fits(plan, vram):
+            block_size = max(64, block_size // 2)
+            options["block_size"] = block_size
+            plan = estimate(quantization=quantization, **options)
+        notes.append(
+            f"Context reduced to {block_size} tokens to fit the GPU; "
+            "raise it after freeing VRAM or choosing a smaller base.")
+
     if not fits(plan, vram):
         if method == "lora" and not quantize_available and quantization == "none":
             notes.append(
@@ -153,7 +165,7 @@ def auto_tune(parameters: int, *, vram: int | None, method: str, precision: str,
             "start at this size and stop with guidance if allocation fails.")
     return {
         "method": method, "precision": precision, "quantization": quantization,
-        "batch": batch, "grad_accum": grad_accum,
+        "batch": batch, "grad_accum": grad_accum, "block_size": block_size,
         "gradient_checkpointing": checkpointing,
         "effective_batch": max(1, batch) * max(1, grad_accum),
         "fits": fits(plan, vram), "estimate": plan, "notes": notes,

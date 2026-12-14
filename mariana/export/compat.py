@@ -62,6 +62,13 @@ def to_llama_state(sd: dict, cfg: Config) -> dict[str, torch.Tensor]:
             "cross-frequency loop state; export a checkpoint trained without "
             "--cf-loopt, or use ONNX / raw safetensors for the full model."
         )
+    if cfg.quiet_attention:
+        raise ValueError(
+            "GGUF/LLaMA export cannot represent QuietAttention (softmax1): "
+            "llama.cpp runs plain softmax, so the converted model would not "
+            "match the checkpoint. Export ONNX or raw safetensors instead, "
+            "or train with quiet_attention disabled."
+        )
     out: dict[str, torch.Tensor] = {}
     perm = _rope_perm(cfg.dim, cfg.n_heads)
 

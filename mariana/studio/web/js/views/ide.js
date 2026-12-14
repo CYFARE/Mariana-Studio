@@ -147,6 +147,7 @@
       lastSeq: 0,
       feed: null,
       pendingTools: new Map(),
+      agentDialogs: new Map(),
       swarmTimers: new Map(),
       live: null,
       liveText: "",
@@ -3792,7 +3793,7 @@
     tab.loadToken = token;
     const startedDirty = Boolean(tab.dirty);
     try {
-      const data = tab.kind === "text" && !tab.partial
+      const data = tab.kind === "text" && !tab.partial && tab.view !== "hex"
         ? await api(fileUrl(project.id, path))
         : await api(previewUrl(project.id, path, { start: 0, limit: PREVIEW_LINES }));
       if (tab.loadToken !== token || !project.open.includes(tab)) return;
@@ -5463,9 +5464,12 @@
             title: "Send this message at the next agent step",
             onclick: () => steerQueued(project, index),
           }) : null,
-          Studio.ui.button("Edit", { small: true,
+          Studio.ui.button("Edit", { small: true, disabled: Boolean(item.steering),
+            title: item.steering ? "This message is already steering the run" : "Edit this queued message",
             onclick: () => editQueued(project, index) }),
           Studio.ui.button("Remove", { small: true, danger: true,
+            disabled: Boolean(item.steering),
+            title: item.steering ? "This message is already steering the run" : "Remove this queued message",
             onclick: () => { project.queue.splice(index, 1); renderQueue(project); } })));
       root.append(row);
     });
@@ -7529,6 +7533,12 @@
       case "permission_request":
         openPermissionRequest(project, event);
         break;
+      case "permission_resolved":
+      case "elicitation_resolved":
+        /* A replayed log can re-open a request that was already answered;
+           the resolution event closes the matching dialog without a post. */
+        resolveAgentDialog(project, event.request_id);
+        break;
       case "elicitation_request":
         openElicitation(project, event);
         break;
@@ -7548,6 +7558,13 @@
   function openPermissionRequest(project, event) {
     const runId = project.runId;
     if (!runId) return;
+    const key = String(event.request_id || "");
+    let entry = project.agentDialogs instanceof Map ? project.agentDialogs.get(key) : null;
+    if (!entry) {
+      entry = { resolved: false, view: null };
+      if (!(project.agentDialogs instanceof Map)) project.agentDialogs = new Map();
+      project.agentDialogs.set(key, entry);
+    }
     const view = Studio.overlay.modal({
       key: `ide-permission:${event.request_id}`,
       title: "Tool permission",
@@ -7557,13 +7574,20 @@
         h("pre", { class: "code", text: JSON.stringify(event.input || {}, null, 2) }),
       ],
       onClose: value => {
+        if (project.agentDialogs instanceof Map
+          && project.agentDialogs.get(key) === entry) project.agentDialogs.delete(key);
+        if (entry.resolved) return;
+        // The run may have finished while the dialog was open; a late answer
+        // would only produce a not-found toast.
+        if (!project.running || project.runId !== runId) return;
         const decision = value === "allow" || value === "allow_thread" ? value : "deny";
         void api(`/api/ide/runs/${runId}/permission`, {
           method: "POST", body: { request_id: event.request_id, decision },
         }).catch(error => toastFor(project, error.message, "error"));
       },
     });
-    view.footer.append(
+    entry.view = view;
+    if (!view.reused) view.footer.append(
       Studio.ui.button("Deny", { kind: "danger", onclick: () => view.close("deny") }),
       Studio.ui.button("Allow for this thread", { onclick: () => view.close("allow_thread") }),
       Studio.ui.button("Allow once", { kind: "primary", onclick: () => view.close("allow") }),
@@ -7573,6 +7597,13 @@
   function openElicitation(project, event) {
     const runId = project.runId;
     if (!runId) return;
+    const key = String(event.request_id || "");
+    let entry = project.agentDialogs instanceof Map ? project.agentDialogs.get(key) : null;
+    if (!entry) {
+      entry = { resolved: false, view: null };
+      if (!(project.agentDialogs instanceof Map)) project.agentDialogs = new Map();
+      project.agentDialogs.set(key, entry);
+    }
     const answer = h("input", {
       type: "text", placeholder: "Type an answer…", "aria-label": "Answer the agent",
     });
@@ -7591,15 +7622,39 @@
       subtitle: event.question || "The agent needs an answer.",
       content: [body],
       onClose: value => {
+        if (project.agentDialogs instanceof Map
+          && project.agentDialogs.get(key) === entry) project.agentDialogs.delete(key);
+        if (entry.resolved) return;
+        if (!project.running || project.runId !== runId) return;
         void api(`/api/ide/runs/${runId}/elicitation`, {
           method: "POST", body: { request_id: event.request_id, answer: String(value || "") },
         }).catch(error => toastFor(project, error.message, "error"));
       },
     });
-    view.footer.append(Studio.ui.button("Decline", {
+    entry.view = view;
+    if (!view.reused) view.footer.append(Studio.ui.button("Decline", {
       kind: "danger", onclick: () => view.close(""),
     }));
     if (event.allow_free_text) setTimeout(() => answer.focus(), 0);
+  }
+
+  /* One tracked dialog per permission or elicitation request.  Resolution
+     events, a finished run or a replayed log all close it through this map. */
+  function resolveAgentDialog(project, requestId) {
+    const dialogs = project && project.agentDialogs;
+    const entry = dialogs instanceof Map ? dialogs.get(String(requestId || "")) : null;
+    if (!entry) return;
+    entry.resolved = true;
+    if (entry.view) entry.view.close("");
+  }
+
+  function closeAgentDialogs(project) {
+    const dialogs = project && project.agentDialogs;
+    if (!(dialogs instanceof Map)) return;
+    for (const entry of [...dialogs.values()]) {
+      entry.resolved = true;
+      if (entry.view) entry.view.close("");
+    }
   }
 
   function transcriptKey(entry) {
@@ -7638,6 +7693,7 @@
     project.budgetLocked = false;
     project.runId = "";
     closeFeed(project);
+    closeAgentDialogs(project);
     updateBusy(project);
     renderProjects();
     removeLive(project);
@@ -10744,8 +10800,12 @@
           event.preventDefault();
           setTreeSelection(project, [row.node.path], row.node.path);
           if (row.node.type === "dir") {
-            if (flat) revealPath(project, row.node.path);
-            else toggleFolder(project, row.node);
+            if (row.flat) {
+              project.filter = "";
+              $("ide-file-filter").value = "";
+              project.filterRows = null;
+              revealPath(project, row.node.path);
+            } else toggleFolder(project, row.node);
           } else openFile(row.node.path);
           return;
         }

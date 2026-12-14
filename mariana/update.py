@@ -32,7 +32,17 @@ VERSION_FILE = "VERSION.txt"
 USER_AGENT = "Mariana-Studio-updater"
 NETWORK_TIMEOUT = 10.0
 MAX_DETAIL = 1200
+# Git output decides whether a stash was created, so force English messages and
+# never let git wait for an editor, pager or credential prompt.
+GIT_ENVIRONMENT = {
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_MERGE_AUTOEDIT": "no",
+    "GIT_PAGER": "cat",
+    "LC_ALL": "C",
+    "LANGUAGE": "C",
+}
 _VERSION = re.compile(r"\d+(?:\.\d+)*")
+_FAST_FORWARD = re.compile(r"\bfast-forward\b", re.IGNORECASE)
 
 LineCallback = Callable[[str], None]
 Runner = Callable[[list[str], LineCallback | None], tuple[int, str]]
@@ -74,8 +84,12 @@ def local_version(root: Path | str | None = None) -> str:
         text = path.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
         text = ""
-    if text:
-        return text.splitlines()[0].strip()
+    for line in text.splitlines():
+        value = line.strip()
+        # A conflicted `git stash pop` leaves markers in the working tree; the
+        # first real line is the new release.  Never report a marker as a version.
+        if value and not value.startswith(("<<<<<<<", "=======", ">>>>>>>")):
+            return value
     from . import __version__
 
     return str(__version__)
@@ -188,14 +202,31 @@ def git_available() -> bool:
     return shutil.which("git") is not None
 
 
+def _stop_process(process: subprocess.Popen) -> None:
+    """Stop a child after its reader failed, without orphaning it."""
+    if process.poll() is not None:
+        return
+    try:
+        process.terminate()
+    except OSError:
+        pass
+    try:
+        process.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        try:
+            process.kill()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            pass
+
+
 def run_git(command: list[str], on_line: LineCallback | None = None,
             cwd: Path | str | None = None) -> tuple[int, str]:
     """Run one git command, streaming its combined output to ``on_line``."""
-    environment = {
-        **os.environ,
-        "GIT_TERMINAL_PROMPT": "0",   # fail instead of waiting for credentials
-        "GIT_MERGE_AUTOEDIT": "no",
-    }
+    environment = {**os.environ, **GIT_ENVIRONMENT}
     try:
         process = subprocess.Popen(
             command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -204,14 +235,21 @@ def run_git(command: list[str], on_line: LineCallback | None = None,
     except OSError as error:
         raise UpdateError(f"Could not run git: {error}") from None
     lines: list[str] = []
+    completed = False
     try:
         for raw in process.stdout or ():
             line = raw.rstrip()
             lines.append(line)
             if on_line:
                 on_line(line)
-        return process.wait(), "\n".join(lines)
+        code = process.wait()
+        completed = True
+        return code, "\n".join(lines)
     finally:
+        # A callback failure (for example a closed pipe) must not leave git
+        # fetching in the background with nobody reading its output.
+        if not completed:
+            _stop_process(process)
         if process.stdout is not None:
             process.stdout.close()
 
@@ -219,6 +257,14 @@ def run_git(command: list[str], on_line: LineCallback | None = None,
 def _detail(output: str) -> str:
     lines = [line.strip() for line in str(output or "").splitlines() if line.strip()]
     return "\n".join(lines[-8:])[-MAX_DETAIL:]
+
+
+def _restore_stash(runner: Runner, report: LineCallback) -> tuple[int, str]:
+    """Pop the update stash, turning a runner failure into an actionable result."""
+    try:
+        return runner(["git", "stash", "pop"], report)
+    except Exception as error:  # noqa: BLE001 - the stash must still be reported
+        return 1, f"could not run git stash pop: {error}"
 
 
 def _step(command: list[str], runner: Runner, what: str,
@@ -335,12 +381,14 @@ def apply_update(root: Path | str | None = None, runner: Runner | None = None,
               "Fetching from GitHub", report)
 
         step(3, "Fast-forwarding to the latest release")
-        _step(["git", "merge", "--ff-only", f"origin/{branch}"], runner,
-              "Updating the checkout", report)
-    except UpdateError:
+        merge_output = _step(["git", "merge", "--ff-only", f"origin/{branch}"], runner,
+                             "Updating the checkout", report)
+    except BaseException:
+        # A failed or cancelled update (including Ctrl+C and a cancelled Studio
+        # job) must not leave the user's work hidden in the stash.
         if stashed:
             step(3, "Restoring local changes")
-            code, output = runner(["git", "stash", "pop"], report)
+            code, output = _restore_stash(runner, report)
             if code != 0:
                 detail = _detail(output)
                 raise UpdateError(
@@ -355,7 +403,7 @@ def apply_update(root: Path | str | None = None, runner: Runner | None = None,
     warning = ""
     if stashed:
         step(3, "Restoring local changes")
-        code, output = runner(["git", "stash", "pop"], report)
+        code, output = _restore_stash(runner, report)
         if code != 0:
             restored = False
             detail = _detail(output)
@@ -367,7 +415,10 @@ def apply_update(root: Path | str | None = None, runner: Runner | None = None,
             )
 
     current = local_version(root)
-    updated = current != previous
+    # A local edit to VERSION.txt is stashed and may be restored after the
+    # fast-forward, leaving the on-disk version unchanged even though new code
+    # is installed.  The merge output is the authoritative signal in that case.
+    updated = current != previous or bool(_FAST_FORWARD.search(merge_output))
     outcome = {
         "previous_version": previous,
         "version": current,
@@ -412,7 +463,12 @@ def main(argv: list[str] | None = None) -> int:
 
     release = result["release"] or {}
     if not result["update_available"]:
-        print(f"Up to date: {current} is the latest release.")
+        latest = result.get("latest_version")
+        if latest and is_newer(current, latest):
+            print(f"{current} is newer than the latest published release ({latest}); "
+                  "nothing to update.")
+        else:
+            print(f"Up to date: {current} is the latest release.")
         return 0
 
     print(f"New release: {release.get('version') or result['latest_version']} — {release.get('name', '')}".rstrip())
@@ -440,6 +496,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     print(f"Mariana is now {outcome['version']}.")
+    warning = str(outcome.get("warning") or "").strip()
+    if warning:
+        print(f"Warning: {warning}")
     if not outcome.get("updated"):
         print("The checkout was already current; nothing to restart.")
         return 0

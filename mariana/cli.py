@@ -75,6 +75,10 @@ def _add_model_args(p: argparse.ArgumentParser) -> None:
                    help="use the reference per-expert kernels instead of grouped CUDA AMP GEMMs")
     p.add_argument("--no-mtp", action="store_true", help="disable MTP head")
     p.add_argument("--no-adaln", action="store_true", help="disable adaLN conditioning")
+    p.add_argument("--quiet-attention", action="store_true",
+                   help="enable QuietAttention (softmax1): heads may abstain via "
+                        "an implicit zero key/value; train from clean weights, "
+                        "and note that GGUF/LLaMA export is unavailable")
     p.add_argument("--latent", action="store_true",
                    help="enable SAINT adaptive hierarchical continuous/discrete thought")
     p.add_argument("--latent-legacy", action="store_true",
@@ -91,6 +95,22 @@ def _add_model_args(p: argparse.ArgumentParser) -> None:
                    help="variational continuous vectors per SAINT thought")
     p.add_argument("--latent-refine-steps", type=int, default=2,
                    help="self-attention reasoning passes over continuous slots")
+    p.add_argument("--latent-v2", action="store_true",
+                   help="SAINT v2: bidirectional parent tree, thought-prefix "
+                        "training, parent-only hierarchy dropout, and parent-code "
+                        "reconstruction (implies --latent)")
+    p.add_argument("--latent-topdown", action="store_true",
+                   help="zero-gated parent-to-child modulation of the continuous "
+                        "slots (requires --latent)")
+    p.add_argument("--latent-prefix-prob", type=float, default=None,
+                   help="fraction of natural batches trained on a shorter thought "
+                        "prefix (default: 0.5 with --latent-v2, else 0)")
+    p.add_argument("--latent-parent-only-prob", type=float, default=None,
+                   help="fraction of rows whose decoder sees only parent symbols "
+                        "(default: 0.1 with --latent-v2, else 0)")
+    p.add_argument("--w-latent-code-recon", type=float, default=None,
+                   help="parent-code-to-child-symbol reconstruction weight "
+                        "(default: 0.05 with --latent-v2, else 0)")
     p.add_argument("--latent-window", type=int, default=32,
                    help="raw bytes kept beside the latent summary")
     p.add_argument("--latent-window-dropout", type=float, default=0.25,
@@ -154,6 +174,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ncm-generator-lr", type=float, default=1e-3)
     p.add_argument("--ncm-cache-codes", action="store_true",
                    help="cache frozen NCM codes for repeated-epoch generator training")
+    p.add_argument("--ncm-sample-levels", type=int, default=0, metavar="N",
+                   help="NCM generator levels trained per micro-batch "
+                        "(0 = all; uniformly sampled, reweighted and unbiased)")
+    p.add_argument("--ncm-robust-recon", type=float, default=None, metavar="W",
+                   help="override the NCM tokenizer corrupted-code loss weight "
+                        "(new runs default to 0.5)")
     p.add_argument("--ncm-prefix", type=int, default=64, help="NCM prompt byte length")
     p.add_argument("--ncm-levels", help="comma-separated coarse-to-fine code lengths")
     p.add_argument("--steps", type=int, default=1000)
@@ -349,6 +375,56 @@ def _apply_cf_loopt_args(args, cfg: Config, enable: bool = False) -> None:
         cfg.cf_loop_curriculum = False
 
 
+def _apply_saint_v2_args(args, cfg: Config, allow_new: bool = False) -> None:
+    """Apply SAINT v2 flags to a resolved checkpoint config.
+
+    ``allow_new`` is true for --init-from, where a new zero-gated tree is
+    expected.  --resume may change the training-only probabilities but cannot
+    add the parent-to-child parameters to a checkpoint that lacks them.
+    """
+    v2 = bool(getattr(args, "latent_v2", False))
+    topdown = bool(getattr(args, "latent_topdown", False)) or v2
+    requested = topdown or any(
+        getattr(args, name, None) is not None
+        for name in (
+            "latent_prefix_prob", "latent_parent_only_prob", "w_latent_code_recon",
+        )
+    )
+    if not requested:
+        return
+    if not (cfg.use_latent and cfg.latent_saint):
+        print(
+            "SAINT v2 requires a SAINT checkpoint; keeping it disabled. "
+            "Start a fresh run with --latent-v2, or warm-start a SAINT base "
+            "checkpoint with --init-from."
+        )
+        return
+    if topdown and not cfg.latent_topdown:
+        if not allow_new:
+            raise SystemExit(
+                "--resume cannot add SAINT v2's parent-to-child parameters to a "
+                "checkpoint trained without them. Use --init-from with the base "
+                "checkpoint, or start a fresh --latent-v2 run."
+            )
+        cfg.latent_topdown = True
+        print(
+            "SAINT top-down tree enabled; its gate starts at zero, so the first "
+            "step matches the base checkpoint."
+        )
+    if getattr(args, "latent_prefix_prob", None) is not None:
+        cfg.latent_prefix_prob = args.latent_prefix_prob
+    elif v2 and cfg.latent_prefix_prob == 0.0:
+        cfg.latent_prefix_prob = 0.5
+    if getattr(args, "latent_parent_only_prob", None) is not None:
+        cfg.latent_parent_only_prob = args.latent_parent_only_prob
+    elif v2 and cfg.latent_parent_only_prob == 0.0:
+        cfg.latent_parent_only_prob = 0.1
+    if getattr(args, "w_latent_code_recon", None) is not None:
+        cfg.w_latent_code_recon = args.w_latent_code_recon
+    elif v2 and cfg.w_latent_code_recon == 0.0:
+        cfg.w_latent_code_recon = 0.05
+
+
 # ---------------------------------------------------------------------------
 # Checkpoint helpers
 # ---------------------------------------------------------------------------
@@ -369,6 +445,24 @@ def load_cfg_and_model(args, device):
 
 
 def cfg_from_args(args) -> Config:
+    latent_v2 = bool(getattr(args, "latent_v2", False))
+    if latent_v2 and getattr(args, "latent_legacy", False):
+        raise SystemExit("--latent-v2 is a SAINT mode; drop --latent-legacy.")
+    use_latent = bool(getattr(args, "latent", False) or latent_v2)
+    latent_saint = use_latent and not getattr(args, "latent_legacy", False)
+    prefix_arg = getattr(args, "latent_prefix_prob", None)
+    parent_only_arg = getattr(args, "latent_parent_only_prob", None)
+    code_recon_arg = getattr(args, "w_latent_code_recon", None)
+    if not latent_saint and (
+        getattr(args, "latent_topdown", False)
+        or (prefix_arg is not None and prefix_arg != 0.0)
+        or (parent_only_arg is not None and parent_only_arg != 0.0)
+        or (code_recon_arg is not None and code_recon_arg != 0.0)
+    ):
+        raise SystemExit(
+            "SAINT v2 latent flags require --latent (SAINT) or --latent-v2; "
+            "--latent-legacy has no parents or adaptive thought length."
+        )
     cfg = Config(
         ctx_len=args.ctx,
         dim=args.dim,
@@ -381,7 +475,8 @@ def cfg_from_args(args) -> Config:
         grouped_moe=not args.no_grouped_moe,
         use_mtp=not args.no_mtp,
         use_adaln=not args.no_adaln,
-        use_latent=args.latent,
+        quiet_attention=bool(getattr(args, "quiet_attention", False)),
+        use_latent=use_latent,
         n_latent_symbols=args.latent_symbols,
         n_thoughts=args.thoughts,
         latent_local_window=args.latent_window,
@@ -389,7 +484,19 @@ def cfg_from_args(args) -> Config:
         latent_recall_prob=args.latent_recall_prob,
         latent_recall_pairs=args.latent_recall_pairs,
         w_latent=args.w_latent,
-        latent_saint=args.latent and not args.latent_legacy,
+        latent_saint=latent_saint,
+        latent_topdown=bool(getattr(args, "latent_topdown", False)) or latent_v2,
+        latent_prefix_prob=(
+            (0.5 if latent_v2 else 0.0) if prefix_arg is None else prefix_arg
+        ),
+        latent_parent_only_prob=(
+            (0.1 if latent_v2 else 0.0)
+            if parent_only_arg is None else parent_only_arg
+        ),
+        w_latent_code_recon=(
+            (0.05 if latent_v2 else 0.0)
+            if code_recon_arg is None else code_recon_arg
+        ),
         latent_min_thoughts=args.latent_min_thoughts,
         latent_block_size=args.latent_block_size,
         latent_continuous_slots=args.latent_continuous_slots,
@@ -501,6 +608,12 @@ def _cmd_ncm_train(args):
             or getattr(args, "cf_halt_threshold", None) is not None
             or getattr(args, "no_cf_curriculum", False)
             or getattr(args, "cf_full_depth_prob", None) is not None
+            or getattr(args, "quiet_attention", False)
+            or getattr(args, "latent_v2", False)
+            or getattr(args, "latent_topdown", False)
+            or getattr(args, "latent_prefix_prob", None) is not None
+            or getattr(args, "latent_parent_only_prob", None) is not None
+            or getattr(args, "w_latent_code_recon", None) is not None
             or args.fast_train is not None):
         raise SystemExit("DRV-LM-only training flags cannot be combined with --ncm.")
     if getattr(args, "init_from", None) or getattr(args, "freeze_layers", 0) or getattr(args, "freeze_embeddings", False):
@@ -540,6 +653,10 @@ def _cmd_ncm_train(args):
         argv.append("--flex")
     if args.ncm_cache_codes:
         argv.append("--cache-codes")
+    if getattr(args, "ncm_sample_levels", 0):
+        argv += ["--sample-levels", str(args.ncm_sample_levels)]
+    if getattr(args, "ncm_robust_recon", None) is not None:
+        argv += ["--robust-recon", str(args.ncm_robust_recon)]
     if args.no_gen:
         argv.append("--no-gen")
     _run_ncm(argv)
@@ -599,6 +716,7 @@ def cmd_train(args) -> None:
         enable_cf = bool(getattr(args, "cf_loopt", False)) and not cfg.cf_loopt
         _apply_loops_override(args, cfg, allow_resize=enable_cf)
         _apply_cf_loopt_args(args, cfg, enable=enable_cf)
+        _apply_saint_v2_args(args, cfg, allow_new=True)
         if args.fast_train is not None:
             cfg.fast_train = args.fast_train
         if args.axiom and not cfg.use_axiom:
@@ -606,6 +724,8 @@ def cmd_train(args) -> None:
                 "The base checkpoint uses plain byte encoding; keeping AXIOM "
                 "disabled. Start a fresh checkpoint to enable it."
             )
+        if args.quiet_attention:
+            cfg.quiet_attention = True
         if cfg.use_axiom and not cfg.axiom_codec:
             cfg.axiom_codec = axiom.codec_from_settings(cfg.axiom_profile).to_json()
     elif args.resume and os.path.exists(args.checkpoint):
@@ -624,7 +744,8 @@ def cmd_train(args) -> None:
             )
         _apply_loops_override(args, cfg)
         _apply_cf_loopt_args(args, cfg)
-        if args.latent and not cfg.use_latent:
+        _apply_saint_v2_args(args, cfg, allow_new=False)
+        if (args.latent or getattr(args, "latent_v2", False)) and not cfg.use_latent:
             print(
                 "Checkpoint was trained without --latent; keeping the latent "
                 "code disabled. Start a new checkpoint to enable it."
@@ -633,6 +754,12 @@ def cmd_train(args) -> None:
             print(
                 "Checkpoint was trained on plain bytes; keeping AXIOM disabled. "
                 "Start a new checkpoint to enable it."
+            )
+        if args.quiet_attention and not cfg.quiet_attention:
+            print(
+                "Checkpoint was trained with plain softmax; keeping "
+                "QuietAttention disabled. Start a new checkpoint (or use "
+                "--init-from) to enable it."
             )
         if cfg.use_axiom and not cfg.axiom_codec:
             cfg.axiom_codec = axiom.codec_from_settings(cfg.axiom_profile).to_json()

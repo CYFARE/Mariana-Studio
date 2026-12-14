@@ -144,7 +144,9 @@ def test_hugging_face_plans_estimate_what_trains(tmp_path, service, corpus):
     assert plan["config"]["data_mode"] == "text" and plan["config"]["chat_files"] == []
     trainer = plan["config"]["trainer"]
     assert trainer["method"] == "lora" and trainer["lora"] == {
-        "r": 8, "alpha": 16.0, "dropout": 0.05, "targets": "auto"}
+        "r": 8, "alpha": 16.0, "dropout": 0.05, "targets": "auto",
+        "use_dora": False,
+    }
     assert trainer["steps"] == 100 and trainer["block_size"] == 128 and trainer["merge"] is True
     total = 100 * 16 + 16 + 3 * (16 * 48 + 16 * 16 + 16 * 64 + 64 * 16)
     attention = 3 * (8 * (16 + 48) + 8 * (16 + 16))  # c_attn and the attention c_proj
@@ -163,6 +165,71 @@ def test_hugging_face_plans_estimate_what_trains(tmp_path, service, corpus):
     assert wide["config"]["name"] == "wide"  # a stray .pt suffix is not a folder name
     assert any("will be reduced" in warning for warning in wide["warnings"])
     assert hf.estimate_trainable(tmp_path / "missing", "lora", "auto", 8, 1) == (0, 0)
+
+    dora = service.plan({
+        "base": "models/third-party", "folder": str(corpus), "preset": "quick",
+        "use_dora": True,
+    })
+    assert dora["config"]["trainer"]["lora"]["use_dora"] is True
+    assert any(row[1].startswith("DoRA") for row in dora["summary"])
+    assert dora["estimate"]["trainable"] == attention + 3 * (48 + 16)
+    assert any("DoRA" in warning for warning in dora["warnings"])
+    with pytest.raises(ModelError, match="DoRA needs the LoRA method"):
+        service.plan({
+            "base": "models/third-party", "folder": str(corpus),
+            "method": "full", "use_dora": True,
+        })
+
+    # Without a model_type the GPT-2 tensor names still identify Conv1D weights.
+    config_path = tmp_path / "models" / "third-party" / "config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    del config["model_type"]
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    base = tmp_path / "models" / "third-party"
+    assert hf.estimate_trainable(base, "lora", "auto", 8, 1, use_dora=True) == (
+        total, attention + 3 * (48 + 16))
+    assert hf.estimate_trainable(base, "lora", "auto", 8, 1) == (total, attention)
+
+
+def test_dora_estimate_detects_conv1d_layout_without_a_model_type(tmp_path):
+    folder = tmp_path / "models" / "neo"
+    folder.mkdir(parents=True)
+    (folder / "config.json").write_text(json.dumps({"n_embd": 16}))
+    tensors = {"wte.weight": (100, 16)}
+    for index in range(2):
+        tensors[f"h.{index}.attn.c_attn.weight"] = (48, 16)
+        tensors[f"h.{index}.attn.c_proj.weight"] = (16, 16)
+        tensors[f"h.{index}.mlp.c_fc.weight"] = (64, 16)
+        tensors[f"h.{index}.mlp.c_proj.weight"] = (16, 64)
+    write_safetensors(folder / "model.safetensors", tensors)
+
+    auto = hf.estimate_trainable(folder, "lora", "auto", 4, 1, use_dora=True)
+    linear = hf.estimate_trainable(folder, "lora", "auto", 4, 1, use_dora=True,
+                                   fan_in_fan_out=False)
+    conv1d = hf.estimate_trainable(folder, "lora", "auto", 4, 1, use_dora=True,
+                                   fan_in_fan_out=True)
+    assert auto == linear and auto != conv1d
+    # GPT-Neo and GPT-BigCode share the names but store ordinary linear weights.
+    (folder / "config.json").write_text(json.dumps({"model_type": "gpt_neo"}))
+    assert hf.estimate_trainable(folder, "lora", "auto", 4, 1, use_dora=True) == linear
+    (folder / "config.json").write_text(json.dumps({"model_type": "gpt2"}))
+    assert hf.estimate_trainable(folder, "lora", "auto", 4, 1, use_dora=True) == conv1d
+
+
+def test_estimates_skip_embedding_tables_by_name(tmp_path):
+    folder = tmp_path / "models" / "llama-ish"
+    folder.mkdir(parents=True)
+    (folder / "config.json").write_text(json.dumps({"n_embd": 16}))
+    # A wide model can have a vocabulary smaller than four times its hidden
+    # size, so the shape heuristic alone would mistake this table for a linear.
+    write_safetensors(folder / "model.safetensors", {
+        "model.embed_tokens.weight": (20, 16),
+        "h.0.q_proj.weight": (16, 16),
+    })
+    assert hf.estimate_trainable(folder, "lora", "all-linear", 4, 1) == (
+        20 * 16 + 16 * 16, 4 * (16 + 16))
+    assert hf.estimate_trainable(folder, "lora", "all-linear", 4, 1, use_dora=True) == (
+        20 * 16 + 16 * 16, 4 * (16 + 16) + 16)
 
 
 def test_low_vram_preset_is_quantized_and_compact(tmp_path, service, corpus, monkeypatch):

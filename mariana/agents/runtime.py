@@ -560,6 +560,7 @@ def execute_agent(run: LiveRun, agent: dict, gateway, root: Path,
             retry_delay = max(0.0, min(30.0, float(data.get("retry_delay", 1) or 1)))
             attempt = 0
             node_started = time.time()
+            node_status = "ok"
             while True:
                 try:
                     output = _run_node(
@@ -591,6 +592,7 @@ def execute_agent(run: LiveRun, agent: dict, gateway, root: Path,
                         run.event("node_failed", node=node["id"], error=str(error),
                                   message="Continuing after error")
                         run.check_limits(timeout)
+                        node_status = "error"
                         break
                     run.event("node_failed", node=node["id"], error=str(error))
                     run.check_limits(timeout)
@@ -598,6 +600,7 @@ def execute_agent(run: LiveRun, agent: dict, gateway, root: Path,
             context["nodes"][node["id"]] = output
             context["last"] = output
             run.event("node_finished", node=node["id"], label=node.get("label"),
+                      status=node_status,
                       output=json_safe(output, 12000),
                       elapsed_ms=round((time.time() - node_started) * 1000))
             if node["type"] == "end":

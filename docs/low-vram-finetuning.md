@@ -3,7 +3,10 @@
 Studio's Hugging Face trainer can adapt a large model on a 6-8 GB GPU with
 **4-bit QLoRA**. The small-card path is a preset rather than a separate engine:
 it chooses the same native LoRA adapter format, just with a quantized frozen
-base and a memory-aware training loop.
+base and a memory-aware training loop. **DoRA** (weight-decomposed LoRA) is an
+option on any LoRA plan: it trains a per-output magnitude next to the low-rank
+update, usually recovering more quality at the same rank for one small vector
+per adapted layer.
 
 ## Quick path
 
@@ -38,10 +41,14 @@ and are intended for small bases; quantization is CUDA-only.
 | --- | --- |
 | NF4 4-bit frozen weights with double quantization | A 7B base drops from ~14 GB (bf16) to ~3.9 GB. |
 | Native LoRA updates in float32 | Adapter math stays accurate even when the base is 4-bit. |
-| bf16, or fp16 with `GradScaler` | Older CUDA cards get half-precision weights without underflow. |
-| Gradient checkpointing | Recomputes activations instead of storing them; the preset enables it. |
-| Auto memory tuning | Before loading, the trainer estimates the footprint and may switch to 4-bit, enable checkpointing, or halve the micro-batch. The effective batch is preserved with accumulation. |
-| Chunked cross-entropy | Full logits for a 7B model can cost ~300 MB per batch; the loss is summed in 256-token slices. |
+| Compute-dtype base load | Embeddings, norms and the unquantized head load in bf16/fp16, so bitsandbytes computes in that dtype instead of adopting fp32 from an fp32 checkpoint. |
+| DoRA magnitudes in float32 | Weight decomposition is nearly free at the same rank: one magnitude per output feature, no extra activations. The frozen base normalization is computed from the weight without materialising the full delta. |
+| bf16, or fp16 with `GradScaler` | Older CUDA cards get half-precision weights without underflow. A quantized run enables the scaler whenever its effective compute dtype is fp16, even if the requested precision says fp32. |
+| Gradient checkpointing with `use_reentrant=False` | Recomputes activations instead of storing them; the non-reentrant form fuses better with the backward pass and works with frozen or quantized blocks. |
+| Auto memory tuning | Before loading, the trainer estimates the footprint and may switch to 4-bit, enable checkpointing, halve the micro-batch, or shorten the context (down to 64 tokens). The effective batch is preserved with accumulation. |
+| Chunked LM-head loss | The backbone runs once and the head is applied to 256-token hidden slices, so a 7B vocabulary projection never materialises per-batch logits (~300 MB saved at 512 tokens). Models with logit soft-capping or scale use the portable full-logit loss automatically. |
+| Fused AdamW where available | The CUDA fused optimizer updates adapter parameters in one kernel and falls back to the portable implementation. |
+| `low_cpu_mem_usage=True` | With `accelerate` installed, the base loads tensor by tensor instead of building a second full CPU copy. |
 | Epoch batches with length grouping | Every example is seen before an epoch repeats, and batches pad less. |
 | Compact token store | Corpus examples live in two int32 tensors instead of one Python int per token. |
 | Streaming data caps | `max_tokens` (20M) and `max_examples` (500k) bound RAM; raise them in **Advanced** for a large dataset. |
@@ -103,4 +110,16 @@ python -m pytest -q tests/test_studio_finetune_memory.py \
 
 The memory tests cover 6 GB and 8 GB decisions, the dataset tests cover the
 compact store and epoch coverage, and the trainer tests run real CPU fine-tunes
-plus a chunked-loss equivalence check.
+plus a chunked-loss equivalence check and a DoRA adapter round trip.
+
+## Adapter compatibility
+
+Adapters saved before DoRA existed load unchanged. A DoRA adapter records
+`"use_dora": true` in `adapter_config.json` and stores PEFT-compatible
+`lora_magnitude_vector` keys, so Studio and PEFT can read the same folder.
+DoRA works with 4-bit and 8-bit bases: the frozen weight is read through
+bitsandbytes' dequantizers for the magnitude and the per-step norm. That costs
+more compute than plain QLoRA, so prefer plain LoRA when throughput matters.
+Merging a DoRA adapter is exact when the base is not quantized; the trainer
+reloads the base unquantized on CPU before merging, and merging a quantized
+base directly is refused instead of corrupting its packed bytes.

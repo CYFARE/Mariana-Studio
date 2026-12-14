@@ -309,6 +309,10 @@ def parse_dsml_action(text: str,
     # only the content after the final ``</think>`` is executable.
     if "</think" in text.lower():
         text = _THINK.sub("", text)
+    # An unterminated reasoning tail never became prose; its calls are examples.
+    unterminated = re.search(r"<think\b", text, re.IGNORECASE)
+    if unterminated:
+        text = text[:unterminated.start()]
     lowered = text.lower()
     if not any(marker in lowered for marker in
                ("invoke", "tool_call", "function_call", "parameter", "calls")):

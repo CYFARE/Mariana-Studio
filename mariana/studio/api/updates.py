@@ -22,5 +22,5 @@ def check_updates(app, request):
 
 @router.post("/api/updates/apply")
 def apply_updates(app, request):
-    """Start the background git update; restart Studio when the job completes."""
+    """Start the background git update job."""
     return accepted(app.updates.apply())

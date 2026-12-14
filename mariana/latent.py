@@ -95,6 +95,38 @@ def _check_cfg(cfg: Config) -> None:
             "latent_recall_prob + latent_grammar_prob must be at most 1 "
             f"(got {recall + grammar:g}); reduce one curriculum probability"
         )
+    probabilities = {
+        "latent_prefix_prob": float(getattr(cfg, "latent_prefix_prob", 0.0)),
+        "latent_parent_only_prob": float(
+            getattr(cfg, "latent_parent_only_prob", 0.0)
+        ),
+    }
+    for name, value in probabilities.items():
+        if not 0.0 <= value <= 1.0:
+            raise ValueError(f"{name} must be between 0 and 1; got {value:g}")
+    code_recon = float(getattr(cfg, "w_latent_code_recon", 0.0))
+    if not math.isfinite(code_recon) or code_recon < 0.0:
+        raise ValueError(
+            "w_latent_code_recon must be finite and non-negative; "
+            f"got {code_recon:g}"
+        )
+    if getattr(cfg, "latent_topdown", False) and not cfg.latent_saint:
+        raise ValueError(
+            "latent_topdown requires latent_saint=True; train with --latent-v2 "
+            "or disable it"
+        )
+    if not cfg.latent_saint:
+        for name, value in probabilities.items():
+            if value > 0.0:
+                raise ValueError(
+                    f"{name} requires the SAINT path (latent_saint=True); "
+                    "train with --latent or --latent-v2"
+                )
+        if code_recon > 0.0:
+            raise ValueError(
+                "w_latent_code_recon requires the SAINT parent level; "
+                "train with --latent or --latent-v2"
+            )
 
 
 def _normalised_entropy(probabilities: torch.Tensor) -> torch.Tensor:
@@ -189,7 +221,7 @@ def summarize(model, context, cfg: Config, device,
     zeros = torch.zeros(B, C, dtype=torch.long, device=device)
     _, _, extras = model(
         context, zeros, zeros, None, return_kv=True, causal_attn=True,
-        grow_cache=not training,
+        grow_cache=not training, need_verify=False, zero_conditioning=True,
     )
     kv = extras["kv"]
     moe_losses = []
@@ -214,7 +246,8 @@ def summarize(model, context, cfg: Config, device,
         # mask is the same as no mask; omitting it selects the fused SDPA path.
         _, _, ex = model(
             input_embeds=emb, times=z, region=z, mask=None,
-            kv_cache=kv, return_kv=True, need_hidden=True,
+            kv_cache=kv, return_kv=True, need_hidden=True, need_verify=False,
+            zero_conditioning=True,
         )
         if "moe_lb" in ex:
             moe_losses.append(ex["moe_lb"])
@@ -347,7 +380,8 @@ def _decode_loss(model, symbol_embeds, local, targets, cfg: Config, device,
     zeros = torch.zeros(1, seq_len, dtype=torch.long, device=device)
     logits, _, extras = model(
         input_embeds=emb, times=zeros, region=zeros, mask=None,
-        n_loops=cfg.max_loops, causal_attn=True,
+        n_loops=cfg.max_loops, causal_attn=True, need_verify=False,
+        zero_conditioning=True,
     )
     byte_logits = logits[:, n_thoughts:]                 # (B, W+T-1, V)
     cont_logits = byte_logits[:, window - 1:]            # (B, T, V)
@@ -554,7 +588,8 @@ def latent_prefill(model, symbols, local, cfg: Config, device):
     zeros = torch.zeros(1, seq_len, dtype=torch.long, device=device)
     logits, _, extras = model(
         input_embeds=emb, times=zeros, region=zeros, mask=None,
-        return_kv=True, causal_attn=True, grow_cache=True,
+        return_kv=True, causal_attn=True, grow_cache=True, need_verify=False,
+        zero_conditioning=True,
     )
     return logits[:, -1, :], extras["kv"], seq_len
 
@@ -632,6 +667,7 @@ def generate_latent(model, prompt_bytes, cfg: Config, device,
         token_single[0, 0] = tok
         logits, _, extras = model(
             token_single, z_single, z_single, None, kv_cache=kv, return_kv=True,
+            need_verify=False, zero_conditioning=True,
         )
         kv = extras["kv"]
         last_logits = logits[:, -1, :]

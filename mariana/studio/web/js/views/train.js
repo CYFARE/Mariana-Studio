@@ -28,7 +28,7 @@
       w_cf_depth: 0.2, w_cf_entropy: 0.01, w_cf_consistency: 0.05, w_cf_exit: 0.1, w_cf_ponder: 0.01, w_cf_prior: 0.01, cf_prior_lambda: 0.5, cf_halt_threshold: 0.0,
       thoughts: 8, latent_symbols: 256, latent_window: 32, latent_min_thoughts: 2, latent_block_size: 2, latent_continuous_slots: 2,
       latent_refine_steps: 2, latent_grammar_prob: 0.25, w_latent_rl: 0.1, tokenizer_steps: 1000, generator_lr: 0.0003,
-      prefix: 64, levels: "", flex: false, cache_codes: false, tokenizer_batch: 16, tokenizer_grad_accum: 1,
+      prefix: 64, levels: "", flex: false, cache_codes: false, sample_levels: 0, tokenizer_batch: 16, tokenizer_grad_accum: 1,
       axiom: false, axiom_profile: "auto",
     };
   }
@@ -64,7 +64,8 @@
       advanced.append(field("tokenizer_steps", "Tokenizer steps", "number", { min: 1 }), field("generator_lr", "Generator learning rate", "number", { min: 0 }),
         field("prefix", "Prefix bytes", "number", { min: 1 }), field("levels", "Residual VQ levels (comma separated, blank = default)", "text", { placeholder: "8,4,2" }),
         field("tokenizer_batch", "Tokenizer batch size", "number", { min: 1 }), field("tokenizer_grad_accum", "Tokenizer gradient accumulation", "number", { min: 1 }),
-        field("flex", "FlexAttention on supported GPUs", "checkbox"), field("cache_codes", "Cache tokenizer codes", "checkbox"));
+        field("flex", "FlexAttention on supported GPUs", "checkbox"), field("cache_codes", "Cache tokenizer codes", "checkbox"),
+        field("sample_levels", "Sample levels per micro-batch (0 = every level)", "number", { min: 0 }));
     } else {
       advanced.append(field("n_pre", "Pre blocks", "number", { min: 0 }), field("n_core", "Shared core blocks", "number", { min: 0 }), field("n_post", "Post blocks", "number", { min: 0 }),
         field("loops", "Maximum recurrent loops", "number", { min: 1, help: "2+ enables CF-LoopT any-depth and exit supervision; the Train view defaults to 3." }), field("block_size", "Diffusion block size", "number", { min: 1 }),

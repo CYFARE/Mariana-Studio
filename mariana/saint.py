@@ -58,7 +58,14 @@ def _masked_mean(loss: torch.Tensor, mask: torch.Tensor):
 
 
 def summarize_saint(model, context, cfg: Config, device, training: bool,
-                    temperature: float):
+                    temperature: float, prefix_prob: float | None = None):
+    """Encode a byte context into the SAINT memory.
+
+    ``prefix_prob`` overrides ``cfg.latent_prefix_prob`` for this call.  A
+    training batch can then be truncated to a random thought prefix, which makes
+    every compute depth a valid decoder input; synthetic curricula pass 0 so a
+    recall table is never cut in half.
+    """
     from .latent import _check_cfg
 
     _check_cfg(cfg)
@@ -77,7 +84,8 @@ def summarize_saint(model, context, cfg: Config, device, training: bool,
     zeros = torch.zeros(B, C, dtype=torch.long, device=device)
     _, _, extras = model(
         context, zeros, zeros, None,
-        return_kv=True, need_hidden=True, causal_attn=True,
+        return_kv=True, need_hidden=True, causal_attn=True, need_verify=False,
+        zero_conditioning=True,
     )
     kv = extras["kv"]
     context_hidden = extras["hidden"].mean(dim=1)
@@ -86,6 +94,15 @@ def summarize_saint(model, context, cfg: Config, device, training: bool,
     eos = cfg.n_latent_symbols
     pad = eos + 1
     minimum = max(1, min(cfg.latent_min_thoughts, cfg.n_thoughts))
+    probability = (
+        float(cfg.latent_prefix_prob) if prefix_prob is None else float(prefix_prob)
+    )
+    n_steps = cfg.n_thoughts
+    if training and probability > 0.0 and random.random() < probability:
+        # Train the decoder on a random prefix.  Parents, continuous slots and
+        # every mask are built after this cut, so the shorter memory is
+        # self-consistent rather than a truncated view with leaked children.
+        n_steps = random.randint(minimum, cfg.n_thoughts)
     ended = torch.zeros(B, dtype=torch.bool, device=device)
     lengths = torch.zeros(B, dtype=torch.long, device=device)
     emb = (
@@ -96,15 +113,15 @@ def summarize_saint(model, context, cfg: Config, device, training: bool,
     symbols, symbol_embeds, logits, probabilities = [], [], [], []
     grammar_logits = []
     actions, contents, continuous, kl_steps = [], [], [], []
-    n_steps = cfg.n_thoughts
     z = torch.zeros(B, 1, dtype=torch.long, device=device)
     pad_emb = model.codebook.weight[pad].view(1, -1).expand(B, -1)
-    for i in range(cfg.n_thoughts):
+    for i in range(n_steps):
         # All cached context/thought keys are valid, so the all-true mask is
         # equivalent to no mask; this keeps the fused SDPA kernel eligible.
         _, _, ex = model(
             input_embeds=emb, times=z, region=z, mask=None,
-            kv_cache=kv, return_kv=True, need_hidden=True,
+            kv_cache=kv, return_kv=True, need_hidden=True, need_verify=False,
+            zero_conditioning=True,
         )
         if "moe_lb" in ex:
             moe_losses.append(ex["moe_lb"])
@@ -150,7 +167,7 @@ def summarize_saint(model, context, cfg: Config, device, training: bool,
         if not training and bool(ended.all()):
             n_steps = i + 1
             break
-        if i + 1 < cfg.n_thoughts:
+        if i + 1 < n_steps:
             emb = (raw_emb + model.thought_pos.weight[i + 1]).unsqueeze(1)
         kv = ex["kv"]
 
@@ -205,6 +222,16 @@ def summarize_saint(model, context, cfg: Config, device, training: bool,
     parent_symbols = torch.where(
         parent_mask, parent_symbols, torch.zeros_like(parent_symbols)
     )
+
+    if cfg.latent_topdown:
+        # Parents write back into the continuous memory they summarized.  The
+        # gate is zero at init, so a plain SAINT forward is bit-identical.
+        blocks = cfg.latent_block_size
+        parent_ctx = parent_embeds.repeat_interleave(blocks, dim=1)[:, :cfg.n_thoughts]
+        signal = model.parent_to_child(parent_ctx)
+        gate = torch.tanh(model.parent_gate).to(dtype=continuous.dtype)
+        continuous = continuous + gate * signal.unsqueeze(2)
+        continuous = continuous * continuous_valid.unsqueeze(-1)
 
     result = {
         "symbols": symbols,
@@ -268,6 +295,21 @@ def build_memory(model, sym, cfg: Config, training: bool = False):
             torch.ones(B, model.n_latent_parents, dtype=torch.bool, device=memory.device),
         ], dim=1)
         keep = torch.where(discrete_positions, keep_discrete, keep_continuous)
+        if cfg.latent_parent_only_prob > 0.0:
+            # Force the parent level to carry the continuation on some rows.
+            # Only rows with at least one valid parent are eligible; otherwise
+            # the ordinary channel dropout still leaves a usable memory.
+            parent_positions = torch.cat([
+                torch.zeros(B, N, dtype=torch.bool, device=memory.device),
+                torch.zeros(B, N * slots, dtype=torch.bool, device=memory.device),
+                torch.ones(
+                    B, model.n_latent_parents, dtype=torch.bool, device=memory.device
+                ),
+            ], dim=1)
+            parent_only = (
+                torch.rand(B, 1, device=memory.device) < cfg.latent_parent_only_prob
+            ) & sym["parent_mask"].any(dim=1, keepdim=True)
+            keep = torch.where(parent_only, parent_positions, keep)
         memory_mask = memory_mask & keep
     memory = memory * memory_mask.unsqueeze(-1)
     return memory, memory_mask
@@ -286,7 +328,9 @@ def _memory_key_mask(memory_mask, byte_length: int):
 def _attention_mask(memory_mask, byte_length: int):
     B, M = memory_mask.shape
     L = M + byte_length
-    causal = torch.tril(torch.ones(L, L, dtype=torch.bool, device=memory_mask.device))
+    positions = torch.arange(L, device=memory_mask.device)
+    # One comparison pass; ``tril(ones(L, L))`` built the same triangle in two.
+    causal = positions[:, None] >= positions[None, :]
     key_valid = _memory_key_mask(memory_mask, byte_length)
     return causal[None, None] & key_valid[:, None, None, :]
 
@@ -301,6 +345,7 @@ def _decode_memory(model, memory, memory_mask, local, targets, cfg: Config,
     logits, _, extras = model(
         input_embeds=emb, times=zeros, region=zeros,
         mask=_attention_mask(memory_mask, byte_in.shape[1]), n_loops=cfg.max_loops,
+        need_verify=False, zero_conditioning=True,
     )
     byte_logits = logits[:, M:]
     cont_logits = byte_logits[:, window - 1:]
@@ -455,18 +500,37 @@ def _grammar_losses(model, sym, cfg: Config):
 
 
 def _hierarchy_loss(model, sym, cfg: Config):
+    """Parent-to-child reconstruction from the pooled hidden and the parent code.
+
+    The decoder reads the sampled parent *embedding*, not ``parent_hidden``, so
+    reconstructing from the code as well keeps the discrete parent memory and
+    the hierarchy objective aligned.
+    """
     B, N = sym["symbols"].shape
     block = cfg.latent_block_size
-    readout = model.parent_readout(sym["parent_hidden"])
-    expanded = readout[:, :, None, :].expand(B, model.n_latent_parents, block, cfg.n_latent_symbols)
-    child_logits = expanded.reshape(B, -1, cfg.n_latent_symbols)[:, :N]
     child_target = sym["symbols"].clamp_max(cfg.n_latent_symbols - 1)
-    return _masked_mean(
-        F.cross_entropy(
-            child_logits.reshape(-1, cfg.n_latent_symbols), child_target.reshape(-1),
-            reduction="none",
-        ).view(B, N), sym["content_mask"].float(),
+    mask = sym["content_mask"].float()
+
+    def reconstruct(parent_state):
+        readout = model.parent_readout(parent_state)
+        expanded = readout[:, :, None, :].expand(
+            B, model.n_latent_parents, block, cfg.n_latent_symbols
+        )
+        child_logits = expanded.reshape(B, -1, cfg.n_latent_symbols)[:, :N]
+        return _masked_mean(
+            F.cross_entropy(
+                child_logits.reshape(-1, cfg.n_latent_symbols),
+                child_target.reshape(-1), reduction="none",
+            ).view(B, N), mask,
+        )
+
+    hidden = reconstruct(sym["parent_hidden"])
+    code = (
+        reconstruct(sym["parent_embeds"])
+        if cfg.w_latent_code_recon > 0.0
+        else hidden.new_zeros(())
     )
+    return hidden, code
 
 
 def latent_batch_loss_saint(model, x, cfg: Config, device, cutoff=None,
@@ -515,6 +579,7 @@ def latent_batch_loss_saint(model, x, cfg: Config, device, cutoff=None,
     sym = summarize_saint(
         model, context, cfg, device, training,
         cfg.latent_temperature if training else 0.0,
+        prefix_prob=0.0 if (is_recall or is_grammar) else None,
     )
     memory, memory_mask = build_memory(model, sym, cfg, training=training)
     local_input = local
@@ -535,7 +600,7 @@ def latent_batch_loss_saint(model, x, cfg: Config, device, cutoff=None,
         sym["symbols"][content], cfg.n_latent_symbols
     )
     grammar, pair_grammar, order = _grammar_losses(model, sym, cfg)
-    hierarchy = _hierarchy_loss(model, sym, cfg)
+    hierarchy, hierarchy_code = _hierarchy_loss(model, sym, cfg)
     kl = sym["continuous_kl"].mean()
 
     reward = (
@@ -574,6 +639,7 @@ def latent_batch_loss_saint(model, x, cfg: Config, device, cutoff=None,
     total = total - cfg.w_latent_entropy * probability_entropy
     total = total + cfg.w_latent_grammar * grammar
     total = total + cfg.w_latent_hierarchy * hierarchy
+    total = total + cfg.w_latent_code_recon * hierarchy_code
     total = total + cfg.w_latent_rl * policy_gradient
     total = total + cfg.w_latent_value * value_loss
     total = total + cfg.w_latent_kl * kl
@@ -595,11 +661,13 @@ def latent_batch_loss_saint(model, x, cfg: Config, device, cutoff=None,
         "lat_pair": pair_grammar,
         "lat_order": order,
         "lat_hier": hierarchy,
+        "lat_hier_code": hierarchy_code,
         "lat_rl": policy_gradient,
         "lat_value": value_loss,
         "lat_reward": reward.mean(),
         "lat_kl": kl,
         "lat_len": sym["lengths"].float().mean(),
+        "lat_steps": lat_cont.new_tensor(float(sym["n_steps"])),
         "lat_parents": sym["parent_mask"].float().sum(dim=1).mean(),
         "lat_stop": sym["terminated"].float().mean(),
         "symbols": sym["symbols"].detach(),
@@ -616,6 +684,8 @@ def latent_batch_loss_saint(model, x, cfg: Config, device, cutoff=None,
     }
     if latent_moe_lb is not None:
         result["lat_moe_lb"] = latent_moe_lb
+    if cfg.latent_topdown:
+        result["lat_gate"] = torch.tanh(model.parent_gate).detach().reshape(())
     return result
 
 
@@ -626,7 +696,7 @@ def memory_prefill(model, memory, memory_mask, local, cfg: Config):
     logits, _, extras = model(
         input_embeds=emb, times=zeros, region=zeros,
         mask=_attention_mask(memory_mask, local.shape[1]), return_kv=True,
-        grow_cache=True,
+        grow_cache=True, need_verify=False, zero_conditioning=True,
     )
     return logits[:, -1], extras["kv"], emb.shape[1]
 
@@ -636,7 +706,8 @@ def _cached_byte_forward(model, token, kv_cache, memory_mask, byte_length: int):
     key_valid = _memory_key_mask(memory_mask, byte_length)
     return model(
         token, zeros, zeros, key_valid[:, None, None, :],
-        kv_cache=kv_cache, return_kv=True,
+        kv_cache=kv_cache, return_kv=True, need_verify=False,
+        zero_conditioning=True,
     )
 
 

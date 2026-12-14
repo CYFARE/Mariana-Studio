@@ -22,6 +22,7 @@ DEFAULTS = {
     "idle_unload_minutes": 10,   # stop the managed llama.cpp server when idle (0 = never)
     "auto_install_dependencies": True,  # install missing optional requirement groups on startup
     "check_for_updates": True,   # compare VERSION.txt with the latest GitHub release on startup
+    "update_check_hours": 6.0,   # automatic update-check interval (1–168 hours)
     "allow_os_access": False,    # let shell.exec run and HTTP reach private addresses
     "tool_permissions": {"default": "allow", "tools": {}},
     "agent_profiles": {},
@@ -464,6 +465,14 @@ def _clean(patch: dict) -> dict:
             clean[key] = bool(value)
         elif key == "check_for_updates":
             clean[key] = bool(value)
+        elif key == "update_check_hours":
+            try:
+                hours = float(value)
+            except (TypeError, ValueError):
+                raise BadRequestError("update_check_hours must be a number") from None
+            if not 1 <= hours <= 168:
+                raise BadRequestError("update_check_hours must be between 1 and 168")
+            clean[key] = hours
         elif key == "allow_os_access":
             clean[key] = bool(value)
         elif key == "tool_permissions":
@@ -501,6 +510,9 @@ class SettingsStore:
     def __init__(self, root: Path):
         self.path = settings_path(root)
         self._lock = threading.Lock()
+        # Serializes a whole read-validate-merge-write update; ``_lock`` only
+        # guards the in-memory cache for the duration of a read or a commit.
+        self._transaction = threading.Lock()
         self._value: dict | None = None
 
     def get(self) -> dict:
@@ -516,47 +528,50 @@ class SettingsStore:
     def update(self, patch: dict) -> dict:
         if not isinstance(patch, dict):
             raise BadRequestError("Settings must be a JSON object")
-        current = self.get()
-        # Nested sections are partial updates too: sending only one appearance
-        # control must not reset the others to their defaults.  Keys that are no
-        # longer part of the schema are dropped here, so an older settings file
-        # migrates on its first save instead of failing validation.
-        patch = dict(patch)
-        for key in ("appearance", "workbench", "team", "access_control"):
-            if isinstance(patch.get(key), dict) and isinstance(current.get(key), dict):
-                base = {name: current[key][name] for name in DEFAULTS[key]
-                        if name in current[key]}
-                patch[key] = {**base, **patch[key]}
-        # Command entries are matched by id so an edit that omits the write-only
-        # environment map does not erase stored credentials.
-        for key in ("mcp_servers", "acp_agents"):
-            if not isinstance(patch.get(key), list):
-                continue
-            previous = {str(item.get("id")): item for item in current.get(key) or []
-                        if isinstance(item, dict)}
-            merged = []
-            for entry in patch[key]:
-                if isinstance(entry, dict):
-                    old = previous.get(str(entry.get("id") or "").lower())
-                    if old is not None:
-                        env = old.get("env") if isinstance(old.get("env"), dict) else {}
-                        if isinstance(entry.get("env"), dict):
-                            env = {**env, **entry["env"]}
-                        entry = {**old, **entry, "env": env}
-                    entry.pop("has_env", None)
-                merged.append(entry)
-            patch[key] = merged
-        if (isinstance(patch.get("team"), dict) and not patch["team"].get("turn_credential")
-                and isinstance(current.get("team"), dict)):
-            # TURN credentials are write-only: an omitted or blank value keeps the
-            # stored secret instead of erasing it on every unrelated save.
+        with self._transaction:
+            current = self.get()
+            # Nested sections are partial updates too: sending only one appearance
+            # control must not reset the others to their defaults.  Keys that are no
+            # longer part of the schema are dropped here, so an older settings file
+            # migrates on its first save instead of failing validation.
             patch = dict(patch)
-            merged = {**patch["team"]}
-            merged["turn_credential"] = current["team"].get("turn_credential", "")
-            patch["team"] = merged
-        clean = _clean(patch)
-        current.update(clean)
-        with self._lock:
-            write_json(self.path, current)
-            self._value = current
-            return dict(current)
+            for key in ("appearance", "workbench", "team", "access_control"):
+                if isinstance(patch.get(key), dict) and isinstance(current.get(key), dict):
+                    base = {name: current[key][name] for name in DEFAULTS[key]
+                            if name in current[key]}
+                    patch[key] = {**base, **patch[key]}
+            # Command entries are matched by id so an edit that omits the write-only
+            # environment map does not erase stored credentials.
+            for key in ("mcp_servers", "acp_agents"):
+                if not isinstance(patch.get(key), list):
+                    continue
+                previous = {str(item.get("id")): item for item in current.get(key) or []
+                            if isinstance(item, dict)}
+                merged = []
+                for entry in patch[key]:
+                    if isinstance(entry, dict):
+                        old = previous.get(str(entry.get("id") or "").lower())
+                        if old is not None:
+                            env = old.get("env") if isinstance(old.get("env"), dict) else {}
+                            if isinstance(entry.get("env"), dict):
+                                env = {**env, **entry["env"]}
+                            entry = {**old, **entry, "env": env}
+                        entry.pop("has_env", None)
+                    merged.append(entry)
+                patch[key] = merged
+            if (isinstance(patch.get("team"), dict) and not patch["team"].get("turn_credential")
+                    and isinstance(current.get("team"), dict)):
+                # TURN credentials are write-only: an omitted or blank value keeps the
+                # stored secret instead of erasing it on every unrelated save.
+                patch = dict(patch)
+                merged = {**patch["team"]}
+                merged["turn_credential"] = current["team"].get("turn_credential", "")
+                patch["team"] = merged
+            clean = _clean(patch)
+            current.update(clean)
+            with self._lock:
+                # Settings carry write-only secrets (TURN credentials and command
+                # environments), so the document is private to its owner.
+                write_json(self.path, current, mode=0o600)
+                self._value = current
+                return dict(current)

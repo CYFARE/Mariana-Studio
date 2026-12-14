@@ -30,6 +30,7 @@ from mariana.agents.swarm import (
     SwarmTimeout,
     _elide,
     _finish_reserve,
+    _GatewayCallPool,
     _json_object,
     _normalise_tool_arguments,
     _relative_target,
@@ -2622,6 +2623,21 @@ def test_context_pool_grants_only_while_space_remains():
     assert pool.snapshot()["agents"] == {"b": 30}
     assert pool.grant("b", 60) == 50  # b may grow to its per-agent ceiling
     assert pool.used() == 80 and pool.free() == 20
+
+
+def test_context_grants_reject_non_finite_requests():
+    pool = SwarmContextPool(capacity=100, per_agent=80)
+    assert pool.grant("a", float("inf")) == 0
+    assert pool.grant("a", float("nan")) == 0
+    assert pool.free() == 100
+    assert pool.used("a") == 0
+
+
+def test_context_bank_ignores_a_non_finite_item_limit():
+    bank = SwarmContextBank(max_chars=1_000, max_items=10)
+    handle = bank.put("a", "tool", "result", "body", max_chars=float("inf"))
+    assert handle and bank.get(handle)["text"] == "body"
+    assert bank.snapshot()["chars"] == 4
 
 
 def test_context_bank_evicts_to_stay_inside_its_capacity():
@@ -5636,3 +5652,91 @@ def test_leader_plan_prompt_teaches_wide_teams_and_team_leads():
     assert "team leads" in system
     assert "plan up to 32" in system
     assert "token cost is not a planning constraint" in system
+
+
+def test_gateway_call_pool_reuses_workers_for_sequential_calls():
+    class Gateway:
+        def __init__(self):
+            self.calls = 0
+
+        def chat(self, config):
+            self.calls += 1
+            return {"reply": "ok"}
+
+    gateway = Gateway()
+    pool = _GatewayCallPool(gateway, "test-pool", max_workers=2)
+    try:
+        for _ in range(3):
+            box, done = pool.submit({"messages": []})
+            assert done.wait(2.0)
+            assert box["result"] == {"reply": "ok"}
+        assert gateway.calls == 3
+        assert pool._created == 1
+    finally:
+        pool.close()
+
+
+def test_a_failed_worker_start_does_not_corrupt_the_gateway_pool(monkeypatch):
+    class Gateway:
+        def chat(self, config):
+            return {"reply": "ok"}
+
+    pool = _GatewayCallPool(Gateway(), "test-pool", max_workers=1, spare=0)
+    real_start = threading.Thread.start
+    attempts = {"count": 0}
+
+    def flaky_start(thread):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise RuntimeError("cannot start a new thread")
+        return real_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", flaky_start)
+    try:
+        first, _ = pool.submit({})
+        assert pool._workers == 0 and pool._created == 0
+        second, done = pool.submit({})
+        assert done.wait(2.0)
+        assert second["result"] == {"reply": "ok"}
+        assert pool._workers == 1 and pool._created == 1
+    finally:
+        pool.close()
+
+
+def test_gateway_call_pool_replaces_an_abandoned_worker():
+    release = threading.Event()
+
+    class Gateway:
+        def __init__(self):
+            self.entered = threading.Event()
+
+        def chat(self, config):
+            self.entered.set()
+            release.wait(2.0)
+            return {"reply": "late"}
+
+    gateway = Gateway()
+    pool = _GatewayCallPool(gateway, "test-pool", max_workers=1, spare=1)
+    try:
+        box, done = pool.submit({})
+        assert gateway.entered.wait(2.0)
+        pool.abandon()
+        assert pool._created == 2
+        release.set()
+        assert done.wait(2.0)
+        second_box, second_done = pool.submit({})
+        assert second_done.wait(2.0)
+        assert second_box["result"] == {"reply": "late"}
+    finally:
+        release.set()
+        pool.close()
+
+
+def test_blackboard_recall_uses_the_new_version_after_a_write():
+    board = SwarmBlackboard(max_entries=4, max_chars=2_000)
+    board.write("a", "finding.x", {"text": "alpha parser"})
+    assert "alpha" in board.recall("alpha", limit=1)
+    board.write("a", "finding.x", {"text": "beta compiler"})
+    recalled = board.recall("beta", limit=1)
+    assert "beta" in recalled
+    assert "alpha" not in recalled

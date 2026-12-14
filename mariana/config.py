@@ -38,6 +38,14 @@ class Config:
     rope_base_time: float = 100.0
     use_adaln: bool = True         # adaLN-zero FiLM timestep conditioning
 
+    # --- QuietAttention (softmax1) ---------------------------------------------
+    # Every head may attend to nothing: one implicit zero key/value enters the
+    # denominator as exp(0) = 1 and leaves the numerator unchanged, so the
+    # attention weights sum to less than one.  This changes the trained
+    # function, so it is a from-scratch choice (old checkpoints stay exact).
+    # GGUF/LLaMA export cannot represent it; ONNX and raw safetensors can.
+    quiet_attention: bool = False
+
     # --- optional capacity -----------------------------------------------------
     use_moe: bool = False          # sparse-MoE FFN in every block
     moe_experts: int = 4
@@ -78,6 +86,15 @@ class Config:
     w_latent_task_reward: float = 0.1  # exact byte accuracy contribution to return
     w_latent_kl: float = 0.001     # variational continuous-slot information penalty
     w_latent_policy_entropy: float = 0.001  # exploration bonus for code actions
+
+    # SAINT v2: make the tree computational and train every compute depth.
+    # All four switches default off so existing SAINT checkpoints keep their
+    # exact parameter layout and training distribution. --latent-v2 turns them
+    # on for a fresh run; each has an individual flag for ablations.
+    latent_topdown: bool = False   # zero-gated parent -> child slot modulation
+    latent_prefix_prob: float = 0.0  # fraction of natural batches trained on a prefix
+    latent_parent_only_prob: float = 0.0  # fraction of rows decoded from parents only
+    w_latent_code_recon: float = 0.0  # parent-code -> child-symbol reconstruction weight
 
     # --- training architecture -------------------------------------------------
     # Sprint-DRV: share one hybrid forward across all objectives. AR supervision

@@ -65,12 +65,14 @@
       advanced.append(field("block_size", "Context tokens", "number", { min: 16 }), field("precision", "Precision", "select", { values: [["auto", "Auto"], ["bf16", "BFloat 16"], ["fp16", "Float 16 (older GPUs)"], ["fp32", "Float 32"]] }),
         field("train_on", "Loss on", "select", { values: [["assistant", "Assistant turns only"], ["all", "Every token"]] }),
         field("gradient_checkpointing", "Gradient checkpointing (uses less memory)", "checkbox"),
-        field("auto_memory", "Auto-tune batch and precision for this GPU", "checkbox"),
+        field("auto_memory", "Auto-tune batch, context and precision for this GPU", "checkbox"),
+        field("chunked_logits", "Chunked LM-head loss (uses less VRAM)", "checkbox"),
         field("max_tokens", "Training token cap", "number", { min: 1000 }),
         field("max_examples", "Training example cap", "number", { min: 1 }));
       if (state.values.method === "lora") advanced.append(field("quantization", "Quantization", "select", { values: [["auto", "Auto (4-bit when needed)"], ["none", "None"], ["4bit", "4-bit QLoRA (low VRAM)"], ["8bit", "8-bit"]] }));
       if (state.values.method === "lora") advanced.append(field("lora_r", "LoRA rank", "number", { min: 1 }), field("lora_alpha", "LoRA alpha", "number", { min: 1 }),
         field("lora_dropout", "LoRA dropout", "number", { min: 0, max: 0.9 }), field("lora_targets", "LoRA target layers", "select", { values: [["auto", "Auto"], ["attention", "Attention"], ["all-linear", "All linear layers"]] }),
+        field("use_dora", "DoRA (weight-decomposed LoRA, usually better per rank)", "checkbox"),
         field("merge", "Also save a merged model", "checkbox"));
       if (state.values.method === "last_layers") advanced.append(field("trainable_layers", "Number of trainable final layers", "number", { min: 1 }));
     }
@@ -93,9 +95,10 @@
         grad_accum: preset.grad_accum, batch: info.engine === "hf" ? (preset.batch || 4) : 8, eval_every: Math.max(10, Math.min(100, preset.steps)), device: "auto",
         block_size: Math.min(512, info.ctx_len || 512), precision: "auto", train_on: "assistant",
         gradient_checkpointing: Boolean(preset.gradient_checkpointing),
-        quantization: preset.quantization || "auto", auto_memory: true,
+        quantization: preset.quantization || "auto", auto_memory: true, chunked_logits: true,
         max_tokens: 20000000, max_examples: 500000,
-        lora_r: preset.lora_r || 16, lora_alpha: preset.lora_alpha || 32, lora_dropout: 0.05, lora_targets: "auto", trainable_layers: 2,
+        lora_r: preset.lora_r || 16, lora_alpha: preset.lora_alpha || 32, lora_dropout: 0.05,
+        lora_targets: "auto", use_dora: false, trainable_layers: 2,
         merge: preset.merge === undefined ? true : Boolean(preset.merge),
       };
       if (!state.nameTouched || !$("finetune-name").value) $("finetune-name").value = info.default_name;
@@ -143,10 +146,17 @@
   }
 
   function config() {
+    const values = { ...state.values };
+    if (state.info && state.info.engine === "hf" && values.method !== "lora") {
+      // Quantization and DoRA are only valid for LoRA and their controls are
+      // hidden for the other methods; never send a stale hidden choice.
+      values.use_dora = false;
+      values.quantization = "none";
+    }
     return {
       base: $("finetune-base").value, folder: $("finetune-folder").value.trim(), corpus_mode: $("finetune-corpus-mode").value,
       data_mode: $("finetune-data-mode").value, name: $("finetune-name").value.trim(), preset: state.preset,
-      backup: $("finetune-backup").checked, ...state.values,
+      backup: $("finetune-backup").checked, ...values,
     };
   }
 

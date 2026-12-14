@@ -619,6 +619,38 @@ console.log(JSON.stringify({
     }
 
 
+def test_agent_graph_settles_a_permission_gate_when_the_request_resolves():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const api = sandbox.window.Studio.agentGraph;
+function resolved(decision) {
+  const model = new api.GraphModel();
+  model.push({ type: "run_started", model: "m", mode: "edit" });
+  model.push({ type: "user_message", message: "Touch a file" });
+  model.push({ type: "permission_request", request_id: "p1", tool: "shell.exec",
+    reason: "Run a command" });
+  const waiting = model.nodes.get("gate:p1").status;
+  model.push({ type: "permission_resolved", request_id: "p1", decision });
+  const node = model.nodes.get("gate:p1");
+  return { waiting, status: node.status, detail: node.detail };
+}
+console.log(JSON.stringify({
+  allowed: resolved("allow"),
+  threaded: resolved("allow_thread").status,
+  denied: resolved("deny"),
+}));
+"""
+    result = node_script(script, WEB / "js/agent-graph.js")
+    assert result == {
+        "allowed": {"waiting": "waiting", "status": "done", "detail": "Approved once"},
+        "threaded": "done",
+        "denied": {"waiting": "waiting", "status": "failed", "detail": "Not approved"},
+    }
+
+
 def test_agent_graph_releases_completed_tools_and_relinks_a_recovered_result():
     script = r"""
 const fs = require("fs"), vm = require("vm");
@@ -2154,9 +2186,11 @@ vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
 def test_every_static_dom_lookup_has_exactly_one_target():
     parser = parse_page()
     ids = set(parser.ids)
+    lookup = re.compile(
+        r"(?:\$|value|setValue|checked|setChecked)\([\"']([a-z][a-z0-9-]+)[\"']\)")
     for source in WEB.glob("js/**/*.js"):
         text = source.read_text(encoding="utf-8")
-        for dom_id in re.findall(r"\$\([\"']([a-z][a-z0-9-]+)[\"']\)", text):
+        for dom_id in lookup.findall(text):
             assert dom_id in ids, f"{source.relative_to(WEB)} references missing #{dom_id}"
 
 
@@ -3664,6 +3698,20 @@ def test_ide_queue_threads_review_and_agent_settings_are_wired():
     editor = (WEB / "js/editor.js").read_text(encoding="utf-8")
     for marker in ("setReview", "clearReview", "review-add", "review-del"):
         assert marker in editor, marker
+
+
+def test_ide_closes_permission_and_elicitation_dialogs_when_they_resolve():
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in (
+        "agentDialogs: new Map()", "function resolveAgentDialog",
+        "function closeAgentDialogs", 'case "permission_resolved"',
+        'case "elicitation_resolved"', "closeAgentDialogs(project)",
+        "if (!project.running || project.runId !== runId) return;",
+    ):
+        assert marker in source, marker
+    # A queued row that already steers the live run cannot be edited or removed
+    # locally: the backend has accepted the message and will deliver it.
+    assert source.count("disabled: Boolean(item.steering)") >= 3
     strings = (WEB / "views/ide.html").read_text(encoding="utf-8")
     assert "Reasoning effort" in strings and "Attach images" in strings
 
@@ -3796,6 +3844,71 @@ def test_ide_explorer_keyboard_drag_voice_and_refresh_are_wired():
     css = (WEB / "css/ide.css").read_text(encoding="utf-8")
     for marker in (".ide-tree-row.dragging", ".ide-tree-row.drop-target"):
         assert marker in css, marker
+
+
+def test_a_slow_update_check_times_out_instead_of_claiming_up_to_date():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+function element(id) {
+  const classes = new Set();
+  return {
+    id, children: [], textContent: "", style: {}, attrs: {},
+    classList: {
+      add(name) { classes.add(name); },
+      remove(...names) { names.forEach(name => classes.delete(name)); },
+      toggle(name, on) { on ? classes.add(name) : classes.delete(name); },
+      contains(name) { return classes.has(name); },
+    },
+    setAttribute(name, value) { this.attrs[name] = String(value); },
+    append(...nodes) { this.children.push(...nodes); },
+    addEventListener() {},
+  };
+}
+const elements = {};
+function $(id) { return elements[id] || (elements[id] = element(id)); }
+const timers = [];
+const status = {
+  local_version: "2.3.0", running_version: "2.3.0", latest_version: null,
+  update_available: false, release: null, preflight: null, checked_at: 0,
+  error: null, retry_in: 0, checking: true, auto_check: true,
+  restart_required: false, releases_url: "https://example.test", job: null,
+  git: { available: true, checkout: true },
+};
+const Studio = {
+  $, h: (...args) => ({ args }), toast() {}, on() {}, confirm: async () => true,
+  api: async () => ({ ...status }),
+  store: { get(key, fallback) { return fallback; }, set() {} },
+  ui: {
+    render(container) { container.children = []; return container; },
+    button(label, options) { return { label, options }; },
+  },
+};
+const sandbox = { window: { Studio }, console,
+  setTimeout: callback => { timers.push(callback); return timers.length; },
+  clearTimeout() {} };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+(async () => {
+  await Studio.updates.open();
+  let drained = 0;
+  while (timers.length && drained < 40) {
+    timers.shift()();
+    await new Promise(resolve => setImmediate(resolve));
+    drained += 1;
+  }
+  console.log(JSON.stringify({
+    drained,
+    title: $("update-title").textContent,
+    subtitle: $("update-subtitle").textContent,
+    actions: $("update-actions").children.map(button => button.label),
+  }));
+})().catch(error => { console.error(error.stack || error); process.exit(1); });
+"""
+    result = node_script(script, WEB / "js/updates.js")
+    assert result["drained"] == 24
+    assert result["title"] == "Update check failed"
+    assert "taking longer than usual" in result["subtitle"]
+    assert result["actions"] == ["Try again", "Dismiss"]
 
 
 def test_updater_surfaces_preflight_backoff_and_periodic_checks():

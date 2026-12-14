@@ -2,6 +2,309 @@
 
 All notable changes to Mariana Studio are recorded here, newest first.
 
+## v2.3.6 — 2026-12-14
+
+### Performance
+
+- Added optional fused CUDA kernels (`mariana/kernels.py`,
+  `mariana/kernels_triton.py`): interleaved RoPE and SwiGLU each run one
+  forward and one backward kernel, and cpu fp32 RoPE uses a complex64 multiply.
+  Every fast path falls back to the portable PyTorch expression, and
+  `MARIANA_DISABLE_FUSED_KERNELS=1` forces the fallbacks. Measured on the
+  reference RTX 4060 laptop: Sprint-DRV dense 29.5 -> 27.3 ms/step, SAINT
+  171.7 -> 144.6 ms/step, AR decode 9.3 -> 8.2 ms/token. See
+  `docs/cuda-training.md`.
+- The model forward hoists the draft-mask cast, folds the relative
+  time/region embeddings into small delta tables, drops the cancelled adaLN
+  bias, and skips the whole adaLN projection plus relative embeddings on the
+  clean AR path (`zero_conditioning`). `need_verify=False` omits the verifier
+  head where it is not read. Generation vectorises draft unmasking and
+  speculative acceptance over each block, removing per-token device
+  synchronisations; the reference MoE path sorts tokens once into expert runs
+  (ONNX export keeps the portable scan); and `corrupt_batch` no longer
+  materialises an extra mask pass or an extra corruption temporary.
+- Swarm execution core: model calls now use a bounded reusable daemon worker
+  pool instead of a thread per turn, member phases wait on one completion event
+  instead of joining every worker every 20 ms, the blackboard uses an
+  insertion-ordered dict plus a versioned per-key token/haystack cache with
+  rendering outside the lock, the context bank uses a deque and shares one
+  anchor extraction with the evidence index, graph/trace derived views are
+  cached by revision, and tool type/write/read decisions use a fixed id map.
+  One canonical compact JSON signature and SHA-256 now serve both tool caches,
+  and reply JSON is found with `str.find` + `raw_decode`. A fast-gateway
+  8-member/3-turn/1-review workload measured 370 -> 255 ms median (1.45x) on
+  the reference machine; real runs are provider-latency bound. See
+  `docs/agentic.md`.
+
+### Security
+
+- The browser panel and the browser/HTTP/download abilities reject backslashes
+  in URLs. Browsers normalize a backslash to a path separator, so an authority
+  such as `127.0.0.1\@example.com` can pass a hostname check and then reach a
+  different host. Control characters are rejected by the same shape check.
+- Custom HTTP headers are validated as tokens on both paths. Header values may
+  not contain line breaks or other control characters, and a model cannot
+  override client-managed fields such as `Host`, `Content-Length` or
+  `Transfer-Encoding`, which could route a request through an internal virtual
+  host or desynchronise the body.
+- The panel's private-address route guard now stays installed after an agent
+  operation until the next plain panel navigation. Releasing it at the end of
+  the call let delayed page JavaScript fetch a private or metadata address after
+  the agent had already received its result.
+- A team member's event stream ends as soon as the member leaves or is pruned,
+  instead of continuing to deliver room events to a token that is no longer
+  valid. WebRTC signalling is rate-limited to 240 messages per minute per
+  member; `bye` keeps a separate 10/minute allowance so a peer can still leave
+  after exhausting the SDP/ICE quota.
+
+### Studio
+
+- The browser worker reaps a panel engine whose window was closed, stopping the
+  Playwright driver even when the panel is never reopened.
+- VNC/RDP viewers launched from a team room are reaped by a daemon waiter
+  instead of becoming zombies, and transport probing survives a container with
+  no home directory. Closing a room marks it closed under the registry lock so a
+  concurrent join cannot add a member to a removed room, and the owner leaving
+  now closes the room instead of orphaning one that can never be closed.
+
+### Agents
+
+- `SwarmContextPool` and `SwarmContextBank` treat non-finite numeric input as
+  "no change" instead of raising `OverflowError`. The shared provider-call pool
+  no longer counts a worker whose thread failed to start, so a transient
+  thread-creation failure cannot shrink or corrupt its accounting.
+
+### IDE
+
+- Permission and question dialogs close when their request resolves or the run
+  ends. The run now streams `permission_resolved` and `elicitation_resolved`
+  events, so a replayed event log cannot re-open an already answered dialog and
+  a late answer no longer produces a not-found toast. A permission request on a
+  finished run returns the contract's empty decision instead of a boolean.
+- Editing and resending an earlier turn now drops every protocol message after
+  the edit point even when the saved history was trimmed or replaced by a
+  consolidation recap. A consolidated window previously kept newer turns and
+  their tool results in the next request.
+- Two writes to one file in a parallel tool batch (`a.py` and `./a.py`, for
+  example) now run in order under one snapshot instead of racing; the batch
+  compares resolved paths before choosing parallelism.
+- A continued subagent that belongs to another workspace, such as an isolated
+  worktree, keeps its edits there instead of adopting same-named paths into the
+  parent conversation's review.
+- Removing a delegation worktree no longer refuses a session whose saved
+  checkpoint still says `running` after a crash; only a live run in this process
+  blocks removal.
+- A queued message that has been steered into the live run is locked from Edit
+  and Remove until the run consumes it, because the backend already holds it.
+- The 3D agents graph settles a permission gate to approved or denied on
+  `permission_resolved` instead of leaving it waiting forever.
+
+### Model
+
+- Added opt-in QuietAttention (softmax1) block self-attention:
+  `--quiet-attention` / `Config.quiet_attention`. One implicit zero key/value
+  enters the denominator as `exp(0) = 1`, so a head can abstain instead of
+  forcing weight onto every visible token, which is the outlier-suppression
+  mechanism proposed by Evan Miller. The sink is appended in the kernel, so
+  SDPA keeps its fused backends; FlexAttention uses the exact
+  `out * sigmoid(lse)` rescale; a fully masked row returns 0 rather than NaN.
+  The default is off, so existing checkpoints, AR generation and GGUF exports
+  are unchanged. Enabling it changes the trained function and needs a fresh or
+  warm-started run; `--resume` keeps the checkpoint's choice. GGUF/LLaMA
+  conversion rejects quiet checkpoints, while ONNX export is numerically
+  parity-tested. See `docs/cuda-training.md`.
+- Added opt-in SAINT v2 (`--latent-v2`, implies `--latent`): the thought tree
+  becomes computational and every compute depth is trained. Parent-only
+  hierarchy dropout forces the compressed decoder to use the coarse level; a
+  zero-gated parent-to-child projection writes parent codes back into the
+  continuous slots; a parent-code reconstruction loss aligns the sampled parent
+  codebook with the child symbols the decoder reads; and natural batches
+  randomly stop the thought loop at a shorter prefix, so the decoder is trained
+  at every length (recall and grammar batches keep the full budget). Prefix
+  training also reduces thought-loop compute. Every switch defaults off, so
+  existing SAINT checkpoints keep their exact parameter layout and training
+  distribution; `--resume` cannot add the zero-gated top-down parameters, while
+  `--init-from` can warm-start them. Individual flags support ablations. See
+  `docs/whitepapers/saint.md` and `docs/latent-language.md`.
+
+### Fine-tuning
+
+- Added **DoRA** (weight-decomposed LoRA) to Studio fine-tuning, selectable in
+  the Fine-tune view or with `lora.use_dora`. A DoRA layer trains a per-output
+  magnitude next to the low-rank update; its forward normalizes the frozen base
+  from the weight without materialising the full `(out, in)` delta, and its
+  merge path reproduces the base exactly when the adapter starts at zero.
+  Adapters record `"use_dora"` and PEFT-compatible `lora_magnitude_vector`
+  keys, so existing (LoRA-only) adapters load unchanged and PEFT can read both.
+  Planning counts the magnitude per output feature, including GPT-2 Conv1D
+  weights stored as `(in, out)`.
+- Fine-tuning needs far less VRAM: the LM-head loss is computed in 256-token
+  hidden slices after one backbone pass (full logits for soft-capped or scaled
+  heads are kept as a portable fallback), gradient checkpointing uses the
+  non-reentrant path, AdamW uses the fused CUDA kernel when present, base
+  loading passes `low_cpu_mem_usage`, and CUDA runs enable TF32 and fused
+  attention. Auto memory tuning now also shortens the context (down to 64
+  tokens) after batch and checkpointing levers, instead of failing at batch 1.
+- Fixed **QLoRA on current bitsandbytes**. 4-bit weights are stored packed as
+  `(numel // 2, 1)`, so adapter rank, target shapes and validation now come
+  from the layer's declared `in_features`/`out_features` instead of the
+  storage shape. DoRA reads the base through bitsandbytes' 4-bit/8-bit
+  dequantizers (and the HQQ/torchao equivalents) rather than treating packed
+  bytes as float weights, so its magnitude and per-step weight norm are
+  correct. Quantized loading now passes the compute dtype, so an fp32
+  checkpoint does not leave embeddings and norms in fp32 (bitsandbytes adopts
+  the input dtype); when the effective compute dtype is fp16, the gradient
+  scaler is enabled even if the requested precision says fp32. Both 4-bit and
+  8-bit DoRA fine-tunes were exercised end to end on CUDA, including the CPU
+  merge of a DoRA adapter trained on a 4-bit base.
+- Merging now refuses a quantized base for plain LoRA as well as DoRA instead
+  of writing packed bytes as if they were float weights. The trainer's merge
+  job keeps reloading an unquantized CPU copy, so saving a merged model is
+  unchanged.
+- `count_parameters` reports the logical size of packed 4-bit weights, so
+  QLoRA logs and metadata no longer report half of the base parameters.
+- The trainable-parameter estimate now orients DoRA magnitudes correctly:
+  GPT-2/OpenAI-GPT Conv1D weights are transposed, GPT-Neo and GPT-BigCode
+  (which reuse the `c_attn`/`c_fc` names with ordinary linear weights) are not,
+  and embedding tables are excluded by name even when the vocabulary is not
+  four times the hidden size.
+- The Fine-tune view no longer sends a hidden quantization or DoRA choice after
+  the method is switched away from LoRA, which made planning fail on a control
+  the user could not see.
+
+### Setup
+
+- `python mariana.py setup` now prepares the free-threaded `.venv-nogil` lane
+automatically alongside the GIL fallback `.venv`, so the wrapper runs the nogil
+version by default with no manual activation step. Both lanes receive the same
+requirements profile and optional extras.
+- Setup installs uv with its official installer when uv is missing (respecting
+`MARIANA_UV`, `UV_INSTALL_DIR` and `--no-uv`), then uses a free-threaded
+`python3.14t`/`3.13t` when one exists or lets uv install one.
+- `.venv-nogil` is created with `uv venv --seed` (or `python -m venv` as a
+fallback) and pip is verified, fixing lanes that were left without `python` or
+`pip` on machines without a GPU. A lane marked `"ready": false` in
+`.mariana-nogil.json` is never selected by the wrapper until a later setup or
+`scripts/venv_matrix.py create --install` repairs it.
+- Added `--no-nogil` and `--no-uv`; `--recreate` rebuilds both lanes.
+  `scripts/venv_matrix.py create --install` also installs uv automatically and
+  seeds pip. A custom free-threaded lane path is set with
+  `MARIANA_NOGIL_VENV`, which both setup and the wrapper honour.
+- Hardened setup across Windows, macOS and Linux: PowerShell-to-pwsh fallback
+for the uv installer, `Scripts/python.exe` handling, read-only venv retry and
+locked-environment messages, tolerant probing of broken interpreters, GIL pip
+repair, and warning-only fallback when uv, a free-threaded build, a wheel or an
+optional extra is unavailable.
+- The Windows uv installer now chooses PowerShell or pwsh **before** running
+  the script. A real PowerShell failure is reported once instead of being rerun
+  with pwsh and mislabeled as a missing shell.
+- Setup refuses to run when the GIL and free-threaded environments resolve to
+  the same or nested paths (for example `MARIANA_NOGIL_VENV=.venv`). Rebuilding
+  the lane would otherwise delete the freshly created GIL venv; the error asks
+  for separate `--venv`/`MARIANA_NOGIL_VENV` folders. The standalone
+  `scripts/venv_matrix.py create` helper enforces the same guard.
+- A failed lane setup no longer writes `.mariana-nogil.json` into an ordinary
+  directory, and a rebuild only deletes a directory that is a real virtual
+  environment (`pyvenv.cfg`). A mistyped `MARIANA_NOGIL_VENV` can therefore not
+  turn a later setup into a recursive delete.
+- An activated GIL or conda environment is now respected when a verified
+  `.venv-nogil` lane exists, matching the setup documentation; `--nogil` still
+  moves an activated environment to the free-threaded lane explicitly.
+- `--recreate` now refuses before rebuilding anything when the running
+  interpreter lives in either lane. Previously it could rebuild the GIL
+  environment and only then refuse to delete the activated free-threaded one.
+- Setup no longer downloads or validates uv when a usable free-threaded lane is
+  already present; uv is only ensured when a lane must be obtained or repaired,
+  and `--no-uv` no longer lets an installed uv download a free-threaded Python.
+- `scripts/venv_matrix.py create` without `--install` keeps an existing verified
+  `ready` marker instead of downgrading the lane, and no longer prints "lane
+  ready" for an unverified environment. `--recreate` unlinks a symlinked lane
+  instead of failing on it or deleting the symlink's target. Both setup and
+  `venv_matrix create --install` clear the ready flag before pip runs, so an
+  interrupted or failed install cannot leave a stale verified lane.
+- The dependency status is resilient to a broken environment: an unreadable
+  distribution version is reported as missing, and a corrupted pip spec is
+  reported as `pip: false` instead of failing the status route. An explicit
+  empty group selection is rejected with an actionable 400.
+- The core bootstrap (`ensure_core`) treats a corrupt `torch`/`numpy` spec as
+  missing and invalidates the import cache after pip installs, so a repaired
+  environment is visible immediately. Browser cache probing also survives a
+  container with no home directory.
+
+### Updates
+
+- Git output is now read with `LC_ALL=C`/`LANGUAGE=C` and no pager in both the
+  CLI and Studio jobs. A localized "no local changes to save" message could
+  previously look like a saved stash and make the update pop an unrelated older
+  stash.
+- A restored local `VERSION.txt` edit no longer hides a fast-forward: the update
+  also treats git's `Fast-forward` output as a change, so Studio still asks for
+  a restart and reports the new code instead of claiming the checkout was
+  already current.
+- Studio runs the read-only git preflight outside the update manager's lock, so
+  status requests do not wait for `git status`. Failed automatic checks now
+  retry on the documented two-minute backoff instead of waiting for the next
+  six-hour interval, and preflight failures only suggest switching away from a
+  detached HEAD when that is the actual blocker.
+- A failed, cancelled or interrupted update now restores the stash before the
+  error propagates. Ctrl+C during the fetch and a cancelled Studio update job
+  can no longer leave local changes hidden in `git stash` without saying so.
+  When a restore conflict leaves markers in `VERSION.txt`, the reported version
+  is the first real line instead of a `<<<<<<<` marker.
+- `mariana update --check` now says when the checkout is newer than the latest
+  published release instead of calling it "up to date", and
+  `MARIANA_NO_RESTART` accepts the same truthy values as the other environment
+  switches.
+- A cancelled Studio update now really does restore the stash: the cleanup pop
+  runs with cancellation suppressed and is not exposed to a second cancel, and
+  a cleanup failure is still logged for a cancelled job. The CLI now prints the
+  stash-restore warning, and a `git stash pop` that cannot start is reported as
+  an actionable stash message on both the success and failure paths.
+- A failed automatic check now retries after the documented two-minute backoff
+  even though the failed result is cached for ten minutes; the cache no longer
+  hides the shorter retry window.
+- A later no-op update no longer clears a restart that an earlier update already
+  requested. Restart also supports a `python -m mariana studio` start, which is
+  rerun as `-m mariana` instead of executing `__main__.py` directly (that form
+  broke the package's relative imports).
+- `update_check_hours` is now a validated Studio setting (1–168 hours, default
+  6), so the documented automatic-check interval can actually be changed.
+- `run_git` stops its child when the output callback fails instead of leaving
+  git running unobserved, and the update panel reports a check that outlives its
+  polling budget instead of silently flipping to "up to date".
+
+### NCM
+
+- NCM generator training can sample `N` levels per micro-batch
+  (`--sample-levels` / `--ncm-sample-levels`). The hierarchy mask makes levels
+  independent, so the sampled chunks are packed into one exact forward pass and
+  the `K/N` reweighted loss is an unbiased estimate of the full level objective.
+  Evaluation and `FREE` still use every level. Measured on the reference RTX
+  4060 laptop, batch 32 and the 12-level ladder: 178 ms/step with all levels,
+  73 ms with 6 (2.4x) and 55 ms with 4 (3.2x); those timings used the old
+  self-condition `0.25`. Byte auxiliaries reject sampling because they
+  reconstruct the full hierarchy.
+- NCM tokenizers now seed each codebook from the first batch's residual vectors
+  and scale dead-code recovery by the level's expected occupancy. On a 6.4 MB
+  code corpus this raised codebook usage from 5.3% to 51.6% and reconstruction
+  accuracy from 95.1% to 99.8% at step 100.
+- NCM codebook EMA updates now run after each level's codes have been looked
+  up, so the reconstruction and VQ losses are measured against the entries that
+  produced the codes instead of entries already changed by this batch's update.
+- New NCM runs default to corruption `0.7`, self-conditioning `0.5` and robust
+  tokenizer decoding (`--robust-recon 0.5`). The decoder is trained on latents
+  rebuilt from corrupted codes, matching the generator's free-running error
+  distribution. On a 6.4 MB held-out code corpus at 300 tokenizer + 300
+  generator steps, the 3-level ladder moved `free_bytes` from 0.109 (reference
+  `0.5`/`0.25`, robust 0) to 0.165 with teacher accuracy 0.400; the 12-level
+  ladder moved from 0.091 to 0.119. `--sample-levels 2` kept 0.166 while cutting
+  the 300-step generator from 30.5 s to 23.3 s. Old checkpoints resume with
+  their stored values (a missing `robust_recon` loads as 0).
+- Nested tokenizer reconstruction decodes the selected hierarchy only for rows
+  whose sampled cutoff is below the final level; full-cutoff rows reuse their
+  full logits, removing a duplicate decoder pass without changing the loss.
+  NCM blocks also use the shared fused SwiGLU kernel when it is available.
+
 ## v2.3.5 — 2026-12-11
 
 ### Security

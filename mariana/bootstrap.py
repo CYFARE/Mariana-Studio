@@ -7,6 +7,7 @@ installer instead.
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import os
 import subprocess
@@ -17,7 +18,17 @@ CORE_REQUIREMENTS = Path(__file__).resolve().parents[1] / "requirements.txt"
 
 
 def _missing() -> list[str]:
-    return [name for name in ("torch", "numpy") if importlib.util.find_spec(name) is None]
+    missing = []
+    for name in ("torch", "numpy"):
+        try:
+            found = importlib.util.find_spec(name) is not None
+        except (ImportError, ValueError):
+            # A half-removed or corrupt package is just as unusable as a missing
+            # one; reporting it lets the installer repair the environment.
+            found = False
+        if not found:
+            missing.append(name)
+    return missing
 
 
 def _disabled() -> bool:
@@ -52,6 +63,9 @@ def ensure_core() -> None:
             sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
             "-r", str(CORE_REQUIREMENTS),
         ])
+        # pip ran in a subprocess; drop this process's cached import finders so
+        # the check below sees the new distributions immediately.
+        importlib.invalidate_caches()
     except (OSError, subprocess.CalledProcessError):
         print("The automatic install did not finish.")
         _hint()

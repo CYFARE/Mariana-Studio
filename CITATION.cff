@@ -6,24 +6,29 @@ abstract: >-
   Mariana is a one-stop research and development studio for language models:
   a byte-level hybrid diffusion-autoregressive model with single-command
   training, generation, and lossless AR export, plus a local Studio for
-  training, chat, agents, and deployment. The zero-build Studio frontend keeps
-  live streaming, token estimation, chart painting and syntax highlighting off
-  the full-document path. The Studio also provides an authenticated browser
-  panel, a workbench dock, team rooms, and MCP/ACP integrations. The repository
-  includes whitepapers for Sprint-DRV, SAINT, AXIOM, Next-Concept Modeling, the
-  AML/AMP agent language and protocol, and the swarm mission ledger.
+  training, chat, fine-tuning (LoRA, QLoRA and DoRA), agents, and deployment.
+  The zero-build Studio frontend keeps live streaming, token estimation, chart
+  painting and syntax highlighting off the full-document path. The Studio also
+  provides an IDE coding agent with reviewable snapshots, an authenticated
+  browser panel, a workbench dock, team rooms, and MCP/ACP integrations. The
+  repository includes whitepapers for Sprint-DRV, CF-LoopT, SAINT, AXIOM,
+  Next-Concept Modeling, the AML/AMP agent language and protocol, and the swarm
+  mission ledger.
 authors:
   - name: "Mariana contributors"
 repository-code: "https://github.com/CYFARE/Mariana"
 license: AGPL-3.0-only
-version: "2.3.5"
-date-released: "2026-12-11"
+version: "2.3.6"
+date-released: "2026-12-14"
 keywords:
   - language-model
   - diffusion
   - autoregressive
   - byte-level
   - pytorch
+  - fine-tuning
+  - lora
+  - quantization
   - agents
   - aml
   - amp
@@ -31,6 +36,7 @@ keywords:
   - multi-agent
   - mcp
   - acp
+  - ide
   - browser-automation
   - collaboration
   - frontend

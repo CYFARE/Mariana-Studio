@@ -12,8 +12,8 @@ Examples:
     python mariana.py think --prompt "KING: "   # print the private latent code
     python mariana.py bench
     python mariana.py export --format all  # GGUF + ONNX + safetensors -> exports/
-    python mariana.py setup                # pyenv + venv + core requirements (any OS)
-    python mariana.py studio               # uses .venv-nogil when it is verified
+    python mariana.py setup                # pyenv + .venv + .venv-nogil + requirements
+    python mariana.py studio               # free-threaded lane when verified
     python mariana.py --gil studio         # force the GIL environment
     python mariana.py runtime              # show the GIL/nogil interpreter matrix
     python mariana.py update               # update from the latest GitHub release

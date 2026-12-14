@@ -11,7 +11,7 @@
   <strong>A one-stop research and development studio for language models.</strong>
 </p>
 <p align="center">
-  <a href="VERSION.txt"><img src="https://img.shields.io/badge/version-2.3.5-4c64c5?labelColor=2f343e" alt="Version 2.3.5"></a>
+  <a href="VERSION.txt"><img src="https://img.shields.io/badge/version-2.3.6-4c64c5?labelColor=2f343e" alt="Version 2.3.6"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-4c64c5?labelColor=2f343e" alt="License: AGPL-3.0"></a>
   <img src="https://img.shields.io/badge/python-3.10%2B-4c64c5?labelColor=2f343e&logo=python&logoColor=white" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/devices-CUDA%20%7C%20XPU%20%7C%20MPS%20%7C%20CPU-4c64c5?labelColor=2f343e" alt="CUDA, XPU, MPS and CPU">
@@ -120,19 +120,25 @@ flowchart LR
  
 ```bash
 git clone https://github.com/CYFARE/Mariana-Studio.git && cd Mariana-Studio
-python mariana.py setup    # pyenv + .venv + PyTorch/NumPy, on any OS
+python mariana.py setup    # .venv + .venv-nogil + PyTorch/NumPy, on any OS
 ```
  
-**2. Activate the environment**
+**2. Activate the environment (for direct pip/pytest)**
  
-> [!IMPORTANT]
-> Do this before running any of the commands below.
+> [!NOTE]
+> `python mariana.py ...` selects the free-threaded lane automatically. Activate
+> it only when you run `pip`, `pytest` or `pyflakes` directly.
  
+The free-threaded `.venv-nogil` lane is the default after setup.
+
 | Shell | Command |
 | --- | --- |
-| Linux / macOS | `source .venv/bin/activate` |
-| Windows (cmd) | `.venv\Scripts\activate` |
-| Windows (PowerShell) | `.venv\Scripts\Activate.ps1` |
+| Linux / macOS | `source .venv-nogil/bin/activate` |
+| Windows (cmd) | `.venv-nogil\Scripts\activate` |
+| Windows (PowerShell) | `.venv-nogil\Scripts\Activate.ps1` |
+
+Use `.venv` instead when you deliberately want the GIL fallback; the wrapper
+selects it automatically with `--gil`.
  
 **3. Open the studio**
  
@@ -149,11 +155,14 @@ Other commands worth knowing:
 | `python mariana.py update` | Update from the latest GitHub release |
  
 `setup` prefers [pyenv](https://github.com/pyenv/pyenv) (installing the
-requested CPython line when it is missing) and always installs inside a virtual
-environment, never into the system interpreter — so distributions that mark
-Python as externally managed keep working. The `mariana.py` wrapper also selects
-`.venv` on its own; direct `pip` and `pytest` commands, like the ones under
-[Export](#export) and [Tests](#tests), rely on the activated environment.
+requested CPython line when it is missing), installs [uv](https://docs.astral.sh/uv/)
+automatically when the free-threaded lane needs it, and always installs inside a
+virtual environment, never into the system interpreter — so distributions that
+mark Python as externally managed keep working. It creates both `.venv` (GIL
+fallback) and `.venv-nogil` (free-threaded default), seeds pip into both and
+verifies PyTorch/NumPy. The `mariana.py` wrapper then selects the verified
+free-threaded lane on its own; direct `pip` and `pytest` commands, like the ones
+under [Export](#export) and [Tests](#tests), rely on the activated environment.
  
 <details>
 <summary><b>Setup options and device selection</b></summary>
@@ -162,10 +171,13 @@ Python as externally managed keep working. The `mariana.py` wrapper also selects
   `requirements-xpu.txt`.
 - **`setup --extras export,data,finetune,browser`** adds optional tool groups;
   `browser` installs Playwright and the Chromium build used by the IDE browser panel.
+- **`setup --no-nogil`** skips the free-threaded lane; **`--no-uv`** forbids the
+  automatic uv download and uses an existing `python3.14t` or `.venv` fallback.
 - **`--device cuda|xpu|mps|cpu`** overrides device selection, which is otherwise
   automatic: **CUDA → Intel XPU → Apple MPS → CPU**, with per-device mixed
   precision.
-- **`MARIANA_NO_VENV=1`** keeps the current interpreter instead of `.venv`.
+- **`MARIANA_NO_VENV=1`** keeps the current interpreter instead of a project
+  environment.
 Every flag is documented in [docs/setup.md](docs/setup.md).
  
 </details>

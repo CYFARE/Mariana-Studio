@@ -402,6 +402,38 @@ def test_saint_ar_path_and_llama_export_are_unchanged():
     assert not any("parent" in key or "continuous" in key for key in llama)
 
 
+def test_saint_v2_ar_path_and_llama_export_are_unchanged():
+    """The v2 tree must stay off the AR path and out of the LLaMA state."""
+    cfg = replace(
+        tiny_cfg(), latent_topdown=True, latent_prefix_prob=0.5,
+        latent_parent_only_prob=0.1, w_latent_code_recon=0.05,
+    )
+    plain_cfg = replace(
+        cfg, use_latent=False, latent_saint=False, latent_topdown=False
+    )
+    plain = MarianaLM(plain_cfg).eval()
+    model = MarianaLM(cfg).eval()
+    plain_sd = plain.state_dict()
+    common = {
+        key: value for key, value in model.state_dict().items()
+        if key in plain_sd and plain_sd[key].shape == value.shape
+    }
+    plain.load_state_dict(common, strict=False)
+    tokens = torch.randint(0, 256, (1, 12))
+    zeros = torch.zeros(1, 12, dtype=torch.long)
+    causal = make_causal_mask(12).unsqueeze(0).unsqueeze(0)
+    with torch.no_grad():
+        expected, _, _ = plain(tokens, zeros, zeros, causal)
+        actual, _, _ = model(tokens, zeros, zeros, causal)
+        wrapped = ARWrapper(model)(tokens)
+    torch.testing.assert_close(expected, actual, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(actual, wrapped, atol=1e-5, rtol=1e-5)
+    llama = to_llama_state(model.state_dict(), cfg)
+    assert not any(
+        "parent_to_child" in key or "parent_gate" in key for key in llama
+    )
+
+
 def test_cli_opts_into_saint_and_preserves_legacy_config():
     args = parse_args(["train", "--latent"])
     assert cfg_from_args(args).latent_saint
@@ -495,3 +527,195 @@ def test_saint_memory_is_dropped_when_the_draft_precedes_the_context():
     assert result["context_len"] > floor
     assert result["diffusion_memory"] is None
     assert result["diffusion_memory_mask"] is None
+
+
+# ---------------------------------------------------------------------------
+# SAINT v2: prefix training, hierarchy dropout, top-down tree, code readout
+# ---------------------------------------------------------------------------
+def test_saint_v2_prefix_training_truncates_memory_and_pads_masks():
+    cfg = replace(tiny_cfg(), latent_prefix_prob=1.0)
+    model = MarianaLM(cfg).train()
+    context = torch.randint(0, 256, (2, 24))
+    with patch("mariana.saint.random.random", return_value=0.0), \
+         patch("mariana.saint.random.randint", return_value=1):
+        sym = saint.summarize_saint(
+            model, context, cfg, torch.device("cpu"), True, 1.0
+        )
+    assert sym["n_steps"] == 1
+    assert sym["lengths"].max() <= 1
+    # The prefix is a real cut, not a view that still leaks later thoughts.
+    assert not sym["action_mask"][:, 1:].any()
+    assert not sym["content_mask"][:, 1:].any()
+    assert not sym["parent_mask"][:, 1:].any()
+
+    x = torch.randint(0, 256, (2, cfg.ctx_len + 1))
+    model.zero_grad()
+    with patch("mariana.saint.random.random", return_value=0.0), \
+         patch("mariana.saint.random.randint", return_value=1):
+        result = saint.latent_batch_loss_saint(
+            model, x, cfg, torch.device("cpu")
+        )
+    assert torch.isfinite(result["lat_total"])
+    assert float(result["lat_steps"]) == 1.0
+    result["lat_total"].backward()
+
+
+def test_saint_v2_parent_only_dropout_keeps_the_hierarchy():
+    cfg = replace(
+        tiny_cfg(), latent_parent_only_prob=1.0,
+        latent_discrete_dropout=0.0, latent_continuous_dropout=0.0,
+    )
+    model = MarianaLM(cfg).eval()
+    context = torch.randint(0, 256, (2, 24))
+    with torch.no_grad():
+        sym = saint.summarize_saint(
+            model, context, cfg, torch.device("cpu"), False, 0.0
+        )
+        _, mask = build_memory(model, sym, cfg, training=True)
+    N, C = cfg.n_thoughts, cfg.latent_continuous_slots
+    assert not mask[:, :N].any()
+    assert not mask[:, N:N + N * C].any()
+    assert mask[:, N + N * C:].any(dim=1).all()
+
+
+def test_saint_v2_topdown_is_zero_gated_then_live():
+    torch.manual_seed(0)
+    base_cfg = tiny_cfg()
+    base = MarianaLM(base_cfg).eval()
+    top_cfg = replace(tiny_cfg(), latent_topdown=True)
+    top = MarianaLM(top_cfg).eval()
+    missing, unexpected = top.load_state_dict(base.state_dict(), strict=False)
+    assert not unexpected
+    assert set(missing) == {
+        "parent_gate", "parent_to_child.weight",
+    }
+    assert top.parent_gate.item() == 0.0
+
+    context = torch.randint(0, 256, (2, 24))
+    with torch.no_grad():
+        before = saint.summarize_saint(
+            base, context, base_cfg, torch.device("cpu"), False, 0.0
+        )
+        gated = saint.summarize_saint(
+            top, context, top_cfg, torch.device("cpu"), False, 0.0
+        )
+    torch.testing.assert_close(
+        gated["continuous"], before["continuous"], atol=0.0, rtol=0.0
+    )
+
+    top.train()
+    with torch.no_grad():
+        top.parent_gate.fill_(0.5)
+    live = saint.summarize_saint(
+        top, context, top_cfg, torch.device("cpu"), True, 1.0
+    )
+    live["continuous"].pow(2).mean().backward()
+    assert top.parent_gate.grad is not None
+    assert top.parent_to_child.weight.grad is not None
+    assert top.parent_to_child.weight.grad.abs().sum() > 0
+
+    with torch.no_grad():
+        changed = saint.summarize_saint(
+            top, context, top_cfg, torch.device("cpu"), False, 0.0
+        )
+    assert not torch.allclose(gated["continuous"], changed["continuous"])
+
+
+def test_saint_v2_is_autocast_safe():
+    """The fp32 top-down gate must not promote the bf16 memory."""
+    cfg = replace(
+        tiny_cfg(), latent_topdown=True, w_latent_code_recon=0.05
+    )
+    model = MarianaLM(cfg).train()
+    x = torch.randint(0, 256, (2, cfg.ctx_len + 1))
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        result = saint.latent_batch_loss_saint(
+            model, x, cfg, torch.device("cpu")
+        )
+    assert torch.isfinite(result["lat_total"])
+    assert result["lat_total"].dtype == torch.float32
+    result["lat_total"].backward()
+    assert model.parent_gate.grad is not None
+
+
+def test_saint_v2_parent_code_reconstruction_reaches_the_codebook():
+    cfg = replace(tiny_cfg(), w_latent_code_recon=0.5, latent_topdown=True)
+    model = MarianaLM(cfg).train()
+    x = torch.randint(0, 256, (2, cfg.ctx_len + 1))
+    result = saint.latent_batch_loss_saint(
+        model, x, cfg, torch.device("cpu")
+    )
+    assert torch.isfinite(result["lat_hier_code"])
+    assert float(result["lat_hier_code"].detach()) > 0.0
+    assert "lat_gate" in result and result["lat_gate"].abs() < 1.0
+    model.zero_grad()
+    result["lat_hier_code"].backward()
+    grad = model.parent_codebook.weight.grad
+    assert grad is not None and grad.abs().sum() > 0
+
+
+def test_saint_v2_new_parameters_are_opt_in():
+    plain = MarianaLM(tiny_cfg())
+    plain_keys = plain.state_dict()
+    assert "parent_gate" not in plain_keys
+    assert not any("parent_to_child" in key for key in plain_keys)
+
+    top = MarianaLM(replace(tiny_cfg(), latent_topdown=True))
+    top_keys = top.state_dict()
+    assert "parent_gate" in top_keys
+    assert "parent_to_child.weight" in top_keys
+
+
+def test_saint_v2_cli_and_config_round_trip():
+    v2 = cfg_from_args(parse_args(["train", "--latent-v2"]))
+    assert v2.use_latent and v2.latent_saint
+    assert v2.latent_topdown
+    assert v2.latent_prefix_prob == pytest.approx(0.5)
+    assert v2.latent_parent_only_prob == pytest.approx(0.1)
+    assert v2.w_latent_code_recon == pytest.approx(0.05)
+    restored = Config.from_dict(v2.to_dict())
+    assert restored.latent_topdown
+    assert restored.latent_prefix_prob == pytest.approx(0.5)
+
+    plain = cfg_from_args(parse_args(["train", "--latent"]))
+    assert not plain.latent_topdown
+    assert plain.latent_prefix_prob == 0.0
+    assert not Config.from_dict({}).latent_topdown
+
+    overridden = cfg_from_args(parse_args([
+        "train", "--latent-v2", "--latent-prefix-prob", "0.25",
+        "--latent-parent-only-prob", "0.0", "--w-latent-code-recon", "1.0",
+    ]))
+    assert overridden.latent_prefix_prob == pytest.approx(0.25)
+    assert overridden.latent_parent_only_prob == 0.0
+    assert overridden.w_latent_code_recon == pytest.approx(1.0)
+
+    with pytest.raises(SystemExit, match="drop --latent-legacy"):
+        cfg_from_args(parse_args(["train", "--latent-v2", "--latent-legacy"]))
+    with pytest.raises(SystemExit, match="require --latent"):
+        cfg_from_args(parse_args(["train", "--latent-topdown"]))
+
+
+def test_saint_v2_rejects_invalid_knobs():
+    context = torch.randint(0, 256, (1, 24))
+    for field, value, match in (
+        ("latent_prefix_prob", 1.5, "latent_prefix_prob"),
+        ("latent_parent_only_prob", -0.1, "latent_parent_only_prob"),
+        ("w_latent_code_recon", -1.0, "w_latent_code_recon"),
+    ):
+        cfg = replace(tiny_cfg(), **{field: value})
+        model = MarianaLM(cfg)
+        with pytest.raises(ValueError, match=match):
+            saint.summarize_saint(
+                model, context, cfg, torch.device("cpu"), False, 0.0
+            )
+
+    with pytest.raises(ValueError, match="requires a SAINT model"):
+        MarianaLM(replace(tiny_cfg(), latent_saint=False, latent_topdown=True))
+
+    legacy = replace(tiny_cfg(), latent_saint=False, latent_prefix_prob=0.5)
+    legacy_model = MarianaLM(legacy)
+    with pytest.raises(ValueError, match="requires the SAINT path"):
+        saint.summarize_saint(
+            legacy_model, context, legacy, torch.device("cpu"), False, 0.0
+        )

@@ -671,6 +671,28 @@ def test_flow_tool_node_fails_when_the_policy_denies_it(tmp_path):
     assert "denied" in str(final.get("error") or "").lower()
 
 
+def test_on_error_continue_marks_the_failed_node_as_error(tmp_path):
+    manager = AgentManager(tmp_path, ScriptedGateway())
+    try:
+        nodes, edges = chain(
+            {"id": "check", "type": "assert", "data": {"expression": "false"}},
+            output="{{ last }}",
+        )
+        agent = minimal_agent("tolerant", nodes=nodes, edges=edges)
+        agent["settings"]["on_error"] = "continue"
+        manager.save_agent(agent)
+        final = finished(manager, manager.create_run("tolerant", {"input": {}}) ["id"])
+    finally:
+        manager.close()
+
+    assert final["status"] == "completed", final.get("error")
+    assert final["nodes"]["check"] == "error"
+    assert final["nodes"]["end"] == "ok"
+    failed = next(event for event in final["events"]
+                  if event["type"] == "node_failed" and event["node"] == "check")
+    assert "Assertion failed" in failed["error"]
+
+
 def test_observation_json_and_retry_helpers_keep_the_protocol_safe():
     from mariana.agents.runtime import _idempotent_call, _observation_json
 

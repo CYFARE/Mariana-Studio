@@ -254,6 +254,50 @@ def test_a_swarm_card_keeps_every_reported_member_and_changed_file(tmp_path):
     assert store.get(store.list()[0]["id"])["messages"][0]["swarm"] == saved
 
 
+def test_a_saved_swarm_card_round_trips_member_and_meta_details(tmp_path):
+    store = ChatStore(tmp_path)
+    card = {
+        "agents": [{
+            "agent": "a1", "label": "Reader", "status": "done",
+            "lead": "root", "tool_retries": 2, "context_granted": 1_200,
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            "plan": [{"text": "Read the notes", "status": "done"},
+                     {"text": "Verify the result", "status": "active"}],
+        }],
+        "meta": {
+            "status": "completed", "finished": True,
+            "cache": {"reuse_hits": 4, "saved_seconds": 1.5},
+            "context": {"capacity": 12_000, "used": 1_200,
+                        "agents": {"a1": 1_200}},
+            "verification": [{"command": "pytest", "kind": "test",
+                              "ok": True, "output": "1 passed"}],
+            "conflicts": [{"path": "a.py", "first": "a1", "second": "a2"}],
+            "final": "**Merged answer**",
+        },
+    }
+    saved = store.save({"messages": [
+        {"role": "assistant", "content": "Answer", "swarm": card},
+    ]})["messages"][0]["swarm"]
+
+    agent = saved["agents"][0]
+    assert agent["lead"] == "root" and agent["tool_retries"] == 2
+    assert agent["context_granted"] == 1_200
+    assert agent["usage"] == {"prompt_tokens": 10, "completion_tokens": 5}
+    assert agent["plan"] == [{"text": "Read the notes", "status": "done"},
+                             {"text": "Verify the result", "status": "active"}]
+    meta = saved["meta"]
+    assert meta["cache"] == {"reuse_hits": 4, "saved_seconds": 1.5}
+    assert meta["context"] == {"capacity": 12_000, "used": 1_200,
+                               "agents": {"a1": 1_200}}
+    assert meta["verification"] == [{"command": "pytest", "kind": "test",
+                                      "ok": True, "output": "1 passed"}]
+    assert meta["conflicts"] == [{"path": "a.py", "first": "a1",
+                                  "second": "a2"}]
+    assert meta["final"] == "**Merged answer**"
+    # Loading and re-saving the card must clean it idempotently.
+    assert store.get(store.list()[0]["id"])["messages"][0]["swarm"] == saved
+
+
 def test_solo_tool_activity_is_stored_bounded_and_typed(tmp_path):
     store = ChatStore(tmp_path)
     activity = {

@@ -123,6 +123,24 @@ def test_subprocess_output_is_streamed_and_a_cancel_terminates_it(registry):
     assert settled(registry, job.id)["status"] == "cancelled"
 
 
+def test_a_cleanup_process_still_runs_after_a_cancel_was_requested(registry):
+    job = registry.create("update", "Restore local changes")
+    job.cancel_requested = True
+
+    with pytest.raises(JobCancelled):
+        registry.run_process(job, [sys.executable, "-c", "print('unused')"])
+
+    seen = []
+    code = registry.run_process(
+        job, [sys.executable, "-c", "print('cleanup')"], check_cancel=False,
+        on_line=lambda line: seen.append(job.process),
+    )
+    assert code == 0
+    assert "cleanup" in registry.get(job.id)["logs"]
+    # A second cancel (or shutdown) must not terminate the cleanup process.
+    assert seen == [None]
+
+
 def test_invalid_utf8_output_is_replaced_without_orphaning_the_process(registry):
     def run(job):
         code = registry.run_process(

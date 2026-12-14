@@ -20,6 +20,7 @@ import random
 import shutil
 import sys
 import time
+import weakref
 from datetime import datetime
 from pathlib import Path
 
@@ -43,13 +44,15 @@ FINAL_NORM_NAMES = frozenset({
 })
 DEFAULTS = {
     "method": "lora",
-    "lora": {"r": 16, "alpha": 32, "dropout": 0.05, "targets": "auto"},
+    "lora": {"r": 16, "alpha": 32, "dropout": 0.05, "targets": "auto",
+             "use_dora": False},
     "trainable_layers": 2,
     "steps": 200, "batch": 4, "grad_accum": 1, "lr": 2e-4, "warmup": 10,
     "weight_decay": 0.0, "block_size": 256, "eval_every": 50, "eval_batches": 8,
     "log_every": 0, "seed": 0, "device": "auto", "precision": "auto",
     "quantization": "auto", "auto_memory": True, "parameters": 0,
     "max_tokens": 20_000_000, "max_examples": 500_000, "loss_chunk": 256,
+    "chunked_logits": True,
     "gradient_checkpointing": False, "merge": True, "train_on": "assistant",
     "allow_download": False, "pause_file": None,
 }
@@ -83,6 +86,16 @@ def load_config(path: str) -> dict:
     config = {**DEFAULTS, **raw}
     config["lora"] = {**DEFAULTS["lora"], **lora}
     config["data"] = {"corpus": data.get("corpus"), "chat_files": list(chat_files)}
+    for key in ("chunked_logits", "auto_memory", "gradient_checkpointing", "merge",
+                "allow_download"):
+        value = config.get(key, DEFAULTS.get(key, False))
+        if isinstance(value, str):
+            value = value.strip().lower() in {"1", "true", "yes", "on"}
+        config[key] = bool(value)
+    dora = config["lora"].get("use_dora", False)
+    if isinstance(dora, str):
+        dora = dora.strip().lower() in {"1", "true", "yes", "on"}
+    config["lora"]["use_dora"] = bool(dora)
     if not config.get("base") or not config.get("output"):
         raise TrainerError("The job file needs both a base model and an output folder")
     if config["method"] not in METHODS:
@@ -95,6 +108,8 @@ def load_config(path: str) -> dict:
         raise TrainerError("quantization must be auto, none, 4bit or 8bit")
     if config["method"] != "lora" and config["quantization"] not in {"auto", "none"}:
         raise TrainerError("4-bit and 8-bit quantization need the LoRA method")
+    if config["lora"]["use_dora"] and config["method"] != "lora":
+        raise TrainerError("DoRA needs the LoRA method; choose LoRA first")
     try:
         for key in ("steps", "batch", "grad_accum", "block_size", "eval_every", "eval_batches",
                     "warmup", "log_every", "seed", "trainable_layers", "parameters",
@@ -222,8 +237,17 @@ def load_pretrained(loader, base: str, local_only: bool, dtype,
             options["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
         if device is not None and _has_module("accelerate"):
             options["device_map"] = {"": str(device)}
+        # Quantized weights are stored packed, but the embeddings, norms and head
+        # stay floating point and decide the activation dtype.  Loading them in
+        # the compute dtype keeps activations out of fp32; bitsandbytes also
+        # adopts the input dtype, so fp32 would quietly undo the low-VRAM dtype.
+        options["dtype"] = compute_dtype or torch.bfloat16
     else:
         options["dtype"] = dtype
+    if _has_module("accelerate"):
+        # Stream safetensors into the model instead of keeping a second full
+        # host copy; this matters for a large base on a low-RAM machine.
+        options.setdefault("low_cpu_mem_usage", True)
     try:
         try:
             return loader.from_pretrained(base, **options)
@@ -257,6 +281,18 @@ def resolve_precision(requested: str, device) -> str:
 
 def precision_dtype(precision: str) -> torch.dtype:
     return {"bf16": torch.bfloat16, "fp16": torch.float16}.get(precision, torch.float32)
+
+
+def amp_needs_scaling(precision: str, quantization: str, compute_dtype: torch.dtype) -> bool:
+    """Whether the step needs a ``GradScaler``.
+
+    A quantized run computes in its bitsandbytes dtype whatever the requested
+    precision says, so fp16 compute must be scaled even when the user picked
+    fp32 (for example on a card without bf16).
+    """
+    if quantization != "none":
+        return compute_dtype == torch.float16
+    return precision == "fp16"
 
 
 def find_layer_stack(model: nn.Module) -> tuple[str, nn.ModuleList]:
@@ -327,14 +363,67 @@ def build_examples(tokenizer, config: dict):
                       "capped": bool(builder.skipped or builder.full)}
 
 
-def compute_loss(model, batch: dict, autocast: bool, device,
-                 autocast_dtype: torch.dtype = torch.bfloat16,
-                 chunk_tokens: int = 256) -> tuple[torch.Tensor, int]:
-    """Next-token cross-entropy in float32, computed one slice at a time.
+# Models whose ``forward`` adds a logit transform on top of the LM head must
+# keep the full-logits path.  A structural check catches the common cases; a
+# model that fails while trying the chunked path is remembered here.
+_CHUNKED_HEAD_UNSUPPORTED: "weakref.WeakSet[nn.Module]" = weakref.WeakSet()
 
-    A 7B model's full logits tensor for a 512-token batch is ~300 MB in float32.
-    Summing the slices keeps that temporary small without changing the loss.
-    """
+
+def _chunked_head(model: nn.Module):
+    """Return ``(backbone, lm_head)`` when logits are exactly ``head(backbone(x))``."""
+    config = getattr(model, "config", None)
+    if config is None or getattr(config, "is_encoder_decoder", False):
+        return None
+    for name in ("final_logit_softcapping", "logit_softcapping", "logits_soft_cap"):
+        if getattr(config, name, None) not in (None, 0, 0.0):
+            return None
+    for name in ("logit_scale", "final_logit_softcapping", "logit_softcapping"):
+        if getattr(model, name, None) is not None:
+            return None
+    base = getattr(model, "base_model", None)
+    if base is None or base is model or not isinstance(base, nn.Module):
+        return None
+    getter = getattr(model, "get_output_embeddings", None)
+    head = getter() if callable(getter) else None
+    if not isinstance(head, nn.Module):
+        return None
+    return base, head
+
+
+def _chunked_loss(model, base, head, batch: dict, autocast: bool, device,
+                  autocast_dtype: torch.dtype, chunk_tokens: int) -> tuple[torch.Tensor, int]:
+    """Cross-entropy without materialising the full sequence-by-vocabulary logits."""
+    with torch.autocast(device_type=device.type, dtype=autocast_dtype, enabled=autocast):
+        output = base(
+            input_ids=batch["input_ids"], attention_mask=batch["attention_mask"],
+            use_cache=False, return_dict=True,
+        )
+    hidden = getattr(output, "last_hidden_state", None)
+    if hidden is None and isinstance(output, (tuple, list)):
+        hidden = output[0]
+    if not torch.is_tensor(hidden) or hidden.ndim != 3:
+        raise TypeError("the backbone did not return a hidden-state tensor")
+    hidden = hidden[:, :-1]
+    targets = batch["labels"][:, 1:]
+    supervised = int((targets != IGNORE_INDEX).sum())
+    if supervised == 0:
+        return hidden.sum() * 0.0, 0
+    positions = hidden.shape[1]
+    chunk = max(16, int(chunk_tokens))
+    total = torch.zeros((), dtype=torch.float32, device=hidden.device)
+    for start in range(0, positions, chunk):
+        with torch.autocast(device_type=device.type, dtype=autocast_dtype, enabled=autocast):
+            part = head(hidden[:, start:start + chunk])
+        part = part.float().reshape(-1, part.shape[-1])
+        target = targets[:, start:start + chunk].reshape(-1)
+        total = total + F.cross_entropy(part, target, ignore_index=IGNORE_INDEX, reduction="sum")
+    return total / supervised, supervised
+
+
+def _full_logits_loss(model, batch: dict, autocast: bool, device,
+                      autocast_dtype: torch.dtype,
+                      chunk_tokens: int) -> tuple[torch.Tensor, int]:
+    """Portable loss for models that need their own forward (softcaps, wrappers)."""
     with torch.autocast(device_type=device.type, dtype=autocast_dtype, enabled=autocast):
         logits = model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]).logits
     logits = logits[:, :-1]
@@ -350,6 +439,32 @@ def compute_loss(model, batch: dict, autocast: bool, device,
         target = targets[:, start:start + chunk].reshape(-1)
         total = total + F.cross_entropy(part, target, ignore_index=IGNORE_INDEX, reduction="sum")
     return total / supervised, supervised
+
+
+def compute_loss(model, batch: dict, autocast: bool, device,
+                 autocast_dtype: torch.dtype = torch.bfloat16,
+                 chunk_tokens: int = 256, chunked: bool | None = None) -> tuple[torch.Tensor, int]:
+    """Next-token cross-entropy in float32, computed one slice at a time.
+
+    When the backbone and LM head are plain, the head is applied per slice too,
+    so the full ``[batch, sequence, vocab]`` logits never exist at once.  This
+    is the largest single activation saving on a low-VRAM card.  A model with
+    its own logit transform (softcap, scale, multimodal wrapper) keeps the
+    portable full-logits path, as does any failure in the fast path.
+    """
+    if chunked is not False and model not in _CHUNKED_HEAD_UNSUPPORTED:
+        parts = _chunked_head(model)
+        if parts is not None:
+            try:
+                return _chunked_loss(
+                    model, parts[0], parts[1], batch, autocast, device,
+                    autocast_dtype, chunk_tokens,
+                )
+            except (TypeError, AttributeError, ValueError):
+                _CHUNKED_HEAD_UNSUPPORTED.add(model)
+                say("Memory: chunked LM-head loss is unsupported for this model; "
+                    "using full logits")
+    return _full_logits_loss(model, batch, autocast, device, autocast_dtype, chunk_tokens)
 
 
 @torch.no_grad()
@@ -368,7 +483,8 @@ def evaluate(model, examples, config: dict, pad_id: int, autocast: bool, device,
             try:
                 batch = {key: value.to(device) for key, value in batch.items()}
                 loss, supervised = compute_loss(
-                    model, batch, autocast, device, autocast_dtype, config["loss_chunk"])
+                    model, batch, autocast, device, autocast_dtype, config["loss_chunk"],
+                    chunked=config.get("chunked_logits", True))
             except (torch.cuda.OutOfMemoryError, RuntimeError) as error:
                 if (not isinstance(error, torch.cuda.OutOfMemoryError)
                         and "out of memory" not in str(error).lower()):
@@ -460,23 +576,33 @@ def publish(staging: Path, output: Path) -> None:
     os.replace(staging, output)
 
 
-def _oom_error() -> TrainerError:
+def _oom_error(quantization: str = "none", dora: bool = False) -> TrainerError:
+    advice = []
+    if quantization == "none":
+        advice.append("4-bit quantization (QLoRA)")
+    elif quantization == "8bit":
+        advice.append("4-bit quantization instead of 8-bit")
+    if dora:
+        advice.append("plain LoRA instead of DoRA")
+    advice.extend(["a smaller base model", "a shorter context"])
+    options = advice[0] if len(advice) == 1 else ", ".join(advice[:-1]) + f", or {advice[-1]}"
     return TrainerError(
         "The GPU ran out of memory even at batch 1 with gradient checkpointing. "
-        "Use 4-bit quantization (QLoRA), a smaller base model, or a shorter context, then start again."
+        f"Use {options}, then start again."
     )
 
 
 def run(config: dict) -> int:
     base, output = check_paths(config)
     transformers = import_transformers()
-    from ...device import describe, empty_cache, pick_device
+    from ...device import configure_training, describe, empty_cache, pick_device
 
     random.seed(config["seed"])
     torch.manual_seed(config["seed"])
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(config["seed"])
     device = pick_device(config["device"])
+    configure_training(device)
     say(describe(device))
     precision = resolve_precision(config["precision"], device)
     method = config["method"]
@@ -514,6 +640,7 @@ def run(config: dict) -> int:
         )
         config["batch"] = tuned["batch"]
         config["grad_accum"] = tuned["grad_accum"]
+        config["block_size"] = tuned.get("block_size", config["block_size"])
         config["gradient_checkpointing"] = tuned["gradient_checkpointing"]
         quantization = tuned["quantization"]
         memory_plan = tuned
@@ -547,6 +674,7 @@ def run(config: dict) -> int:
     else:
         compute_dtype = precision_dtype(precision)
     autocast = precision != "fp32" and method != "lora"
+    chunked_logits = bool(config.get("chunked_logits", True))
     load_dtype = (None if quantization != "none"
                   else (precision_dtype(precision) if method == "lora" else torch.float32))
 
@@ -621,7 +749,7 @@ def run(config: dict) -> int:
         try:
             lora_names = inject_lora(
                 model, config["lora"]["r"], config["lora"]["alpha"], config["lora"]["dropout"],
-                config["lora"]["targets"],
+                config["lora"]["targets"], use_dora=config["lora"]["use_dora"],
             )
         except ValueError as error:
             raise TrainerError(str(error)) from error
@@ -631,13 +759,29 @@ def run(config: dict) -> int:
     else:
         for parameter in model.parameters():
             parameter.requires_grad_(True)
-    if config["gradient_checkpointing"]:
+
+    def enable_checkpointing() -> bool:
         try:
-            model.gradient_checkpointing_enable()
+            model.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs={"use_reentrant": False})
+        except TypeError:
+            try:
+                model.gradient_checkpointing_enable()
+            except (ValueError, NotImplementedError):
+                return False
         except (ValueError, NotImplementedError):
-            say("This architecture does not support gradient checkpointing; continuing without it")
+            return False
         if method != "full" and hasattr(model, "enable_input_require_grads"):
             model.enable_input_require_grads()  # frozen inputs would cut the graph otherwise
+        return True
+
+    if config["gradient_checkpointing"]:
+        if not enable_checkpointing():
+            say("This architecture does not support gradient checkpointing; continuing without it")
+    if chunked_logits and _chunked_head(model) is not None:
+        say("Memory: chunked LM-head loss avoids full-sequence logits")
+    if device.type == "cuda":
+        empty_cache(device)  # release load-time allocations before training
     total, trainable = count_parameters(model)
     say(f"Parameters: {total / 1e6:.2f}M total | {trainable / 1e6:.2f}M trainable "
         f"({100.0 * trainable / max(total, 1):.2f}%)")
@@ -645,10 +789,21 @@ def run(config: dict) -> int:
         raise TrainerError("Nothing is trainable with these settings; choose another method")
 
     parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
-    optimizer = torch.optim.AdamW(
-        parameters, lr=config["lr"], weight_decay=config["weight_decay"], betas=(0.9, 0.999),
+    optimizer_options = dict(
+        lr=config["lr"], weight_decay=config["weight_decay"], betas=(0.9, 0.999),
     )
-    scaler = torch.amp.GradScaler("cuda", enabled=(precision == "fp16" and device.type == "cuda"))
+    try:
+        # Fused AdamW keeps its moments in one kernel and needs less temporary
+        # memory than the foreach path, which matters on a small card.
+        optimizer = torch.optim.AdamW(
+            parameters, fused=device.type == "cuda", **optimizer_options,
+        )
+    except (TypeError, RuntimeError):
+        optimizer = torch.optim.AdamW(parameters, **optimizer_options)
+    scaler = torch.amp.GradScaler(
+        "cuda", enabled=(device.type == "cuda" and amp_needs_scaling(
+            precision, quantization, compute_dtype)),
+    )
     sampler = random.Random(config["seed"])
     steps = config["steps"]
     log_every = config["log_every"] or (1 if steps <= 50 else max(1, steps // 100))
@@ -680,7 +835,9 @@ def run(config: dict) -> int:
                 batch = collate([training[index] for index in indices], pad_id)
                 batch = {key: value.to(device) for key, value in batch.items()}
                 loss, supervised = compute_loss(
-                    model, batch, autocast, device, compute_dtype, config["loss_chunk"])
+                    model, batch, autocast, device, compute_dtype, config["loss_chunk"],
+                    chunked=chunked_logits,
+                )
                 if not torch.isfinite(loss):
                     raise TrainerError(
                         "The loss became infinite or NaN. Lower the learning rate, or use fp32 precision")
@@ -704,7 +861,7 @@ def run(config: dict) -> int:
                 optimizer.zero_grad(set_to_none=True)
                 oom_events += 1
                 if oom_events > 8:
-                    raise _oom_error() from error
+                    raise _oom_error(quantization, bool(config["lora"]["use_dora"])) from error
                 if config["batch"] > 1:
                     previous = config["batch"]
                     config["batch"] = max(1, config["batch"] // 2)
@@ -716,16 +873,11 @@ def run(config: dict) -> int:
                     break
                 if not config["gradient_checkpointing"]:
                     config["gradient_checkpointing"] = True
-                    try:
-                        model.gradient_checkpointing_enable()
-                    except (ValueError, NotImplementedError):
-                        pass
-                    if method != "full" and hasattr(model, "enable_input_require_grads"):
-                        model.enable_input_require_grads()
-                    say("Memory: out of memory; enabled gradient checkpointing; restarting the step")
+                    if enable_checkpointing():
+                        say("Memory: out of memory; enabled gradient checkpointing; restarting the step")
                     restart = True
                     break
-                raise _oom_error() from error
+                raise _oom_error(quantization, bool(config["lora"]["use_dora"])) from error
             micro += 1
         if restart:
             continue
@@ -782,7 +934,7 @@ def run(config: dict) -> int:
             save_adapter(
                 model, staging / "adapter", base_model=base, r=config["lora"]["r"],
                 alpha=config["lora"]["alpha"], dropout=config["lora"]["dropout"],
-                target_modules=lora_names,
+                target_modules=lora_names, use_dora=config["lora"]["use_dora"],
             )
             if config["merge"]:
                 del model, optimizer, parameters

@@ -48,7 +48,12 @@
   function schedule() {
     stopPolling();
     if (state.polls >= MAX_POLLS) {
-      if (state.status && state.status.checking) state.status = { ...state.status, checking: false };
+      // Do not turn a slow check into a false "up to date": stop polling but
+      // tell the user the check has not finished and offer another attempt.
+      if (state.status && state.status.checking) {
+        state.status = { ...state.status, checking: false,
+          error: "The update check is taking longer than usual; check again." };
+      }
       render();
       return;
     }

@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import stat
+import subprocess
+import threading
+from pathlib import Path
 
 import pytest
 
 from mariana.studio.errors import BadRequestError
 from mariana.studio.settings import SettingsStore
+
+WEB = Path(__file__).resolve().parent.parent / "mariana" / "studio" / "web"
+SETTINGS_VIEW = WEB / "js" / "views" / "settings.js"
 
 
 def test_defaults_include_permissions_profiles_and_compaction(tmp_path):
@@ -17,6 +26,15 @@ def test_defaults_include_permissions_profiles_and_compaction(tmp_path):
     assert settings["agent_profiles"] == {}
     assert settings["compaction_percent"] == 80
     assert settings["use_global_instructions"] is True
+
+
+def test_the_update_interval_is_stored_and_bounded(tmp_path):
+    store = SettingsStore(tmp_path)
+    assert store.get()["update_check_hours"] == 6.0
+    assert store.update({"update_check_hours": 12})["update_check_hours"] == 12.0
+    for bad in (0, 169, "soon"):
+        with pytest.raises(BadRequestError, match="update_check_hours"):
+            store.update({"update_check_hours": bad})
 
 
 def test_permission_rules_are_normalized_and_bounded(tmp_path):
@@ -198,3 +216,399 @@ def test_command_environments_are_write_only_and_survive_edits(tmp_path):
         "id": "docs", "command": "server", "env": {"OTHER": "two"},
     }]})
     assert store.get()["mcp_servers"][0]["env"] == {"TOKEN": "secret", "OTHER": "two"}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_settings_file_is_private_on_the_first_save_and_an_overwrite(tmp_path):
+    store = SettingsStore(tmp_path)
+    path = tmp_path / "agent-workspace" / "settings.json"
+    store.update({"team": {"turn_credential": "secret-value"}})
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    store.update({"team": {"enabled": True}})
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_concurrent_updates_keep_both_patches(tmp_path, monkeypatch):
+    """Two simultaneous saves must both survive the read-merge-write cycle."""
+    store = SettingsStore(tmp_path)
+    store.get()
+    real_get = store.get
+    first_read = threading.Event()
+    second_read = threading.Event()
+    release_first = threading.Event()
+    calls = 0
+    calls_lock = threading.Lock()
+
+    def controlled_get():
+        nonlocal calls
+        value = real_get()
+        with calls_lock:
+            calls += 1
+            order = calls
+        if order == 1:
+            first_read.set()
+            release_first.wait(timeout=10)
+        elif order == 2:
+            second_read.set()
+        return value
+
+    monkeypatch.setattr(store, "get", controlled_get)
+    failures = []
+
+    def apply(patch):
+        try:
+            store.update(patch)
+        except BaseException as error:  # pragma: no cover - reported below
+            failures.append(error)
+
+    first = threading.Thread(target=apply, args=({"idle_unload_minutes": 5},), daemon=True)
+    first.start()
+    assert first_read.wait(timeout=5)
+    second = threading.Thread(target=apply, args=({"compaction_percent": 60},), daemon=True)
+    second.start()
+    # The first save pauses after reading.  Before the fix the second save also
+    # reads the same snapshot immediately and both patches race; with the
+    # transaction lock it cannot read until the first one commits, so this wait
+    # only bounds the pause and the final state is decided by the lock.
+    second_read.wait(timeout=1)
+    release_first.set()
+    first.join(timeout=5)
+    second.join(timeout=5)
+    assert not failures
+    assert not first.is_alive() and not second.is_alive()
+    settings = store.get()
+    assert settings["idle_unload_minutes"] == 5
+    assert settings["compaction_percent"] == 60
+
+
+SETTINGS_VIEW_HARNESS = r"""
+const fs = require("fs");
+const vm = require("vm");
+
+class FakeNode {
+  constructor(tag, attrs) {
+    this.tagName = tag;
+    this.attrs = attrs || {};
+    this.children = [];
+    this.parent = null;
+    this.listeners = {};
+    this.textContent = this.attrs.text !== undefined ? String(this.attrs.text) : "";
+    this.className = this.attrs["class"] || "";
+    this.checked = Boolean(this.attrs.checked);
+    this.disabled = Boolean(this.attrs.disabled);
+    this.selected = Boolean(this.attrs.selected);
+    this.dataset = {};
+    this.classList = { add() {}, remove() {}, toggle() {} };
+    this._value = this.attrs.value !== undefined ? String(this.attrs.value) : "";
+  }
+  get value() { return this._value; }
+  set value(next) { this._value = next === undefined || next === null ? "" : String(next); }
+  append(...items) {
+    for (const item of items.flat(Infinity)) {
+      if (item === undefined || item === null || item === false) continue;
+      const child = typeof item === "string"
+        ? { textContent: item, children: [], attrs: {} }
+        : item;
+      child.parent = this;
+      this.children.push(child);
+    }
+  }
+  prepend(...items) {
+    const kids = items.flat(Infinity)
+      .filter(item => item !== undefined && item !== null && item !== false)
+      .map(item => typeof item === "string"
+        ? { textContent: item, children: [], attrs: {} }
+        : item);
+    for (const kid of kids) kid.parent = this;
+    this.children.unshift(...kids);
+  }
+  replaceChildren(...items) {
+    this.children = [];
+    this.append(...items);
+  }
+  addEventListener(type, handler) {
+    (this.listeners[type] = this.listeners[type] || []).push(handler);
+  }
+  remove() {
+    if (this.parent) this.parent.children = this.parent.children.filter(item => item !== this);
+    this.parent = null;
+  }
+  querySelector(selector) {
+    const match = /\[data-field="([^"]+)"\]/.exec(selector || "");
+    if (!match) return null;
+    return search(this, node => node.attrs && node.attrs["data-field"] === match[1]);
+  }
+  closest() { return null; }
+}
+
+class FakeSelect extends FakeNode {
+  get value() {
+    const option = this.children.find(child => child.tagName === "option" && child.selected);
+    return option ? String(option.value) : "";
+  }
+  set value(next) {
+    const text = next === undefined || next === null ? "" : String(next);
+    const match = this.children.find(
+      child => child.tagName === "option" && String(child.value) === text);
+    for (const child of this.children) {
+      if (child.tagName === "option") child.selected = child === match;
+    }
+  }
+}
+
+function search(root, predicate) {
+  if (predicate(root)) return root;
+  for (const child of root.children || []) {
+    if (!child.children) continue;
+    const found = search(child, predicate);
+    if (found) return found;
+  }
+  return null;
+}
+
+function h(tag, attrs, ...children) {
+  const node = tag === "select" ? new FakeSelect(tag, attrs) : new FakeNode(tag, attrs);
+  node.append(...children);
+  return node;
+}
+
+function defaultSettings(overrides) {
+  return Object.assign({
+    appearance: { theme: "system", accent: "", density: "comfortable",
+      font_scale: 100, reduce_motion: false },
+    workbench: { terminal_shell: "", terminal_font_size: 13, browser_home: "",
+      assistant_model: "", assistant_instructions: "", keep_terminals: true },
+    mcp_servers: [], acp_agents: [],
+    team: { enabled: false, display_name: "", stun_urls: [], turn_url: "",
+      turn_username: "", default_transport: "auto", enabled_transports: [],
+      max_rooms: 8, max_members: 16 },
+    access_control: { enabled: false },
+    model_dirs: [], discover_local: true, ollama_url: "", gguf_runtime: "auto",
+    idle_unload_minutes: 10, compaction_percent: 80, check_for_updates: true,
+    auto_install_dependencies: true, use_global_instructions: true, allow_os_access: false,
+  }, overrides || {});
+}
+
+function boot(options) {
+  const nodes = new Map();
+  const select = h("select", {});
+  select.append(h("option", { value: "", text: "Default chat model", selected: true }));
+  nodes.set("settings-assistant-model", select);
+  for (const kind of ["mcp", "acp"]) {
+    nodes.set(`settings-${kind}-list`, h("div", { class: "settings-command-list" }));
+  }
+  const get = id => {
+    if (!nodes.has(id)) nodes.set(id, h("div", { id }));
+    return nodes.get(id);
+  };
+  const all = (selector, root) => selector === ".settings-command"
+    ? (root ? root.children : []).filter(node => node.tagName
+      && String(node.className).split(/\s+/).includes("settings-command"))
+    : [];
+
+  const stored = defaultSettings(options.settings);
+  const calls = [];
+  const tabsCallbacks = [];
+  let definition = null;
+  const api = (path, request) => {
+    const method = (request && request.method) || "GET";
+    const body = request && request.body;
+    calls.push({ path, method, body });
+    if (method === "PUT" && path === "/api/settings") {
+      const merged = JSON.parse(JSON.stringify(stored));
+      Object.assign(merged, JSON.parse(JSON.stringify(body)));
+      return Promise.resolve({ settings: merged });
+    }
+    if (path === "/api/settings") {
+      return Promise.resolve({ settings: JSON.parse(JSON.stringify(stored)) });
+    }
+    if (path === "/api/models") return Promise.resolve({ models: options.models || [] });
+    if (path === "/api/mcp") return Promise.resolve({ servers: options.mcp || [] });
+    if (path === "/api/acp") return Promise.resolve({ agents: options.acp || [] });
+    if (path === "/api/auth/status") {
+      return Promise.resolve({ enabled: false, can_admin: true, user: null });
+    }
+    if (path === "/api/auth/users") return Promise.resolve({ users: [] });
+    if (path === "/api/workbench") return Promise.resolve({ workbench: {} });
+    if (path === "/api/team") return Promise.resolve({});
+    if (path === "/api/team/transports") return Promise.resolve({ transports: [] });
+    if (path === "/api/team/remote") return Promise.resolve({});
+    return Promise.resolve({});
+  };
+  const Studio = {
+    $: get,
+    $$: all,
+    h,
+    api,
+    icon: () => h("span"),
+    clear: node => node.replaceChildren(),
+    store: { get: (key, fallback) => fallback },
+    theme: { set() {} },
+    toast() {},
+    confirm: async () => true,
+    prompt: async () => null,
+    auth: { refresh: async () => ({ enabled: false, can_admin: true }) },
+    views: {
+      register(name, view) { definition = view; },
+      go() {},
+    },
+    updates: { open() {} },
+    state: {},
+    append(root, items) { root.append(...items); },
+    ui: {
+      tabs(node, callback) { tabsCallbacks.push(callback); return { select() {} }; },
+      render(root, ...children) { root.replaceChildren(...children); },
+      empty() { return h("div", { class: "empty" }); },
+      selectOptions(target, values, current) {
+        target.replaceChildren(...(values || []).map(([value, label]) => h("option", {
+          value: String(value), text: label, selected: String(value) === String(current),
+        })));
+        return target;
+      },
+    },
+  };
+  const sandbox = {
+    window: { Studio, location: { hash: "" } },
+    document: { documentElement: { dataset: {}, style: { setProperty() {} } } },
+    history: { replaceState() {} },
+    URLSearchParams,
+    console,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+  definition.init();
+  definition.activate();
+
+  async function flush() {
+    for (let round = 0; round < 4; round += 1) {
+      await new Promise(resolve => setImmediate(resolve));
+    }
+  }
+
+  function commandRows(kind) {
+    return get(`settings-${kind}-list`).children.filter(node => node.tagName
+      && String(node.className).split(/\s+/).includes("settings-command"));
+  }
+
+  function fieldValue(row, name) {
+    const node = row.querySelector(`[data-field="${name}"]`);
+    return node ? node.value : null;
+  }
+
+  function findButton(root, text) {
+    return search(root, node => node.tagName === "button" && node.textContent === text);
+  }
+
+  function click(node) {
+    for (const handler of node.listeners.click || []) handler();
+  }
+
+  return { calls, get, flush, commandRows, fieldValue, findButton, click, tabs: tabsCallbacks };
+}
+"""
+
+
+def _run_node(source: str, *paths: Path) -> dict:
+    if not shutil.which("node"):
+        pytest.skip("Node.js is not installed")
+    result = subprocess.run(
+        ["node", "-e", source, *map(str, paths)],
+        capture_output=True, text=True, timeout=20, check=True,
+    )
+    return json.loads(result.stdout)
+
+
+def _run_settings_view(scenario: str) -> dict:
+    return _run_node(SETTINGS_VIEW_HARNESS + scenario, SETTINGS_VIEW)
+
+
+def test_settings_view_saves_a_stored_model_that_is_not_in_the_catalog():
+    result = _run_settings_view(r"""
+(async () => {
+  const app = boot({
+    settings: defaultSettings({ workbench: {
+      terminal_shell: "", terminal_font_size: 13, browser_home: "",
+      assistant_model: "missing-model", assistant_instructions: "", keep_terminals: true,
+    } }),
+    models: [{ id: "other-model", name: "Other model", available: true }],
+  });
+  await app.flush();
+  const select = app.get("settings-assistant-model");
+  const selected = select.value;
+  const options = select.children.map(option => option.value);
+  app.click(app.get("settings-save"));
+  await app.flush();
+  const put = app.calls.filter(call => call.method === "PUT" && call.path === "/api/settings").pop();
+  console.log(JSON.stringify({
+    selected, options, saved: put.body.workbench.assistant_model,
+  }));
+})();
+""")
+    assert result["selected"] == "missing-model"
+    assert "missing-model" in result["options"]
+    assert result["saved"] == "missing-model"
+
+
+def test_settings_view_resyncs_command_rows_from_the_saved_document():
+    result = _run_settings_view(r"""
+(async () => {
+  const app = boot({ settings: defaultSettings({ mcp_servers: [{
+    id: "docs", name: "Docs", command: "old-server", args: [], cwd: "",
+    enabled: true, auto_approve: false, has_env: false,
+  }] }) });
+  await app.flush();
+  let row = app.commandRows("mcp")[0];
+  row.querySelector('[data-field="command"]').value = "new-server";
+  app.click(app.get("settings-save"));
+  await app.flush();
+  row = app.commandRows("mcp")[0];
+  console.log(JSON.stringify({
+    rendered: app.fieldValue(row, "command"),
+    rows: app.commandRows("mcp").length,
+  }));
+})();
+""")
+    assert result == {"rendered": "new-server", "rows": 1}
+
+
+def test_settings_view_adding_a_command_keeps_unsaved_edits():
+    result = _run_settings_view(r"""
+(async () => {
+  const app = boot({ settings: defaultSettings({ mcp_servers: [{
+    id: "docs", name: "Docs", command: "old-server", args: [], cwd: "",
+    enabled: true, auto_approve: false, has_env: false,
+  }] }) });
+  await app.flush();
+  app.commandRows("mcp")[0].querySelector('[data-field="command"]').value = "edited-server";
+  app.click(app.get("settings-mcp-add"));
+  await app.flush();
+  const rows = app.commandRows("mcp");
+  console.log(JSON.stringify({
+    rows: rows.length,
+    first: app.fieldValue(rows[0], "command"),
+    second: app.fieldValue(rows[1], "id"),
+  }));
+})();
+""")
+    assert result == {"rows": 2, "first": "edited-server", "second": ""}
+
+
+def test_settings_view_removing_a_new_command_row_drops_it_from_state():
+    result = _run_settings_view(r"""
+(async () => {
+  const app = boot({ settings: defaultSettings() });
+  await app.flush();
+  app.click(app.get("settings-mcp-add"));
+  await app.flush();
+  const rows = app.commandRows("mcp");
+  app.click(app.findButton(rows[rows.length - 1], "Remove"));
+  // A tab switch or runtime refresh renders the rows from state again.
+  app.tabs[0]("integrations");
+  await app.flush();
+  console.log(JSON.stringify({
+    rows: app.commandRows("mcp").length,
+    ids: app.commandRows("mcp").map(row => app.fieldValue(row, "id")),
+  }));
+})();
+""")
+    assert result == {"rows": 0, "ids": []}

@@ -6,6 +6,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from ..kernels import fused_swiglu
+from ..rope import rotate_pairs
+
 try:
     from torch.nn.attention.flex_attention import flex_attention
     HAS_FLEX = True
@@ -38,11 +41,7 @@ class Rotary(nn.Module):
     def forward(self, x, positions):
         angles = positions.to(self.inv_freq.dtype).unsqueeze(-1) * self.inv_freq
         cos, sin = angles.cos().unsqueeze(1), angles.sin().unsqueeze(1)
-        even, odd = x[..., 0::2], x[..., 1::2]
-        out = torch.empty_like(x)
-        out[..., 0::2] = even * cos - odd * sin
-        out[..., 1::2] = even * sin + odd * cos
-        return out
+        return rotate_pairs(x, cos, sin)
 
 
 class Block(nn.Module):
@@ -86,7 +85,11 @@ class Block(nn.Module):
         attended = attended.transpose(1, 2).contiguous().view(B, T, D)
         x = x + self.drop(self.out(attended))
         h = self.norm2(x)
-        x = x + self.drop(self.down(F.silu(self.gate(h)) * self.up(h)))
+        gate, up = self.gate(h), self.up(h)
+        mixed = fused_swiglu(gate, up)
+        if mixed is None:
+            mixed = F.silu(gate) * up
+        x = x + self.drop(self.down(mixed))
         if return_kv:
             return x, (k, v)
         return x

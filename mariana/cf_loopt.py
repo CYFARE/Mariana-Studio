@@ -89,7 +89,7 @@ class CrossFrequencyLoop(nn.Module):
                 "raise cfg.max_loops to run more iterations"
             )
         scale, shift = self.film[loop_index].chunk(2)
-        fast = fast * (1.0 + scale) + shift
+        fast = torch.addcmul(shift, fast, 1.0 + scale)
         return (
             fast
             + self.loop_embed[loop_index]

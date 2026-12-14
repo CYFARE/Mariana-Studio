@@ -221,18 +221,27 @@ class JobRegistry:
         return job
 
     def run_process(self, job: Job, command: list[str], *, cwd=None, env: dict | None = None,
-                    on_line: Callable[[str], None] | None = None) -> int:
-        """Run a subprocess inside a job target, streaming its output to the log."""
-        job.check_cancelled()
+                    on_line: Callable[[str], None] | None = None,
+                    check_cancel: bool = True) -> int:
+        """Run a subprocess inside a job target, streaming its output to the log.
+
+        ``check_cancel=False`` is for a bounded cleanup step (restoring the
+        user's stashed changes after a cancelled update) that must finish even
+        though the job has already been asked to stop.  Such a process is kept
+        out of ``job.process`` so a second cancel cannot interrupt the cleanup.
+        """
+        if check_cancel:
+            job.check_cancelled()
         process = subprocess.Popen(
             command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace", bufsize=1,
             env={**os.environ, "PYTHONUNBUFFERED": "1", **(env or {})},
         )
         with self.condition:
-            job.process = process
-            if job.cancel_requested and process.poll() is None:
-                process.terminate()
+            if check_cancel:
+                job.process = process
+                if job.cancel_requested and process.poll() is None:
+                    process.terminate()
         try:
             for line in process.stdout:
                 job.log(line)

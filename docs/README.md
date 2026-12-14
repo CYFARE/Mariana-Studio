@@ -12,7 +12,7 @@ See [`whitepapers/`](whitepapers/) for the index and citation details.
 | --- | --- |
 | [Sprint-DRV](whitepapers/sprint-drv.md) | Single-pass training for the hybrid diffusion-AR model, including the legacy two-pass baseline and measurements. |
 | [CF-LoopT](whitepapers/cf-loopt.md) | Cross-frequency fast/slow loop state, depth FiLM and input injection, curriculum depth sampling, self-distilled any-depth supervision, and a prior-regularised exit policy with an expected-depth ponder cost and optional cache-free halting. |
-| [SAINT](whitepapers/saint.md) | Adaptive hierarchical discrete/continuous thought memory, curricula, policy learning, and ablations. |
+| [SAINT](whitepapers/saint.md) | Adaptive hierarchical discrete/continuous thought memory, curricula, policy learning, thought-prefix training and an optional bidirectional tree (v2), and ablations. |
 | [AXIOM](whitepapers/axiom.md) | The connector algebra and domain-adaptive corpus codec: English operators, lossless dictionaries, DNA/protein packing, compression measurements and the evaluation protocol. |
 | [NCM](whitepapers/ncm.md) | Multiscale residual VQ and parallel next-concept generation. |
 | [AML and AMP](whitepapers/aml-amp.md) | The portable agent document language and the local HTTP/JSON runtime protocol. |
@@ -37,7 +37,7 @@ See [`whitepapers/`](whitepapers/) for the index and citation details.
 | [export.md](export.md) | GGUF, ONNX and safetensors export, plus llama.cpp, Ollama and ONNX Runtime runners. |
 | [update.md](update.md) | CLI and Studio update checks against GitHub releases, the git fast-forward, and restart rules. |
 | [low-vram.md](low-vram.md) | External-disk Common Corpus run with MoE + MTP + SAINT on an 8 GB GPU. |
-| [low-vram-finetuning.md](low-vram-finetuning.md) | QLoRA, fp16, auto batch sizing and large-dataset caps for fine-tuning on 6-8 GB GPUs. |
+| [low-vram-finetuning.md](low-vram-finetuning.md) | QLoRA/DoRA, fp16, auto batch/context sizing and large-dataset caps for fine-tuning on 6-8 GB GPUs. |
 | [resource-safety.md](resource-safety.md) | RAM/VRAM preflight, CPU-only tests, OOM handling, canvas pixel budgets and the diagnostics for a desktop freeze. |
 | [agentic.md](agentic.md) | Studio Agents workspace, AML/AMP quick loop, and security. |
 | [fast-transfers.md](fast-transfers.md) | `download.fetch`: parallel range downloads, resume manifests, checksum verification, and help-derived Linux/Windows native tool commands. |

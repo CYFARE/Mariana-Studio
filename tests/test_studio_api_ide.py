@@ -179,6 +179,29 @@ def test_ide_discovery_and_workspace_file_routes(tmp_path):
         assert status == 404
 
 
+def test_skill_editor_get_then_put_keeps_a_long_instructions_body(tmp_path):
+    with studio(tmp_path) as (_, base):
+        workspace = create(base, "skill-round-trip")
+        body = "\n".join(f"Step {index}: keep this line." for index in range(400))
+        created = request(base + f"/api/ide/workspaces/{workspace['id']}/skills", {
+            "name": "Long skill", "description": "A long editor body", "instructions": body,
+        })["skill"]
+        assert len(body) > 5_000
+
+        fetched = request(
+            base + f"/api/ide/workspaces/{workspace['id']}/skills/{created['id']}")["skill"]
+        assert fetched["instructions"] == body
+
+        request(base + f"/api/ide/workspaces/{workspace['id']}/skills/{created['id']}", {
+            "name": fetched["name"], "description": fetched["description"],
+            "instructions": fetched["instructions"],
+        }, method="PUT")
+        saved = request(
+            base + f"/api/ide/workspaces/{workspace['id']}/skills/{created['id']}")["skill"]
+        assert saved["instructions"] == body
+        assert saved["instructions"].endswith("Step 399: keep this line.")
+
+
 def test_workspace_changes_route_reports_a_ready_reset(tmp_path):
     with studio(tmp_path) as (server, base):
         server.app.ide._watch_interval = 0.05

@@ -1,6 +1,6 @@
 # Next-Concept Modeling in Mariana: coarse-to-fine residual VQ and parallel concept generation
 
-**Whitepaper · Mariana v2.3.3 · 2026-11-24**
+**Whitepaper · Mariana v2.3.6 · 2026-12-14**
 
 | | |
 | --- | --- |
@@ -125,8 +125,14 @@ $$
 \mathcal{L}_{\text{tok}} =
   \mathcal{L}_{\text{recon}} +
   \mathcal{L}_{\text{VQ}} +
-  \lambda_{\text{ref}}\mathcal{L}_{\text{refine}}.
+  \lambda_{\text{ref}}\mathcal{L}_{\text{refine}} +
+  \lambda_{\text{rob}}\mathcal{L}_{\text{rob}}.
 $$
+
+`L_rob` decodes a latent rebuilt from randomly corrupted codes, matching the
+distribution the frozen decoder sees when the stage-2 generator runs on its own
+predictions. New checkpoints use `λ_rob = 0.5`; the reference objective is
+`λ_rob = 0`.
 
 Mariana's implementation adds several stabilizers:
 
@@ -139,9 +145,16 @@ Mariana's implementation adds several stabilizers:
   reference objective instead of supervising only one random prefix and the
   final result. Older checkpoints retain their original selected/full-prefix VQ
   objective on resume.
-- **Stable, self-maintaining quantization.** Initialized EMA statistics avoid
-  unused-code explosions; expired codes are reassigned to high-error residual
-  vectors. Codebooks use EMA updates rather than optimizer gradients.
+- **Fast, self-maintaining quantization.** The first batch seeds each codebook
+  with its own residual vectors rather than random normal entries, and dead-code
+  recovery scales its threshold by the level's expected occupancy. On a 6.4 MB
+  code corpus this raised codebook usage from 5.3% to 51.6% at step 100, with
+  reconstruction accuracy rising from 95.1% to 99.8% at the same step. Expired
+  codes are reassigned to high-error residual vectors; codebooks use EMA
+  updates rather than optimizer gradients.
+- **Error-aware decoding.** The decoder is also trained on latents rebuilt from
+  corrupted codes, so coarse errors can be corrected by finer levels instead of
+  being decoded as if the codes were exact.
 - **Learned local resampling.** Zero-initialized convolutional refinements start
   from area/linear interpolation. Straight-through gradients are limited to
   level-0 downsampling, as in the reference; applying them at higher residual
@@ -224,6 +237,16 @@ Training also uses:
   prompt bytes. Both stages use identical source cutoffs, including small-corpus
   boundary cases, so stage-1 training cannot leak into stage-2 validation.
 
+New runs default to corruption `0.7` and self-conditioning `0.5`; the reference
+recipe uses `0.5` and `0.25`. The higher values deliberately trade teacher-forced
+loss for free-running bytes. On a 6.4 MB held-out code corpus at 300 generator
+steps, the 3-level ladder moved `free_bytes` from 0.109 to 0.151 and the 12-level
+ladder from 0.091 to 0.119. Combining the generator setting with the
+tokenizer's sample-initialized codebooks and error-aware decoding reached 0.165
+free bytes and 0.400 teacher accuracy on the 3-level ladder. These are
+short-run diagnostics on one corpus; they do not by themselves establish a
+long-training advantage.
+
 ### 3.4 Frozen codes and throughput
 
 The tokenizer is frozen during stage 2. Optional `--cache-codes` stores stage-1
@@ -235,9 +258,38 @@ several epochs.
 
 Frozen upsampling is grouped across levels, code losses and corruption are
 vectorized, full prompt batches share broadcast attention masks, and code-only
-encoding avoids unused reconstruction metrics. Optional `torch.compile` fuses
-the remaining generator forward/backward path. `--flex` skips cross-level
-attention blocks with dynamic padding handled by a score modifier.
+encoding avoids unused reconstruction metrics. Blocks use the shared fused
+SwiGLU kernel when it is available. Optional `torch.compile` fuses the remaining
+generator forward/backward path. `--flex` skips cross-level attention blocks
+with dynamic padding handled by a score modifier. On the reference RTX 4060
+laptop with torch 2.15, FlexAttention measured slower than the dense SDPA mask
+for the default ladder, with and without compilation; it remains opt-in.
+
+### 3.5 Sampled level training
+
+The hierarchy mask makes target levels independent: level `k` attends to the
+prompt and its own chunk, never to another target level. Restricting a forward
+pass to a subset `S` of levels therefore computes exactly the same logits for
+those levels as the full pass, while the remaining level chunks can be omitted.
+
+Let `w_k` be the normalized level weight from Section 3.3 and `m = |S|` with
+`S` drawn uniformly without replacement. Training uses
+
+$$
+\mathcal{L}_{S} = \frac{K}{m} \sum_{k \in S} w_k L_k,
+\qquad
+\mathbb{E}[\mathcal{L}_{S}] = \sum_{k=1}^{K} w_k L_k .
+$$
+
+Thus sampled training is an unbiased estimator of the full objective, not a
+changed objective. Evaluation and free-running metrics always use every level.
+The byte-reconstruction auxiliaries decode the full cumulative hierarchy and
+are rejected with sampling. On the reference RTX 4060 laptop, batch 32 and the
+12-level ladder, the measured generator step was 178 ms with all levels, 73 ms
+with 6 levels (2.4x), and 55 ms with 4 levels (3.2x). The estimator has higher
+gradient variance, so use at least batch 32 (or raise gradient accumulation)
+and judge progress from validation/free-running metrics rather than one step's
+loss.
 
 ## 4. Training workflow
 
@@ -352,10 +404,11 @@ A useful NCM evaluation separates six questions:
    early-exit decoder calls, refiner calls, and cached versus uncached decoding
    in the inference budget.
 
-The repository's tiny correctness runs are not language-quality results. The
-default conditioning corruption is `0.5`, following the reference's selected
-TinyStories recipe. Check the printed epoch estimate: runs covering only a few
-hundredths of an epoch are correctness checks, not training.
+The repository's tiny correctness runs are not language-quality results. New
+runs default to conditioning corruption `0.7` and self-conditioning `0.5`; the
+reference's selected TinyStories recipe uses `0.5` and `0.25`. Check the printed
+epoch estimate: runs covering only a few hundredths of an epoch are correctness
+checks, not training.
 
 ### 6.1 Measured short-run behavior
 
@@ -410,6 +463,28 @@ AR or hybrid baseline and they do not establish state-of-the-art quality. They
 do show that a teacher-forced code loss and a low `VAL` are insufficient
 evidence: `FREE` and `free_bytes` must be reported, and the ladder and LR must
 be chosen for the budget.
+
+### 6.2 2026-12-13 recipe check
+
+A second sweep used a 6.4 MB source-disjoint code/docs corpus, `ctx=128`,
+`prefix=64`, batch 32, 300 tokenizer steps and 300 generator steps on the same
+RTX 4060 Laptop GPU. The tokenizer default now seeds codebooks from the first
+batch's residuals and scales dead-code recovery by occupancy. At step 100 this
+raised codebook usage from 5.3% to 51.6% and reconstruction accuracy from 95.1%
+to 99.8%. The 3-level ladder results were:
+
+| Profile | `free_bytes` | Teacher accuracy | 300 generator steps |
+| --- | --- | --- | --- |
+| reference defaults (`0.5`, `0.25`, robust 0) | 0.109 | 0.357 | 23.1 s |
+| corruption 0.7 + self-condition 0.5 | 0.151 | 0.271 | 29.7 s |
+| + sample-init codebooks and robust decoding | **0.165** | **0.400** | 30.5 s |
+| best profile with two sampled levels per micro-batch | 0.166 | 0.332 | **23.3 s** |
+
+On the 12-level paper ladder the corruption/self-conditioning change moved
+`free_bytes` from 0.091 to 0.119 at the same budget. The tokenizer changes were
+not re-run on the paper ladder. These are single-seed, short-run diagnostics on
+a different corpus from the 6.1 sweep; they support the direction of the new
+defaults, not a universal quality claim.
 
 ## 7. Implementation map
 
@@ -503,7 +578,7 @@ better trade than one per byte for a given corpus and deployment target.
   author      = {{Mariana contributors}},
   institution = {Mariana},
   year        = {2026},
-  version     = {2.3.2},
+  version     = {2.3.6},
   url         = {https://github.com/CYFARE/Mariana/blob/main/docs/whitepapers/ncm.md}
 }
 ```

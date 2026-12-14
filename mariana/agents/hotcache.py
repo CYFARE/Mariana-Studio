@@ -371,11 +371,17 @@ class ToolHotCache:
         self._lock = threading.Lock()
 
     @staticmethod
-    def key(scope: str, tool_id: str, signature: str, arguments) -> str:
-        """A stable key over the sandbox scope, tool, file signature and input."""
-        payload = json.dumps({"tool": tool_id, "input": arguments},
-                             sort_keys=True, default=str)
-        digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    def key(scope: str, tool_id: str, signature: str, arguments=None, *,
+            digest: str | None = None) -> str:
+        """A stable key over the sandbox scope, tool, file signature and input.
+
+        Callers that already hashed the canonical input may pass ``digest`` and
+        skip a second JSON serialisation.
+        """
+        if digest is None:
+            payload = json.dumps({"tool": tool_id, "input": arguments},
+                                 sort_keys=True, default=str, separators=(",", ":"))
+            digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
         return f"{scope}\x1f{tool_id}\x1f{signature}\x1f{digest}"
 
     def get(self, key: str) -> tuple[str, float] | None:

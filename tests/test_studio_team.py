@@ -81,6 +81,19 @@ def test_webrtc_signals_are_bounded_and_targeted(tmp_path):
         service.close()
 
 
+def test_the_owner_leaving_closes_the_room(tmp_path):
+    service = enabled_service(tmp_path)
+    try:
+        created = service.create("Owned", "Ada")
+        room_id = created["room"]["id"]
+        service.join(room_id, "Grace")
+        left = service.leave(room_id, created["member"]["id"], created["token"])
+        assert left["left"] is True and left["closed"] is True
+        assert service.rooms() == []
+    finally:
+        service.close()
+
+
 def test_room_limits_and_owner_close(tmp_path):
     service = enabled_service(tmp_path, max_rooms=1, max_members=2)
     try:
@@ -185,6 +198,97 @@ def test_unchanged_media_heartbeats_do_not_publish_events(tmp_path):
         after = sum(1 for event in service.room(room_id)["events"]
                     if event["type"] == "media")
         assert after == before == 1
+    finally:
+        service.close()
+
+
+def test_transport_probing_survives_a_container_without_a_home(monkeypatch):
+    from mariana.studio import team as team_module
+
+    monkeypatch.setattr(team_module, "_home_directory", lambda: None)
+    monkeypatch.setattr(team_module.shutil, "which", lambda name: None)
+    monkeypatch.setattr(team_module, "_serial_device_present", lambda: False)
+    available, reason = team_module._probe_transport("reticulum", set())
+    assert available is False
+    assert "Reticulum" in reason
+
+
+def test_an_event_stream_stops_when_its_member_leaves(tmp_path):
+    service = enabled_service(tmp_path)
+    try:
+        created = service.create("Events", "Ada")
+        room_id = created["room"]["id"]
+        joined = service.join(room_id, "Grace")
+        member_id = joined["member"]["id"]
+        cancelled = threading.Event()
+        stream = service.wait(room_id, 0, cancelled, timeout=0.1, viewer=member_id)
+        assert next(stream)["type"] == "room_created"
+        assert next(stream)["type"] == "member_joined"
+
+        service.leave(room_id, member_id, joined["token"])
+        service.chat(room_id, created["member"]["id"], created["token"],
+                     "this must not reach a departed member")
+        remaining = []
+        for event in stream:
+            remaining.append(event)
+            if len(remaining) > 8:
+                break
+        assert all(event["type"] != "chat" for event in remaining)
+    finally:
+        service.close()
+
+
+def test_signal_floods_are_rate_limited_but_a_goodbye_is_allowed(
+        tmp_path, monkeypatch):
+    from mariana.studio import team as team_module
+
+    service = enabled_service(tmp_path)
+    try:
+        created = service.create("Call", "Ada")
+        room_id = created["room"]["id"]
+        joined = service.join(room_id, "Grace")
+        member = joined["member"]
+        monkeypatch.setattr(team_module, "MAX_SIGNALS_PER_MINUTE", 3)
+        monkeypatch.setattr(team_module, "MAX_BYES_PER_MINUTE", 2)
+        for _ in range(3):
+            service.signal(room_id, member["id"], joined["token"], {
+                "kind": "ice", "candidate": {"candidate": "candidate:1"},
+            })
+        with pytest.raises(BadRequestError, match="Slow down"):
+            service.signal(room_id, member["id"], joined["token"], {
+                "kind": "ice", "candidate": {"candidate": "candidate:2"},
+            })
+        # A peer can still say goodbye after exhausting the SDP/ICE quota.
+        service.signal(room_id, member["id"], joined["token"], {"kind": "bye"})
+        service.signal(room_id, member["id"], joined["token"], {"kind": "bye"})
+        with pytest.raises(BadRequestError, match="goodbye"):
+            service.signal(room_id, member["id"], joined["token"], {"kind": "bye"})
+    finally:
+        service.close()
+
+
+def test_a_launched_remote_viewer_is_reaped(tmp_path, monkeypatch):
+    from mariana.studio import team as team_module
+
+    service = enabled_service(tmp_path)
+    waited = threading.Event()
+
+    class Process:
+        pid = 4321
+
+        def wait(self):
+            waited.set()
+            return 0
+
+    monkeypatch.setattr(service, "_os_access", lambda: True)
+    monkeypatch.setattr(team_module, "_viewer_command",
+                        lambda kind, host, port: ["viewer", host])
+    monkeypatch.setattr(team_module.subprocess, "Popen",
+                        lambda *args, **kwargs: Process())
+    try:
+        result = service.launch_remote("vnc", "127.0.0.1", 5900)
+        assert result["pid"] == 4321
+        assert waited.wait(2), "the viewer process was never reaped"
     finally:
         service.close()
 

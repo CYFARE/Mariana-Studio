@@ -334,6 +334,53 @@ def test_vectorized_corruption_and_masks():
             assert (block == block[0]).all()
 
 
+def test_full_causal_annealing_masks_every_row_with_the_triangle():
+    cfg = tiny_cfg(fast=False)
+    x = torch.randint(0, 256, (3, cfg.ctx_len + 1))
+    _, _, _, _, _, masks, _ = corrupt_batch(x, cfg, p_causal=1.0)
+    expected = make_causal_mask(cfg.ctx_len)
+    for b in range(x.shape[0]):
+        assert torch.equal(masks[b, 0], expected)
+
+
+def test_moe_reference_path_matches_the_explicit_expert_loop():
+    """The sorted reference dispatch must keep the per-expert math exact."""
+    from mariana.model import SparseMoEFFN
+
+    cfg = tiny_cfg()
+    cfg.dim = 32
+    cfg.mlp_mult = 2
+    cfg.use_moe = True
+    cfg.moe_experts = 3
+    cfg.moe_topk = 2
+    cfg.grouped_moe = False
+    torch.manual_seed(0)
+    moe = SparseMoEFFN(cfg)
+    x = torch.randn(2, 5, cfg.dim)
+    out, lb = moe(x)
+
+    flat = x.reshape(-1, cfg.dim)
+    probs = torch.softmax(moe.router(flat), dim=-1)
+    weights, top = probs.topk(cfg.moe_topk, dim=-1)
+    weights = weights / weights.sum(-1, keepdim=True).clamp_min(1e-9)
+    expected = torch.zeros_like(flat)
+    for expert in range(cfg.moe_experts):
+        rows, slot = (top == expert).nonzero(as_tuple=True)
+        if rows.numel() == 0:
+            continue
+        xe = flat[rows]
+        hidden = torch.nn.functional.silu(xe @ moe.gate[expert]) * (xe @ moe.up[expert])
+        expected.index_add_(
+            0, rows, (hidden @ moe.down[expert]) * weights[rows, slot].unsqueeze(-1)
+        )
+    torch.testing.assert_close(out.view(-1, cfg.dim), expected, atol=1e-5, rtol=1e-5)
+
+    counts = torch.bincount(top.reshape(-1), minlength=cfg.moe_experts).float()
+    fraction = counts / counts.sum().clamp_min(1.0)
+    expected_lb = cfg.moe_experts * (fraction * probs.mean(0)).sum()
+    torch.testing.assert_close(lb, expected_lb, atol=1e-6, rtol=1e-6)
+
+
 def test_grouped_weight_grad_matches_the_expert_loop():
     """Balanced and collapsed routing must both produce exact weight grads."""
     from mariana.model import _grouped_weight_grad
@@ -362,6 +409,33 @@ def test_fast_cli_and_checkpoint_default():
     args = parse_args(["train", "--legacy"])
     assert not cfg_from_args(args).fast_train
     assert not Config.from_dict({}).fast_train
+
+
+def test_quiet_attention_cli_and_config_round_trip():
+    args = parse_args(["train", "--quiet-attention"])
+    cfg = cfg_from_args(args)
+    assert cfg.quiet_attention
+    assert Config.from_dict(cfg.to_dict()).quiet_attention
+    assert not cfg_from_args(parse_args(["train"])).quiet_attention
+    assert not Config.from_dict({}).quiet_attention
+
+
+@pytest.mark.parametrize("fast", [True, False])
+def test_quiet_attention_trains_from_the_hybrid_mask(fast):
+    """Both objectives must train QuietAttention through explicit masks."""
+    cfg = tiny_cfg(fast=fast)
+    cfg.quiet_attention = True
+    model = MarianaLM(cfg)
+    x = torch.randint(0, 256, (2, cfg.ctx_len + 1))
+    inputs, targets, originals, times, region, mask, flex = corrupt_batch(x, cfg)
+    assert flex is None and mask is not None
+    causal = make_causal_mask(cfg.ctx_len).unsqueeze(0).unsqueeze(0)
+    losses = hybrid_losses(
+        model, inputs, targets, originals, times, region, mask, flex,
+        cfg, causal, cfg.max_loops,
+    )
+    assert torch.isfinite(losses["total"])
+    losses["total"].backward()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA grouped-MM test")

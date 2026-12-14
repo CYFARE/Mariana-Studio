@@ -69,6 +69,14 @@ def system_chromium() -> str:
     return ""
 
 
+def _home_directory() -> Path | None:
+    """The user's home, or ``None`` for a container without a passwd entry."""
+    try:
+        return Path.home()
+    except (RuntimeError, KeyError):
+        return None
+
+
 def cache_roots() -> list[Path]:
     """Every place a Playwright browser download may live."""
     roots = []
@@ -78,14 +86,18 @@ def cache_roots() -> list[Path]:
         # user cache, and the usual cache probe would wrongly report it missing.
         try:
             import playwright  # noqa: PLC0415 - optional dependency
-            roots.append(Path(playwright.__file__).resolve().parent
-                         / "driver" / "package" / ".local-browsers")
+            package = getattr(playwright, "__file__", None)
+            if package:
+                roots.append(Path(package).resolve().parent
+                             / "driver" / "package" / ".local-browsers")
         except ImportError:
             pass
     elif configured:
         roots.append(Path(configured).expanduser())
-    roots.extend((Path.home() / ".cache" / "ms-playwright",
-                  Path.home() / "Library" / "Caches" / "ms-playwright"))
+    home = _home_directory()
+    if home is not None:
+        roots.extend((home / ".cache" / "ms-playwright",
+                      home / "Library" / "Caches" / "ms-playwright"))
     local = os.environ.get("LOCALAPPDATA", "").strip()
     if local:
         roots.append(Path(local) / "ms-playwright")
@@ -104,7 +116,10 @@ def expected_browsers() -> list[str]:
         import playwright  # noqa: PLC0415 - optional dependency
     except ImportError:
         return []
-    manifest = (Path(playwright.__file__).resolve().parent / "driver" / "package"
+    package = getattr(playwright, "__file__", None)
+    if not package:
+        return []
+    manifest = (Path(package).resolve().parent / "driver" / "package"
                 / "browsers.json")
     try:
         data = json.loads(manifest.read_text(encoding="utf-8"))

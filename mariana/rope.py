@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import torch
 
+from .kernels import fused_rope
+
 
 def build_rope_angles(
     dim: int,
@@ -66,6 +68,48 @@ def precompute_rope(angles_pos, angles_time, times):
     return torch.cos(angles), torch.sin(angles)
 
 
+def rotate_pairs(x, cos, sin):
+    """Rotate interleaved dimension pairs of ``x`` by ``(cos, sin)``.
+
+    Three implementations, chosen once per call:
+
+    * a fused Triton kernel on CUDA (:mod:`mariana.kernels`);
+    * a complex64 multiply in fp32 -- one kernel tree instead of four strided
+      elementwise passes, measured 3-14x faster than the slice form;
+    * the portable slice assignment used everywhere else (ONNX, compile,
+      bf16/fp16 on CPU, non-CPU devices without a fused backend).
+
+    ``cos``/``sin`` broadcast against ``x[..., 0::2]``: in the model they are
+    ``(B, 1, T, D/2)``.  The fused paths treat them as constants.
+    """
+    fast = fused_rope(x, cos, sin)
+    if fast is not None:
+        return fast
+
+    compiler = getattr(torch, "compiler", None)
+    is_compiling = getattr(compiler, "is_compiling", None)
+    if (
+        not torch.onnx.is_in_onnx_export()
+        and not (is_compiling is not None and is_compiling())
+        and x.dtype == torch.float32
+        and cos.dtype == torch.float32
+        and sin.dtype == torch.float32
+        and x.shape[-1] % 2 == 0
+        and x.device.type in ("cpu", "cuda")
+    ):
+        half = x.shape[-1] // 2
+        pairs = x.contiguous().unflatten(-1, (half, 2))
+        rotated = torch.view_as_complex(pairs) * torch.complex(cos, sin)
+        return torch.view_as_real(rotated).flatten(-2)
+
+    x1 = x[..., 0::2]
+    x2 = x[..., 1::2]
+    x_out = torch.empty_like(x)
+    x_out[..., 0::2] = x1 * cos - x2 * sin
+    x_out[..., 1::2] = x1 * sin + x2 * cos
+    return x_out
+
+
 def apply_rope(x, angles_pos, angles_time, times, cos_sin=None):
     """Rotate adjacent (interleaved) dimension pairs.
 
@@ -76,14 +120,7 @@ def apply_rope(x, angles_pos, angles_time, times, cos_sin=None):
     if cos_sin is None:
         cos_sin = precompute_rope(angles_pos, angles_time, times)
     cos, sin = cos_sin
-
-    x1 = x[..., 0::2]
-    x2 = x[..., 1::2]
-
-    x_out = torch.empty_like(x)
-    x_out[..., 0::2] = x1 * cos - x2 * sin
-    x_out[..., 1::2] = x1 * sin + x2 * cos
-    return x_out
+    return rotate_pairs(x, cos, sin)
 
 
 def interleaved_to_neox_permutation(head_dim: int) -> torch.Tensor:

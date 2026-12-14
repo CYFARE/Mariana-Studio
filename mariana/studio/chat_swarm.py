@@ -183,7 +183,8 @@ class ChatSwarm:
             leader_model=leader_model,
             goal=_goal(messages),
             briefing=_briefing(messages[:-1], system_prompt, workspace, tools),
-            system=_guidance(system_prompt, tools, access.web, os_access)
+            system=_guidance(system_prompt, tools, access.web, os_access,
+                             files=access.files)
                    + ("\n\n" + loaded_skills if loaded_skills else ""),
             strategy=strategy,
             rounds=rounds,
@@ -350,7 +351,7 @@ class ChatSwarm:
                                     run_id="chat-swarm",
                                     permissions=request.permissions,
                                     **skill_options)
-                          if request.tools and request.workspace is not None else None),
+                          if request.tools else None),
                 limits=request.limits,
                 allow_write=request.allow_write,
                 allow_os_access=request.os_access,
@@ -558,6 +559,7 @@ def _summary(result: dict) -> dict:
             "depends_on": [str(value)[:48] for value in (item.get("depends_on") or [])[:12]
                            if value],
             "tool_retries": int(item.get("tool_retries") or 0),
+            "context_granted": int(item.get("context_granted") or 0),
             "elapsed": (round(ended - started, 2)
                         if isinstance(started, (int, float)) and isinstance(ended, (int, float))
                         else None),
@@ -601,6 +603,7 @@ def _summary(result: dict) -> dict:
         "leader": result.get("leader"),
         "model": result.get("model"),
         "summary": str(result.get("summary") or "")[:1_000],
+        "final": str(result.get("final") or "")[:8_000],
         "assembled": bool(result.get("assembled")),
         "agents": agents,
         "reviews": reviews,

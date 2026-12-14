@@ -28,8 +28,8 @@ Version comparison is numeric (`2.10.0` is newer than `2.9.9`), and a leading
 ## Studio
 
 Studio checks after boot and then on a daemon timer (every six hours by
-default; set `update_check_hours`, clamped to 1–168, to change it) and shows a
-non-modal panel when a release is available. A failed check backs off from two
+default; set the validated `update_check_hours` setting, 1–168, to change it)
+and shows a non-modal panel when a release is available. A failed check backs off from two
 minutes up to one hour and reports `retry_in`; a manual **Check again** bypasses
 the cache and the backoff. The panel follows the git job, shows the full release
 notes, and offers **Restart Studio** when it completes. It runs a local
@@ -60,11 +60,15 @@ modify anything.
 4. `git merge --ff-only origin/<branch>`
 5. Restores the stash. If the new release conflicts with the local work, the
    update still succeeds and the changes stay in `git stash` with a warning.
+   A failed, cancelled or interrupted fetch/merge restores the stash before the
+   command exits; if that restore conflicts, the changes stay in `git stash`
+   with the same warning, which the CLI prints and Studio records in the job.
 
 Only fast-forwards are allowed, so local commits are never merged or rewritten.
 Untracked files are ignored because a fast-forward aborts rather than
 overwriting them. If `git` asks for credentials the command fails instead of
-waiting for input (`GIT_TERMINAL_PROMPT=0`).
+waiting for input (`GIT_TERMINAL_PROMPT=0`). Git runs with a C locale and no
+pager, so a localized system cannot change how stash output is interpreted.
 
 If the checkout has diverged, the usual recovery is:
 

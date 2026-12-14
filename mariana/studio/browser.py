@@ -147,7 +147,12 @@ def _clean_url(value) -> str:
         # The panel's empty page. Clients echo the current URL back and must not
         # turn it into https://about:blank, which has no valid host and port.
         return "about:blank"
-    if any(char.isspace() for char in url) or any(ord(char) < 0x20 for char in url):
+    # Chrome normalizes a backslash to a path separator, so a URL such as
+    # ``http://example.com\@127.0.0.1`` can pass a hostname check and then reach
+    # localhost.  Reject the ambiguity instead of guessing how each engine parses it.
+    if "\\" in url:
+        raise BadRequestError("Browser URLs cannot contain backslashes; use / instead")
+    if any(char.isspace() or ord(char) < 0x20 or ord(char) == 0x7f for char in url):
         raise BadRequestError("Browser URLs cannot contain spaces or control characters")
     try:
         parsed = urllib.parse.urlparse(url)
@@ -177,6 +182,15 @@ def _optional_url(value) -> str | None:
     return _clean_url(text) if text else None
 
 
+_HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+# Chromium owns framing, connection and routing headers.  Letting a model set
+# Host would bypass the URL guard through a reverse proxy's virtual host.
+_MANAGED_HEADERS = frozenset({
+    "host", "content-length", "transfer-encoding", "connection", "upgrade",
+    "te", "trailer", "proxy-authorization", "proxy-authenticate",
+})
+
+
 def _clean_headers(value) -> dict:
     if value in (None, ""):
         return {}
@@ -188,8 +202,18 @@ def _clean_headers(value) -> dict:
     for key, item in value.items():
         name = str(key or "").strip()
         text = str(item if item is not None else "")
-        if not name or len(name) > 100 or len(text) > 4_000:
-            raise BadRequestError("Every header needs a name and a value under 4,000 characters")
+        if not name or len(name) > 100 or not _HEADER_NAME.fullmatch(name):
+            raise BadRequestError(
+                "Every custom header name must be a valid HTTP token under 100 characters")
+        if name.lower() in _MANAGED_HEADERS:
+            raise BadRequestError(
+                f"The {name} header is managed by the browser and cannot be overridden")
+        if len(text) > 4_000 or any(
+                (ord(char) < 0x20 and char != "\t") or ord(char) == 0x7f
+                for char in text):
+            raise BadRequestError(
+                "Custom header values cannot contain line breaks or control characters "
+                "and must stay under 4,000 characters")
         cleaned[name] = text
     return cleaned
 
@@ -399,6 +423,8 @@ class PlaywrightEngine:
 
     def _with_guard(self, guard, allow_private: bool, action):
         if guard is None:
+            # A normal panel navigation is an explicit opt-in; it lifts any guard
+            # left by an earlier agent call.
             self._guard = None
             self._allow_private = True
             return action()
@@ -407,16 +433,19 @@ class PlaywrightEngine:
         try:
             return action()
         finally:
-            # Wait briefly so JavaScript requested by the page is still seen by
-            # the route handler, then release the guard for ordinary browsing.
+            # Wait briefly so background requests started by the page are seen.
+            # The guard then stays installed until the next plain navigation:
+            # releasing it here let a delayed timer fetch a private address after
+            # the agent call returned, and the page (not the agent) received it.
             try:
                 page = self.page
                 if page is not None:
                     page.wait_for_timeout(250)
             except Exception:  # noqa: BLE001
                 pass
-            self._guard = None
-            self._allow_private = True
+            if allow_private:
+                self._guard = None
+                self._allow_private = True
 
     # -- navigation -------------------------------------------------------
     def _safe_url(self) -> str:
@@ -1463,6 +1492,14 @@ class BrowserService:
                     self._frame = None
                     self._frame_meta = {}
                     self._frame_at = 0.0
+                    closed = self._closed
+            if not closed:
+                # The worker owns Playwright, so ask it to stop the dead driver
+                # instead of leaving the process behind until the next Open.
+                try:
+                    self._put(0, "reap", {}, _Box(), timeout=0.5)
+                except queue.Full:
+                    pass
         with self._lock:
             state = dict(self._state)
             viewport = dict(state.get("viewport") or VIEWPORT)
@@ -1619,6 +1656,10 @@ class BrowserService:
                         self._state.update({"running": False, "url": "", "title": "",
                                             "started_at": None, "last_error": ""})
                     self._drop_frame()
+                    result = {"running": False}
+                elif name == "reap":
+                    if engine is not None and not getattr(engine, "running", True):
+                        engine = self._lost(engine)
                     result = {"running": False}
                 else:
                     if engine is None:

@@ -44,6 +44,15 @@ class ResidualQuantizer(nn.Module):
         emb = self.embeddings[level]
         cluster = getattr(self, f"cluster_{level}")
         ema_sum = getattr(self, f"ema_sum_{level}")
+        if self.updates == 0 and vectors.shape[0] >= self.codebook_size:
+            # Random N(0, 1) entries are far off the encoder's manifold and
+            # leave most codes unused for hundreds of updates.  One batch of
+            # residual vectors is a free, correctly scaled initialization.
+            chosen = torch.randperm(vectors.shape[0], device=vectors.device)
+            centers = vectors[chosen[:self.codebook_size]].clone()
+            emb.weight.copy_(centers)
+            ema_sum.copy_(centers)
+            cluster.fill_(1.0)
         counts = torch.bincount(indices, minlength=self.codebook_size).float()
         sums = torch.zeros_like(ema_sum).index_add_(0, indices, vectors)
         cluster.mul_(self.decay).add_(counts, alpha=1.0 - self.decay)
@@ -54,7 +63,11 @@ class ResidualQuantizer(nn.Module):
 
         if not recover:
             return
-        dead = cluster < self.dead_threshold
+        # An absolute cluster mass is not comparable across batch sizes or
+        # level lengths.  Scale the dead threshold by the expected count so a
+        # code is recovered when it is underused for its own level.
+        expected = max(1.0, vectors.shape[0] / self.codebook_size)
+        dead = cluster < self.dead_threshold * expected
         ranks = dead.long().cumsum(0) - 1
         errors = distances.gather(1, indices[:, None]).squeeze(1)
         order = errors.argsort(descending=True)
@@ -83,9 +96,13 @@ class ResidualQuantizer(nn.Module):
         recover = update and self.dead_threshold > 0 and bool(self.updates >= 10)
         for level, length in enumerate(self.levels):
             down, flat, distances, indices = self._nearest(residual, level)
-            if update:
-                self._update(level, flat.detach(), indices, distances.detach(), recover)
             codes.append(indices.view(B, length))
+            # Look up the assigned entries *before* the EMA update.  Updating
+            # first changed the embeddings, so this batch's reconstruction and
+            # VQ loss were measured against entries that did not produce the
+            # codes.  Later levels own a different codebook and consume only
+            # this level's contribution, so updating here is exact and keeps
+            # the large distance matrices from piling up until the loop ends.
             quantized = self.embeddings[level](codes[-1])
             if level == 0:
                 quantized = down + (quantized - down).detach()
@@ -97,6 +114,8 @@ class ResidualQuantizer(nn.Module):
             usages.append((counts > 0).float().mean())
             probs = counts / counts.sum().clamp_min(1.0)
             perplexities.append(torch.exp(-(probs * probs.clamp_min(1e-9).log()).sum()))
+            if update:
+                self._update(level, flat.detach(), indices, distances.detach(), recover)
         if update:
             self.updates.add_(1)
         return codes, partials, usages, perplexities
@@ -123,8 +142,12 @@ class ResidualQuantizer(nn.Module):
             selected = stacked.gather(
                 1, cutoffs.view(B, 1, 1, 1).expand(-1, 1, *z.shape[1:])
             ).squeeze(1)
+            # Only these rows need an extra decoder pass: a full cutoff makes
+            # the selected latent identical to the final latent.
+            truncated_rows = cutoffs < (K - 1)
         else:
             selected = full
+            truncated_rows = torch.zeros(B, dtype=torch.bool, device=z.device)
         if self.all_levels:
             target = z.unsqueeze(1)
             commitment = (target - stacked.detach()).square().mean(dim=(0, 2, 3))
@@ -148,7 +171,7 @@ class ResidualQuantizer(nn.Module):
             "usage": torch.stack(usages).mean(),
             "perplexity": torch.stack(perplexities).mean() / self.codebook_size,
         }
-        return selected, full, codes, vq_loss, metrics
+        return selected, full, codes, vq_loss, metrics, truncated_rows
 
     @torch.no_grad()
     def encode(self, z):

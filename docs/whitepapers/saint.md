@@ -1,6 +1,6 @@
 # SAINT: structured, adaptive, hierarchical, reinforced thought
 
-**Whitepaper · Mariana v2.3.2 · 2026-11-20**
+**Whitepaper · Mariana v2.3.6 · 2026-12-14**
 
 | | |
 | --- | --- |
@@ -28,6 +28,11 @@ child blocks, variational continuous slots with refinement, and a
 REINFORCE-style policy gradient on the code decisions. A zero-gated
 cross-attention sublayer lets the diffusion draft read the same memory without
 making the ordinary AR or export path depend on it.
+
+The optional v2 layout (Section 3.4.1) adds a bidirectional parent path,
+parent-only hierarchy dropout, parent-code reconstruction, and thought-prefix
+training, so every compute depth becomes a valid operating point. It is opt-in;
+a v1 checkpoint keeps its exact parameter layout and training distribution.
 
 This paper describes the mechanism and the evaluation protocol, not a capability
 result. Earlier tiny experiments with the legacy fixed code found that natural
@@ -174,6 +179,56 @@ symbols, continuous slots, and parents as distinct memory types with type
 embeddings; this is a two-level learned tree, not a flat codebook with a
 hierarchical label attached.
 
+#### 3.4.1 Bidirectional tree and prefix training (v2)
+
+The first SAINT layout trained the parent level as a side objective: parents were
+pooled and decoded, but nothing forced the decoder to read them, and the
+parent-to-child reconstruction used `parent_hidden` rather than the sampled
+parent code the decoder actually sees. `--latent-v2` closes those gaps with four
+opt-in mechanisms. All four default off, so a v1 SAINT checkpoint keeps its
+parameter layout and training distribution.
+
+**Parent-only hierarchy dropout.** With probability
+`latent_parent_only_prob`, a row's memory keeps only its parent symbols; the
+child symbols and continuous slots are masked. The compressed decoder must then
+recover the continuation from the tree's coarse level, which turns the hierarchy
+from a side loss into a functional channel. Rows with no valid parent are never
+selected, so the memory cannot become empty.
+
+**Parent-to-child modulation.** After parents are sampled, each parent code is
+projected back onto the child slots in its block through a scalar zero-gated
+residual:
+
+$$
+z'_i = z_i + \tanh(g)\,W_{\mathrm{topdown}}\,p_{\lfloor i/K \rfloor}.
+$$
+
+`g = 0` at initialisation, so the first forward is identical to v1 and a warm
+start is exact. The gate moves when the downstream loss benefits from a top-down
+signal, and only then does the projection receive a non-zero gradient.
+
+**Parent-code reconstruction.** The decoder reads the sampled parent embedding,
+not the pooled parent hidden state. v2 therefore also reconstructs child symbols
+from the parent code with the same readout:
+
+$$
+\mathcal{L}_{\mathrm{code}} =
+  \frac{1}{|C|}\sum_{i\in C}
+  \mathrm{CE}(\mathrm{Readout}(e_{p_{\lfloor i/K\rfloor}}), s_i).
+$$
+
+This aligns the discrete parent codebook with the memory the decoder consumes.
+The term is controlled by `w_latent_code_recon` and leaves v1 unchanged at zero.
+
+**Thought-prefix training.** With probability `latent_prefix_prob` on a natural
+batch, v2 samples a shorter thought limit before the thought loop. The loop,
+parents, masks, and decoder memory are all built from that prefix, so the model
+trains on every compute depth instead of only the full maximum. The EOS policy
+still sees full-length batches on the remaining fraction. Synthetic recall and
+grammar batches always keep the full budget, because a truncated table is not a
+fair retrieval task. Prefix training also reduces thought-loop compute in
+proportion to the sampled limit.
+
 ### 3.5 Channel dropout
 
 During training, discrete and continuous channels are dropped independently per
@@ -243,6 +298,12 @@ The local window is additionally masked with probability
 `latent_window_dropout` during training, which forces reconstruction through the
 memory instead of a copy of the recent bytes.
 
+With v2's `latent_prefix_prob`, the encoder may stop the thought loop at a
+sampled short limit before the memory is built. The decoder then predicts the
+same continuation from a shorter tree; every prefix length is a valid operating
+point, and the thought-loop compute follows the sampled limit. Synthetic recall
+and grammar batches keep the full limit.
+
 ### 4.3 Regularizers and structure
 
 The complete latent objective adds
@@ -254,6 +315,7 @@ $$
   w_{\text{entropy}}\,\mathcal{L}_{\text{alphabet entropy}} +
   w_{\text{grammar}}\,\mathcal{L}_{\text{grammar}} \\
   &+ w_{\text{hierarchy}}\,\mathcal{L}_{\text{hier}} +
+  w_{\text{code}}\,\mathcal{L}_{\text{code}} +
   w_{\text{kl}}\,\mathcal{L}_{\text{KL}} +
   w_{\text{rl}}\,\mathcal{L}_{\text{policy}} +
   w_{\text{value}}\,\mathcal{L}_{\text{value}} \\
@@ -263,9 +325,10 @@ $$
 $$
 
 `L_grammar` combines next-symbol, pair-composition, order, and next-parent
-losses. The first entropy term is the marginal content-symbol distribution; the
-second is the normalized conditional action entropy. Together they encourage the
-policy to use the alphabet without collapsing to a single symbol. `L_KL` is the
+losses. `L_code` is the v2 parent-code reconstruction; it is zero in v1. The
+first entropy term is the marginal content-symbol distribution; the second is
+the normalized conditional action entropy. Together they encourage the policy
+to use the alphabet without collapsing to a single symbol. `L_KL` is the
 continuous-slot penalty above. `L_value` is the critic loss described next.
 
 ### 4.4 Policy learning on the code
@@ -371,6 +434,25 @@ between the compressed decoder's continuation loss and the ordinary AR loss.
 A small gap means the memory is nearly as good as the full context; a gap near
 zero *and* a zero blank-memory penalty means the memory is being ignored.
 
+#### 6.1.1 SAINT v2 ablations
+
+Run the v1 (`--latent`) and v2 (`--latent-v2`) arms with the same seed, data,
+steps and checkpoint budget. Then change one switch at a time:
+
+- `--latent-prefix-prob 0 / 0.25 / 0.5 / 1.0`: quality at shorter memories and
+  the `lat_steps` compute distribution. A prefix gain is real only if `lat`
+  stays close to the full-length run while `lat_steps` falls.
+- `--latent-parent-only-prob 0 / 0.1 / 0.25`: whether the parent level alone
+  carries the continuation. The hierarchy is functional if the parent-only
+  decode loss falls faster than the v1 side-loss term alone would predict.
+- `--latent-topdown` off/on: inspect `parent_gate` after training. A gate that
+  remains near zero means the bottom-up path was sufficient.
+- `--w-latent-code-recon 0 / 0.05 / 0.1`: alignment between the sampled parent
+  codebook and the child symbols the decoder reconstructs.
+
+A v2 result is credible only at matched steps *and* when the blank/shuffled/
+random memory ablations degrade by more than they do in v1.
+
 ### 6.2 Adaptation
 
 Compare `lat_len`, `lat_stop`, and return on easy repeated text, natural text,
@@ -400,6 +482,10 @@ used in development is a correctness check, not a language-quality result.
 - **No capability result.** The paper describes a training harness. It does not
   claim emergent language, systematic compositionality, or better sample
   efficiency.
+- **v2 is structurally tested, not capability-tested.** No completed run in
+  this repository shows that prefix training, parent-only dropout, the top-down
+  tree, or parent-code reconstruction improves quality. Use Section 6.1.1 and
+  report matched-step results.
 - **Policy-gradient noise.** REINFORCE-style learning can be high variance.
   Adaptive halting can collapse to too few or too many thoughts.
 - **Channel bypass.** A continuous channel can bypass the discrete code even
@@ -474,7 +560,7 @@ ablations needed to test whether the structure actually helps.
   author      = {{Mariana contributors}},
   institution = {Mariana},
   year        = {2026},
-  version     = {2.3.2},
+  version     = {2.3.6},
   url         = {https://github.com/CYFARE/Mariana/blob/main/docs/whitepapers/saint.md}
 }
 ```

@@ -17,6 +17,7 @@ from pathlib import Path
 
 from .. import __version__
 from ..update import (
+    GIT_ENVIRONMENT,
     RELEASES_URL,
     UpdateError,
     apply_update,
@@ -34,6 +35,19 @@ MIN_RETRY_SECONDS = 120.0
 MAX_RETRY_SECONDS = 3600.0
 DEFAULT_INTERVAL_HOURS = 6.0
 MAX_INTERVAL_HOURS = 168.0
+
+
+def _restart_arguments() -> list[str]:
+    """The argv that reruns this Studio process.
+
+    ``python -m mariana studio`` leaves ``.../mariana/__main__.py`` in
+    ``sys.argv[0]``.  Running that file directly breaks its relative imports,
+    so a runpy start is restored as ``-m mariana`` instead.
+    """
+    script = Path(sys.argv[0]) if sys.argv else Path()
+    if script.name == "__main__.py" and script.parent.name == "mariana":
+        return [sys.executable, "-m", "mariana", *sys.argv[1:]]
+    return [sys.executable, *sys.argv]
 
 
 class UpdateService:
@@ -77,8 +91,17 @@ class UpdateService:
             hours = DEFAULT_INTERVAL_HOURS
         return max(3600.0, min(MAX_INTERVAL_HOURS, hours) * 3600.0)
 
+    def _next_wait(self) -> float:
+        """Seconds until the next automatic check, honouring a failure backoff."""
+        wait = self._interval()
+        with self._lock:
+            retry = self._retry_at - time.monotonic()
+        if retry <= 0:
+            return wait
+        return min(wait, max(1.0, retry))
+
     def _auto_loop(self) -> None:
-        while not self._stop.wait(self._interval()):
+        while not self._stop.wait(self._next_wait()):
             if self._closed or not self._auto_check():
                 continue
             try:
@@ -93,7 +116,11 @@ class UpdateService:
             return True
 
     def _cache_fresh(self) -> bool:
-        return self._result is not None and time.monotonic() - self._checked_at < CACHE_SECONDS
+        # A failed check is never "fresh": its retry window is the backoff below,
+        # not the normal cache lifetime, so the timer can try again after it.
+        if self._result is None or self._result.get("error"):
+            return False
+        return time.monotonic() - self._checked_at < CACHE_SECONDS
 
     def start_check(self, force: bool = False) -> bool:
         """Start one background check; return whether a thread was started."""
@@ -177,7 +204,7 @@ class UpdateService:
             "checking": checking,
             "auto_check": auto,
             "restart_required": self._restart_required or local != __version__,
-            "restart_command": f"{sys.executable} {' '.join(sys.argv)}",
+            "restart_command": " ".join(_restart_arguments()),
             "git": {"available": git_available(), "checkout": is_git_checkout(self.root)},
             "releases_url": RELEASES_URL,
             "job": latest_job,
@@ -186,7 +213,10 @@ class UpdateService:
     # -- update ----------------------------------------------------------
     def apply(self) -> dict:
         """Start the git update job (or return the one already running)."""
+        current = local_version(self.root)
         with self._lock:
+            if self._closed:
+                raise ConflictError("Studio is shutting down; start it again by hand")
             if self._thread is not None and self._thread.is_alive():
                 raise ConflictError("An update check is still running; try again once it finishes")
             active = self.registry.active("update")
@@ -198,20 +228,38 @@ class UpdateService:
             if result.get("error"):
                 raise ConflictError("The last update check failed; fix the connection and check again")
             if not result.get("update_available"):
-                raise ConflictError(f"Mariana Studio {local_version(self.root)} is already up to date")
-            if not is_git_checkout(self.root):
-                raise BadRequestError(
-                    f"This copy is not a git checkout; download the new release from {RELEASES_URL}"
-                )
-            if self.run_git is None and not git_available():
-                raise UnavailableError(
-                    "git is not installed; install git and try again, or download the new release"
-                )
-            preflight = preflight_update(self.root, runner=self.run_git)
-            if not preflight.get("ok"):
-                reasons = ", ".join(preflight.get("reasons") or ["the checkout is not ready"])
-                raise ConflictError(f"The checkout cannot be updated: {reasons}. Switch from a "
-                                    "detached HEAD to a branch (git switch main), then try again.")
+                raise ConflictError(f"Mariana Studio {current} is already up to date")
+
+        # Checks and preflight run git; keep them outside the manager lock so a
+        # status request never waits for the checkout scan.
+        if not is_git_checkout(self.root):
+            raise BadRequestError(
+                f"This copy is not a git checkout; download the new release from {RELEASES_URL}"
+            )
+        if self.run_git is None and not git_available():
+            raise UnavailableError(
+                "git is not installed; install git and try again, or download the new release"
+            )
+        preflight = preflight_update(self.root, runner=self.run_git)
+        if not preflight.get("ok"):
+            reasons = ", ".join(preflight.get("reasons") or ["the checkout is not ready"])
+            hint = (" Switch from a detached HEAD to a branch (git switch main), then try again."
+                   if preflight.get("detached") else "")
+            raise ConflictError(f"The checkout cannot be updated: {reasons}.{hint}")
+
+        with self._lock:
+            if self._closed:
+                raise ConflictError("Studio is shutting down; start it again by hand")
+            if self._thread is not None and self._thread.is_alive():
+                raise ConflictError(
+                    "An update check started while preparing the update; try again once it finishes")
+            active = self.registry.active("update")
+            if active:
+                return {"job": active[0], "started": False}
+            result = self._result
+            if result is None or not result.get("update_available"):
+                raise ConflictError(
+                    "The update status changed while preparing the job; check for updates again")
             release = result.get("release") or {}
             job = self.registry.create("update", "Update Mariana Studio", meta={
                 "from": result.get("local_version"),
@@ -233,10 +281,14 @@ class UpdateService:
                 if on_line:
                     on_line(text)
 
+            # Restoring the user's stashed work is a cleanup step: it must still
+            # run after a cancel request terminated the update itself.
+            restoring = command[:3] == ["git", "stash", "pop"]
             code = self.registry.run_process(
                 job, command, cwd=self.root,
-                env={"GIT_TERMINAL_PROMPT": "0", "GIT_MERGE_AUTOEDIT": "no"},
+                env=GIT_ENVIRONMENT,
                 on_line=collect,
+                check_cancel=not restoring,
             )
             return code, "\n".join(lines)
 
@@ -246,16 +298,28 @@ class UpdateService:
         try:
             outcome = apply_update(self.root, runner=self.run_git or run, on_step=step)
         except UpdateError as error:
+            if job.cancel_requested:
+                # The job registry records a cancelled job without its error, so
+                # keep the cleanup failure (for example a failed stash restore) in
+                # the log where the user can still find it.
+                job.log(f"WARNING: {error}")
             raise RuntimeError(str(error)) from None
 
         with self._lock:
             self._result = None
             self._checked_at = 0.0
-            self._restart_required = bool(outcome.get("updated"))
+            # A later no-op update must not erase a restart that an earlier
+            # update already required but the user has not performed yet.
+            self._restart_required = self._restart_required or bool(outcome.get("updated"))
         warning = str(outcome.get("warning") or "").strip()
-        stage = "Update installed — restart Studio" if outcome.get("updated") else "Already up to date"
-        if warning:
-            stage = "Update installed — local changes kept in git stash"
+        if outcome.get("updated"):
+            stage = "Update installed — restart Studio"
+            if warning:
+                stage = "Update installed — local changes kept in git stash"
+        else:
+            stage = "Already up to date"
+            if warning:
+                stage = "Already up to date — local changes kept in git stash"
         job.update(stage=stage, current=3, total=3)
         if warning:
             job.update(warning=warning)
@@ -269,14 +333,15 @@ class UpdateService:
         browser can show its reconnect notice.  ``sys.argv`` is reused, which
         keeps the original host, port and browser flags.
         """
-        if os.environ.get("MARIANA_NO_RESTART") == "1":
+        if os.environ.get("MARIANA_NO_RESTART", "").strip().lower() in {
+                "1", "true", "yes", "on"}:
             raise ConflictError(
                 "Restart is disabled in this environment (MARIANA_NO_RESTART=1); "
                 "stop and start Studio by hand.")
         with self._lock:
             if self._closed:
                 raise ConflictError("Studio is shutting down; start it again by hand")
-        command = [sys.executable, *sys.argv]
+        command = _restart_arguments()
         thread = threading.Thread(
             target=self._restart_process, name="studio-restart", daemon=True)
         thread.start()
@@ -289,7 +354,7 @@ class UpdateService:
             sys.stderr.flush()
         except Exception:  # noqa: BLE001 - flushing must not block the restart
             pass
-        os.execv(sys.executable, [sys.executable, *sys.argv])
+        os.execv(sys.executable, _restart_arguments())
 
     # -- lifecycle -------------------------------------------------------
     def close(self) -> None:

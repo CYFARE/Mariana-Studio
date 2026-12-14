@@ -99,11 +99,16 @@ and editing text:
   `browser.screenshot` saves a page image in the sandbox and returns its path,
   dimensions and local analysis. Both require Playwright and OS access; the
   Playwright path also aborts private-address requests made by page JavaScript,
-  not only the URL the model supplied. In the IDE, `browser.fetch`,
-  `browser.act` and `browser.screenshot` use the user's persistent browser
-  panel instead of a throw-away context, and `url` may be omitted to work on
-  the authenticated page already open. Cookies stay in the panel's profile and
-  are never returned to the model. See `docs/ide.md`.
+  not only the URL the model supplied. On the shared panel that guard stays
+  installed until the next plain navigation, so a delayed page request cannot
+  slip out after the tool call returned. URLs containing backslashes or control
+  characters are rejected before either path sees them, and custom headers are
+  validated and may not replace client-managed fields such as `Host` or
+  `Content-Length`. In the IDE, `browser.fetch`, `browser.act` and
+  `browser.screenshot` use the user's persistent browser panel instead of a
+  throw-away context, and `url` may be omitted to work on the authenticated page
+  already open. Cookies stay in the panel's profile and are never returned to
+  the model. See `docs/ide.md`.
 - `browser.dom`, `browser.eval`, `browser.context` and `browser.session` add
   direct DOM reads and mutations, page JavaScript, tabs/viewport/headers/media
   context control, and redacted cookie/storage plus named session snapshots.
@@ -277,6 +282,43 @@ one editor per file in the first wave. Planning
 output grows with the team size, and reports from more than 12 agents are
 condensed in parallel groups before the final synthesis, so every member stays
 represented without exceeding the leader's prompt.
+
+#### Execution core: threads, waits and working memory
+
+The coordinator's own CPU is part of a swarm's latency, so the core is built
+around a few cheap primitives rather than polling:
+
+- **Provider calls** run on a bounded pool of reusable daemon workers. A call
+  no longer creates and joins a thread; a call that misses its deadline is
+  abandoned and its worker replaced, up to a hard multiple of the
+  model-concurrency limit, so a client that ignores its socket timeout cannot
+  monopolise the pool or create unbounded threads.
+- **Member phases** wait on one completion event. The previous loop joined
+  every worker with a 20 ms timeout, which woke the coordinator up to 50 times
+  per second per thread just to re-check cancellation and the deadline.
+- **Shared memory** keeps the blackboard in an insertion-ordered dict with a
+  per-key `(version, terms, haystack)` cache. A write drops one slot in O(1)
+  instead of scanning every cached token set, digest/recall render and tokenise
+  outside the lock, and recall takes an entry snapshot before scoring. A long
+  recall no longer blocks every writer or the `epoch` check.
+- **Working memory** uses a deque for context-bank eviction, caches each item's
+  lowercase haystack, and shares one anchor extraction between the evidence
+  index and the context bank instead of scanning the same observation twice.
+  Graph coverage/frontier/contributors and trace stats/agents/tools are cached
+  by revision; mission events no longer rescan a 600-entry ledger several times
+  per second.
+- **Tool dispatch** resolves ability types through a fixed id map, computes one
+  canonical compact JSON signature and SHA-256 per call and reuses it for both
+  the run cache and the cross-run hot cache, and finds reply JSON with
+  `str.find` + `JSONDecoder.raw_decode` instead of copying the remaining reply
+  for every brace. Members use a `slots=True` dataclass; channel history and the
+  timeline copy only the requested tail.
+
+On the reference RTX 4060 laptop (CPython 3.14.10, GIL lane), an instant-gateway
+8-member plan with three tool turns per member and one peer-review round measured
+**370 ms median before and 255 ms after (1.45x)** across nine runs each. This
+isolates orchestration CPU: a real run is dominated by provider latency, and the
+free-threaded lane can use the newly shorter critical sections in parallel.
 
 Member prompts separate immutable instructions, tool descriptions and briefing
 from mutable state. Peer digests, the blackboard, the member plan, unread

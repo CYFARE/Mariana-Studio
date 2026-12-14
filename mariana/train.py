@@ -192,7 +192,9 @@ def corrupt_batch(x, cfg: Config, max_t: float = 1.0, p_causal: float = 0.0,
     noise = torch.rand(B, L, device=work_device)
     mask_hit = draft & (noise < p_mask)
     random_hit = draft & ~mask_hit & (noise < p_mask + 0.1)
-    inputs = torch.where(mask_hit, torch.full_like(inputs, cfg.mask_token), inputs)
+    # ``inputs`` is already a private clone, so the mask fill can be in place
+    # and skip a full-size temporary.
+    inputs.masked_fill_(mask_hit, cfg.mask_token)
     random_bytes = torch.randint(0, 256, inputs.shape, device=work_device)
     inputs = torch.where(random_hit, random_bytes, inputs)
 
@@ -212,8 +214,10 @@ def corrupt_batch(x, cfg: Config, max_t: float = 1.0, p_causal: float = 0.0,
         block_end = ((q - cutoffs[:, None, None]).clamp_min(0) // cfg.block_size + 1)
         block_end = block_end * cfg.block_size + cutoffs[:, None, None]
         block_end = block_end.clamp_max(L)
-        allow = causal | (draft.unsqueeze(2) & (kv < block_end))
-        allow = torch.where(causal_only[:, None, None], causal, allow)
+        # Fold the per-row causal-only annealing into the draft row selector so
+        # the full (B, L, L) tensor does not need a second ``where`` pass.
+        row_draft = draft.unsqueeze(2) & ~causal_only[:, None, None]
+        allow = causal | (row_draft & (kv < block_end))
         attn_mask = allow.unsqueeze(1)  # (B,1,L,L)
 
     return inputs, targets, originals, times, region, attn_mask, flex_bm
@@ -489,8 +493,9 @@ def _merge_latent_losses(losses, lat):
     losses["lat_recall"] = lat["lat_recall"]
     for key in (
         "lat_grammar_task", "lat_grammar", "lat_pair", "lat_order", "lat_hier",
-        "lat_rl", "lat_value", "lat_reward", "lat_kl", "lat_len", "lat_parents",
-        "lat_stop", "lat_moe_lb",
+        "lat_hier_code", "lat_rl", "lat_value", "lat_reward", "lat_kl",
+        "lat_len", "lat_steps", "lat_parents", "lat_stop", "lat_moe_lb",
+        "lat_gate",
     ):
         if key in lat:
             losses[key] = lat[key]
@@ -840,6 +845,18 @@ def train(args, cfg: Config, device) -> MarianaLM:
                 f"grammar {cfg.latent_grammar_prob:.0%} | RL {cfg.w_latent_rl} | "
                 f"diffusion {'on' if cfg.latent_diffusion else 'off'}"
             )
+            if (
+                cfg.latent_topdown
+                or cfg.latent_prefix_prob > 0.0
+                or cfg.latent_parent_only_prob > 0.0
+                or cfg.w_latent_code_recon > 0.0
+            ):
+                print(
+                    f"SAINT v2: top-down {'on' if cfg.latent_topdown else 'off'} | "
+                    f"prefix p={cfg.latent_prefix_prob:.2f} | "
+                    f"parent-only p={cfg.latent_parent_only_prob:.2f} | "
+                    f"code-recon w={cfg.w_latent_code_recon:g}"
+                )
 
     if cfg.use_axiom:
         print(
@@ -921,39 +938,50 @@ def train(args, cfg: Config, device) -> MarianaLM:
         try:
             model.load_state_dict(source["model"])
         except (KeyError, RuntimeError) as error:
+            allowed_prefixes = []
             if cfg.cf_loopt:
-                # Warm-starting CF-LoopT from a baseline checkpoint is safe:
-                # every new path is zero-gated, so the first forward is the
-                # base model. Refuse any other shape mismatch.
-                try:
-                    incompatible = model.load_state_dict(
-                        source["model"], strict=False
-                    )
-                except RuntimeError as second:
-                    raise ValueError(
-                        f"{init_from} does not match the current model configuration "
-                        f"({second}); use the checkpoint's own config or start fresh"
-                    ) from second
-                missing = [
-                    key for key in incompatible.missing_keys
-                    if not key.startswith("cf_loopt.")
-                ]
-                if missing or incompatible.unexpected_keys:
-                    raise ValueError(
-                        f"{init_from} does not match the current model configuration "
-                        f"({error}); use the checkpoint's own config or start fresh"
-                    ) from error
+                allowed_prefixes.append("cf_loopt.")
+            if cfg.latent_topdown:
+                allowed_prefixes += ["parent_to_child.", "parent_gate"]
+            if not allowed_prefixes:
+                raise ValueError(
+                    f"{init_from} does not match the current model configuration "
+                    f"({error}); use the checkpoint's own config or start fresh"
+                ) from error
+            # Warm-starting a zero-gated extension is safe: the new path starts
+            # at an identity, so the first forward is the base model. Refuse any
+            # other shape mismatch.
+            try:
+                incompatible = model.load_state_dict(
+                    source["model"], strict=False
+                )
+            except RuntimeError as second:
+                raise ValueError(
+                    f"{init_from} does not match the current model configuration "
+                    f"({second}); use the checkpoint's own config or start fresh"
+                ) from second
+            missing = [
+                key for key in incompatible.missing_keys
+                if not any(key.startswith(prefix) for prefix in allowed_prefixes)
+            ]
+            if missing or incompatible.unexpected_keys:
+                raise ValueError(
+                    f"{init_from} does not match the current model configuration "
+                    f"({error}); use the checkpoint's own config or start fresh"
+                ) from error
+            if cfg.cf_loopt:
                 print(
                     "CF-LoopT warm start: base weights loaded; loop-state "
                     "parameters are zero-initialised and the auxiliary exit "
                     "head is freshly initialised, so the main forward is "
                     "unchanged."
                 )
-            else:
-                raise ValueError(
-                    f"{init_from} does not match the current model configuration "
-                    f"({error}); use the checkpoint's own config or start fresh"
-                ) from error
+            if cfg.latent_topdown:
+                print(
+                    "SAINT v2 warm start: base weights loaded; the "
+                    "parent-to-child tree is zero-gated, so the first forward "
+                    "is unchanged."
+                )
         print(
             f"Initialized from {init_from} (step {source.get('step', '?')}); "
             "optimizer and step counter reset"

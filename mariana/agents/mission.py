@@ -70,6 +70,7 @@ CONVERGENCE_WINDOW = 4
 
 _TOKEN = re.compile(r"[a-z0-9][a-z0-9_./\\-]{1,63}")
 _SPACE = re.compile(r"\s+")
+_PART = re.compile(r"[_./\\-]+")
 _STOPWORDS = frozenset({
     "the", "and", "for", "with", "that", "this", "from", "into", "then", "than",
     "are", "was", "were", "has", "have", "had", "not", "but", "you", "your",
@@ -124,7 +125,7 @@ def _terms(text: str) -> list[str]:
         if token not in seen:
             seen.add(token)
             found.append(token)
-        for part in re.split(r"[_./\\-]+", token):
+        for part in _PART.split(token):
             if len(part) >= 3 and part not in _STOPWORDS and part not in seen:
                 seen.add(part)
                 found.append(part)
@@ -149,6 +150,13 @@ class SwarmGraph:
         self._counter = 0
         #: Post-round node signatures, for the round-to-round convergence score.
         self._round_signatures: deque[str] = deque(maxlen=CONVERGENCE_WINDOW + 1)
+        #: Derived views are cached between mutations.  A mission event asks for
+        #: coverage, frontier and contributors together, and prompt builders ask
+        #: again while no worker has written to the graph.
+        self._revision = 0
+        self._coverage_cache: tuple[int, dict] | None = None
+        self._frontier_cache: tuple[int, list[dict], list[dict]] | None = None
+        self._contributors_cache: tuple[int, list[dict]] | None = None
 
     # -- nodes -----------------------------------------------------------
     def add_node(self, kind: str, label, text="", *, author="", round_no=0,
@@ -165,6 +173,7 @@ class SwarmGraph:
         elif not isinstance(anchors, (list, tuple)):
             anchors = []
         with self._lock:
+            self._revision += 1
             if node_id and node_id in self._nodes:
                 self._patch_locked(node_id, label=label, text=text, status=status,
                                    author=author, round_no=round_no)
@@ -199,17 +208,20 @@ class SwarmGraph:
         with self._lock:
             if node_id not in self._nodes:
                 return False
+            self._revision += 1
             self._patch_locked(node_id, **fields)
             return True
 
     def anchor(self, node_id: str, ref) -> bool:
         """Tie a node to a file, tool or artifact; duplicates are free."""
         with self._lock:
+            self._revision += 1
             return self._anchor_locked(node_id, ref)
 
     def add_edge(self, source: str, target: str, kind: str = "related",
                  label: str = "") -> bool:
         with self._lock:
+            self._revision += 1
             return self._add_edge_locked(source, target, kind, label)
 
     def get(self, node_id: str) -> dict | None:
@@ -306,7 +318,11 @@ class SwarmGraph:
         """Node counts per author, so the team sees who supplied what."""
         keys = {"goal": "goals", "criterion": "criteria", "intent": "intents",
                 "fact": "facts", "finding": "findings", "hint": "hints"}
+        limit = max(1, min(40, int(limit or 12)))
         with self._lock:
+            cached = self._contributors_cache
+            if cached is not None and cached[0] == self._revision:
+                return [dict(row) for row in cached[1][:limit]]
             rows: dict[str, dict] = {}
             for node in self._nodes.values():
                 author = node["author"] or "(unattributed)"
@@ -317,9 +333,10 @@ class SwarmGraph:
                     rows[author] = row
                 row["nodes"] += 1
                 row[keys[node["kind"]]] += 1
-            return sorted(rows.values(),
-                          key=lambda item: (-item["nodes"], item["author"]))[
-                              :max(1, min(40, int(limit or 12)))]
+            result = sorted(rows.values(),
+                            key=lambda item: (-item["nodes"], item["author"]))
+            self._contributors_cache = (self._revision, result)
+            return [dict(row) for row in result[:limit]]
 
     def set_status(self, node_id: str, status: str) -> bool:
         """Change one node's status; invalid values are ignored."""
@@ -337,21 +354,30 @@ class SwarmGraph:
         """Open intents first, then unresolved hints; the planner's next work."""
         limit = max(1, int(limit or 12))
         with self._lock:
-            intents = [self._view_locked(node) for node in self._nodes.values()
-                       if node["kind"] == "intent" and node["status"] in {"open", "active"}]
-            hints = [self._view_locked(node) for node in self._nodes.values()
-                     if node["kind"] == "hint"
-                     and node["status"] in {"open", "blocked"}]
+            cached = self._frontier_cache
+            if cached is not None and cached[0] == self._revision:
+                intents, hints = cached[1], cached[2]
+            else:
+                intents = [self._view_locked(node) for node in self._nodes.values()
+                           if node["kind"] == "intent"
+                           and node["status"] in {"open", "active"}]
+                hints = [self._view_locked(node) for node in self._nodes.values()
+                         if node["kind"] == "hint"
+                         and node["status"] in {"open", "blocked"}]
+                self._frontier_cache = (self._revision, intents, hints)
             # Intents are a member's own assigned work, so they lead the frontier
             # and are kept first when the view is truncated; the newest hints fill
             # whatever space remains.
             chosen = intents[-limit:]
             room = max(0, limit - len(chosen))
-            return chosen + (hints[-room:] if room else [])
+            return [dict(node) for node in chosen + (hints[-room:] if room else [])]
 
     # -- summaries -------------------------------------------------------
     def coverage(self) -> dict:
         with self._lock:
+            cached = self._coverage_cache
+            if cached is not None and cached[0] == self._revision:
+                return dict(cached[1])
             counts = {kind: 0 for kind in NODE_KINDS}
             files = tools = 0
             contributors = set()
@@ -366,7 +392,7 @@ class SwarmGraph:
                     tools += 1
             criteria = [node for node in self._nodes.values()
                         if node["kind"] == "criterion"]
-            return {
+            result = {
                 "nodes": len(self._nodes), "edges": len(self._edges),
                 "anchors": len(self._by_anchor), "files": files, "tools": tools,
                 "intents": counts["intent"], "facts": counts["fact"],
@@ -387,6 +413,8 @@ class SwarmGraph:
                                     if node["kind"] == "intent"
                                     and node["status"] in {"open", "active"}),
             }
+            self._coverage_cache = (self._revision, result)
+            return dict(result)
 
     def digest(self, limit: int = 14, text_chars: int = 220) -> str:
         """A compact planner/member prompt view, never larger than ~3.5 KB."""
@@ -444,25 +472,28 @@ class SwarmGraph:
     def snapshot(self, node_limit: int = 48, edge_limit: int = 80) -> dict:
         """Bounded UI state: recent nodes, the edges among them and coverage."""
         with self._lock:
-            nodes = [self._view_locked(node) for node in self._nodes.values()]
-            criteria = [self._view_locked(node) for node in self._nodes.values()
-                        if node["kind"] == "criterion"][:8]
-            if len(nodes) > node_limit:
+            raw = list(self._nodes.values())
+            criteria_raw = [node for node in raw if node["kind"] == "criterion"][:8]
+            if len(raw) > node_limit:
                 limit = max(1, int(node_limit or 48))
                 # The goal anchors the run and criteria define success; neither
                 # should disappear from the UI because a long run produced many
                 # facts after they were seeded.
-                protected = ([node for node in nodes if node["kind"] == "goal"][:1]
-                             + criteria
-                             + [node for node in nodes
+                protected = ([node for node in raw if node["kind"] == "goal"][:1]
+                             + criteria_raw
+                             + [node for node in raw
                                 if node["kind"] in {"intent", "hint"}
                                 and node["status"] == "blocked"][:8])
                 if len(protected) > limit:
                     protected = protected[:limit]
                 known = {node["id"] for node in protected}
                 room = max(0, limit - len(protected))
-                tail = [node for node in nodes if node["id"] not in known]
-                nodes = protected + (tail[-room:] if room else [])
+                tail = [node for node in raw if node["id"] not in known]
+                chosen = protected + (tail[-room:] if room else [])
+            else:
+                chosen = raw
+            nodes = [self._view_locked(node) for node in chosen]
+            criteria = [self._view_locked(node) for node in criteria_raw]
             known = {node["id"] for node in nodes}
             edge_limit = max(1, int(edge_limit or 80))
             edges = [dict(edge) for key, edge in list(self._edges.items())[-edge_limit:]
@@ -491,6 +522,7 @@ class SwarmGraph:
         gains enough supporting edges to be promoted to a verified finding.
         """
         with self._lock:
+            self._revision += 1
             merged = 0
             promoted = 0
             linked = 0
@@ -538,17 +570,19 @@ class SwarmGraph:
             # 2. Promote well-supported facts to findings.
             # Independent corroboration means distinct authors, not just distinct edges:
             # two findings from the same reviewer do not make a raw fact verified.
-            for node in list(self._nodes.values()):
+            # One pass over the edges builds the author sets by target; the old
+            # nested loop was O(nodes x edges) on every consolidation round.
+            support: dict[str, set[str]] = {}
+            for edge in self._edges.values():
+                if edge["kind"] not in SUPPORT_EDGE_KINDS:
+                    continue
+                source = self._nodes.get(edge["source"])
+                if source is not None and source["author"]:
+                    support.setdefault(edge["target"], set()).add(source["author"])
+            for node in self._nodes.values():
                 if node["kind"] != "fact":
                     continue
-                supporting_authors = set()
-                for e in self._edges.values():
-                    if e["target"] != node["id"] or e["kind"] not in SUPPORT_EDGE_KINDS:
-                        continue
-                    source = self._nodes.get(e["source"])
-                    if source is not None and source["author"]:
-                        supporting_authors.add(source["author"])
-                if len(supporting_authors) >= MIN_FINDING_SUPPORT:
+                if len(support.get(node["id"], ())) >= MIN_FINDING_SUPPORT:
                     node["kind"] = "finding"
                     if node["status"] == "open":
                         node["status"] = "active"
@@ -717,21 +751,34 @@ class SwarmTrace:
         self._entries: OrderedDict[str, dict] = OrderedDict()
         self._index: dict[str, OrderedDict[str, None]] = {}
         self._counter = 0
+        # Derived views are recomputed only after the trace changes.  Mission
+        # events ask for stats and per-member activity several times per second
+        # while a tool burst is the only writer, so the scans were repeated work.
+        self._revision = 0
+        self._stats_cache: tuple[int, dict] | None = None
+        self._agents_cache: tuple[int, list[dict]] | None = None
+        self._tools_cache: tuple[int, list[dict]] | None = None
 
     def record(self, member: str, tool: str, arguments=None, observation="",
                *, ok: bool = True, phase: str = "work", round_no: int = 0,
-               step: int = 0, cached: bool = False, intent: str = "") -> dict:
+               step: int = 0, cached: bool = False, intent: str = "",
+               inputs_json: str | None = None) -> dict:
         """Store one tool step; returns its summary (never the full result)."""
         member_id = _clean(member, 48) or "member"
         tool_id = _clean(tool, 80) or "tool"
-        try:
-            inputs = json.dumps(arguments, ensure_ascii=False, default=str, sort_keys=True)
-        except (TypeError, ValueError):
-            inputs = str(arguments or "")
+        if inputs_json is None:
+            try:
+                inputs = json.dumps(arguments, ensure_ascii=False, default=str,
+                                    sort_keys=True, separators=(",", ":"))
+            except (TypeError, ValueError):
+                inputs = str(arguments or "")
+        else:
+            inputs = str(inputs_json)
         inputs = _clean(inputs, 500)
         try:
             result = (observation if isinstance(observation, str)
-                      else json.dumps(observation, ensure_ascii=False, default=str))
+                      else json.dumps(observation, ensure_ascii=False, default=str,
+                                      separators=(",", ":")))
         except (TypeError, ValueError):
             result = str(observation or "")
         result = _clip(result, self.max_chars)
@@ -750,6 +797,7 @@ class SwarmTrace:
             for term in terms:
                 self._index.setdefault(term, OrderedDict())[identifier] = None
             self._trim_locked()
+            self._revision += 1
             return self._summary_locked(entry)
 
     def search(self, query, limit: int = 5, *, exclude_member: str = "",
@@ -828,20 +876,28 @@ class SwarmTrace:
 
     def stats(self) -> dict:
         with self._lock:
+            cached = self._stats_cache
+            if cached is not None and cached[0] == self._revision:
+                return dict(cached[1])
             members = {entry["member"] for entry in self._entries.values()}
             tools = {entry["tool"] for entry in self._entries.values()}
-            return {
+            result = {
                 "entries": len(self._entries), "terms": len(self._index),
                 "members": len(members), "tools": len(tools),
                 "failures": sum(1 for entry in self._entries.values() if not entry["ok"]),
                 "rounds": len({entry["round"] for entry in self._entries.values()}),
                 "capacity": self.max_entries,
             }
+            self._stats_cache = (self._revision, result)
+            return dict(result)
 
     def agents(self, limit: int = 16) -> list[dict]:
         """Per-member activity: entries, failures, tools and the newest step."""
         limit = max(1, min(64, int(limit or 16)))
         with self._lock:
+            cached = self._agents_cache
+            if cached is not None and cached[0] == self._revision:
+                return [dict(row) for row in cached[1][:limit]]
             rows: dict[str, dict] = {}
             for entry in self._entries.values():
                 row = rows.get(entry["member"])
@@ -858,12 +914,17 @@ class SwarmTrace:
                        "failed": row["failed"], "tools": len(row["tools"]),
                        "rounds": len(row["rounds"]), "last": row["last"]}
                       for row in rows.values()]
-            return sorted(result, key=lambda item: (-item["entries"], item["member"]))[:limit]
+            result.sort(key=lambda item: (-item["entries"], item["member"]))
+            self._agents_cache = (self._revision, result)
+            return [dict(row) for row in result[:limit]]
 
     def tools(self, limit: int = 12) -> list[dict]:
         """Per-tool activity: calls, failures, members and the newest step."""
         limit = max(1, min(48, int(limit or 12)))
         with self._lock:
+            cached = self._tools_cache
+            if cached is not None and cached[0] == self._revision:
+                return [dict(row) for row in cached[1][:limit]]
             rows: dict[str, dict] = {}
             for entry in self._entries.values():
                 row = rows.get(entry["tool"])
@@ -878,7 +939,9 @@ class SwarmTrace:
             result = [{"tool": row["tool"], "calls": row["calls"],
                        "failed": row["failed"], "members": len(row["members"]),
                        "last": row["last"]} for row in rows.values()]
-            return sorted(result, key=lambda item: (-item["calls"], item["tool"]))[:limit]
+            result.sort(key=lambda item: (-item["calls"], item["tool"]))
+            self._tools_cache = (self._revision, result)
+            return [dict(row) for row in result[:limit]]
 
     def digest(self, limit: int = 6) -> str:
         """A compact peer-process view for prompts and reports."""
@@ -934,8 +997,11 @@ def _snippet(text: str, terms: list[str], limit: int = 280) -> str:
     if not text:
         return ""
     lowered = text.lower()
-    position = min((lowered.find(term) for term in terms if lowered.find(term) >= 0),
-                   default=-1)
+    position = -1
+    for term in terms:
+        found = lowered.find(term)
+        if found >= 0 and (position < 0 or found < position):
+            position = found
     if position < 0:
         snippet = text[:limit]
     else:
@@ -1411,9 +1477,16 @@ class SwarmTimeline:
         allowed = ({str(kind).lower() for kind in kinds} & TIMELINE_KINDS
                    if kinds else None)
         with self._lock:
-            rows = [dict(entry) for entry in self._entries
-                    if allowed is None or entry["kind"] in allowed]
-            return rows[-max(1, min(self.limit, int(limit or 20))):]
+            take = max(1, min(self.limit, int(limit or 20)))
+            rows = []
+            for entry in reversed(self._entries):
+                if allowed is not None and entry["kind"] not in allowed:
+                    continue
+                rows.append(dict(entry))
+                if len(rows) >= take:
+                    break
+            rows.reverse()
+            return rows
 
     def latest(self, kind: str = "") -> dict | None:
         rows = self.list(limit=1, kinds=[kind] if kind else None)

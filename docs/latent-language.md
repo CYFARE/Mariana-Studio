@@ -162,6 +162,11 @@ python -m mariana train --latent \
     --w-latent-rl 0.1 --w-latent-length 0.02 \
     --steps 5000 --checkpoint trained-model/mariana-saint.pt
 
+# SAINT v2: bidirectional tree, parent-only dropout, every-depth training
+python -m mariana train --latent-v2 \
+    --thoughts 12 --latent-block-size 3 --steps 5000 \
+    --checkpoint trained-model/mariana-saint-v2.pt
+
 # Original fixed-length, discrete-only implementation
 python -m mariana train --latent --latent-legacy \
     --thoughts 8 --steps 5000 --checkpoint trained-model/mariana-latent-legacy.pt
@@ -184,6 +189,16 @@ not silently upgraded to SAINT, which would invalidate its codebook and optimize
 state. `Config(use_latent=True)` retains the legacy default for API compatibility;
 the CLI opts new latent runs into SAINT.
 
+`--latent-v2` implies `--latent` and turns on `latent_topdown`,
+`latent_prefix_prob=0.5`, `latent_parent_only_prob=0.1` and
+`w_latent_code_recon=0.05`. Each switch has a standalone flag
+(`--latent-topdown`, `--latent-prefix-prob`, `--latent-parent-only-prob`,
+`--w-latent-code-recon`) for ablations. Prefix training applies to natural
+batches only; recall and grammar batches keep the full thought budget. Existing
+SAINT checkpoints keep their v1 layout. `--resume` cannot add the zero-gated
+top-down parameters, but `--init-from` can warm-start them from a SAINT base
+because the first forward is unchanged.
+
 `torch.compile` remains disabled for latent training because the thought loop
 and KV lengths are dynamic. Position tables are pre-sized for the longest
 compressed training batch and extended on demand for longer cached generation;
@@ -202,6 +217,9 @@ a long run.
 | `lat_parents` | mean valid parent count |
 | `lat_grammar`, `lat_pair`, `lat_order` | grammar, composition, and ordering losses |
 | `lat_hier` | parent-to-child reconstruction loss |
+| `lat_hier_code` | v2 reconstruction from the sampled parent code (0 in v1) |
+| `lat_steps` | v2 effective thought-loop depth (after prefix sampling) |
+| `lat_gate` | v2 top-down gate value, `tanh(parent_gate)` (v2 with top-down only) |
 | `lat_rl`, `lat_reward`, `lat_value` | policy loss, achieved return, critic loss |
 | `lat_kl` | continuous posterior information penalty |
 | `lat_grammar_task`, `lat_recall` | curriculum mixture indicators |

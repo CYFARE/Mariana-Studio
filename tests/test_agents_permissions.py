@@ -242,6 +242,42 @@ def test_allow_rule_covers_every_shell_segment():
         "shell.exec", {"command": "git status && git diff"}, policy)[0] == CONFIRM
 
 
+def test_allow_rule_cannot_cover_a_shell_substitution():
+    policy = {
+        "default": CONFIRM,
+        "tools": {"shell.exec": {
+            "default": CONFIRM,
+            "always_allow": [{"pattern": "^echo"}],
+        }},
+    }
+    assert check_permission("shell.exec", {"command": "echo hello"}, policy)[0] == ALLOW
+    decision, reason = check_permission(
+        "shell.exec", {"command": "echo x:$(id -u)"}, policy)
+    assert decision == DENY
+    assert "substitution" in reason
+
+    env_policy = {
+        "default": CONFIRM,
+        "tools": {"env.run": {
+            "default": CONFIRM,
+            "always_allow": [{"pattern": "^echo"}],
+        }},
+    }
+    assert check_permission("env.run", {
+        "command": "echo x:$(id -u)", "shell": True,
+    }, env_policy)[0] == DENY
+    # Without a shell the command is split with shlex and never expanded, so the
+    # allow rule stands.
+    assert check_permission("env.run", {
+        "command": "echo x:$(id -u)", "shell": False,
+    }, env_policy)[0] == ALLOW
+
+    # An unrestricted default still allows the command; nothing needs checking.
+    unrestricted = {"default": ALLOW, "tools": {}}
+    assert check_permission(
+        "shell.exec", {"command": "echo x:$(id -u)"}, unrestricted)[0] == ALLOW
+
+
 def test_deny_path_rule_sees_the_normalised_path():
     policy = {
         "default": ALLOW,

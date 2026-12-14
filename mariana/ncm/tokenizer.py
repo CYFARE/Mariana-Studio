@@ -96,25 +96,48 @@ class MultiscaleTokenizer(nn.Module):
 
     def forward(self, tokens):
         z, valid = self.encode_z(tokens)
-        selected, full, codes, vq, qmetrics = self.quantizer(
+        selected, full, codes, vq, qmetrics, truncated = self.quantizer(
             z, self.cfg.nested_dropout
         )
         nested_recon = (
             self.training and self.cfg.full_recon_weight < 1.0
             and self.cfg.nested_dropout > 0
         )
+        selected_logits = None
         if nested_recon:
             batch = tokens.shape[0]
-            paired_logits = self.decode_latent(
-                torch.cat((full, selected), dim=0),
-                torch.cat((valid, valid), dim=0),
-            )
-            full_logits, selected_logits = paired_logits.split(batch, dim=0)
+            if bool(truncated.any()):
+                # Only rows with a cutoff below the final level differ from the
+                # full latent.  Decoding the rest twice was pure duplicate work;
+                # their selected loss is exactly their full loss.
+                paired_logits = self.decode_latent(
+                    torch.cat((full, selected[truncated]), dim=0),
+                    torch.cat((valid, valid[truncated]), dim=0),
+                )
+                full_logits, selected_logits = paired_logits.split(batch, dim=0)
+            else:
+                full_logits = self.decode_latent(full, valid)
         else:
             full_logits = self.decode_latent(full, valid)
         full_loss = masked_ce(full_logits, tokens, valid, self.cfg.pad_token)
         if nested_recon:
-            selected_loss = masked_ce(selected_logits, tokens, valid, self.cfg.pad_token)
+            if selected_logits is not None:
+                vocab = full_logits.shape[-1]
+                full_positions = F.cross_entropy(
+                    full_logits.float().reshape(-1, vocab), tokens.reshape(-1),
+                    ignore_index=self.cfg.pad_token, reduction="none",
+                ).view_as(tokens)
+                selected_positions = F.cross_entropy(
+                    selected_logits.float().reshape(-1, vocab),
+                    tokens[truncated].reshape(-1),
+                    ignore_index=self.cfg.pad_token, reduction="none",
+                ).view_as(tokens[truncated])
+                selected_total = (full_positions * valid).sum() - (
+                    full_positions[truncated] * valid[truncated]
+                ).sum() + (selected_positions * valid[truncated]).sum()
+                selected_loss = selected_total / valid.sum().clamp_min(1)
+            else:
+                selected_loss = full_loss
             recon = (
                 self.cfg.full_recon_weight * full_loss
                 + (1.0 - self.cfg.full_recon_weight) * selected_loss
@@ -128,6 +151,9 @@ class MultiscaleTokenizer(nn.Module):
             if self.training:
                 repair_mask |= valid & (torch.rand_like(tokens.float()) < 0.1)
             corrupted = initial.masked_fill(repair_mask, self.cfg.mask_token)
+        robust = full_loss.new_zeros(())
+        if self.training and self.cfg.robust_recon > 0:
+            robust = self._robust_reconstruction(tokens, valid, codes)
         if self.refiner is not None and bool(repair_mask.any()):
             refined_logits = self.refiner(corrupted, full, valid)
             refine = masked_ce(refined_logits, tokens, repair_mask, self.cfg.pad_token)
@@ -142,11 +168,36 @@ class MultiscaleTokenizer(nn.Module):
                 recon_acc = (initial[valid] == tokens[valid]).float().mean()
             else:
                 recon_acc = full_loss.new_zeros(())
-        total = recon + vq + self.cfg.refiner_weight * refine
+        total = (
+            recon + vq + self.cfg.refiner_weight * refine
+            + self.cfg.robust_recon * robust
+        )
         return {
             "total": total, "recon": recon, "vq": vq, "refine": refine,
-            "acc": recon_acc, "repair_acc": refine_acc, **qmetrics,
+            "acc": recon_acc, "repair_acc": refine_acc, "robust": robust, **qmetrics,
         }
+
+    def _robust_reconstruction(self, tokens, valid, codes):
+        """Decode a latent built from erroneous codes, as generation will.
+
+        The generator conditions finer levels on its own coarse predictions, so
+        inference latents contain wrong codes.  Training the frozen decoder on
+        random code replacements teaches the cumulative hierarchy to correct
+        them; the same level-dependent rates as stage-2 corruption are used.
+        """
+        batch = tokens.shape[0]
+        corrupted = []
+        for level, code in enumerate(codes):
+            fraction = 1.0 - 0.5 * level / max(self.cfg.n_levels - 1, 1)
+            rate = 2.0 * self.cfg.corruption * fraction * torch.rand(
+                batch, 1, device=code.device,
+            )
+            replace = torch.rand(code.shape, device=code.device) < rate
+            random_codes = torch.randint_like(code, self.cfg.codebook_size)
+            corrupted.append(torch.where(replace, random_codes, code))
+        latent = self.quantizer.reconstruct_prefixes(corrupted)[:, -1]
+        logits = self.decode_latent(latent, valid)
+        return masked_ce(logits, tokens, valid, self.cfg.pad_token)
 
     @torch.no_grad()
     def encode(self, tokens):

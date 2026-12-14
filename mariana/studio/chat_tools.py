@@ -34,6 +34,7 @@ READ_TOOLS = (
     "time.now",
 )
 WRITE_TOOLS = ("file.write", "file.edit", "file.delete", "download.fetch")
+FILE_TOOLS = frozenset((*READ_TOOLS, *WRITE_TOOLS))
 WEB_TOOLS = ("http.fetch", "news.headlines")
 OS_TOOLS = ("shell.exec", "browser.fetch", "browser.act", "browser.screenshot",
             "vision.analyze", "env.create", "env.run", "code.verify")
@@ -76,6 +77,7 @@ class ToolAccess:
     allow_write: bool
     web: bool
     os_access: bool
+    files: bool = True
 
 
 def os_access_enabled(settings) -> bool:
@@ -139,9 +141,10 @@ def resolve_tool_access(config: dict, root: Path, *, os_access: bool,
     if tools and not chat_id:
         raise BadRequestError(
             "Save the conversation before using tools; the first message creates it")
-    workspace = chat_files_path(root, chat_id) if chat_id and tools else None
+    workspace = (chat_files_path(root, chat_id)
+                 if chat_id and tools and wants_files else None)
     return ToolAccess(tools=tools, workspace=workspace, allow_write=wants_write or os_access,
-                      web=wants_web, os_access=os_access)
+                      web=wants_web, os_access=os_access, files=wants_files)
 
 
 def tool_definitions(files: bool, write: bool, web: bool,
@@ -388,16 +391,21 @@ def tool_catalogue(tools: list[dict]) -> str:
 
 
 def tool_guidance(system_prompt: str, tools: list[dict], web: bool,
-                  os_access: bool = False, *, audience: str = "swarm") -> str:
+                  os_access: bool = False, *, audience: str = "swarm",
+                  files: bool | None = None) -> str:
     """The conversation's instructions plus Chat's tool rules."""
     if not tools:
         note = (f"Chat {audience}: no tools and no workspace. Never emit a tool call; "
                 "answer from the conversation text and say when it does not contain the answer.")
     else:
+        if files is None:
+            files = any(tool.get("id") in FILE_TOOLS for tool in tools)
         names = ", ".join(tool["id"] for tool in tools)
-        note = (f"Chat {audience} tools: {names}. File paths are relative to the conversation "
-                "workspace. Call a tool only when its result is needed, read the observation, "
-                "and never claim a result you did not receive. ")
+        note = f"Chat {audience} tools: {names}. "
+        if files:
+            note += "File paths are relative to the conversation workspace. "
+        note += ("Call a tool only when its result is needed, read the observation, "
+                 "and never claim a result you did not receive. ")
         if web:
             note += ("Public web access is enabled. For current headlines or a news list, call "
                      "news.headlines (set region=IN and language=en for India, and use query "

@@ -20,7 +20,7 @@ Upgrades over the original:
 
 from __future__ import annotations
 
-import random
+import contextlib
 import time
 
 import torch
@@ -56,7 +56,52 @@ def sample_logits(logits, temperature=0.9, top_p=0.95, greedy=False, banned=None
 def _autocast(device):
     device = torch.device(device) if isinstance(device, str) else device
     enabled = device.type in ("cuda", "xpu", "mps")
-    return torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=enabled)
+    if not enabled:
+        # A disabled autocast context still saves and restores thread-local
+        # state on every call; the CPU path can skip it entirely.
+        return contextlib.nullcontext()
+    return torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=True)
+
+
+def _accept_draft_block(ar_logits, draft_tokens, draft_probs, temperature, banned):
+    """Lossless speculative acceptance for one draft block, vectorised.
+
+    ``ar_logits`` is ``(1, n, vocab)`` with the target conditional for every
+    draft position, ``draft_tokens`` is ``(n,)`` and ``draft_probs`` is
+    ``(n, vocab)`` holding the draft distribution ``q``.  Returns
+    ``(commit_tokens, accepted_count, rejected)``: the draft prefix accepted
+    before the first rejection plus one residual sample at that position.
+
+    One batched softmax and one random draw per position replace a Python loop
+    that synchronised the device twice per draft token.  The decision remains
+    sequential in meaning: only the prefix before the first rejection commits.
+    """
+    p = F.softmax(ar_logits / max(temperature, 1e-6), dim=-1)
+    p[..., banned] = 0.0
+    p = p / p.sum(-1, keepdim=True).clamp_min(1e-9)
+    count = draft_tokens.shape[0]
+    q = draft_probs[:count]
+    q_tok = q.gather(-1, draft_tokens.unsqueeze(-1)).squeeze(-1)
+    p_tok = p[0].gather(-1, draft_tokens.unsqueeze(-1)).squeeze(-1)
+    accept = torch.minimum(torch.ones_like(p_tok), p_tok / q_tok.clamp_min(1e-9))
+    draw = torch.rand(count, device=draft_tokens.device)
+    accepted = (
+        (draw < accept)
+        & (q_tok > 0.0)
+        & (draft_tokens != banned[0])
+        & (draft_tokens != banned[1])
+    )
+    rejected_mask = ~accepted
+    if not bool(rejected_mask.any().item()):
+        return draft_tokens.tolist(), count, False
+    first = int(rejected_mask.nonzero(as_tuple=True)[0][0].item())
+    commit = draft_tokens[:first].tolist()
+    residual = (p[0, first] - q[first]).clamp_min(0.0)
+    if residual.sum() < 1e-9:
+        residual = p[0, first]
+    residual = residual / residual.sum()
+    commit.append(int(torch.multinomial(residual, num_samples=1).item()))
+    return commit, first, True
 
 
 def _canonical_prompt(prompt_bytes, cfg: Config, max_new_tokens: int):
@@ -76,7 +121,7 @@ def prefill(model, tokens, device, cfg: Config, grow_cache: bool = False):
         # returned KV cache is identical either way.
         logits, _, extras = model(
             tokens, times, region, None, return_kv=True, causal_attn=True,
-            grow_cache=grow_cache,
+            grow_cache=grow_cache, need_verify=False, zero_conditioning=True,
         )
     return logits[:, -1, :], extras["kv"]
 
@@ -128,17 +173,17 @@ def draft_refine_verify(
     dt_temp = temperature if draft_temperature is None else draft_temperature
     banned = [cfg.bos_token, cfg.mask_token]
 
-    def _draft_sample(logits_col):
-        """Return (token, q_distribution) for one draft position."""
-        if dt_temp <= 0.0:  # greedy: q is a point mass at the argmax
-            lg = logits_col.clone().float()
+    def _draft_sample(logits_rows):
+        """Return ``(tokens, q_distributions)`` for one or more draft rows."""
+        if dt_temp <= 0.0:  # greedy: q is a point mass at each argmax
+            lg = logits_rows.float().clone()
             lg[..., banned] = float("-inf")
-            tok = int(lg.argmax(-1).item())
-            q = torch.zeros(logits_col.shape[-1], device=logits_col.device)
-            q[tok] = 1.0
-            return tok, q
-        tok, probs = sample_logits(logits_col, dt_temp, top_p, banned=banned)
-        return int(tok.item()), probs[0].float()
+            tok = lg.argmax(dim=-1)
+            probs = torch.zeros_like(lg)
+            probs.scatter_(-1, tok.unsqueeze(-1), 1.0)
+            return tok, probs
+        tok, probs = sample_logits(logits_rows, dt_temp, top_p, banned=banned)
+        return tok, probs.float()
     draft_len_min, draft_len_max = 4, min(2 * cfg.block_size, ctx // 4)
 
     output = [cfg.bos_token] + list(prompt)
@@ -167,7 +212,12 @@ def draft_refine_verify(
         draft = torch.full(
             (1, draft_len_real), cfg.mask_token, dtype=torch.long, device=device
         )
-        mask_positions = list(range(draft_len_real))
+        # A boolean mask and an integer count replace the Python list that was
+        # scanned per position in every step.  Mask updates stay on-device and
+        # the refinement loop performs O(steps) synchronisations instead of
+        # O(tokens) synchronisations per step.
+        remaining = torch.ones(draft_len_real, dtype=torch.bool, device=device)
+        n_remaining = draft_len_real
         committed = torch.full(
             (1, draft_len_real), cfg.mask_token, dtype=torch.long, device=device
         )
@@ -197,43 +247,42 @@ def draft_refine_verify(
             logits_d = logits_d[:, -draft_len_real:]
             verify_d = verify_d[:, -draft_len_real:]
 
-            target_unmask = max(1, int(len(mask_positions) * frac))
-            if mask_positions and target_unmask > 0:
+            target_unmask = max(1, int(n_remaining * frac))
+            if n_remaining > 0:
                 logp = F.log_softmax(logits_d / max(dt_temp, 1e-6), dim=-1)
-                conf, _ = logp.max(dim=-1)
-                conf_mask = torch.full_like(conf, -1e9)
-                conf_mask[0, mask_positions] = conf[0, mask_positions]
-                _, topk_idx = torch.topk(
-                    conf_mask[0], min(target_unmask, len(mask_positions))
-                )
-                for idx in topk_idx:
-                    idx = idx.item()
-                    tok, q = _draft_sample(logits_d[:, idx])
-                    committed[0, idx] = tok
-                    draft[0, idx] = tok
-                    draft_probs[0, idx] = q
-                    if idx in mask_positions:
-                        mask_positions.remove(idx)
+                conf = logp[0].max(dim=-1).values
+                conf = torch.where(remaining, conf, torch.full_like(conf, -1e9))
+                count = min(target_unmask, n_remaining)
+                topk_idx = torch.topk(conf, count).indices
+                # One batched sample for every position unmasked in this step.
+                tok, q = _draft_sample(logits_d[0, topk_idx])
+                committed[0, topk_idx] = tok
+                draft[0, topk_idx] = tok
+                draft_probs[0, topk_idx] = q
+                remaining[topk_idx] = False
+                n_remaining -= count
 
             # verifier consensus early exit: everything committed + trusted
-            if not mask_positions:
+            if n_remaining == 0:
                 min_conf = torch.sigmoid(verify_d[0]).min().item()
                 if min_conf > 0.9:
                     break
             # re-noise low-confidence committed tokens for the next step
             elif step < n_steps - 1:
                 low = torch.sigmoid(verify_d[0, :]) < 0.1
-                for idx in range(draft_len_real):
-                    if low[idx].item() and idx not in mask_positions:
-                        draft[0, idx] = cfg.mask_token
-                        mask_positions.append(idx)
+                renoise = low & ~remaining
+                n_renoise = int(renoise.sum().item())
+                if n_renoise:
+                    draft[0, renoise] = cfg.mask_token
+                    remaining |= renoise
+                    n_remaining += n_renoise
 
         # fill any positions the refinement left masked
-        if mask_positions:
-            for idx in mask_positions:
-                tok, q = _draft_sample(logits_d[:, idx])
-                committed[0, idx] = tok
-                draft_probs[0, idx] = q
+        if n_remaining:
+            fill_idx = remaining.nonzero(as_tuple=True)[0]
+            tok, q = _draft_sample(logits_d[0, fill_idx])
+            committed[0, fill_idx] = tok
+            draft_probs[0, fill_idx] = q
 
         # --- C/D. Verify: single-pass parallel speculative sampling ----------
         # One causal forward over the whole draft block yields the AR
@@ -253,46 +302,27 @@ def draft_refine_verify(
         )
         with _autocast(device):
             vlogits, _, vextras = model(
-                dt, zeros_tn, zeros_tn, vmask, kv_cache=kv_cache, return_kv=True
+                dt, zeros_tn, zeros_tn, vmask, kv_cache=kv_cache, return_kv=True,
+                need_verify=False, zero_conditioning=True,
             )
         block_kv = vextras["kv"]
 
-        commit_toks: list[int] = []
-        rejected = False
-        for i, dtok in enumerate(draft_tokens):
-            pos = start + i
-            if pos >= ctx or len(output) - 1 - len(prompt) >= max_new_tokens:
-                break
-            p = F.softmax(
-                (pending if i == 0 else vlogits[:, i - 1])
-                / max(temperature, 1e-6),
-                dim=-1,
-            )
-            p[0, [cfg.bos_token, cfg.mask_token]] = 0.0
-            p = p / p.sum(-1, keepdim=True).clamp_min(1e-9)
-            q = draft_probs[0, i]
-            q_dtok = q[dtok].item()
-
-            # accept with min(1, p/q); reject from the residual distribution
-            accept_prob = min(1.0, p[0, dtok].item() / max(q_dtok, 1e-9))
-            if (
-                dtok not in (cfg.bos_token, cfg.mask_token)
-                and q_dtok > 0.0
-                and random.random() < accept_prob
-            ):
-                commit_toks.append(dtok)
-            else:
-                resid = (p[0] - q).clamp_min(0.0)
-                if resid.sum() < 1e-9:
-                    resid = p[0]
-                resid = resid / resid.sum()
-                commit_toks.append(torch.multinomial(resid, num_samples=1).item())
-                rejected = True
-                break
+        # One softmax over the whole block and one random draw per position
+        # replace per-token device synchronisations; the accepted prefix and
+        # the first-rejection resample are unchanged.
+        remaining_new = max_new_tokens - (len(output) - 1 - len(prompt))
+        limit = min(n, ctx - start, remaining_new)
+        ar_logits = torch.cat(
+            (pending.unsqueeze(1), vlogits[:, : max(0, limit - 1)]), dim=1
+        )[:, :limit]
+        commit_toks, accepted_count, rejected = _accept_draft_block(
+            ar_logits, committed[0, :limit], draft_probs[0, :limit],
+            temperature, banned,
+        )
 
         output.extend(commit_toks)
         m = len(commit_toks)
-        accepted = m - (1 if rejected else 0)
+        accepted = accepted_count
         accepted_total += accepted
 
         def _truncate(kv, length):
@@ -314,7 +344,8 @@ def draft_refine_verify(
             with _autocast(device):
                 logits_next, _, extras = model(
                     token_single, t_single, r_single, mask_causal,
-                    kv_cache=kv_cache, return_kv=True,
+                    kv_cache=kv_cache, return_kv=True, need_verify=False,
+                    zero_conditioning=True,
                 )
             kv_cache = extras["kv"]
             pending = logits_next[:, -1, :]
@@ -377,7 +408,8 @@ def ar_generate(
         with _autocast(device):
             logits, _, extras = model(
                 token_single, t_single, r_single, None,
-                kv_cache=kv_cache, return_kv=True,
+                kv_cache=kv_cache, return_kv=True, need_verify=False,
+                zero_conditioning=True,
             )
         kv_cache = extras["kv"]
         last_logits = logits[:, -1, :]

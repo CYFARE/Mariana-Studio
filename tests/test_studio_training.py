@@ -312,7 +312,7 @@ def test_training_mode_command_matrix():
 def test_ncm_performance_options_cover_every_training_mode():
     base = {
         "technique": "ncm", "compile": True, "flex": True, "cache_codes": True,
-        "steps": 2, "tokenizer_steps": 2,
+        "sample_levels": 4, "steps": 2, "tokenizer_steps": 2,
     }
     for mode in ("fresh", "continue"):
         command = build_training_commands(
@@ -320,23 +320,37 @@ def test_ncm_performance_options_cover_every_training_mode():
         )[0]
         assert "--compile" in command and "--flex" in command
         assert "--ncm-cache-codes" in command
+        assert command[command.index("--ncm-sample-levels") + 1] == "4"
 
     updated = build_training_commands(
         {**base, "mode": "update"}, "/tmp/corpus.txt", Path("/tmp/model.pt"), ROOT,
     )
     assert len(updated) == 2
-    assert all(flag not in updated[0] for flag in ("--compile", "--flex", "--cache-codes"))
+    assert all(flag not in updated[0] for flag in (
+        "--compile", "--flex", "--cache-codes", "--sample-levels",
+    ))
     assert all(flag in updated[1] for flag in ("--compile", "--flex", "--cache-codes"))
+    assert updated[1][updated[1].index("--sample-levels") + 1] == "4"
 
     generator = build_training_commands(
         {**base, "mode": "fresh_generator"}, "/tmp/corpus.txt", Path("/tmp/model.pt"), ROOT,
     )[0]
     assert all(flag in generator for flag in ("--compile", "--flex", "--cache-codes"))
+    assert generator[generator.index("--sample-levels") + 1] == "4"
     for mode in ("update_tokenizer", "fresh_tokenizer"):
         tokenizer = build_training_commands(
             {**base, "mode": mode}, "/tmp/corpus.txt", Path("/tmp/model.pt"), ROOT,
         )[0]
-        assert all(flag not in tokenizer for flag in ("--compile", "--flex", "--cache-codes"))
+        assert all(flag not in tokenizer for flag in (
+            "--compile", "--flex", "--cache-codes", "--sample-levels",
+            "--ncm-sample-levels",
+        ))
+
+    finetune = build_training_commands(
+        {**base, "mode": "finetune", "init_from": "/tmp/base.pt"},
+        "/tmp/corpus.txt", Path("/tmp/model.pt"), ROOT,
+    )[0]
+    assert finetune[finetune.index("--sample-levels") + 1] == "4"
 
     drv = build_training_command(
         {"technique": "fast", "compile": True, "flex": True, "cache_codes": True},
@@ -344,6 +358,7 @@ def test_ncm_performance_options_cover_every_training_mode():
     )
     assert "--compile" in drv and "--flex" not in drv
     assert "--cache-codes" not in drv and "--ncm-cache-codes" not in drv
+    assert "--sample-levels" not in drv and "--ncm-sample-levels" not in drv
 
 def test_launcher_prefers_the_workspace_script(tmp_path):
     assert launcher(tmp_path) == str(ROOT / "mariana.py")

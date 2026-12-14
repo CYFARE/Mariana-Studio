@@ -142,6 +142,24 @@ def test_the_report_can_include_torch_capabilities(tmp_path, monkeypatch):
     assert data["current"]["torch"]["version"] == "2.15.0+cpu"
 
 
+def test_a_lane_marked_unready_is_not_selected(tmp_path, monkeypatch):
+    venv = tmp_path / runtime.NOGIL_VENV
+    python = runtime.venv_python(venv)
+    python.parent.mkdir(parents=True)
+    python.write_text("", encoding="utf-8")
+    marker = venv / runtime.NOGIL_MARKER
+    marker.write_text(json.dumps({"ready": False}), encoding="utf-8")
+    monkeypatch.delenv(runtime.NOGIL_PYTHON_ENV, raising=False)
+    monkeypatch.setenv(runtime.NOGIL_VENV_ENV, str(venv))
+    monkeypatch.setattr(runtime, "interpreter_info", lambda *args, **kwargs: {
+        "path": str(python), "free_threaded": True, "gil_enabled": False,
+    })
+
+    assert runtime.nogil_python() is None
+    marker.write_text(json.dumps({"ready": True}), encoding="utf-8")
+    assert runtime.nogil_python() == python
+
+
 def test_runtime_flags_are_removed_from_any_position(monkeypatch):
     monkeypatch.delenv(runtime.NOGIL_ENV, raising=False)
     argv, requested = runtime.take_runtime_flags([

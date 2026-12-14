@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -28,6 +29,17 @@ from mariana.studio.errors import BadRequestError, ConflictError, NotFoundError
 from mariana.studio.skills import SkillStore
 from mariana.workspace import chat_files_path
 from tests.test_agents_swarm import SwarmGateway
+
+CHAT_JS = (Path(__file__).resolve().parents[1] / "mariana" / "studio" / "web"
+           / "js" / "views" / "chat.js")
+
+
+def chatjs_function(name: str) -> str:
+    """One async function body from the Chat view source."""
+    source = CHAT_JS.read_text(encoding="utf-8")
+    start = source.index(f"async function {name}(")
+    end = source.find("\n  async function ", start + 1)
+    return source[start:end if end >= 0 else len(source)]
 
 
 class ChatGateway(SwarmGateway):
@@ -193,6 +205,24 @@ def test_summary_keeps_mission_views_and_bounds_the_report():
     assert summary["progress"]["percent"] == 100
     assert len(summary["mission"]["report"]) == 6_000
     assert _summary({"ok": True, "mission": "not a dict"})["mission"]["report"] == ""
+
+
+def test_summary_supplies_the_card_detail_fields():
+    summary = _summary({
+        "ok": True,
+        "final": "**Merged answer**",
+        "agents": [{
+            "id": "a1", "context_granted": 1_200, "tool_retries": 2,
+            "plan": [{"text": "Read the notes", "status": "done"}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2},
+        }],
+    })
+
+    agent = summary["agents"][0]
+    assert agent["context_granted"] == 1_200 and agent["tool_retries"] == 2
+    assert agent["plan"] == [{"text": "Read the notes", "status": "done"}]
+    assert agent["usage"] == {"prompt_tokens": 3, "completion_tokens": 2}
+    assert summary["final"] == "**Merged answer**"
 
 
 def test_sse_payloads_are_finite_and_bounded():
@@ -382,6 +412,40 @@ def test_prepare_enables_read_tools_with_a_conversation_workspace(tmp_path):
     assert "file.read" in request.system and "Public web access is enabled" in request.system
     assert "agent-workspace/files/chats/chat-tool01" in request.briefing
     assert "no project workspace" not in request.briefing
+
+
+def test_web_only_swarm_tools_have_no_file_workspace(tmp_path):
+    service = ChatSwarm(tmp_path, ChatGateway())
+    request = service.prepare(chat_config(
+        chat_id="chat-webonly1", tools={"files": False, "web": True}))
+
+    assert request.workspace is None
+    assert [tool["id"] for tool in request.tools] == list(WEB_TOOLS)
+    assert "File paths are relative to the conversation workspace" not in request.system
+    assert "agent-workspace/files/chats/chat-webonly1" not in request.briefing
+    assert "Public web access is enabled" in request.system
+    assert not (tmp_path / "agent-workspace" / "files" / "chats"
+                / "chat-webonly1").exists()
+
+
+def test_the_swarm_finalizer_rechecks_the_open_chat_after_saving():
+    body = chatjs_function("generateSwarm")
+    save = body.rfind("await saveChat(target);")
+    guard = body.find("if (!ownsUi()) return;", save)
+    changed = body.find("const changed =", save)
+    assert save >= 0
+    assert guard > save, "the finalizer must recheck ownsUi() after saving"
+    assert guard < changed, "no preview or voice work may run for another chat"
+
+
+def test_a_completed_swarm_reply_is_not_cancelled_by_a_late_stream_error():
+    body = chatjs_function("generateSwarm")
+    catch = body.find("} catch (error) {")
+    guard = body.find("if (!completed) {", catch)
+    cancel = body.find("cancelAssistant();", catch)
+    assert catch >= 0
+    assert guard > catch, "a late abort or transport error must be ignored after done"
+    assert guard < cancel, "a completed answer must never be cancelled"
 
 
 def test_prepare_carries_the_server_tool_policy(tmp_path):

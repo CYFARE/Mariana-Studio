@@ -42,6 +42,7 @@ class NCMConfig:
     nested_dropout: float = 0.5
     full_recon_weight: float = 0.7
     refiner_weight: float = 0.2
+    robust_recon: float = 0.5
     all_level_vq: bool = True
 
     dim: int = 256
@@ -52,8 +53,8 @@ class NCMConfig:
     rope_base: float = 10000.0
     level_alpha: float = 1.0
     codebook_head: str = "distance"
-    corruption: float = 0.5
-    self_condition: float = 0.25
+    corruption: float = 0.7
+    self_condition: float = 0.5
     consistency_weight: float = 0.05
     prompt_dropout: float = 0.1
     prefix_noise: float = 0.0
@@ -100,8 +101,8 @@ class NCMConfig:
             raise ValueError("prefix_noise must be finite and non-negative")
         if not 0.0 <= self.ema_decay < 1.0:
             raise ValueError("ema_decay must be in [0, 1)")
-        for name in ("commitment", "dead_threshold", "refiner_weight", "consistency_weight",
-                     "byte_weight", "free_byte_weight"):
+        for name in ("commitment", "dead_threshold", "refiner_weight", "robust_recon",
+                     "consistency_weight", "byte_weight", "free_byte_weight"):
             value = getattr(self, name)
             if not math.isfinite(value) or value < 0.0:
                 raise ValueError(f"{name} must be finite and non-negative")
@@ -128,6 +129,9 @@ class NCMConfig:
     def from_checkpoint(cls, state: dict) -> "NCMConfig":
         values = state["cfg"].copy()
         values.setdefault("all_level_vq", False)
+        # A checkpoint written before robust decoding existed must keep its
+        # original stage-1 objective when it is resumed.
+        values.setdefault("robust_recon", 0.0)
         if state.get("format", 1) < 2:
             values.setdefault("codebook_head", "cosine")
         return cls.from_dict(values)

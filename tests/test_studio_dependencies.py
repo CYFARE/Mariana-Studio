@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import importlib.util
 import sys
 import threading
 
 import pytest
 
+from mariana.studio import dependencies as dependencies_module
 from mariana.studio.dependencies import DependencyManager
-from mariana.studio.errors import BadRequestError
+from mariana.studio.errors import BadRequestError, UnavailableError
 from mariana.studio.jobs import JobRegistry
 from tests.helpers import ROOT, wait_for
 
@@ -136,6 +138,43 @@ def test_unknown_groups_are_rejected(registry):
         instance.install(["manufacturing"])
     with pytest.raises(BadRequestError, match="must be a list"):
         instance.install("finetune")
+
+
+def test_an_explicit_empty_selection_is_rejected(registry):
+    instance = manager(registry)
+    with pytest.raises(BadRequestError, match="at least one"):
+        instance.install([])
+
+
+def test_a_broken_distribution_does_not_hide_the_rest_of_the_status(registry, monkeypatch):
+    instance = manager(registry)
+    real_version = dependencies_module.importlib.metadata.version
+
+    def broken(name):
+        if name == "transformers":
+            raise RuntimeError("corrupt metadata")
+        return real_version(name)
+
+    monkeypatch.setattr(dependencies_module.importlib.metadata, "version", broken)
+    status = instance.status()
+    finetune = next(group for group in status["groups"] if group["id"] == "finetune")
+    assert "transformers" in finetune["missing"]
+    assert "transformers" in status["missing_packages"]
+
+
+def test_a_broken_pip_probe_is_reported_instead_of_crashing(registry, monkeypatch):
+    instance = manager(registry)
+    real_find = importlib.util.find_spec
+
+    def broken(name, *args, **kwargs):
+        if name == "pip":
+            raise ValueError("broken pip spec")
+        return real_find(name, *args, **kwargs)
+
+    monkeypatch.setattr(dependencies_module.importlib.util, "find_spec", broken)
+    assert instance.status()["pip"] is False
+    with pytest.raises(UnavailableError, match="pip is not available"):
+        instance.install(["finetune"])
 
 
 def test_a_second_install_returns_the_active_job(registry, monkeypatch):

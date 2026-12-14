@@ -54,9 +54,13 @@ position equally and `alpha=1` weights every level equally.
   error over every cumulative reconstruction, matching the reference objective
   instead of supervising only one random prefix and the final result. Older
   checkpoints retain their original selected/full-prefix VQ objective on resume.
-- **Stable, self-maintaining quantization:** initialized EMA statistics avoid
-  unused-code explosions; expired codes are reassigned to high-error residual
-  vectors. Codebooks use EMA updates rather than optimizer gradients.
+- **Fast, self-maintaining quantization:** the first batch seeds each codebook
+  with its own residual vectors instead of random normal entries, and dead-code
+  recovery scales its threshold by the level's expected code occupancy. On a
+  6.4 MB code corpus this lifted tokenizer codebook usage from 5.3% to 51.6% at
+  step 100 (reconstruction accuracy 95.1% to 99.8%) and kept EMA updates from
+  optimizer gradients. Expired codes are still reassigned to high-error
+  residual vectors.
 - **Learned local resampling:** zero-initialized convolutional refinements start
   from area/linear interpolation. Straight-through gradients are limited to
   level-0 downsampling, as in the reference; applying them at higher residual
@@ -72,7 +76,17 @@ position equally and `alpha=1` weights every level equally.
 - **Model-error training:** in addition to level-dependent random corruption,
   self-conditioned passes feed back the generator's own clean-prefix predictions
   while keeping clean target codes. A small consistency loss limits distribution
-  drift.
+  drift. New runs default to corruption `0.7` and self-conditioning `0.5`
+  (the reference recipe uses `0.5` and `0.25`): this raises free-running bytes
+  at a small teacher-forced cost, which is the trade-off that matters for
+  generation.
+- **Error-aware decoding:** `--robust-recon` (new-run default `0.5`) decodes a
+  latent rebuilt from randomly corrupted codes and trains the decoder and
+  upsampling refiners on it. This matches the latent distribution the frozen
+  decoder sees when the generator runs on its own coarse predictions, and it
+  improved both `free_bytes` and teacher-forced accuracy in the matched runs
+  below. Set `--robust-recon 0` to reproduce the reference stage-1 objective;
+  old checkpoints resume with `0` automatically.
 - **Prefix-robust training (opt-in):** `--prefix-noise` and `--prefix-dropout`
   perturb the cumulative prefix latent so the generator sees prefixes closer to
   its own free-running errors. `--byte-weight` and `--free-byte-weight` add a
@@ -104,9 +118,20 @@ position equally and `alpha=1` weights every level equally.
 - **Higher-throughput training:** frozen upsampling is grouped across levels,
   code losses and corruption are vectorized, full prompt batches share broadcast
   attention masks, and code-only encoding avoids unused reconstruction metrics.
-  Optional `torch.compile` fuses the remaining generator forward/backward path;
-  `--flex` additionally skips cross-level attention blocks with dynamic padding
-  handled exactly by a score modifier.
+  Blocks use the shared fused SwiGLU kernel when it is available. Optional
+  `torch.compile` fuses the remaining generator forward/backward path; `--flex`
+  additionally skips cross-level attention blocks with dynamic padding handled
+  exactly by a score modifier. On the reference RTX 4060 laptop with torch 2.15,
+  `--flex` measured slower than the dense SDPA mask for the default 128-byte
+  ladder, with or without `--compile`; benchmark it on your build before keeping
+  it on a long run.
+- **Sampled level training:** levels are independent under the block-diagonal
+  hierarchy mask, so `--sample-levels N` packs N uniformly sampled levels into
+  one forward pass and skips the rest. The loss rescales the sampled terms by
+  `K/N`, making it an unbiased estimate of the full level objective; evaluation
+  and `FREE` still use every level. This is the largest throughput knob (see the
+  measured table below); it needs `--byte-weight 0 --free-byte-weight 0` because
+  both byte auxiliaries reconstruct the full hierarchy.
 - **Reusable frozen codes:** `--cache-codes` stores stage-1 codes in compact CPU
   tensors for repeated-epoch generator training. Cache construction is isolated
   from the training RNG, and cached/uncached updates are regression-tested.
@@ -154,12 +179,13 @@ With no `--data`, the command uses Mariana's small built-in demo corpus; pass
 `--data path/to/corpus.txt` for real training. Generator checkpoints include a
 frozen copy of the tokenizer, so generation needs only `--checkpoint`.
 
-For long generator runs, `--compile` removes Python/kernel overhead; its first
-steps include a one-time compilation cost. On supported PyTorch builds, combine
-it with `--flex` to exploit the block-sparse hierarchy mask. FlexAttention requires
-an attention head dimension of at least 16; unsupported sizes fail before training
-with an actionable error. FlexAttention without compilation uses an unfused fallback
-and is not the recommended throughput path.
+For long generator runs, `--compile` can remove Python/kernel overhead; its first
+steps include a one-time compilation cost, so benchmark it on the exact build.
+`--flex` exploits the block-sparse hierarchy mask but requires an attention head
+dimension of at least 16; unsupported sizes fail before training with an
+actionable error. FlexAttention is opt-in, and on the reference RTX 4060 / torch
+2.15 it measured slower than the dense SDPA mask (with or without `--compile`);
+`--sample-levels` is the reliable speed path on that setup.
 Advanced `ncm` commands also offer `--cache-codes` for repeated-epoch generator
 training; the integrated
 `train --ncm` spelling is `--ncm-cache-codes`. This avoids repeatedly encoding the
@@ -202,13 +228,55 @@ steps and batch, the measured free-running byte accuracy was:
 `free_bytes` is the fraction of generated bytes that match the tokenizer's
 decode of the true codes. It is a short-run diagnostic, not a language-quality
 score. The tokenizer reconstructed at least 99.98% of the same validation
-window, so the gap is generator drift, not the reconstruction ceiling. For a
-few-run experiment use the 3- or 7-level ladder:
+window, so the gap is generator drift, not the reconstruction ceiling.
+
+When the budget is wall-clock rather than steps, train a uniformly sampled
+subset of levels per micro-batch. The level chunks never attend to each
+other, so the sampled subset is packed into one exact forward pass, and the
+`K/N` reweighted loss is unbiased for the full objective:
+
+```bash
+python mariana.py ncm generator --device cuda \
+  --tokenizer trained-model/mariana-ncm-tokenizer.pt \
+  --checkpoint trained-model/mariana-ncm-fast.pt \
+  --steps 20000 --batch 32 --sample-levels 4 --cache-codes
+```
+
+On the reference RTX 4060 laptop, torch 2.15, batch 32, 12-level ladder, the
+measured generator step time was 178 ms with all levels, 73 ms with 6 levels
+(2.4x), and 55 ms with 4 levels (3.2x); those timings used self-condition
+`0.25`, and the current `0.5` default adds a teacher pass on half the steps.
+The sampled loss is noisier: keep the
+batch at 32 or raise `--grad-accum`, and read `VAL`/`FREE` (which still use
+every level) rather than a single step's loss. `--ncm-sample-levels` is the
+integrated `train --ncm` spelling. Byte auxiliaries need every level and are
+rejected with sampling.
+
+### Measured short-run recipe
+
+The defaults for new runs are corruption `0.7`, self-conditioning `0.5` and
+`--robust-recon 0.5`. On a 6.4 MB held-out code corpus (300 tokenizer steps,
+300 generator steps, batch 32, seed 42) the measured 3-level (`64,96,128`)
+results were:
+
+| Profile | `free_bytes` | Teacher accuracy | 300 generator steps |
+| --- | --- | --- | --- |
+| reference defaults (`0.5`, `0.25`, robust 0) | 0.109 | 0.357 | 23.1 s |
+| corruption 0.7 + self-condition 0.5 | 0.151 | 0.271 | 29.7 s |
+| + sample-init codebooks and robust decoding | **0.165** | **0.400** | 30.5 s |
+| best profile with `--sample-levels 2` | 0.166 | 0.332 | **23.3 s** |
+
+The same corruption/self-conditioning change on the 12-level paper ladder moved
+`free_bytes` from 0.091 to 0.119 at the same 300-step budget. These are
+short-run diagnostics on one corpus, not a claim about long-training quality;
+report `VAL`, `FREE`, wall-clock and the exact corpus with any comparison.
+
+For a few-run experiment use the 3- or 7-level ladder:
 
 ```bash
 python mariana.py ncm train --device cuda --ctx 128 --prefix 64 \
   --levels 64,96,128 --tokenizer-steps 600 --steps 800 --batch 32 \
-  --generator-lr 1e-3 --no-gen \
+  --generator-lr 1e-3 --sample-levels 2 --no-gen \
   --tokenizer trained-model/ncm-few-tokenizer.pt \
   --checkpoint trained-model/ncm-few-generator.pt
 ```
@@ -315,10 +383,15 @@ greedy free-running code accuracy overall and per level, plus `free_bytes`, the
 fraction of bytes that match the tokenizer's decode of the true codes. A large
 gap between `VAL` and `FREE` exposes error accumulation that teacher-forced loss
 hides; `free_bytes` is the end-to-end short-run diagnostic.
-The default conditioning corruption is `0.5`, following the reference's selected
-TinyStories recipe. Keep it enabled on short runs; `--self-condition 0` disables
-the additional model-error training pass. Consistency KL is averaged per code
-position before applying its weight. Check the printed epoch estimate as well:
+New runs default to conditioning corruption `0.7` and self-conditioning `0.5`;
+the reference's selected TinyStories recipe uses `0.5` and `0.25`. The higher
+values trade teacher-forced loss for free-running bytes, which is the metric
+that matters at generation time; pass `--corruption 0.5 --self-condition 0.25`
+to reproduce the reference recipe. `--self-condition 0` disables the additional
+model-error pass. The tokenizer's `robust` metric is the decoder loss on
+corrupted-code latents (`--robust-recon`, default `0.5`). Consistency KL is
+averaged per code position before applying its weight. Check the printed epoch
+estimate as well:
 runs covering only a few hundredths of an epoch are correctness checks, not
 language-quality training.
 

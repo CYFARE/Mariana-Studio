@@ -15,6 +15,7 @@ from mariana.studio import browser as browser_module
 from mariana.studio.browser import BrowserService
 from mariana.studio.errors import BadRequestError, ConflictError, UnavailableError
 from mariana.agents.tools import ToolError, execute_ability
+from tests.helpers import wait_for
 
 # A valid 1x1 red PNG, so screenshot analysis works without Pillow in the test.
 PNG = base64.b64decode(
@@ -457,6 +458,70 @@ def test_panel_urls_reject_scripts_and_embedded_credentials(service):
         service.navigate("")
 
 
+def test_panel_urls_reject_backslashes_and_delete_characters(service):
+    # Chrome treats a backslash as a path separator; an authority such as
+    # ``example.com\@127.0.0.1`` would pass a naive host check and then reach
+    # localhost.  Reject the ambiguity before Playwright sees it.
+    with pytest.raises(BadRequestError, match="backslash"):
+        service.navigate("https://example.com\\@127.0.0.1/")
+    with pytest.raises(BadRequestError, match="control"):
+        service.navigate("https://example.com/\x7f")
+
+
+def test_custom_headers_reject_request_splitting_characters(service):
+    with pytest.raises(BadRequestError, match="header"):
+        service.context({"action": "headers",
+                         "headers": {"X-Test": "ok\r\nInjected: 1"}})
+    with pytest.raises(BadRequestError, match="header"):
+        service.context({"action": "headers",
+                         "headers": {"Bad\r\nName": "1"}})
+    with pytest.raises(BadRequestError, match="managed"):
+        service.context({"action": "headers", "headers": {"Host": "internal"}})
+    assert browser_module._clean_headers({"X-Test": "ok"}) == {"X-Test": "ok"}
+
+
+def test_a_private_request_guard_stays_active_after_the_agent_action(tmp_path):
+    engine = browser_module.PlaywrightEngine(
+        {"profile": str(tmp_path / "profile"), "headless": True})
+    engine.running = True
+
+    class Page:
+        def is_closed(self):
+            return False
+
+        def wait_for_timeout(self, milliseconds):
+            pass
+
+    engine._page = Page()
+
+    def private_address(url):
+        raise RuntimeError("private address")
+
+    engine._with_guard(private_address, False, lambda: {"ok": True})
+
+    class Route:
+        def __init__(self, url):
+            self.request = types.SimpleNamespace(url=url)
+            self.aborted = False
+            self.continued = False
+
+        def abort(self):
+            self.aborted = True
+
+        def continue_(self):
+            self.continued = True
+
+    late = Route("http://127.0.0.1/admin")
+    engine._route(late)
+    assert late.aborted is True and late.continued is False
+
+    # A normal address-bar navigation is an explicit opt-in and clears the guard.
+    engine._with_guard(None, True, lambda: None)
+    allowed = Route("http://127.0.0.1/admin")
+    engine._route(allowed)
+    assert allowed.continued is True and allowed.aborted is False
+
+
 def test_actions_and_screenshots_write_only_the_requested_file(service, tmp_path):
     service.start()
     shot = tmp_path / "shot.png"
@@ -517,6 +582,19 @@ def test_browser_abilities_drive_the_shared_page_without_a_url(tmp_path):
         execute_ability(
             {"id": "browser", "type": "browser.fetch", "config": {}}, {},
             {"agent": {"id": "ide"}}, tmp_path, os_access=True)
+
+
+def test_a_closed_panel_engine_is_reaped_by_the_worker(tmp_path):
+    instance = BrowserService(
+        tmp_path, engine_factory=lambda config: FakeEngine(config))
+    try:
+        instance.start()
+        engine = instance._engine
+        engine.running = False
+        assert instance.status()["running"] is False
+        assert wait_for(lambda: ("close",) in engine.calls)
+    finally:
+        instance.close()
 
 
 def test_close_stops_the_browser_and_the_service(tmp_path):

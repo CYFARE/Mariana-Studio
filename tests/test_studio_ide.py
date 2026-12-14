@@ -213,6 +213,17 @@ def run_until_finished(service, run_id, timeout=10.0):
         service.get_run(run_id)), timeout=timeout)
 
 
+IDE_JS = (Path(__file__).resolve().parents[1]
+          / "mariana" / "studio" / "web" / "js" / "views" / "ide.js")
+
+
+def ide_js_block(start_marker: str, end_marker: str) -> str:
+    """The source between two markers in the IDE view script."""
+    source = IDE_JS.read_text(encoding="utf-8")
+    start = source.index(start_marker)
+    return source[start:source.index(end_marker, start)]
+
+
 def test_language_detection_covers_popular_extensions_and_filenames():
     assert ide_module._language(Path("app.py")) == "Python"
     assert ide_module._language(Path("web.tsx")) == "TypeScript"
@@ -1161,6 +1172,44 @@ def test_independent_read_tools_run_in_parallel_and_keep_result_order(service, m
     assert peak >= 2
     results = [event for event in final["events"] if event["type"] == "tool_result"]
     assert [result["output"]["path"] for result in results] == ["a.py", "b.py", "c.py"]
+
+
+def test_two_spellings_of_one_write_path_in_a_batch_run_in_order(service, monkeypatch):
+    workspace = make_workspace(service)
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+    real = ide_module.execute_ability
+
+    def slow(*args, **kwargs):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        try:
+            time.sleep(0.08)
+            return real(*args, **kwargs)
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(ide_module, "execute_ability", slow)
+    service.gateway = ScriptedGateway([
+        json.dumps({"calls": [
+            {"tool": "file.write", "input": {"path": "note.txt", "content": "first\n"}},
+            {"tool": "file.write", "input": {"path": "./note.txt", "content": "second\n"}},
+        ]}),
+        '{"final": "Wrote the note."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Write it", "mode": "edit"})
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    assert peak == 1
+    assert (service.workspace_path(workspace["id"]) / "note.txt").read_text() == "second\n"
+    changes = service.get_session(started["session"]["id"])["changes"]
+    assert list(changes) == ["note.txt"]
+    assert changes["note.txt"]["edits"] == 2
 
 
 def test_cancelling_a_parallel_batch_does_not_wait_for_a_blocked_tool(service):
@@ -2899,6 +2948,91 @@ def test_a_confirm_gated_shell_call_waits_for_the_user(service, monkeypatch):
     assert results[0]["output"]["stdout"] == "permitted"
 
 
+def test_a_finished_run_denies_a_permission_request_with_an_empty_decision():
+    run = IdeRun("ide-run-finished", "ide-session", "workspace", "task")
+    run.finish("completed", output="done")
+
+    assert run.request_permission("shell.exec", {}, "Run it") == ""
+
+
+def test_an_answered_permission_request_is_streamed_as_resolved(service, monkeypatch):
+    monkeypatch.setenv("MARIANA_AGENT_ALLOW_SHELL", "1")
+    service._server_settings = lambda: {
+        "tool_permissions": {
+            "default": "allow",
+            "tools": {"shell.exec": {"default": "confirm"}},
+        },
+    }
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        '{"tool": "shell.exec", "input": {"command": "printf resolved"}}',
+        '{"final": "Ran the approved command."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Run", "mode": "auto"})
+    run_id = started["run"]["id"]
+
+    request = wait_for(lambda: next((
+        event for event in service.get_run(run_id)["events"]
+        if event["type"] == "permission_request"
+    ), None), timeout=5.0)
+    assert service.answer_permission(run_id, request["request_id"], "allow_thread")["answered"]
+    final = run_until_finished(service, run_id)
+
+    assert final["status"] == "completed", final.get("error")
+    resolved = [event for event in final["events"]
+                if event["type"] == "permission_resolved"]
+    assert resolved and resolved[-1]["request_id"] == request["request_id"]
+    assert resolved[-1]["decision"] == "allow_thread"
+    assert resolved[-1]["seq"] > request["seq"]
+
+
+def test_a_cancelled_permission_request_reports_that_it_was_not_approved():
+    run = IdeRun("ide-run-waiting", "ide-session", "workspace", "task")
+    decisions: list[str] = []
+    worker = threading.Thread(
+        target=lambda: decisions.append(run.request_permission("shell.exec", {}, "Run it")),
+        daemon=True,
+    )
+    worker.start()
+    request = wait_for(lambda: next((
+        event for event in run.snapshot()["events"]
+        if event["type"] == "permission_request"
+    ), None), timeout=5.0)
+
+    run.cancel()
+    worker.join(timeout=5)
+
+    assert decisions == [""]
+    resolved = [event for event in run.snapshot()["events"]
+                if event["type"] == "permission_resolved"]
+    assert resolved and resolved[-1]["request_id"] == request["request_id"]
+    assert resolved[-1]["decision"] == "deny"
+
+
+def test_a_declined_question_is_streamed_as_resolved():
+    run = IdeRun("ide-run-question", "ide-session", "workspace", "task")
+    answers: list[str | None] = []
+    worker = threading.Thread(
+        target=lambda: answers.append(
+            run.request_elicitation("Which file?", ["a.py", "b.py"], False, 5)),
+        daemon=True,
+    )
+    worker.start()
+    request = wait_for(lambda: next((
+        event for event in run.snapshot()["events"]
+        if event["type"] == "elicitation_request"
+    ), None), timeout=5.0)
+
+    assert run.answer_elicitation(request["request_id"], "") is True
+    worker.join(timeout=5)
+
+    assert answers == [None]
+    resolved = [event for event in run.snapshot()["events"]
+                if event["type"] == "elicitation_resolved"]
+    assert resolved and resolved[-1]["request_id"] == request["request_id"]
+    assert resolved[-1]["answered"] is False
+
+
 def test_the_hardcoded_shell_denylist_blocks_before_execution(service, monkeypatch):
     monkeypatch.setenv("MARIANA_AGENT_ALLOW_SHELL", "1")
     workspace = make_workspace(service)
@@ -3121,6 +3255,26 @@ def test_unknown_session_and_workspace_ids_are_not_found(service):
         service.tree("../escape")
     with pytest.raises(NotFoundError):
         service.start_run("missing", {"message": "hi"})
+
+
+def test_reading_a_skill_for_the_editor_returns_its_whole_body(service):
+    workspace = make_workspace(service)
+    body = "\n".join(f"Step {index}: keep this line." for index in range(400))
+    assert len(body) > ide_module.MAX_SKILL_CHARS
+    created = service.create_skill(workspace["id"], {
+        "name": "Release flow", "description": "Long editor body", "instructions": body,
+    })
+
+    fetched = service.read_skill(workspace["id"], created["id"], include_instructions=True)
+    assert fetched["instructions"] == body
+
+    service.update_skill(workspace["id"], created["id"], {
+        "name": fetched["name"], "description": fetched["description"],
+        "instructions": fetched["instructions"],
+    })
+    path = (service.workspace_path(workspace["id"]) / ".agents" / "skills"
+            / created["id"] / "SKILL.md")
+    assert ide_module._skill_body(path.read_text(encoding="utf-8")) == body
 
 
 def test_skills_can_be_created_edited_read_and_deleted(service):
@@ -3678,6 +3832,77 @@ def test_editing_a_turn_after_a_tool_call_keeps_the_completed_turn(service):
                               if item.get("role") == "assistant"]
     user_turns = [item.get("content") for item in messages
                   if item.get("role") == "user" and not item.get("tool_result")]
+    assert user_turns == ["First task", "Edited second task"]
+
+
+def test_editing_a_turn_after_consolidation_drops_the_newer_turns(service):
+    workspace = make_workspace(service, "rewind-consolidated")
+    session = service._new_session(workspace["id"], "Task one", "ask", "fake-coder")
+    transcript = []
+    messages = []
+    for index in range(1, 7):
+        transcript.append({"role": "user", "text": f"Task {index}"})
+        transcript.append({"role": "assistant", "text": f"Answer {index}"})
+        messages.append({"role": "user", "content": f"Task {index}"})
+        messages.append({"role": "assistant",
+                         "content": f"Answer {index}. " + "Detail. " * 200})
+    session["transcript"] = transcript
+    session["messages"] = messages
+    service._save_session(session)
+
+    consolidated = service.consolidate_session(session["id"])
+    assert consolidated["consolidated"] is True
+    assert len(service.get_session(session["id"], include_messages=True)["messages"]) < len(
+        messages)
+
+    rewind_to = next(index for index, item in enumerate(transcript)
+                     if item.get("text") == "Task 4")
+    service.gateway = ScriptedGateway(['{"final": "Edited answer."}'])
+    started = service.start_run(workspace["id"], {
+        "session_id": session["id"], "message": "Edited task four",
+        "mode": "ask", "rewind_to": rewind_to,
+    })
+    final = run_until_finished(service, started["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+
+    saved = service.get_session(session["id"], include_messages=True)
+    user_turns = [item.get("content") for item in saved["messages"]
+                  if item.get("role") == "user"
+                  and not item.get("tool_result") and not item.get("internal")]
+    assert user_turns == ["Task 3", "Edited task four"]
+    assert not [item for item in saved["messages"]
+                if "Task 5" in str(item.get("content") or "")]
+
+
+def test_editing_a_turn_whose_run_failed_before_its_request_keeps_the_history(service):
+    workspace = make_workspace(service, "rewind-failed")
+    service.gateway = ScriptedGateway(['{"final": "First answer."}'])
+    first = service.start_run(workspace["id"], {"message": "First task", "mode": "ask"})
+    run_until_finished(service, first["run"]["id"])
+
+    service.gateway = ScriptedGateway([])
+    service.gateway.catalog = lambda force=False: []
+    failed = service.start_run(workspace["id"], {
+        "session_id": first["session"]["id"], "message": "Second task", "mode": "ask"})
+    failed_final = run_until_finished(service, failed["run"]["id"])
+    assert failed_final["status"] == "failed"
+    assert "No chat model" in failed_final["error"]
+
+    session = service.get_session(first["session"]["id"], include_messages=True)
+    rewind_to = next(index for index, item in enumerate(session["transcript"])
+                     if item.get("text") == "Second task")
+    service.gateway = ScriptedGateway(['{"final": "Edited answer."}'])
+    edited = service.start_run(workspace["id"], {
+        "session_id": first["session"]["id"], "message": "Edited second task",
+        "mode": "ask", "rewind_to": rewind_to,
+    })
+    final = run_until_finished(service, edited["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+
+    saved = service.get_session(first["session"]["id"], include_messages=True)
+    user_turns = [item.get("content") for item in saved["messages"]
+                  if item.get("role") == "user"
+                  and not item.get("tool_result") and not item.get("internal")]
     assert user_turns == ["First task", "Edited second task"]
 
 
@@ -4477,6 +4702,35 @@ def test_agent_delegate_runs_a_child_and_adopts_its_edits(service):
         service.read_file(workspace["id"], "helper.py")
 
 
+def test_a_continued_subagent_in_another_workspace_keeps_its_changes_there(service):
+    parent = make_workspace(service, "parent")
+    other = make_workspace(service, "other")
+    child = service._new_session(other["id"], "Earlier subagent task", "edit", "fake-coder")
+    child.update({"subagent": True, "parent_session_id": "ide-earlier"})
+    service._save_session(child)
+
+    service.gateway = ScriptedGateway([
+        json.dumps({"tool": "agent.delegate", "input": {
+            "task": "Write the note", "session_id": child["id"],
+        }}),
+        json.dumps({"tool": "file.write",
+                    "input": {"path": "note.txt", "content": "hello\n"}}),
+        '{"final": "Wrote note.txt"}',
+        '{"final": "The subagent wrote the note."}',
+    ])
+    started = service.start_run(parent["id"], {"message": "Continue the helper", "mode": "edit"})
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    result = [event for event in final["events"] if event["type"] == "tool_result"][0]
+    observation = result["output"]
+    assert (service.workspace_path(other["id"]) / "note.txt").read_text() == "hello\n"
+    assert not (service.workspace_path(parent["id"]) / "note.txt").exists()
+    assert "note.txt" not in service.get_session(started["session"]["id"])["changes"]
+    assert observation["changed_files"] == ["note.txt"]
+    assert observation["subagent"]["workspace_id"] == other["id"]
+
+
 def test_agent_delegate_can_continue_its_session(service):
     workspace = make_workspace(service)
     service.gateway = ScriptedGateway([
@@ -4576,6 +4830,23 @@ def test_removing_a_worktree_is_refused_while_its_terminal_runs(service):
     finally:
         service._terminal_runs.pop(worktree_id, None)
         service.remove_worktree(worktree_id, force=True)
+
+
+def test_removing_a_worktree_ignores_a_stale_saved_running_session(service):
+    workspace = make_workspace(service)
+    _init_git_repo(service.workspace_path(workspace["id"]))
+    created = service.create_worktree(workspace["id"], label="crashed")
+    worktree_id = created["worktree"]["id"]
+    session = service._new_session(worktree_id, "Crashed task", "edit", "fake-coder")
+    session["status"] = "running"
+    session["active_run_id"] = "ide-run-crashed123"
+    service._save_session(session)
+
+    # A checkpoint can outlive the process; with no live run this session is
+    # interrupted, not active, and must not block the removal.
+    removed = service.remove_worktree(worktree_id, force=True)
+    assert removed["removed"] is True
+    assert not (service.workspaces_dir / worktree_id).exists()
 
 
 def test_delegation_is_removed_from_a_nested_child(service):
@@ -4927,3 +5198,99 @@ def test_mcp_tools_and_acp_agents_are_available_to_the_ide_agent(tmp_path):
         None, None, {}, acp_tool, "acp.prompt", {"agent": "fake", "task": "review"})
     assert ok is True and observation["reply"] == "acp:review" and change is None
     service.close()
+
+
+def test_a_start_without_a_limit_returns_the_same_window_from_read_and_preview(service):
+    workspace = make_workspace(service)
+    source = "line1\nline2\nline3\nline4\nline5\nline6"
+    service.write_file(workspace["id"], "six.txt", source, version="")
+
+    data = service.read_file(workspace["id"], "six.txt", start=3)
+    assert data["total_lines"] == 6
+    assert data["content"] == "line4\nline5\nline6"
+    assert data["start_line"] == 4 and data["end_line"] == 6
+
+    preview = service.preview_file(workspace["id"], "six.txt", start=3)
+    assert preview["total_lines"] == 6
+    assert preview["content"] == "line4\nline5\nline6"
+    assert preview["start_line"] == 4 and preview["end_line"] == 6
+
+
+def test_explorer_enter_on_a_flat_folder_row_clears_the_filter():
+    keydown = ide_js_block('$("ide-tree").addEventListener("keydown"',
+                           '$("ide-tree").addEventListener("contextmenu"')
+    assert "if (flat)" not in keydown
+    assert "if (row.flat)" in keydown
+    assert 'project.filter = ""' in keydown
+    assert '$("ide-file-filter").value = ""' in keydown
+    assert "project.filterRows = null" in keydown
+    assert "revealPath(project, row.node.path)" in keydown
+
+
+def test_reloading_a_text_tab_in_hex_view_reads_the_preview_endpoint():
+    reload = ide_js_block("async function reloadOpenFile",
+                          "async function applyAgentFileChange")
+    assert 'tab.view !== "hex"' in reload
+    assert "previewUrl(project.id, path" in reload
+
+
+def test_concurrent_saves_with_one_version_do_not_both_win(service, monkeypatch):
+    workspace = make_workspace(service)
+    service.write_file(workspace["id"], "saved.txt", "one\n", version="")
+    version = service.read_file(workspace["id"], "saved.txt")["version"]
+
+    first_inside = threading.Event()
+    release_first = threading.Event()
+    second_inside = threading.Event()
+    calls = 0
+    calls_guard = threading.Lock()
+    real_atomic_write = ide_module._atomic_write
+
+    def gated_atomic_write(path, payload):
+        nonlocal calls
+        with calls_guard:
+            calls += 1
+            call = calls
+        if call == 1:
+            first_inside.set()
+            assert release_first.wait(5)
+        else:
+            second_inside.set()
+        real_atomic_write(path, payload)
+
+    monkeypatch.setattr(ide_module, "_atomic_write", gated_atomic_write)
+    results = []
+
+    def save(content):
+        try:
+            results.append(service.write_file(
+                workspace["id"], "saved.txt", content, version=version))
+        except ConflictError as error:
+            results.append(error)
+
+    first = threading.Thread(target=save, args=("first\n",), daemon=True)
+    second = threading.Thread(target=save, args=("second\n",), daemon=True)
+    try:
+        first.start()
+        assert first_inside.wait(5)
+        second.start()
+        lock = service._change_lock("saved.txt")
+        if lock.locked():
+            # The save holds the per-file lock, so the second writer will see
+            # the new version once this first save completes.
+            release_first.set()
+        else:
+            # Without the lock both writers can pass the version check before
+            # either replaces the file.
+            assert second_inside.wait(5)
+            release_first.set()
+        first.join(5)
+        second.join(5)
+    finally:
+        release_first.set()
+    assert not first.is_alive() and not second.is_alive()
+
+    successes = [item for item in results if isinstance(item, dict)]
+    conflicts = [item for item in results if isinstance(item, ConflictError)]
+    assert len(successes) == 1 and len(conflicts) == 1
+    assert "changed on disk" in str(conflicts[0])

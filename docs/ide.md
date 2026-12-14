@@ -403,11 +403,15 @@ The profile lives in `agent-workspace/browser/profile`. Persistent cookies,
 local storage and sign-ins survive a Studio restart until you remove that
 folder. A session cookie without an expiry is cleared when the browser process
 ends, exactly as in a normal browser. The panel never exposes cookie values
-through the API or a tool result.
+through the API or a tool result. When an agent drives the page with private
+network access denied, the request guard remains active until the next address
+bar navigation, so page JavaScript cannot reach a private address after the
+call has returned. Custom headers are limited to valid HTTP tokens and may not
+override client-managed fields such as `Host` or `Content-Length`.
 
 | Control | Behaviour |
 |---|---|
-| Address bar | Opens `http` or `https` in the panel. `localhost` is normalised to `http`, other bare hosts to `https`. URLs with embedded usernames or passwords are rejected. |
+| Address bar | Opens `http` or `https` in the panel. `localhost` is normalised to `http`, other bare hosts to `https`. URLs with embedded usernames or passwords, backslashes (browsers treat them as path separators) or control characters are rejected. |
 | Back, forward, reload | Operate on the shared page; the open page follows popups. |
 | Viewport | Click to focus and type. The page receives real mouse clicks, wheel scrolls and key events. <kbd>Tab</kbd> leaves the viewport so the panel remains keyboard accessible. |
 | Agent control badge | **Agent control** means OS access is enabled, so the agent may read and drive the page. **Agent off** leaves the panel fully usable by you but the browser tools are not offered to the model. |
@@ -1012,7 +1016,11 @@ final answer, usage, changed files and session id. The child is a leaf worker:
 cannot recursively fan out. Pass the returned session id back to continue the
 same child with its earlier context. A child's file edits are adopted into the
 parent session's snapshot history, so they appear in the conversation's change
-card and are reverted with the parent.
+card and are reverted with the parent. This applies while the child runs in the
+parent workspace: a continued child session that lives in another workspace
+(for example a worktree) keeps its edits in that workspace's review history,
+and the result reports its `workspace_id` instead of pointing the parent's
+review at a same-named path.
 
 Set `isolate: true` to run the child inside a detached Git worktree of the
 project. The parent workspace is untouched, the child can edit and test freely,
@@ -1020,7 +1028,9 @@ and the result lists the worktree workspace and its changed files. Worktrees are
 listed at `GET /api/ide/worktrees`, created with
 `POST /api/ide/workspaces/{id}/worktrees` and removed with
 `DELETE /api/ide/worktrees/{id}` (`?force=1` discards uncommitted work). The
-workspace must be the root of a repository with at least one commit.
+workspace must be the root of a repository with at least one commit. A
+checkpoint left behind by a crashed server does not count as an active
+subagent; only a live run in the current process blocks removal.
 
 ### Profiles, compaction and instruction files
 
@@ -1234,7 +1244,10 @@ their images wait above the composer; each row can be edited or removed. **Steer
 sends a queued message to the live run, which appends it as a user turn at the top
 of the next model iteration (not mid-stream). The transcript marks that turn as
 `steering`, and the queue row disappears when the `user_message` event arrives.
-Anything still queued when the run ends is sent as the next turn.
+A row that has been steered is locked from Edit and Remove: the backend already
+holds the message and will deliver it at the next step, so only the run can
+consume or discard it. Anything still queued when the run ends is sent as the
+next turn.
 
 The composer keeps **Send** disabled until there is text and while a request is
 starting, so a double click cannot open two runs. With no project open the task
@@ -1245,7 +1258,10 @@ attachments and plan from the panel.
 Every user message has **Edit and resend**: a dialog asks for the replacement,
 the turn and everything after it are dropped, and a new run starts with
 `rewind_to`. Assistant and tool messages from the dropped turns are not sent to
-the model again.
+the model again. The boundary is counted from the newest saved turn, so it stays
+exact after old history was trimmed or replaced by a consolidation recap; when
+the edit point predates the retained window, the whole window and its recap are
+dropped rather than leaking newer turns into the request.
 
 ### Threads, titles and history
 
@@ -1311,6 +1327,8 @@ A run streams server-sent events:
 | `file_changed` | A file was written; payload has `path`, `existed` (false for a file the conversation created), `added`, `removed`, `diff`, `line` (first changed new-file line), `deleted` and `tracked`. |
 | `context_consolidated` | Older turns became a recap; payload has before/after token counts, percent and cause. |
 | `budget` | Live context usage after a tool round: `used_tokens`, `context_window`, `percent` and `remaining_tokens`, reported in the run's token `unit`. |
+| `permission_request`, `permission_resolved` | A confirm-gated tool call is waiting for approval; the resolution carries `decision` (`allow`, `allow_thread` or `deny`). The dialog uses the pair, so replaying a saved log cannot re-open an answered request. |
+| `elicitation_request`, `elicitation_resolved` | `ask_user` asked a structured question; the resolution says whether it was answered. An unanswered question is declined or timed out. |
 | `swarm_start`, `swarm_plan`, `swarm_leader`, `swarm_round`, `swarm_agent_start`, `swarm_agent_step`, `swarm_agent_delta`, `swarm_agent_status`, `swarm_agent_tool`, `swarm_agent_end`, `swarm_message`, `swarm_memory`, `swarm_review`, `swarm_context`, `swarm_mission`, `swarm_end` | Swarm progress; every event carries `swarm`, `round`, `phase` and, when it concerns one member, `agent`. `swarm_context` carries the grant or denial and the current pool snapshot. `swarm_mission` carries the bounded graph, todolist, progress, criteria, activity timeline and trace statistics. |
 | `log` | Status or a recoverable warning. |
 | `run_completed`, `run_failed`, `run_cancelled` | Terminal state; `output` is the final answer. |

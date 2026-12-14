@@ -11,18 +11,20 @@ Both environments are ordinary virtual environments. They are git-ignored and
 can be rebuilt at any time:
 
 ```bash
-python mariana.py setup                 # .venv, compatibility fallback
+python mariana.py setup                 # .venv + .venv-nogil, nogil by default
 python scripts/venv_matrix.py create --install
-                                        # .venv-nogil, free-threaded
+                                        # repair/rebuild .venv-nogil only
 ```
 
-`create --install` uses [uv](https://docs.astral.sh/uv/) when available, asks it
-to install a `3.14t` interpreter if needed, creates `.venv-nogil`, and installs
-the same `requirements-*.txt` profile plus `pytest`/`pyflakes`. The default
-profile is `auto`, which resolves the GPU-first wheel with a CPU fallback, just
-like the GIL environment. Use `--profile cpu` for a deliberately small lane,
-`--profile cuda|xpu` to pin a wheel index, and `--extras all` for the optional
-groups.
+`setup` installs [uv](https://docs.astral.sh/uv/) automatically when it is
+missing, asks it to install a `3.14t` interpreter if needed, creates
+`.venv-nogil` with pip seeded, and installs the same `requirements-*.txt`
+profile in both lanes. The advanced `venv_matrix.py create --install` command
+adds pytest/pyflakes unless `--no-dev` is passed. The default profile is `auto`,
+which resolves the GPU-first wheel with a CPU fallback, just like the GIL
+environment. Use `--no-nogil` for a GIL-only install, `--no-uv` to forbid the
+uv download, `--profile cpu` for a deliberately small lane, `--profile cuda|xpu`
+to pin a wheel index, and `--extras all` for the optional groups.
 
 ### GPU in the free-threaded lane
 
@@ -59,7 +61,7 @@ The free-threaded lane is used by default whenever it is installed and verified.
 a missing lane explicit instead of falling back silently:
 
 ```bash
-python mariana.py studio                   # nogil when .venv-nogil is verified
+python mariana.py studio                   # nogil after setup
 python mariana.py --gil studio             # force the GIL lane
 python mariana.py --nogil studio           # explicit nogil preference
 MARIANA_NOGIL=0 python mariana.py studio   # same as --gil
@@ -90,7 +92,10 @@ python scripts/venv_matrix.py run -- scripts/parallel_bench.py
 ```
 
 The marker `.venv-nogil/.mariana-nogil.json` records the interpreter version,
-profile, extras and creation time. It is metadata only; the lane is verified by
+profile, extras, pip presence and creation time. It also carries `"ready"`:
+setup writes `false` when a lane's interpreter, pip or wheel install is
+incomplete, and the wrapper will not select that lane until a later setup or
+`venv_matrix.py create --install` repairs it. The lane is otherwise verified by
 probing the interpreter for `Py_GIL_DISABLED=1` and `sys._is_gil_enabled() ==
 False` before a benchmark or install is trusted.
 

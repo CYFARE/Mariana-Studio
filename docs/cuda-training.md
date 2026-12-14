@@ -18,9 +18,10 @@ CUDA features are deliberately not used.
 | --- | --- |
 | Corpus chunks | `uint8` rows, pinned batches, non-blocking host-to-device copy. Batch corruption and every attention mask are built with tensor ops on the training device. |
 | Matmuls | bf16 autocast (fp16 with `GradScaler` only when bf16 is unavailable), TF32 for the remaining fp32 work. |
-| Norm / activations | Native fused `F.rms_norm`; in-place SiLU in SwiGLU; `addcmul` for adaLN modulation and residual gating. |
-| RoPE | Cosine/sine tables computed once per forward and shared by Q, K and every block. |
-| Attention | Clean causal passes pass `causal_attn=True`, so SDPA can launch the fused FlashAttention kernel with `is_causal=True` and no `(B,1,L,L)` mask. The hybrid AR/diffusion pass uses the equivalent memory-efficient SDPA mask. |
+| Norm / activations | Native fused `F.rms_norm`; `addcmul` for adaLN modulation and residual gating. The SwiGLU product uses a fused Triton kernel on CUDA tiles above 32k elements (one pass instead of silu + multiply, and one backward pass for both input gradients); smaller tiles and every non-CUDA path use the in-place eager form. |
+| RoPE | Cosine/sine tables computed once per forward and shared by Q, K and every block. The rotation uses a fused Triton kernel on CUDA (at least 4k elements) and a complex64 multiply on CPU fp32; both replace four strided elementwise passes with one. |
+| Attention | Clean causal passes pass `causal_attn=True`, so SDPA can launch the fused FlashAttention kernel with `is_causal=True` and no `(B,1,L,L)` mask. The hybrid AR/diffusion pass uses the equivalent memory-efficient SDPA mask. QuietAttention models materialise the causal mask instead (see below) and keep the same fused SDPA backends. |
+| Decoding | The clean AR path (`zero_conditioning`) skips the relative time/region embeddings and the per-block adaLN projection, whose output is exactly zero. Callers that never read the verifier head pass `need_verify=False`. Speculative acceptance is vectorised over the whole draft block, and draft refinement uses an on-device mask instead of a per-token Python list. |
 | Losses | Fixed-shape cross-entropies and masked reductions; detached metrics accumulate on device and synchronise once per logging interval. |
 | Optimiser | Fused AdamW on CUDA, `set_to_none=True` gradient reset, one non-finite-gradient read per optimiser step. |
 | MoE | Optional grouped CUDA AMP GEMMs with fused gate/up projections; reference kernels on CPU/fp32. `torch.compile` graph-breaks the grouped FFN so its custom autograd stays eager while the rest of the model compiles. |
@@ -154,6 +155,101 @@ corruption. `torch.compile` without CUDA graphs is the retained path.
   serial expert GEMMs are retained.
 - **CUDA Graphs** are covered above; graph replay did not beat eager on the
   kernel-bound dense step.
+
+## Fused kernels and the clean AR shortcut
+
+Two optional Triton kernels live behind `mariana/kernels.py`:
+
+- `fused_rope` rotates interleaved Q/K pairs in one kernel; the backward pass
+  reuses it with the sine negated.
+- `fused_swiglu` computes `silu(gate) * up` and both backward gradients in one
+  pass each.
+
+The Triton implementation is imported lazily from `mariana/kernels_triton.py`
+and is only used for CUDA tensors outside `torch.compile` and ONNX export. Every
+entry point returns `None` when the fast path does not apply, so the caller
+keeps its portable PyTorch expression. Smaller tensors stay eager because the
+launch overhead is larger than the saved traffic; CPU fp32 RoPE instead uses a
+complex64 multiply, which is still several times faster than the slice form.
+Set `MARIANA_DISABLE_FUSED_KERNELS=1` to force every fallback while benchmarking.
+
+The CUDA kernels compute in fp32 internally. RoPE with fp32 tables and a bf16
+activation matches the eager path bit-for-bit; the SwiGLU forward also matches
+bf16 eager. Backward passes differ from eager only by bf16 rounding order.
+
+Generation also specialises the clean AR path: when every `times` and `region`
+entry is zero, the relative embeddings and the adaLN delta are exactly zero, so
+`MarianaLM.forward(..., zero_conditioning=True)` skips both. This is a strict
+identity, verified in `tests/test_model.py`. `/api/chat` and the CLI already use
+it through `generate.py`, `latent.py` and `saint.py`.
+
+## QuietAttention (softmax1)
+
+`--quiet-attention` (or `Config.quiet_attention=True`) replaces the block
+self-attention normaliser with
+
+```
+softmax1(s)_i = exp(s_i) / (1 + sum_j exp(s_j))
+```
+
+This is exactly vanilla softmax over one extra score of zero: `exp(0) = 1`
+joins the denominator, and the matching value row of zeros leaves the numerator
+unchanged. The kernel appends that null key/value per call, so no parameter is
+added and every existing checkpoint keeps loading; the flag changes the
+trained function and must be set for a fresh run (or a warm start via
+`--init-from`). `--resume` keeps the checkpoint's choice and prints a notice
+when it differs from the request.
+
+The motivation is outlier suppression, not speed: plain softmax forces every
+head to place weight on the visible tokens, so a head that wants to ignore its
+input has to construct a large logit, which produces the massive activation
+outliers that make post-training quantisation hard. With softmax1 such a head
+simply sends the denominator to `1` and returns ~0. This is the argument in
+[Evan Miller, "Attention Is Off By One"](https://www.evanmiller.org/attention-is-off-by-one.html)
+and the Qualcomm "Quantizable Transformers" paper. The quantisation benefit is
+a hypothesis until measured on a trained checkpoint; the implementation does
+not claim it.
+
+Systems behaviour:
+
+- Clean causal prefill cannot use `is_causal=True`, because that flag
+  cannot reserve the extra key column. The plain lower-triangular mask is
+  materialised once per forward and shared by every block, and each block
+  appends the null column when it calls SDPA. Decoding with `mask=None`
+  needs no mask at all. SDPA still dispatches to its fused backends; only
+  FlashAttention's no-mask variant is unavailable.
+- FlexAttention stays usable: it already computes the logsumexp, so quiet
+  output is `out * exp(lse)/(exp(lse)+1) = out * sigmoid(lse)` with no extra
+  key column. This keeps the fused training kernel on CUDA.
+- Fully masked rows return exactly zero instead of the NaN produced by a
+  vanilla all-`-inf` softmax row.
+- GGUF/LLaMA conversion rejects the checkpoint: llama.cpp runs plain softmax.
+  ONNX export decomposes the sink into ordinary ops and is verified against
+  the PyTorch graph by `tests/test_export.py`; raw safetensors keeps the
+  weights unchanged.
+- Scope is the transformer blocks' self-attention. SAINT's draft-only latent
+  cross-attention is unchanged.
+
+## Kernel-sweep measurements (December 2026)
+
+Same hardware and software as the audit above. Protocol: alternating A/B runs
+inside one process, `scripts/benchmark_training.py` for the standard step, and
+CUDA-event timing for decode. The laptop GPU throttles, so treat the deltas as
+representative rather than exact.
+
+| Measurement | Fallback | Fused path | Speed-up |
+| --- | ---: | ---: | ---: |
+| Sprint-DRV dense step, batch 16, ctx 256 | 29.5 ms | 27.3 ms | 1.08x |
+| Sprint-DRV SAINT step, batch 8, ctx 128 | 171.7 ms | 144.6 ms | 1.19x |
+| AR decode, dim 384, 10 blocks | 9.3 ms/token | 8.2 ms/token | 1.13x |
+
+Microbenchmarks at training tile sizes are larger: fused RoPE was about 6-8x
+faster than the four-pass eager rotation (bf16, 0.5-1M elements), and fused
+SwiGLU was about 3x faster at 2M elements and 8x at 8M under sustained load.
+The standard `scripts/benchmark_training.py --device cuda --batch 16 --ctx 256
+--dim 256 --steps 25 --warmup 10` run measured Sprint-DRV at 28.8-29.2 ms/step
+with the fallbacks and 27.2 ms/step with the fused path, with identical loss
+values.
 
 ## Current limits
 

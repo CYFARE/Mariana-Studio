@@ -56,6 +56,52 @@ def test_llama_export_rejects_cf_loopt():
         to_llama_state(model.state_dict(), cfg)
 
 
+def test_llama_export_rejects_quiet_attention():
+    """llama.cpp runs plain softmax, so a softmax1 graph is not convertible."""
+    from mariana.export.compat import to_llama_state
+
+    cfg = tiny_cfg()
+    cfg.quiet_attention = True
+    model = MarianaLM(cfg)
+    with pytest.raises(ValueError, match="QuietAttention"):
+        to_llama_state(model.state_dict(), cfg)
+
+
+def test_quiet_attention_onnx_export_is_exact(tmp_path):
+    pytest.importorskip("onnx")
+    ort = pytest.importorskip("onnxruntime")
+    from mariana.export.onnx_export import ARWrapper, export_onnx
+
+    cfg = tiny_cfg()
+    cfg.quiet_attention = True
+    model = MarianaLM(cfg).eval()
+    out = export_onnx(model, cfg, str(tmp_path / "quiet.onnx"), verify=False)
+    assert os.path.getsize(out) > 1000
+
+    wrapper = ARWrapper(model)
+    x = torch.randint(0, 256, (1, 16), dtype=torch.long)
+    session = ort.InferenceSession(out, providers=["CPUExecutionProvider"])
+    got = session.run(["logits"], {"tokens": x.numpy()})[0]
+    with torch.no_grad():
+        reference = wrapper(x).numpy()
+    assert abs(reference - got).max() < 1e-2
+
+
+def test_quiet_attention_raw_safetensors_records_the_flag(tmp_path):
+    """Raw weights stay lossless and the config must carry the architecture."""
+    from mariana.export.safetensors import export_safetensors
+
+    cfg = tiny_cfg()
+    cfg.quiet_attention = True
+    model = MarianaLM(cfg).eval()
+    export_safetensors(
+        model.state_dict(), cfg, str(tmp_path / "quiet.safetensors"),
+        llama_compat=False,
+    )
+    config = (tmp_path / "quiet.config.json").read_text()
+    assert '"quiet_attention": true' in config
+
+
 def test_cf_loopt_onnx_export_keeps_the_loop_state(tmp_path):
     pytest.importorskip("onnx")
     pytest.importorskip("onnxruntime")

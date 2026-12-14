@@ -41,6 +41,9 @@ MAX_EVENTS = 1_000
 MAX_MESSAGES = 300
 STALE_SECONDS = 120
 MAX_SIGNAL_BYTES = 120_000
+MAX_SIGNALS_PER_MINUTE = 240
+MAX_BYES_PER_MINUTE = 10
+SIGNAL_RATE_WINDOW = 60.0
 TRANSPORT_CACHE_SECONDS = 30.0
 PRUNE_SECONDS = 5.0
 
@@ -175,6 +178,14 @@ def _signal_visible(event: dict, viewer: str) -> bool:
     return not target or target == viewer
 
 
+def _home_directory() -> Path | None:
+    """The user's home, or ``None`` in a container without a passwd entry."""
+    try:
+        return Path.home()
+    except (RuntimeError, KeyError):
+        return None
+
+
 def _interface_names() -> set[str]:
     """Local network interface names, lowercased; never opens a socket."""
     try:
@@ -212,7 +223,10 @@ def _probe_transport(transport: str, interfaces: set[str]) -> tuple[bool, str]:
         "radio": lambda: command("meshtastic") or _serial_device_present(),
         "satellite": lambda: interface("wwan", "sat"),
         "manet": lambda: interface("bat", "mesh", "olsr"),
-        "reticulum": lambda: command("rnsd") or (Path.home() / ".reticulum").is_dir(),
+        "reticulum": lambda: command("rnsd") or (
+            (home := _home_directory()) is not None
+            and (home / ".reticulum").is_dir()
+        ),
         "yggdrasil": lambda: command("yggdrasil") or interface("ygg"),
         "zerotier": lambda: (command("zerotier-cli", "tailscale", "wg")
                              or interface("zt", "tailscale", "wg")),
@@ -239,6 +253,8 @@ class Member:
         self.last_seen = time.time()
         self.media = {"audio": False, "video": False, "screen": False}
         self.messages: deque[float] = deque(maxlen=20)
+        self.signals: deque[float] = deque(maxlen=MAX_SIGNALS_PER_MINUTE)
+        self.byes: deque[float] = deque(maxlen=MAX_BYES_PER_MINUTE)
 
     def public(self) -> dict:
         return {
@@ -523,14 +539,24 @@ class TeamService:
         if actor.role != "owner":
             raise ForbiddenError("Only the room owner can close it")
         with self._lock:
+            # Mark it under the lock so a concurrent join cannot add a member to
+            # a room that has just been removed from the registry.
+            room.closed = True
             self._rooms.pop(room.id, None)
-        room.closed = True
         room.publish("room_closed")
         return {"closed": True, "id": room.id}
 
     def leave(self, room_id: str, member_id: str, token: str) -> dict:
         room = self._room(room_id)
         member = self._member(room, member_id, token)
+        if member.role == "owner":
+            # A room without an owner can never be closed and still counts
+            # against max_rooms.  Leaving as the owner therefore closes it.
+            with self._lock:
+                room.closed = True
+                self._rooms.pop(room.id, None)
+            room.publish("room_closed")
+            return {"left": True, "id": member.id, "closed": True}
         with self._lock:
             room.members.pop(member.id, None)
         room.publish("member_left", member=member.public(), reason="left")
@@ -582,6 +608,25 @@ class TeamService:
         kind = str((payload or {}).get("kind") or "").strip().lower()
         if kind not in {"offer", "answer", "ice", "candidate", "bye"}:
             raise BadRequestError("Signal kind must be offer, answer, ice, candidate or bye")
+        # A call needs a handful of candidates, not a flood.  Rate-limiting
+        # signalling keeps one member from waking every event stream without
+        # bound.  A goodbye has its own small allowance so it still works after
+        # the main quota is exhausted, without leaving a flood path open.
+        now = time.time()
+        if kind == "bye":
+            while member.byes and now - member.byes[0] > SIGNAL_RATE_WINDOW:
+                member.byes.popleft()
+            if len(member.byes) >= MAX_BYES_PER_MINUTE:
+                raise BadRequestError(
+                    f"Slow down: at most {MAX_BYES_PER_MINUTE} goodbye signals per minute")
+            member.byes.append(now)
+        else:
+            while member.signals and now - member.signals[0] > SIGNAL_RATE_WINDOW:
+                member.signals.popleft()
+            if len(member.signals) >= MAX_SIGNALS_PER_MINUTE:
+                raise BadRequestError(
+                    f"Slow down: at most {MAX_SIGNALS_PER_MINUTE} WebRTC signals per minute")
+            member.signals.append(now)
         target = str((payload or {}).get("to") or "").strip()
         if target and target not in room.members:
             raise BadRequestError("The target member is not in this room")
@@ -677,6 +722,14 @@ class TeamService:
                 stderr=subprocess.DEVNULL, start_new_session=True)
         except OSError as error:
             raise UnavailableError(f"Could not launch the {kind.upper()} viewer: {error}") from None
+        # The viewer is an independent desktop application; keep a daemon waiter
+        # so it is reaped when it exits instead of leaving a zombie for Studio's
+        # lifetime.
+        try:
+            threading.Thread(target=process.wait, name="team-viewer-reaper",
+                             daemon=True).start()
+        except RuntimeError:
+            pass
         return {"launched": True, "kind": kind, "host": target, "port": number,
                 "command": " ".join(command), "pid": process.pid}
 
@@ -722,6 +775,10 @@ class TeamService:
                 if room.seq <= cursor:
                     room.condition.wait(timeout=max(0.2, min(timeout, 5.0)))
                 events = [event for event in room.events if event["seq"] > cursor]
+            # A member who leaves or is pruned must not keep receiving events:
+            # their token is gone, so their open stream ends with the membership.
+            if viewer and viewer not in room.members:
+                return
             if not events:
                 yield None
                 continue
@@ -729,6 +786,8 @@ class TeamService:
                 cursor = event["seq"]
                 if viewer and not _signal_visible(event, viewer):
                     continue
+                if viewer and viewer not in room.members:
+                    return
                 yield event
             if room.closed:
                 return

@@ -115,7 +115,9 @@
       class: "button small ghost", type: "button", text: "Remove",
     });
     remove.addEventListener("click", () => {
-      if (entry.id) state.commands[kind] = state.commands[kind].filter(item => item.id !== entry.id);
+      // A freshly added row has no id, so match its state object directly: an id
+      // filter would leave it in state and the next render would bring it back.
+      state.commands[kind] = (state.commands[kind] || []).filter(item => item !== entry);
       row.remove();
     });
     rowActions.append(remove);
@@ -507,8 +509,10 @@
       state.remote = remote && remote.remote;
       await loadUsers();
       await loadRuntimes();
+      // The model options must exist before renderWorkbench() assigns the stored
+      // choice, otherwise the select drops the value and a save erases it.
+      await loadModels(state.data.workbench && state.data.workbench.assistant_model);
       render();
-      void loadModels();
       message("Loaded.", "success");
     } catch (error) {
       message(error.message, "danger");
@@ -517,20 +521,33 @@
     }
   }
 
-  async function loadModels() {
+  async function loadModels(preferred) {
+    const select = $("settings-assistant-model");
+    const workbench = (state.data && state.data.workbench) || {};
+    const stored = workbench.assistant_model || "";
+    // On the first load the select still holds only its markup default, so the
+    // fetched settings win; a later refresh keeps whatever is already chosen.
+    const current = preferred !== undefined ? preferred : (select.value || stored);
+    let models = [];
     try {
       const data = await api("/api/models");
-      const select = $("settings-assistant-model");
-      const current = select.value;
-      Studio.ui.selectOptions(select, [
-        ["", "Default chat model"],
-        ...(data.models || [])
-          .filter(model => model.available !== false)
-          .map(model => [model.id, model.name || model.id]),
-      ], current);
+      models = data.models || [];
     } catch (error) {
-      /* the default option remains usable */
+      /* the default option and a stored choice remain selectable */
     }
+    const options = [
+      ["", "Default chat model"],
+      ...models
+        .filter(model => model.available !== false)
+        .map(model => [model.id, model.name || model.id]),
+    ];
+    // A saved model can be missing from the catalog (unplugged drive, removed
+    // folder, offline endpoint). Keep it as an explicit option so rendering and
+    // saving cannot silently replace it with the default.
+    if (current && !options.some(([id]) => id === current)) {
+      options.push([current, `${current} (unavailable)`]);
+    }
+    Studio.ui.selectOptions(select, options, current);
   }
 
   function collect() {
@@ -597,6 +614,11 @@
       const patch = collect();
       const data = await api("/api/settings", { method: "PUT", body: patch });
       state.data = data.settings;
+      // The PUT response is canonical. Rebuild the rows from it so a later
+      // runtime refresh cannot render the pre-save snapshot and drop an edit or
+      // a newly added entry.
+      state.commands.mcp = (state.data.mcp_servers || []).map(item => ({ ...item }));
+      state.commands.acp = (state.data.acp_agents || []).map(item => ({ ...item }));
       applyAppearance(state.data.appearance);
       const nowEnabled = Boolean(state.data.access_control && state.data.access_control.enabled);
       message("Saved. Some changes take effect on the next request.", "success");
@@ -620,7 +642,9 @@
   }
 
   function addCommand(kind) {
-    state.commands[kind] = [...(state.commands[kind] || []), {
+    // Snapshot the DOM first: edits in the other rows are not in state yet, and
+    // re-rendering from state would discard them.
+    state.commands[kind] = [...collectCommands(kind), {
       id: "", name: "", command: "", args: [], cwd: "", enabled: true,
       auto_approve: false,
     }];

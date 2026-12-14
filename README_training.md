@@ -138,10 +138,21 @@ trained head type and reset their optimizer and LR schedule for the corrected ob
 Generator evaluation prints `FREE` greedy code accuracy per level and `free_bytes`
 (bytes matching the tokenizer's own decode); use them together with teacher-forced
 `VAL` loss to detect coarse-to-fine error accumulation. The generator LR default is
-`1e-3`. Short runs work better with a shorter hierarchy such as
+`1e-3`. New runs default to corruption `0.7`, self-conditioning `0.5` and robust
+tokenizer decoding (`--robust-recon 0.5`); the reference `0.5`/`0.25` recipe is
+available by passing those flags, and existing checkpoints keep their stored
+settings. On a 6.4 MB code corpus at 300 tokenizer + 300 generator steps this moved
+the 3-level `free_bytes` from 0.109 (reference defaults) to 0.165, and
+`--ncm-sample-levels 2` kept 0.166 while cutting generator time from 30.5 s to
+23.3 s. Short runs work better with a shorter hierarchy such as
 `--ncm-levels 64,96,128` than with the 12-level paper ladder; see the few-run section
-in `docs/ncm.md`. Use `python mariana.py ncm --help` for stage-specific training and
-advanced inference options.
+in `docs/ncm.md`. When wall-clock matters, add `--ncm-sample-levels 4` (or
+`--sample-levels` on `ncm generator`): levels are independent under the
+hierarchy mask, so the sampled levels are packed into one exact forward and the
+reweighted loss is unbiased for the full level objective. Evaluation and
+`FREE` still use every level; byte auxiliaries require every level. Use
+`python mariana.py ncm --help` for stage-specific training and advanced
+inference options.
 
 ## Resume, interruption, and failure handling
 
@@ -277,6 +288,17 @@ Legacy from 0.724s to 0.625s, including backward and optimizer work. Peak memory
 was 6.20 GiB and 5.60 GiB respectively. Use `--no-grouped-moe` or uncheck grouped
 MoE kernels in the GUI for the reference implementation. See
 `docs/fast-training.md` for measurements and numerical-parity coverage.
+
+## Fine-tuning
+
+The Studio **Fine-tune** workspace adapts a Mariana checkpoint or any local
+Hugging Face causal LM without touching the base weights. LoRA and **DoRA**
+(weight-decomposed LoRA) adapters share one native format; DoRA adds a trained
+per-output magnitude and usually fits more quality into the same rank. The
+low-VRAM preset uses 4-bit NF4 weights, gradient checkpointing, chunked LM-head
+loss, fused AdamW where available, and automatic batch/context/precision
+tuning. See [`docs/low-vram-finetuning.md`](docs/low-vram-finetuning.md) for the
+presets, memory table and troubleshooting.
 
 ## 1. Generate distillation data
 

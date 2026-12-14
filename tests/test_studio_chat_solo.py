@@ -7,6 +7,7 @@ import hashlib
 import json
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -14,6 +15,17 @@ from mariana.studio.chat_solo import ChatSolo, _AnswerStream
 from mariana.studio.errors import BadRequestError
 from mariana.studio.chat_tools import READ_TOOLS, WEB_TOOLS, WRITE_TOOLS
 from mariana.studio.skills import SkillStore
+
+CHAT_JS = (Path(__file__).resolve().parents[1] / "mariana" / "studio" / "web"
+           / "js" / "views" / "chat.js")
+
+
+def chatjs_function(name: str) -> str:
+    """One async function body from the Chat view source."""
+    source = CHAT_JS.read_text(encoding="utf-8")
+    start = source.index(f"async function {name}(")
+    end = source.find("\n  async function ", start + 1)
+    return source[start:end if end >= 0 else len(source)]
 
 
 class SoloGateway:
@@ -430,6 +442,119 @@ def test_a_solo_turn_can_write_and_reports_changed_files(tmp_path):
     assert done["reply"] == "Saved out.txt."
     assert done["tools"]["changed_files"] == ["out.txt"]
     assert "Files changed: out.txt" in done["notice"]
+
+
+def test_a_provider_notice_and_serving_model_survive_the_tool_loop(tmp_path):
+    class NoticeGateway(SoloGateway):
+        def stream(self, config, cancelled=None):
+            self.requests.append(copy.deepcopy(config))
+            reply = self.replies.pop(0) if self.replies else json.dumps({"final": "done"})
+            yield {
+                "type": "done", "reply": reply,
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+                "notice": "The provider fell back to the backup endpoint",
+                "served_by": "backup-model",
+            }
+
+    service = ChatSolo(tmp_path, NoticeGateway([json.dumps({"final": "Answered."})]))
+    workspace = tmp_path / "agent-workspace" / "files" / "chats" / "chat-notice01"
+    workspace.mkdir(parents=True)
+
+    events = read_events(service, chat_config(
+        chat_id="chat-notice01", tools={"files": True}))
+    done = events[-1]
+    assert done["type"] == "done" and done["reply"] == "Answered."
+    assert done["notice"] == "The provider fell back to the backup endpoint"
+    assert done["served_by"] == "backup-model"
+
+
+def test_a_provider_notice_is_combined_with_the_files_changed_notice(tmp_path):
+    class NoticeGateway(SoloGateway):
+        def stream(self, config, cancelled=None):
+            self.requests.append(copy.deepcopy(config))
+            reply = self.replies.pop(0) if self.replies else json.dumps({"final": "done"})
+            yield {
+                "type": "done", "reply": reply,
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+                "notice": "The provider retried with another model",
+            }
+
+    gateway = NoticeGateway([
+        json.dumps({"tool": "file.write", "input": {"path": "out.txt", "content": "hi"}}),
+        json.dumps({"final": "Saved out.txt."}),
+    ])
+    service = ChatSolo(tmp_path, gateway)
+    workspace = tmp_path / "agent-workspace" / "files" / "chats" / "chat-notice02"
+    workspace.mkdir(parents=True)
+
+    events = read_events(service, chat_config(
+        chat_id="chat-notice02", tools={"files": True, "write": True, "web": False}))
+    done = events[-1]
+    assert done["notice"] == ("The provider retried with another model · "
+                              "Files changed: out.txt")
+
+
+def test_a_successful_download_is_reported_as_a_changed_file(tmp_path, monkeypatch):
+    def fake_executor(root, workspace, tools, cancelled, os_access=False, *, run_id="chat",
+                      permissions=None):
+        def execute(member, tool_id, arguments):
+            assert tool_id == "download.fetch"
+            return {"path": "downloads/report.csv", "written": True, "bytes": 12}, True
+        return execute
+
+    monkeypatch.setattr("mariana.studio.chat_solo.tool_executor", fake_executor)
+    gateway = SoloGateway([
+        json.dumps({"tool": "download.fetch", "input": {
+            "url": "https://example.test/report.csv",
+            "path": "downloads/report.csv",
+        }}),
+        json.dumps({"final": "Downloaded the report."}),
+    ])
+    service = ChatSolo(tmp_path, gateway)
+    workspace = tmp_path / "agent-workspace" / "files" / "chats" / "chat-download1"
+    workspace.mkdir(parents=True)
+
+    events = read_events(service, chat_config(
+        chat_id="chat-download1", tools={"files": True, "write": True, "web": False}))
+    done = events[-1]
+    assert done["tools"]["changed_files"] == ["downloads/report.csv"]
+    assert "Files changed: downloads/report.csv" in done["notice"]
+
+
+def test_web_only_tools_do_not_advertise_a_file_workspace(tmp_path):
+    service = ChatSolo(tmp_path, SoloGateway())
+    request = service.prepare(chat_config(
+        chat_id="chat-webonly1", tools={"files": False, "web": True}))
+
+    assert request.workspace is None
+    assert [tool["id"] for tool in request.tools] == list(WEB_TOOLS)
+    assert "File paths are relative to the conversation workspace" not in request.system
+    assert "Conversation workspace:" not in request.system
+    assert "agent-workspace/files/chats/chat-webonly1" not in request.system
+    assert "Public web access is enabled" in request.system
+    assert "news.headlines" in request.system
+    assert not (tmp_path / "agent-workspace" / "files" / "chats"
+                / "chat-webonly1").exists()
+
+
+def test_the_solo_finalizer_rechecks_the_open_chat_after_saving():
+    body = chatjs_function("generateReply")
+    save = body.rfind("await saveChat(target);")
+    guard = body.find("if (!ownsUi()) return;", save)
+    changed = body.find("const changed =", save)
+    assert save >= 0
+    assert guard > save, "the finalizer must recheck ownsUi() after saving"
+    assert guard < changed, "no preview or voice work may run for another chat"
+
+
+def test_a_completed_solo_reply_is_not_cancelled_by_a_late_stream_error():
+    body = chatjs_function("generateReply")
+    catch = body.find("} catch (error) {")
+    guard = body.find("if (!completed) {", catch)
+    cancel = body.find("cancelAssistant();", catch)
+    assert catch >= 0
+    assert guard > catch, "a late abort or transport error must be ignored after done"
+    assert guard < cancel, "a completed answer must never be cancelled"
 
 
 def test_a_configured_deny_policy_blocks_a_solo_tool(tmp_path):

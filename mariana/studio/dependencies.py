@@ -121,6 +121,15 @@ class DependencyManager:
             return importlib.metadata.version(distribution)
         except importlib.metadata.PackageNotFoundError:
             return None
+        except Exception:  # noqa: BLE001 - one broken package must not hide the rest
+            return None
+
+    def _pip_available(self) -> bool:
+        """Whether the interpreter can import pip (a broken spec counts as no pip)."""
+        try:
+            return importlib.util.find_spec("pip") is not None
+        except (ImportError, ValueError):
+            return False
 
     def _detect(self) -> dict:
         groups, missing, missing_packages, errors = [], [], [], []
@@ -189,6 +198,8 @@ class DependencyManager:
             return [_BY_ID[group_id] for group_id in self._detected()["missing"]]
         if not isinstance(groups, list):
             raise BadRequestError("groups must be a list of requirement group ids")
+        if not groups:
+            raise BadRequestError("Select at least one requirement group to install")
         selected = []
         for raw in groups:
             if not isinstance(raw, str) or raw not in _BY_ID:
@@ -272,7 +283,7 @@ class DependencyManager:
                 if groups is None and self._detected()["errors"]:
                     raise BadRequestError("Some requirement files are missing; restore them before installing")
                 return {"job": None, "started": False, "installed": True}
-            if importlib.util.find_spec("pip") is None:
+            if not self._pip_available():
                 raise UnavailableError("pip is not available in this Python environment; install pip first")
             for group in selected:
                 if not (self.requirements_root / group.file).is_file():
@@ -295,7 +306,7 @@ class DependencyManager:
             **detected,
             "python": sys.executable,
             "auto_install": self._auto_install(),
-            "pip": importlib.util.find_spec("pip") is not None,
+            "pip": self._pip_available(),
             "busy": bool(self.registry.active("dependency")),
             "job": latest,
         }

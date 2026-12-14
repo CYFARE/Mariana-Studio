@@ -30,6 +30,10 @@ Architectural upgrades over the original single-file version (see
   recurrence and every existing checkpoint remain unchanged.
 * Optional **FlexAttention** kernel path for the hybrid training mask, with
   automatic SDPA fallback.
+* Optional **QuietAttention** (``cfg.quiet_attention``): softmax\u2081 attention
+  with one implicit zero key/value, so a head can abstain instead of forcing
+  weight onto every visible token.  Off by default; changes the trained
+  function, so existing checkpoints and the GGUF export path stay untouched.
 * Fused **RMSNorm** and RoPE cosine/sine tables computed once per forward and
   shared by Q, K, and every block (explicit RMSNorm retained for ONNX export).
 """
@@ -42,6 +46,7 @@ import torch.nn.functional as F
 
 from .cf_loopt import CrossFrequencyLoop
 from .config import Config
+from .kernels import fused_swiglu
 from .rope import apply_rope, build_rope_angles, precompute_rope
 
 try:  # FlexAttention is available in torch >= 2.5
@@ -51,6 +56,11 @@ try:  # FlexAttention is available in torch >= 2.5
 except Exception:  # pragma: no cover
     flex_attention = None
     HAS_FLEX = False
+
+try:  # newer torch returns auxiliary outputs via AuxRequest
+    from torch.nn.attention.flex_attention import AuxRequest
+except Exception:  # pragma: no cover - older torch uses return_lse=True
+    AuxRequest = None
 
 
 # ---------------------------------------------------------------------------
@@ -80,9 +90,14 @@ class SwiGLU(nn.Module):
         self.fc3 = nn.Linear(hidden, cfg.dim, bias=False)  # down
 
     def forward(self, x):
-        # The gate projection is consumed only by this product, so the fused
-        # in-place SiLU avoids a full-size temporary and one kernel launch.
-        return self.fc3(F.silu(self.fc1(x), inplace=True) * self.fc2(x))
+        gate = self.fc1(x)
+        up = self.fc2(x)
+        # One fused pass replaces silu's write/read cycle; the fallback keeps
+        # the in-place SiLU because both inputs are private temporaries here.
+        hidden = fused_swiglu(gate, up)
+        if hidden is None:
+            hidden = F.silu(gate, inplace=True) * up
+        return self.fc3(hidden)
 
 
 class LatentCrossAttention(nn.Module):
@@ -357,9 +372,12 @@ class SparseMoEFFN(nn.Module):
                 sorted_x, self._fused_gate_up(), offsets
             )
             gate, up = gate_up.split(self.gate.shape[2], dim=-1)
-            # ``gate`` is a view of the split GEMM output, so it must not be
-            # modified in place.
-            hidden = F.silu(gate) * up
+            # ``gate`` is a view of the split GEMM output, so the fused kernel
+            # is selected only when it can work on contiguous inputs; the
+            # eager fallback must not modify the view in place.
+            hidden = fused_swiglu(gate, up)
+            if hidden is None:
+                hidden = F.silu(gate) * up
             sorted_out = grouped_mm.apply(hidden, self.down, offsets)
             sorted_weights = top_w.reshape(-1)[order]
             out = torch.zeros_like(flat)
@@ -368,15 +386,50 @@ class SparseMoEFFN(nn.Module):
             )
         else:
             out = torch.zeros_like(flat)
-            for e in range(self.n_experts):
-                sel = top_i == e
-                idx, slot = sel.nonzero(as_tuple=True)
-                if idx.numel() == 0:
-                    continue
-                xe = flat[idx]
-                he = F.silu(xe @ self.gate[e]) * (xe @ self.up[e])
-                ye = he @ self.down[e]
-                out.index_add_(0, idx, ye * top_w[idx, slot].unsqueeze(-1))
+            if torch.onnx.is_in_onnx_export():
+                # The TorchScript ONNX exporter has no Sort operator, so keep
+                # the portable per-expert scan on the export path.
+                for e in range(self.n_experts):
+                    sel = top_i == e
+                    idx, slot = sel.nonzero(as_tuple=True)
+                    if idx.numel() == 0:
+                        continue
+                    xe = flat[idx]
+                    gate = xe @ self.gate[e]
+                    up = xe @ self.up[e]
+                    hidden = fused_swiglu(gate, up)
+                    if hidden is None:
+                        hidden = F.silu(gate, inplace=True) * up
+                    ye = hidden @ self.down[e]
+                    out.index_add_(
+                        0, idx, ye * top_w[idx, slot].unsqueeze(-1)
+                    )
+            else:
+                # Sort once into per-expert runs instead of scanning the full
+                # token set with ``top_i == e`` for every expert.  The stable
+                # sort keeps ascending token order inside an expert, matching
+                # ``nonzero``.
+                order = torch.argsort(top_i.reshape(-1), stable=True)
+                sizes = counts.tolist()
+                sorted_flat = flat[order // self.k]
+                sorted_weight = top_w.reshape(-1)[order]
+                start = 0
+                for e, size in enumerate(sizes):
+                    if not size:
+                        continue
+                    end = start + size
+                    xe = sorted_flat[start:end]
+                    gate = xe @ self.gate[e]
+                    up = xe @ self.up[e]
+                    hidden = fused_swiglu(gate, up)
+                    if hidden is None:
+                        hidden = F.silu(gate, inplace=True) * up
+                    ye = hidden @ self.down[e]
+                    out.index_add_(
+                        0, order[start:end] // self.k,
+                        ye * sorted_weight[start:end].unsqueeze(-1),
+                    )
+                    start = end
 
         f = counts.float() / counts.sum().clamp_min(1.0)
         lb = self.n_experts * (f * probs.mean(0)).sum()
@@ -386,6 +439,72 @@ class SparseMoEFFN(nn.Module):
 # ---------------------------------------------------------------------------
 # Transformer block with adaLN-zero conditioning
 # ---------------------------------------------------------------------------
+def _flex_attention_lse(q, k, v, block_mask):
+    """FlexAttention output plus its logsumexp, across torch versions."""
+    if AuxRequest is not None:
+        out, aux = flex_attention(
+            q, k, v, block_mask=block_mask, return_aux=AuxRequest(lse=True)
+        )
+        return out, aux.lse
+    out, lse = flex_attention(q, k, v, block_mask=block_mask, return_lse=True)
+    return out, lse
+
+
+def _quiet_attention(q, k, v, mask, block_mask=None):
+    """Attention with a softmax\u2081 (QuietAttention) normaliser.
+
+    ``softmax1(s)_i = exp(s_i) / (1 + sum_j exp(s_j))`` is exactly vanilla
+    softmax over one extra zero score: ``exp(0) = 1`` joins the denominator
+    and the matching zero value leaves the numerator alone.  Appending the
+    virtual key/value per call costs one extra column and keeps SDPA's fused
+    kernels.  A head whose real scores are all very negative therefore
+    returns ~0 -- it can abstain -- instead of being forced to spread weight
+    over the visible keys.  This is the outlier-suppression property from
+    Evan Miller (2023) and the Qualcomm "Quantizable Transformers" paper.
+
+    FlexAttention already computes the logsumexp, so the same result follows
+    from ``out * exp(lse)/(exp(lse)+1) = out * sigmoid(lse)`` with no extra
+    key column.  Fully masked rows give ``lse = -inf`` and an exact zero
+    output, where vanilla softmax attention would produce NaN.
+    """
+    if block_mask is not None:
+        if not HAS_FLEX:
+            raise ValueError(
+                "quiet attention received a FlexAttention block mask but "
+                "flex_attention is unavailable; pass the explicit boolean "
+                "attention mask instead"
+            )
+        out, lse = _flex_attention_lse(q, k, v, block_mask)
+        return out * torch.sigmoid(lse.to(out.dtype)).unsqueeze(-1)
+
+    if mask is not None:
+        # A mask whose last axis already includes the null column is accepted
+        # as-is; that lets MarianaLM build the causal mask once per forward
+        # instead of every block copying it.  Any other length is a bug in the
+        # caller, not something to guess around.
+        keys = k.shape[-2]
+        if mask.shape[-1] == keys:
+            # Bool masks spell "attend" as True; additive masks use 0.0.
+            sink = (
+                mask.new_ones(mask.shape[:-1] + (1,))
+                if mask.dtype == torch.bool
+                else mask.new_zeros(mask.shape[:-1] + (1,))
+            )
+            mask = torch.cat([mask, sink], dim=-1)
+        elif mask.shape[-1] != keys + 1:
+            raise ValueError(
+                f"quiet attention mask has {mask.shape[-1]} columns for "
+                f"{keys} keys; expected {keys} or {keys + 1} with the null key"
+            )
+    # K and V share one null row: same shape, dtype and device by construction.
+    null = k.new_zeros(k.shape[:-2] + (1, k.shape[-1]))
+    k = torch.cat([k, null], dim=-2)
+    v = torch.cat([v, null], dim=-2)
+    return F.scaled_dot_product_attention(
+        q, k, v, attn_mask=mask, dropout_p=0.0, is_causal=False
+    )
+
+
 class Block(nn.Module):
     def __init__(self, cfg: Config):
         super().__init__()
@@ -435,19 +554,18 @@ class Block(nn.Module):
         B, T, _ = x.shape
         lb = None
 
-        if self.cfg.use_adaln:
-            # ``cond`` is already relative to the t=0 baseline.  Subtract the
-            # linear bias as well: otherwise a trained bias would make the
-            # modulation non-identity at t=0 and break lossless AR export.
-            mod = self.adaln(cond)
-            if self.adaln.bias is not None:
-                mod = mod - self.adaln.bias
+        if cond is not None:
+            # ``cond`` is already relative to the t=0 baseline, so the linear
+            # bias cancels and is omitted: ``adaln(cond) - bias`` equals
+            # ``cond @ W.T``.  When the caller asserts zero conditioning the
+            # whole projection is skipped (the AR path uses an exact identity).
+            mod = F.linear(cond, self.adaln.weight)
             s1, b1, g1, s2, b2, g2 = mod.chunk(6, dim=-1)
         else:
             s1 = b1 = g1 = s2 = b2 = g2 = 0.0
 
         residual = x
-        h = self._modulate(self.ln1(x), s1, b1) if self.cfg.use_adaln else self.ln1(x)
+        h = self._modulate(self.ln1(x), s1, b1) if cond is not None else self.ln1(x)
 
         qkv = self.qkv(h).view(B, T, 3, self.nh, self.head_dim).permute(2, 0, 3, 1, 4)
         q, k, v = qkv[0], qkv[1], qkv[2]
@@ -479,7 +597,9 @@ class Block(nn.Module):
             k = torch.cat([ck, k], dim=2)
             v = torch.cat([cv, v], dim=2)
 
-        if block_mask is not None and HAS_FLEX:
+        if self.cfg.quiet_attention:
+            out = _quiet_attention(q, k, v, mask, block_mask)
+        elif block_mask is not None and HAS_FLEX:
             out = flex_attention(q, k, v, block_mask=block_mask)
         elif causal_attn and cached_length == 0:
             # No mask tensor at all: SDPA can dispatch this to the fused
@@ -498,7 +618,7 @@ class Block(nn.Module):
         gated = self.dropout(out)
         x = (
             torch.addcmul(residual, gated, 1.0 + g1)
-            if self.cfg.use_adaln else residual + gated
+            if cond is not None else residual + gated
         )
 
         if latent_memory is not None:
@@ -509,7 +629,7 @@ class Block(nn.Module):
             x = self.latent_attn(x, latent_memory, latent_memory_mask, draft_mask)
 
         residual = x
-        h = self._modulate(self.ln2(x), s2, b2) if self.cfg.use_adaln else self.ln2(x)
+        h = self._modulate(self.ln2(x), s2, b2) if cond is not None else self.ln2(x)
         if isinstance(self.mlp, SparseMoEFFN):
             mlp_out, lb = self.mlp(h)
         else:
@@ -517,7 +637,7 @@ class Block(nn.Module):
         gated = self.dropout(mlp_out)
         x = (
             torch.addcmul(residual, gated, 1.0 + g2)
-            if self.cfg.use_adaln else residual + gated
+            if cond is not None else residual + gated
         )
 
         if return_kv:
@@ -532,6 +652,11 @@ class MarianaLM(nn.Module):
     def __init__(self, cfg: Config):
         super().__init__()
         self.cfg = cfg
+        if cfg.latent_topdown and not (cfg.use_latent and cfg.latent_saint):
+            raise ValueError(
+                "latent_topdown requires a SAINT model (use_latent=True and "
+                "latent_saint=True); train with --latent-v2 or disable it"
+            )
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.dim)
         self.time_emb = nn.Embedding(cfg.n_time_buckets, cfg.dim)
         self.region_emb = nn.Embedding(2, cfg.dim)
@@ -590,6 +715,12 @@ class MarianaLM(nn.Module):
                     nn.Linear(cfg.dim, cfg.dim), nn.SiLU(), nn.Linear(cfg.dim, 1)
                 )
                 self.latent_type = nn.Embedding(3, cfg.dim)
+                if cfg.latent_topdown:
+                    # Zero-gated parent -> child readout.  The scalar gate keeps
+                    # the initial forward identical to the flat SAINT memory;
+                    # the projection starts learning once the gate leaves zero.
+                    self.parent_to_child = nn.Linear(cfg.dim, cfg.dim, bias=False)
+                    self.parent_gate = nn.Parameter(torch.zeros(1))
             else:
                 self.codebook = nn.Embedding(cfg.n_latent_symbols, cfg.dim)
                 self.latent_head = nn.Linear(cfg.dim, cfg.n_latent_symbols, bias=False)
@@ -645,11 +776,36 @@ class MarianaLM(nn.Module):
                 nn.init.normal_(blk.mlp.down, std=scale)
 
     # -- conditioning -----------------------------------------------------------
+    def _baseline_time_features(self):
+        """``time_mlp(t=0)`` for the relative conditioning.
+
+        Decoding calls this once per generated token while the weights are
+        frozen.  Under ``torch.inference_mode`` on CUDA the result is cached and
+        invalidated by parameter version, which removes two tiny GEMMs and a
+        SiLU launch from every cached step.  Training (and CPU, where the tuple
+        bookkeeping is not cheaper than the arithmetic) always recomputes it so
+        the graph stays exact.
+        """
+        weight = self.time_emb.weight
+        if not (torch.is_inference_mode_enabled() and weight.is_cuda):
+            return self.time_mlp(weight[0])
+        tracked = (
+            weight,
+            self.time_mlp[0].weight, self.time_mlp[0].bias,
+            self.time_mlp[2].weight, self.time_mlp[2].bias,
+        )
+        key = tuple((id(t), t._version) for t in tracked)
+        cached = getattr(self, "_baseline_time_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        value = self.time_mlp(weight[0])
+        self._baseline_time_cache = (key, value)
+        return value
+
     def _cond_delta(self, times):
         """adaLN input relative to the t=0 baseline (exact identity at t=0)."""
         emb = self.time_emb(times.clamp(0, self.cfg.n_time_buckets - 1))
-        base = self.time_emb.weight[0]
-        return self.time_mlp(emb) - self.time_mlp(base)
+        return self.time_mlp(emb) - self._baseline_time_features()
 
     # -- forward ------------------------------------------------------------------
     def blocks_for_loops(self, n_loops: int):
@@ -674,6 +830,8 @@ class MarianaLM(nn.Module):
         return_loop_logits: bool = False,
         causal_attn: bool = False,
         grow_cache: bool = False,
+        need_verify: bool = True,
+        zero_conditioning: bool = False,
     ):
         """Returns ``(logits, verify, extras)``.
 
@@ -699,6 +857,16 @@ class MarianaLM(nn.Module):
         identical because ``is_causal=True`` is the same lower-triangular
         mask.  It cannot be combined with a KV cache, whose query/key lengths
         differ and need an explicit alignment mask.
+
+        ``need_verify=False`` skips the auxiliary verifier head.  Generation
+        and latent preprocessing never read it, and the head is otherwise one
+        extra projection per call; training keeps the default ``True``.
+
+        ``zero_conditioning`` asserts that every ``times`` and ``region`` entry
+        is zero.  The relative embeddings and the adaLN delta are then exactly
+        zero, so the whole per-block modulation projection is skipped.  This is
+        the clean AR path used by generation and latent decoding; callers that
+        cannot guarantee it must leave the default ``False``.
         """
         if causal_attn and kv_cache is not None:
             raise ValueError(
@@ -756,11 +924,31 @@ class MarianaLM(nn.Module):
         # tied LM head is exact.  This is what makes the AR path losslessly
         # exportable as a vanilla LLaMA-architecture model.
         base = self.tok_emb(tokens) if tokens is not None else input_embeds
-        x = base + (
-            self.time_emb(times.clamp(0, self.cfg.n_time_buckets - 1))
-            - self.time_emb.weight[0]
-        ) + (self.region_emb(region) - self.region_emb.weight[0])
-        cond = self._cond_delta(times) if self.cfg.use_adaln else None
+        if zero_conditioning:
+            # Relative embeddings are exactly zero for the clean AR path.
+            x = base
+            cond = None
+        else:
+            # Build the delta tables (tiny: buckets x dim) instead of
+            # subtracting the baseline from every (batch, time, dim) row.
+            time_delta = self.time_emb.weight - self.time_emb.weight[0]
+            region_delta = self.region_emb.weight - self.region_emb.weight[0]
+            x = (
+                base
+                + F.embedding(times.clamp(0, self.cfg.n_time_buckets - 1), time_delta)
+                + F.embedding(region, region_delta)
+            )
+            cond = self._cond_delta(times) if self.cfg.use_adaln else None
+
+        if self.cfg.quiet_attention and causal_attn:
+            # ``is_causal=True`` cannot reserve the extra null-key column, so
+            # materialise the extended lower-triangular mask once for this
+            # forward; every block reuses it instead of copying its own.
+            T = x.shape[1]
+            causal = torch.ones(T, T + 1, dtype=torch.bool, device=x.device).tril()
+            causal[:, -1] = True  # the null key is visible to every query
+            mask = causal.unsqueeze(0).unsqueeze(0)
+            causal_attn = False
 
         extras: dict = {}
         growing_input = isinstance(kv_cache, GrowingKVCache)
@@ -790,6 +978,10 @@ class MarianaLM(nn.Module):
         rope = precompute_rope(
             angles_pos[off:required_positions], self.angles_time, times
         )
+        # One cast for the whole forward: the draft mask was recomputed inside
+        # every block, which is a full tensor allocation per layer per loop.
+        # It is only read by SAINT's draft cross-attention.
+        draft_mask = region.bool() if latent_memory is not None else None
 
         def run_block(block, x, cache):
             nonlocal moe_lb, layer
@@ -797,7 +989,7 @@ class MarianaLM(nn.Module):
                 x, kv, lb = block(
                     x, cond, angles_pos, self.angles_time, times,
                     mask, cache, True, block_mask, rope,
-                    latent_memory, latent_memory_mask, region.bool(),
+                    latent_memory, latent_memory_mask, draft_mask,
                     causal_attn,
                 )
                 if not isinstance(new_cache, GrowingKVCache):
@@ -806,7 +998,7 @@ class MarianaLM(nn.Module):
                 x, lb = block(
                     x, cond, angles_pos, self.angles_time, times,
                     mask, cache, False, block_mask, rope,
-                    latent_memory, latent_memory_mask, region.bool(),
+                    latent_memory, latent_memory_mask, draft_mask,
                     causal_attn,
                 )
             if lb is not None:
@@ -873,7 +1065,7 @@ class MarianaLM(nn.Module):
 
         h = self.ln(x)
         logits = self.lm_head(h)
-        verify = self.verifier(h).squeeze(-1)
+        verify = self.verifier(h).squeeze(-1) if need_verify else None
         if return_kv:
             extras["kv"] = new_cache
         if need_hidden:

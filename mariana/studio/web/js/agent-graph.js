@@ -27,7 +27,8 @@
     "swarm_agent_plan", "swarm_agent_delta", "swarm_agent_tool",
     "swarm_agent_end", "swarm_message", "swarm_review", "swarm_memory",
     "swarm_verify", "swarm_conflict", "swarm_end", "file_changed",
-    "permission_request", "run_completed", "run_failed", "run_cancelled",
+    "permission_request", "permission_resolved",
+    "run_completed", "run_failed", "run_cancelled",
   ]);
 
   function clamp(value, low, high) {
@@ -1233,6 +1234,20 @@
           });
           this.link(this.active || this.root || this.ensureRoot().id, id, "gate");
           this.status = "Waiting for tool permission.";
+          break;
+        }
+        case "permission_resolved": {
+          const id = `gate:${event.request_id || ""}`;
+          const node = this.nodes.get(id);
+          if (node) {
+            const allowed = event.decision === "allow" || event.decision === "allow_thread";
+            node.status = allowed ? "done" : "failed";
+            node.detail = event.decision === "allow_thread" ? "Approved for this thread"
+              : allowed ? "Approved once" : "Not approved";
+            node.pulseAt = Date.now();
+          }
+          this.status = event.decision === "deny"
+            ? "The tool call was not approved." : "The tool call was approved.";
           break;
         }
         case "run_completed":

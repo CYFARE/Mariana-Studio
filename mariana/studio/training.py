@@ -187,6 +187,9 @@ def _integrated_training_command(config, corpus_path, checkpoint, root: Path):
             command.append("--flex")
         if config.get("cache_codes"):
             command.append("--ncm-cache-codes")
+        sample_levels = number(config, "sample_levels", 0, 0, 64)
+        if sample_levels:
+            command += ["--ncm-sample-levels", str(sample_levels)]
     else:
         # A continue resumes the checkpoint's stored mode, just as it keeps its
         # stored loop depth below: cmd_train only overrides fast_train when a
@@ -321,6 +324,9 @@ def _advanced_ncm_commands(config, corpus_path, checkpoint, root: Path):
             command.append("--flex")
         if config.get("cache_codes"):
             command.append("--cache-codes")
+        sample_levels = number(config, "sample_levels", 0, 0, 64)
+        if sample_levels:
+            command += ["--sample-levels", str(sample_levels)]
         return command
 
     if mode == "update":
@@ -360,6 +366,9 @@ def _ncm_finetune_command(config, corpus_path, checkpoint, root: Path):
         command.append("--flex")
     if config.get("cache_codes"):
         command.append("--cache-codes")
+    sample_levels = number(config, "sample_levels", 0, 0, 64)
+    if sample_levels:
+        command += ["--sample-levels", str(sample_levels)]
     return command
 
 

@@ -380,9 +380,15 @@ def _decide(
     allow_rules = list(tool_rules.get("always_allow") or [])
     # An allow rule covers one shell segment.  Matching the whole one-liner
     # would let ``git status; rm -rf build`` inherit the ``^git status`` allow.
-    allow_matched = bool(allow_rules) and bool(segment_values) and all(
-        any(_matches(rule, [value])[0] for rule in allow_rules)
-        for value in segment_values
+    # A substitution is expanded after this check, so no allow rule may cover
+    # one either: fall through to the default and the substitution denial below.
+    allow_matched = (
+        bool(allow_rules) and bool(segment_values)
+        and not (uses_a_shell and has_shell_substitution(command))
+        and all(
+            any(_matches(rule, [value])[0] for rule in allow_rules)
+            for value in segment_values
+        )
     )
 
     if confirm_match:

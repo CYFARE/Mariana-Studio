@@ -208,8 +208,12 @@
     screen.title = videoAllowed ? "" : "This connection is audio-first; keep screen sharing off.";
     const vnc = Studio.ui.button("VNC…", { small: true, onclick: () => void launchRemote("vnc") });
     const rdp = Studio.ui.button("RDP…", { small: true, onclick: () => void launchRemote("rdp") });
-    const leave = Studio.ui.button("Leave", { small: true, kind: "danger", onclick: () => void leaveRoom() });
-    controls.append(mic, camera, screen, vnc, rdp, h("span", { class: "spacer" }), leave);
+    // An owner leaving would orphan the room (it can never be closed and still
+    // counts against the room limit), so the owner closes it instead.
+    const leave = me.role === "owner" ? null
+      : Studio.ui.button("Leave", { small: true, kind: "danger", onclick: () => void leaveRoom() });
+    controls.append(mic, camera, screen, vnc, rdp, h("span", { class: "spacer" }));
+    if (leave) controls.append(leave);
     if (me.role === "owner") {
       controls.append(Studio.ui.button("Close room", {
         small: true, kind: "danger", onclick: () => void closeRoom(),

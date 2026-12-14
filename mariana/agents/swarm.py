@@ -31,6 +31,7 @@ import hashlib
 import json
 import math
 import os
+import queue
 import re
 import threading
 import time
@@ -249,6 +250,87 @@ class _SwarmCancel:
         self._request.set()
 
 
+class _GatewayCallPool:
+    """Reusable daemon workers for blocking provider calls.
+
+    A fresh thread per model call paid a clone, an 8 MiB virtual stack and a
+    join for every turn.  Workers here are created lazily, stay parked on a
+    lock-free queue between calls, and are reused across planning, member
+    turns, review and synthesis.  A caller that reaches its deadline abandons
+    the job and may add a replacement worker: a provider client that ignores
+    its socket timeout must not monopolise the pool, and the hard total bound
+    keeps a pathological client from creating unbounded threads.
+    """
+
+    def __init__(self, gateway, name: str, max_workers: int, spare: int = 8):
+        self.gateway = gateway
+        self.name = name
+        self.max_workers = max(1, int(max_workers))
+        self.max_total = self.max_workers + max(0, int(spare))
+        self._queue: queue.SimpleQueue = queue.SimpleQueue()
+        self._lock = threading.Lock()
+        self._workers = 0
+        self._pending = 0
+        self._created = 0
+        self._closed = False
+
+    def _spawn_locked(self) -> bool:
+        """Start one worker; a failed thread start must not be counted."""
+        index = self._created + 1
+        thread = threading.Thread(
+            target=self._work, name=f"{self.name}-{index}", daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:
+            return False
+        self._created = index
+        self._workers += 1
+        return True
+
+    def _work(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            config, box, done = item
+            try:
+                box["result"] = self.gateway.chat(config)
+            except BaseException as failure:  # noqa: BLE001 - re-raised on the caller thread
+                box["error"] = failure
+            finally:
+                done.set()
+                with self._lock:
+                    self._pending -= 1
+
+    def submit(self, config: dict):
+        """Queue one call and return ``(result_box, done_event)``."""
+        box: dict = {}
+        done = threading.Event()
+        with self._lock:
+            if self._closed:
+                raise SwarmError("The swarm is closing; model calls are no longer accepted")
+            self._pending += 1
+            if self._pending > self._workers and self._workers < self.max_total:
+                self._spawn_locked()
+        self._queue.put((config, box, done))
+        return box, done
+
+    def abandon(self) -> None:
+        """Account for a caller that stopped waiting on a running call."""
+        with self._lock:
+            if not self._closed and self._workers < self.max_total:
+                self._spawn_locked()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            count = self._workers
+        for _ in range(count):
+            self._queue.put(None)
+
+
 def _now() -> str:
     return datetime.now().isoformat(timespec="milliseconds")
 
@@ -406,7 +488,8 @@ def _finish_reserve(seconds: float) -> float:
 def _json_value(value, limit: int):
     """JSON-safe value with a hard serialized-size limit; ``None`` when too large."""
     try:
-        encoded = json.dumps(value, ensure_ascii=False, default=str)
+        encoded = json.dumps(value, ensure_ascii=False, default=str,
+                             separators=(",", ":"))
     except (TypeError, ValueError):
         encoded = json.dumps(str(value), ensure_ascii=False)
     if len(encoded) > limit:
@@ -415,17 +498,25 @@ def _json_value(value, limit: int):
 
 
 def _json_object(text: str) -> dict | None:
-    """The first balanced JSON object in a reply, tolerating code fences."""
+    """The first balanced JSON object in a reply, tolerating code fences.
+
+    ``str.find`` locates candidate braces in C and ``raw_decode`` accepts the
+    original buffer; the previous ``enumerate`` + ``text[index:]`` loop copied
+    the remaining reply for every candidate.
+    """
+    if not text:
+        return None
     decoder = json.JSONDecoder()
-    for index, character in enumerate(text or ""):
-        if character != "{":
-            continue
+    start = text.find("{")
+    while start >= 0:
         try:
-            value, _ = decoder.raw_decode(text[index:])
+            value, _ = decoder.raw_decode(text, start)
         except json.JSONDecodeError:
+            start = text.find("{", start + 1)
             continue
         if isinstance(value, dict):
             return value
+        start = text.find("{", start + 1)
     return None
 
 
@@ -620,7 +711,7 @@ class SwarmContextPool:
         member_id = str(member_id or "")
         try:
             wanted = int(chars)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return 0
         if not member_id or wanted <= 0 or self.per_agent <= 0:
             return 0
@@ -668,22 +759,33 @@ class SwarmContextBank:
         self.max_items = max(1, int(max_items))
         self._lock = threading.Lock()
         self._items: dict[str, dict] = {}
-        self._order: list[str] = []
+        self._order: deque[str] = deque()
+        # A lowercase search haystack costs one join at store time; scanning and
+        # re-joining every item on each search was the expensive part.
+        self._haystacks: dict[str, str] = {}
         self._chars = 0
 
-    def put(self, author: str, kind: str, label: str, text, max_chars: int | None = None) -> str:
+    def put(self, author: str, kind: str, label: str, text, max_chars: int | None = None,
+            anchors=None) -> str:
         """Store text and return its handle, or ``""`` when there is nothing to keep."""
         limit = self.max_chars
         if max_chars is not None:
-            limit = min(limit, max(200, int(max_chars)))
+            try:
+                requested = int(max_chars)
+            except (TypeError, ValueError, OverflowError):
+                requested = self.max_chars
+            limit = min(limit, max(200, requested))
         body = str(text or "")
         if not body.strip():
             return ""
         original = body
         if len(body) > limit:
             body = _elide(body, limit)
-        anchors = extract_anchors(original, limit=16)
-        summary = compress_text(original, 260, label)
+        if anchors is None:
+            anchors = extract_anchors(original, limit=16)
+        else:
+            anchors = list(anchors)[:16]
+        summary = compress_text(original, 260, label, anchors=anchors)
         handle = f"ctx-{uuid.uuid4().hex[:10]}"
         item = {
             "handle": handle, "author": str(author or ""),
@@ -692,15 +794,19 @@ class SwarmContextBank:
             "text": body, "chars": len(body), "stored": _now(),
             "anchors": anchors, "summary": summary,
         }
+        haystack = " ".join((item["label"], item["kind"], summary,
+                             " ".join(anchors), body)).lower()
         with self._lock:
             while self._order and (self._chars + len(body) > self.max_chars
                                    or len(self._items) >= self.max_items):
-                oldest = self._order.pop(0)
+                oldest = self._order.popleft()
                 dropped = self._items.pop(oldest, None)
+                self._haystacks.pop(oldest, None)
                 if dropped:
                     self._chars -= dropped["chars"]
             self._items[handle] = item
             self._order.append(handle)
+            self._haystacks[handle] = haystack
             self._chars += len(body)
         return handle
 
@@ -731,13 +837,12 @@ class SwarmContextBank:
         words = [word for word in re.split(r"\W+", str(query or "").lower()) if len(word) >= 3]
         if not words:
             return []
-        rows = []
         with self._lock:
-            items = [self._items[handle] for handle in reversed(self._order)
-                     if handle in self._items]
-        for item in items:
-            haystack = (f"{item['label']} {item['kind']} {item['summary']} "
-                        f"{' '.join(item.get('anchors') or [])} {item['text']}").lower()
+            snapshot = [(item, self._haystacks.get(handle, ""))
+                        for handle in reversed(self._order)
+                        if (item := self._items.get(handle)) is not None]
+        rows = []
+        for item, haystack in snapshot:
             score = sum(haystack.count(word) for word in words)
             if not score:
                 continue
@@ -769,12 +874,12 @@ class SwarmBlackboard:
         self.max_entries = max(0, int(max_entries))
         self.max_chars = max(40, int(max_chars))
         self._lock = threading.Lock()
-        self._entries: dict[str, dict] = {}
-        self._order: list[str] = []
+        self._entries: OrderedDict[str, dict] = OrderedDict()
         self._epoch = 0
-        # Recall tokenises every entry; a version-keyed set makes a repeated
-        # recall after the first member cheap for the rest of the team.
-        self._tokens: dict[tuple[str, int], set[str]] = {}
+        # Recall tokenises every entry.  Cache (version, terms, haystack) per
+        # key: a write replaces the entry and drops one dict slot in O(1),
+        # instead of scanning every cached token set under the lock.
+        self._tokens: dict[str, tuple[int, frozenset[str], str]] = {}
 
     @property
     def epoch(self) -> int:
@@ -794,12 +899,12 @@ class SwarmBlackboard:
                 f"A memory value must serialize to at most {self.max_chars} characters"
             )
         with self._lock:
-            if name not in self._entries and len(self._entries) >= self.max_entries:
+            previous = self._entries.get(name)
+            if previous is None and len(self._entries) >= self.max_entries:
                 raise SwarmLimitError(
                     f"Swarm memory holds at most {self.max_entries} entries; "
                     "delete an entry or write a summary key"
                 )
-            previous = self._entries.get(name)
             entry = {
                 "key": name,
                 "value": bounded,
@@ -810,11 +915,8 @@ class SwarmBlackboard:
                 "updated": _now(),
             }
             self._entries[name] = entry
-            if name in self._order:
-                self._order.remove(name)
-            self._order.append(name)
-            for token_key in [key for key in self._tokens if key[0] == name]:
-                self._tokens.pop(token_key, None)
+            self._entries.move_to_end(name)
+            self._tokens.pop(name, None)
             self._epoch += 1
             return dict(entry)
 
@@ -827,23 +929,17 @@ class SwarmBlackboard:
         name = str(key or "")
         with self._lock:
             existed = self._entries.pop(name, None) is not None
-            if existed and name in self._order:
-                self._order.remove(name)
-                self._epoch += 1
             if existed:
-                for token_key in [key for key in self._tokens if key[0] == name]:
-                    self._tokens.pop(token_key, None)
+                self._tokens.pop(name, None)
+                self._epoch += 1
             return existed
 
     def list(self, prefix: str = "", limit: int = 50, values: bool = False) -> list[dict]:
         prefix = str(prefix or "")
         result = []
         with self._lock:
-            for name in self._order:
+            for name, entry in self._entries.items():
                 if prefix and not name.startswith(prefix):
-                    continue
-                entry = self._entries.get(name)
-                if entry is None:
                     continue
                 item = dict(entry)
                 if not values:
@@ -863,22 +959,23 @@ class SwarmBlackboard:
         with self._lock:
             if not self._entries:
                 return "(the shared blackboard is empty)"
-            names = [name for name in self._order
+            names = [name for name in self._entries
                      if not skip or not name.startswith(skip)]
             if not names:
                 return "(no other shared notes)"
-            lines = []
-            for name in names[-max(1, limit):]:
-                entry = self._entries.get(name)
-                if entry is None:
-                    continue
-                rendered = _string(entry["value"])
-                if len(rendered) > value_chars:
-                    rendered = compress_text(rendered, value_chars, name)
-                lines.append(
-                    f"- {name} (v{entry['version']}, {entry['author']}): {rendered}"
-                )
-            return "\n".join(lines)
+            selected = [(name, self._entries[name])
+                        for name in names[-max(1, limit):]]
+        # Entry dicts are immutable after write, so rendering and compression
+        # can run outside the lock; a long digest must not stall writers.
+        lines = []
+        for name, entry in selected:
+            rendered = _string(entry["value"])
+            if len(rendered) > value_chars:
+                rendered = compress_text(rendered, value_chars, name)
+            lines.append(
+                f"- {name} (v{entry['version']}, {entry['author']}): {rendered}"
+            )
+        return "\n".join(lines)
 
     def recall(self, query: str, limit: int = 8, value_chars: int = 240,
                skip: tuple[str, ...] = ()) -> str:
@@ -893,35 +990,48 @@ class SwarmBlackboard:
             r"[a-z0-9_][a-z0-9_./:#-]+", str(query or "").lower())
             if len(word) >= 3 and word not in {"the", "and", "for", "with", "that"}}
         with self._lock:
-            rows = []
-            names = [name for name in self._order
-                     if not skip or not name.startswith(skip)]
-            for index, name in enumerate(names):
-                entry = self._entries.get(name)
-                if entry is None:
-                    continue
+            snapshot = [(name, entry, self._tokens.get(name))
+                        for name, entry in self._entries.items()
+                        if not skip or not name.startswith(skip)]
+        # Tokenisation and rendering happen outside the lock.  The cache is
+        # written back only when the entry version is still current, so a
+        # concurrent write can never make a stale token set visible.
+        rows = []
+        misses = []
+        total = max(1, len(snapshot))
+        for index, (name, entry, cached) in enumerate(snapshot):
+            version = int(entry.get("version") or 0)
+            if cached is not None and cached[0] == version:
+                words, haystack = cached[1], cached[2]
+                rendered = None
+            else:
                 rendered = _string(entry.get("value"))
                 haystack = " ".join((name, rendered, str(entry.get("note") or ""),
                                      " ".join(entry.get("tags") or []))).lower()
-                token_key = (name, int(entry.get("version") or 0))
-                words = self._tokens.get(token_key)
-                if words is None:
-                    words = set(re.findall(r"[a-z0-9_][a-z0-9_./:#-]+", haystack))
-                    self._tokens[token_key] = words
-                overlap = len(wanted & words)
-                lexical = (overlap / math.sqrt(max(1, len(wanted)) * max(1, len(words)))
-                           if wanted else 0.0)
-                marker = 0.04 if any(token in haystack for token in
-                                     ("must", "never", "verified", "decision")) else 0.0
-                recency = (index + 1) / max(1, len(names))
-                score = 0.65 * lexical + 0.2 * recency + marker
-                if wanted and overlap == 0:
-                    score *= 0.35
-                rows.append((score, entry, rendered))
-            rows.sort(key=lambda item: -item[0])
-            selected = rows[:max(1, min(24, int(limit or 8)))]
+                words = frozenset(re.findall(r"[a-z0-9_][a-z0-9_./:#-]+", haystack))
+                misses.append((name, version, words, haystack))
+            overlap = len(wanted & words)
+            lexical = (overlap / math.sqrt(max(1, len(wanted)) * max(1, len(words)))
+                       if wanted else 0.0)
+            marker = 0.04 if any(token in haystack for token in
+                                 ("must", "never", "verified", "decision")) else 0.0
+            recency = (index + 1) / total
+            score = 0.65 * lexical + 0.2 * recency + marker
+            if wanted and overlap == 0:
+                score *= 0.35
+            rows.append((score, entry, rendered))
+        if misses:
+            with self._lock:
+                for name, version, words, haystack in misses:
+                    current = self._entries.get(name)
+                    if current is not None and int(current.get("version") or 0) == version:
+                        self._tokens[name] = (version, words, haystack)
+        rows.sort(key=lambda item: -item[0])
+        selected = rows[:max(1, min(24, int(limit or 8)))]
         lines = []
         for _score, entry, rendered in selected:
+            if rendered is None:
+                rendered = _string(entry.get("value"))
             if len(rendered) > value_chars:
                 rendered = compress_text(rendered, value_chars, entry["key"])
             lines.append(f"- {entry['key']} (v{entry['version']}, {entry['author']}): "
@@ -930,7 +1040,7 @@ class SwarmBlackboard:
 
     def snapshot(self) -> list[dict]:
         with self._lock:
-            return [dict(self._entries[name]) for name in self._order if name in self._entries]
+            return [dict(entry) for entry in self._entries.values()]
 
     def __len__(self) -> int:
         with self._lock:
@@ -1100,12 +1210,20 @@ class SwarmChannel:
         return "\n".join(lines)
 
     def history(self, limit: int = 100, member: str | None = None) -> list[dict]:
+        take = max(1, min(len(self._messages) or 1, int(limit)))
         with self._lock:
-            messages = [dict(item) for item in self._messages]
-        if member:
-            messages = [item for item in messages
-                        if item["from"] == member or item["to"] in {member, "all"}]
-        return messages[-max(1, min(len(messages) or 1, int(limit))):]
+            if member:
+                messages = []
+                for item in reversed(self._messages):
+                    if item["from"] == member or item["to"] in {member, "all"}:
+                        messages.append(dict(item))
+                        if len(messages) >= take:
+                            break
+                messages.reverse()
+                return messages
+            # Copy only the requested tail; the previous form copied the whole
+            # bounded history and then sliced it.
+            return [dict(item) for item in self._messages[-take:]]
 
     def snapshot(self) -> list[dict]:
         return self.history(limit=self.limits.max_messages)
@@ -1115,7 +1233,7 @@ class SwarmChannel:
             return len(self._messages)
 
 
-@dataclass
+@dataclass(slots=True)
 class SwarmMember:
     """One member agent and its observable state."""
 
@@ -1228,6 +1346,10 @@ class SwarmCoordinator:
         self.leader_model = str(leader_model or model)
         self.system = _clean_text(system, 4_000)
         self.tools = self._normalise_tools(tools or [])
+        # Hot tool decisions are O(1): the id -> ability type map is fixed for
+        # the run, while the previous linear scan ran for every tool operation.
+        self._tool_types = {tool["id"]: str(tool.get("type") or tool["id"])
+                            for tool in self.tools}
         self.executor = executor
         self.limits = limits or SwarmLimits()
         # The coordinator enforces the hard ceiling even when a caller builds
@@ -1345,6 +1467,13 @@ class SwarmCoordinator:
             max_workers=max(1, min(self.limits.max_tool_concurrency,
                                    MAX_PARALLEL_READS * 4)),
             thread_name_prefix=f"{self.id}-read",
+        )
+        # Blocking provider calls reuse daemon workers instead of creating and
+        # joining a thread per turn.  The cap follows the model-concurrency
+        # limit; timed-out calls are replaced up to a hard multiple of it.
+        self._gateway_pool = _GatewayCallPool(
+            gateway, f"{self.id}-model",
+            max_workers=max(1, min(32, self.limits.max_model_concurrency)),
         )
         self._members: list[SwarmMember] = []
         self._by_id: dict[str, SwarmMember] = {}
@@ -1544,6 +1673,7 @@ class SwarmCoordinator:
             return self.result
         finally:
             self.updated = time.time()
+            self._gateway_pool.close()
             try:
                 self._read_pool.shutdown(wait=False, cancel_futures=True)
             except TypeError:  # pragma: no cover - older Python without cancel_futures
@@ -2131,8 +2261,7 @@ class SwarmCoordinator:
 
     def _tool_type(self, tool_id: str) -> str:
         """The ability type behind a caller-named tool id, or an empty string."""
-        return next((str(tool.get("type") or "") for tool in self.tools
-                     if tool.get("id") == tool_id), "")
+        return self._tool_types.get(tool_id, "")
 
     def _is_write_tool(self, tool_id: str) -> bool:
         """Whether a tool changes files, by id or by its granted ability type."""
@@ -2742,49 +2871,66 @@ class SwarmCoordinator:
 
     def _run_workers(self, items, worker, name: str) -> list[BaseException]:
         """Run ``worker(item)`` on daemon threads and collect their exceptions."""
-        queue = deque(items)
-        if not queue:
+        queue_items = deque(items)
+        if not queue_items:
             return []
         errors: list[BaseException] = []
         began = False
         lock = threading.Lock()
 
         def consume() -> None:
-            nonlocal began
-            while True:
-                with lock:
-                    if not queue:
+            nonlocal began, active
+            try:
+                while True:
+                    with lock:
+                        if not queue_items:
+                            return
+                        item = queue_items.popleft()
+                        began = True
+                    try:
+                        worker(item)
+                    except (SwarmCancelled, SwarmTimeout) as failure:
+                        with lock:
+                            errors.append(failure)
                         return
-                    item = queue.popleft()
-                    began = True
-                try:
-                    worker(item)
-                except (SwarmCancelled, SwarmTimeout) as failure:
-                    with lock:
-                        errors.append(failure)
-                    return
-                except Exception as failure:  # noqa: BLE001 - reported to the caller
-                    with lock:
-                        errors.append(failure)
+                    except Exception as failure:  # noqa: BLE001 - reported to the caller
+                        with lock:
+                            errors.append(failure)
+            finally:
+                with lock:
+                    active -= 1
+                    if active == 0:
+                        finished.set()
 
-        count = max(1, min(len(queue), self._max_workers))
+        count = max(1, min(len(queue_items), self._max_workers))
+        active = count
+        finished = threading.Event()
         threads = [threading.Thread(target=consume, name=f"{self.id}-{name}-{index}",
                                     daemon=True) for index in range(count)]
         for thread in threads:
-            thread.start()
-        while any(thread.is_alive() for thread in threads):
+            try:
+                thread.start()
+            except RuntimeError:
+                with lock:
+                    active -= 1
+                    if active == 0:
+                        finished.set()
+                raise
+        # One completion event instead of joining every worker with a 20 ms
+        # timeout: the coordinator slept and rescheduled up to 50 times per
+        # second per thread while it only needed a cancellation/deadline check.
+        while not finished.is_set():
             if self._is_cancelled():
-                for thread in threads:
-                    thread.join(timeout=0.05)
+                # A short grace lets cancellation-aware workers close their
+                # intents; a stuck call must not add one join timeout per thread.
+                finished.wait(timeout=0.05)
                 raise SwarmCancelled()
             if time.monotonic() > self.deadline and began:
                 # A model or tool call that ignores the cancel token must not hold the
                 # coordinator open past its budget; the worker is a daemon thread.
-                for thread in threads:
-                    thread.join(timeout=0.05)
+                finished.wait(timeout=0.05)
                 raise SwarmTimeout("Swarm time budget exhausted")
-            for thread in threads:
-                thread.join(timeout=0.02)
+            finished.wait(timeout=0.1)
         return errors
 
     def _run_member(self, member: SwarmMember, phase: str, feedback: list[dict]) -> None:
@@ -4016,14 +4162,6 @@ class SwarmCoordinator:
         return ("Context matches (snippets only; request one with context get to read it):\n"
                 + "\n".join(f"- {label}: {snippet}" for _, label, snippet in top))
 
-    def _tool_cache_key(self, tool_id: str, arguments: dict) -> str:
-        signature = json.dumps(
-            {"tool": tool_id, "input": arguments}, sort_keys=True, default=str,
-        )
-        revision = "net" if tool_id in NETWORK_TOOLS else f"ws{self._workspace_revision}"
-        digest = hashlib.sha256(signature.encode("utf-8")).hexdigest()
-        return f"{revision}:{digest}"
-
     def _hot_signature(self, tool_id: str, tool_type: str, arguments: dict) -> str:
         """A change signature for cross-run reuse, or ``""`` when it is unsafe."""
         if tool_id in NETWORK_TOOLS or tool_type in NETWORK_TOOLS:
@@ -4136,21 +4274,20 @@ class SwarmCoordinator:
 
     def _is_write_operation(self, operation: dict) -> bool:
         tool_id = str(operation.get("tool") or operation.get("name") or "")
-        tool_type = next((tool["type"] for tool in self.tools if tool["id"] == tool_id),
-                         tool_id)
+        tool_type = self._tool_types.get(tool_id, tool_id)
         return tool_id in WRITE_TOOLS or tool_type in WRITE_TOOLS
 
     def _is_parallel_read(self, operation: dict) -> bool:
         """Only a known read-only tool may run beside another tool."""
         tool_id = str(operation.get("tool") or operation.get("name") or "")
-        tool_type = next((tool["type"] for tool in self.tools if tool["id"] == tool_id),
-                         tool_id)
+        tool_type = self._tool_types.get(tool_id, tool_id)
         return ((tool_id in CACHEABLE_TOOLS or tool_type in CACHEABLE_TOOLS)
                 and not self._is_write_operation(operation))
 
-    def _remember_evidence(self, value) -> None:
+    def _remember_evidence(self, value=None, *, anchors=None) -> None:
         """Keep anchors seen in any member's tools; they are cheap shared context."""
-        anchors = extract_anchors(value, limit=10)
+        if anchors is None:
+            anchors = extract_anchors(value, limit=10)
         if not anchors:
             return
         with self._evidence_lock:
@@ -4266,7 +4403,14 @@ class SwarmCoordinator:
                         f"{member.id} may only write these paths: {', '.join(member.writes)}. "
                         f"{path or 'That target'} is outside its scope."
                     )
-        signature = json.dumps({"tool": tool_id, "input": arguments}, sort_keys=True, default=str)
+        # One canonical argument serialisation feeds the duplicate check, the
+        # tool caches and the trace; the signature embeds the same bytes.
+        arguments_json = json.dumps(
+            arguments, sort_keys=True, default=str, ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        signature = ('{"input":' + arguments_json + ',"tool":'
+                     + json.dumps(tool_id, ensure_ascii=False) + '}')
         with self._tool_stats_lock:
             duplicate_counts[signature] = duplicate_counts.get(signature, 0) + 1
             duplicate_count = duplicate_counts[signature]
@@ -4281,25 +4425,31 @@ class SwarmCoordinator:
                      and tool_type not in WRITE_ABILITY_TYPES)
 
         cacheable = tool_id in CACHEABLE_TOOLS or tool_type in CACHEABLE_TOOLS
-        cache_key = (self._tool_cache_key(tool_id, arguments)
-                     if cacheable else "")
         hot_signature = (self._hot_signature(tool_id, tool_type, arguments)
                          if self._hot_scope else "")
+        digest = (hashlib.sha256(signature.encode("utf-8")).hexdigest()
+                  if (cacheable or hot_signature) else "")
+        cache_key = (f"{'net' if tool_id in NETWORK_TOOLS else f'ws{self._workspace_revision}'}:{digest}"
+                     if cacheable else "")
         hot_key = (TOOL_HOT_CACHE.key(self._hot_scope, tool_type or tool_id,
-                                      hot_signature, arguments)
+                                      hot_signature, arguments, digest=digest)
                    if hot_signature else "")
         hot_entry = TOOL_HOT_CACHE.get(hot_key) if hot_key else None
         cached = None
         cache_event = None
         cache_leader = False
         cache_revision = self._workspace_revision
+        # One anchor extraction feeds the evidence index and the context bank;
+        # the same multi-kilobyte observation used to be scanned twice.
+        evidence_anchors: list[str] = []
         if hot_entry is not None:
             encoded_hot, elapsed_hot = hot_entry
             cached = (time.monotonic() + 1.0, True, encoded_hot, elapsed_hot)
             with self._hot_stats_lock:
                 self._hot_stats["hits"] += 1
                 self._hot_stats["saved_seconds"] += float(elapsed_hot)
-            self._remember_evidence(encoded_hot)
+            evidence_anchors = extract_anchors(encoded_hot, limit=16)
+            self._remember_evidence(anchors=evidence_anchors[:10])
         elif cache_key:
             while cached is None and not cache_leader:
                 cached, cache_event, cache_leader = self._tool_cache_begin(cache_key)
@@ -4376,10 +4526,12 @@ class SwarmCoordinator:
                                        else {"error": str(observation or "failed"),
                                              "hint": hint})
                 try:
-                    encoded = json.dumps(observation, ensure_ascii=False, default=str)
+                    encoded = json.dumps(observation, ensure_ascii=False, default=str,
+                                         separators=(",", ":"))
                 except (TypeError, ValueError):
                     encoded = json.dumps(str(observation), ensure_ascii=False)
-                self._remember_evidence(encoded)
+                evidence_anchors = extract_anchors(encoded, limit=16)
+                self._remember_evidence(anchors=evidence_anchors[:10])
                 if ok and (tool_id in WRITE_TOOLS or tool_type in WRITE_TOOLS
                            or tool_id in WRITE_ABILITY_TYPES
                            or tool_type in WRITE_ABILITY_TYPES):
@@ -4407,11 +4559,13 @@ class SwarmCoordinator:
         preview_cap = max(self.limits.max_observation_chars,
                           min(self._context_pool.used(member.id),
                               self.limits.max_context_item_chars))
+        if not evidence_anchors and encoded:
+            evidence_anchors = extract_anchors(encoded, limit=16)
         handle = ""
         if self._context_enabled and len(encoded) > preview_cap:
             handle = self._context_bank.put(
                 member.id, "tool", f"{tool_id} result", encoded,
-                max_chars=self._context_bank.max_chars)
+                max_chars=self._context_bank.max_chars, anchors=evidence_anchors)
         if len(encoded) > preview_cap:
             bounded = json_safe(observation, preview_cap)
         else:
@@ -4427,7 +4581,7 @@ class SwarmCoordinator:
             self._trace.record(
                 member.id, tool_id, arguments, bounded, ok=ok, phase=member.phase,
                 round_no=self.round, step=iteration, cached=cache_hit,
-                intent=member.intent_id)
+                intent=member.intent_id, inputs_json=arguments_json)
             member.trace_count += 1
             self._record_tool_anchors(member, tool_id, arguments, bounded)
         except Exception:  # noqa: BLE001 - the mission ledger must never stop a tool
@@ -4438,7 +4592,9 @@ class SwarmCoordinator:
                    phase=member.phase, round=self.round,
                    message=f"{member.label} {'finished' if ok else 'failed'} {tool_id}"
                            + (" (cached)" if cache_hit else ""))
-        rendered = json.dumps(bounded, ensure_ascii=False)
+        rendered = (encoded if encoded is not None and len(encoded) <= preview_cap
+                    and duplicate_count < 3
+                    else json.dumps(bounded, ensure_ascii=False, separators=(",", ":")))
         if attempts > 1:
             rendered += f"\n(retried {attempts - 1} time(s) after a temporary failure)"
         if handle:
@@ -4836,9 +4992,9 @@ class SwarmCoordinator:
         depth = 0
         while True:
             added = False
-            for queue in by_reviewer.values():
-                if depth < len(queue):
-                    result.append(queue[depth])
+            for entries in by_reviewer.values():
+                if depth < len(entries):
+                    result.append(entries[depth])
                     added = True
             if not added:
                 return result
@@ -6413,34 +6569,26 @@ class SwarmCoordinator:
     def _call_gateway_before_deadline(self, config: dict, cancel, limit: float):
         """Run one blocking provider call under the run's hard deadline.
 
-        A provider client that ignores its socket timeout would otherwise hold
-        the coordinator thread (planning, review decision, synthesis) past the
-        run budget forever.  The call runs in a daemon thread; when the deadline
-        expires the caller raises and a late result is discarded.
+        The call runs on a reusable daemon worker; when the deadline expires
+        the caller raises and a late result is discarded.  A provider client
+        that ignores its socket timeout therefore cannot hold the coordinator
+        past the run budget, while normal calls pay no thread creation.
         """
-        outcome: dict = {}
-        finished = threading.Event()
-
-        def invoke() -> None:
-            try:
-                outcome["result"] = self.gateway.chat(config)
-            except BaseException as failure:  # noqa: BLE001 - re-raised on the caller thread
-                outcome["error"] = failure
-            finally:
-                finished.set()
-
-        worker = threading.Thread(
-            target=invoke, name=f"{self.id}-model-call", daemon=True)
-        worker.start()
-        while True:
-            remaining = limit - time.monotonic()
-            if remaining <= 0:
-                raise SwarmTimeout("Swarm time budget exhausted")
-            if finished.wait(min(0.1, remaining)):
-                break
-            if cancel.expired:
-                raise SwarmTimeout("Swarm time budget exhausted")
-            self._check_cancel()
+        outcome, finished = self._gateway_pool.submit(config)
+        try:
+            while True:
+                remaining = limit - time.monotonic()
+                if remaining <= 0:
+                    raise SwarmTimeout("Swarm time budget exhausted")
+                if finished.wait(min(0.1, remaining)):
+                    break
+                if cancel.expired:
+                    raise SwarmTimeout("Swarm time budget exhausted")
+                self._check_cancel()
+        except BaseException:
+            if not finished.is_set():
+                self._gateway_pool.abandon()
+            raise
         if cancel.expired:
             raise SwarmTimeout("Swarm time budget exhausted")
         if "error" in outcome:

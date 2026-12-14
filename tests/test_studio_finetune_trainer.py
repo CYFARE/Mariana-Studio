@@ -104,7 +104,10 @@ def test_lora_run_reports_progress_and_writes_adapter_and_merged_model(tmp_path,
 def test_chunked_loss_matches_one_shot_cross_entropy(base):
     from transformers import AutoModelForCausalLM
 
+    from mariana.studio.finetune import trainer
+
     model = AutoModelForCausalLM.from_pretrained(base).eval()
+    assert trainer._chunked_head(model) is not None  # the fast path is exercised below
     torch.manual_seed(0)
     input_ids = torch.randint(0, 300, (2, 16))
     labels = input_ids.clone()
@@ -121,15 +124,61 @@ def test_chunked_loss_matches_one_shot_cross_entropy(base):
     assert supervised == int((labels[:, 1:] != -100).sum())
     assert torch.allclose(loss, expected, atol=1e-4)
 
+    # A logit transform means the backbone+head fast path is not exact.
+    model.config.final_logit_softcapping = 30.0
+    assert trainer._chunked_head(model) is None
+
+
+def test_fp16_quantized_compute_enables_gradient_scaling():
+    from mariana.studio.finetune.trainer import amp_needs_scaling
+
+    assert amp_needs_scaling("fp32", "4bit", torch.float16)
+    assert not amp_needs_scaling("fp32", "4bit", torch.bfloat16)
+    assert amp_needs_scaling("fp16", "none", torch.float16)
+    assert not amp_needs_scaling("bf16", "none", torch.bfloat16)
+    assert not amp_needs_scaling("fp32", "none", torch.float32)
+
+
+def test_quantized_load_uses_the_compute_dtype():
+    from mariana.studio.finetune.trainer import load_pretrained
+
+    captured = {}
+
+    class Loader:
+        @staticmethod
+        def from_pretrained(base, **kwargs):
+            captured.update(kwargs)
+            return object()
+
+    load_pretrained(Loader, "base", True, None, quantization="4bit",
+                    compute_dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert captured["dtype"] == torch.bfloat16
+    assert captured["quantization_config"].load_in_4bit is True
+
+
+def test_oom_guidance_matches_the_active_quantization():
+    from mariana.studio.finetune import trainer
+
+    plain = str(trainer._oom_error())
+    assert "4-bit quantization (QLoRA)" in plain
+    eight = str(trainer._oom_error("8bit"))
+    assert "4-bit quantization instead of 8-bit" in eight
+    dora = str(trainer._oom_error("4bit", dora=True))
+    assert "4-bit quantization" not in dora
+    assert "plain LoRA instead of DoRA" in dora
+
 
 def test_job_config_accepts_low_vram_settings(tmp_path):
     job = tmp_path / "job.json"
     job.write_text(json.dumps({
         "base": "b", "output": "o", "quantization": "4bit", "auto_memory": False,
-        "max_tokens": 123_456, "parameters": 7_000_000_000,
+        "chunked_logits": False, "max_tokens": 123_456, "parameters": 7_000_000_000,
+        "lora": {"use_dora": True},
     }), encoding="utf-8")
     config = load_config(str(job))
     assert config["quantization"] == "4bit" and config["auto_memory"] is False
+    assert config["chunked_logits"] is False
+    assert config["lora"]["use_dora"] is True
     assert config["max_tokens"] == 123_456 and config["parameters"] == 7_000_000_000
 
     job.write_text(json.dumps({"base": "b", "output": "o", "quantization": "3bit"}), encoding="utf-8")
@@ -145,6 +194,7 @@ def test_job_config_rejects_invalid_training_bounds(tmp_path):
     job = tmp_path / "job.json"
     base = {"base": "b", "output": "o"}
     cases = [
+        ({"method": "full", "lora": {"use_dora": True}}, "DoRA needs the LoRA method"),
         ({"eval_every": 0}, "eval_every"),
         ({"eval_batches": 0}, "eval_batches"),
         ({"warmup": -1}, "warmup"),
@@ -223,7 +273,7 @@ def test_validation_oom_retry_covers_each_example_once(monkeypatch):
             "labels": torch.ones_like(indices),
         }
 
-    def fake_loss(_model, batch, *_args):
+    def fake_loss(_model, batch, *_args, **_kwargs):
         calls["count"] += 1
         if calls["count"] == 3:
             raise torch.cuda.OutOfMemoryError("synthetic")
@@ -258,6 +308,34 @@ def test_prepare_output_cleans_stale_staging_folders(tmp_path):
     staging = prepare_output(output)
     assert staging.is_dir() and not stale.exists()
     staging.rmdir()
+
+
+def test_dora_run_writes_a_peft_compatible_adapter(tmp_path, base, corpus):
+    from transformers import AutoModelForCausalLM
+
+    from mariana.studio.finetune.lora import load_adapter
+
+    output = tmp_path / "models" / "dora"
+    completed, lines = run_trainer(
+        tmp_path, base=str(base), output=str(output),
+        data={"corpus": str(corpus)}, method="lora", lr=0.05, merge=False,
+        lora={"r": 4, "alpha": 8, "dropout": 0.0, "use_dora": True},
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    config = json.loads((output / "adapter" / "adapter_config.json").read_text())
+    assert config["use_dora"] is True
+    from safetensors.torch import load_file
+
+    state = load_file(str(output / "adapter" / "adapter_model.safetensors"))
+    assert any(key.endswith(".lora_magnitude_vector.default.weight") for key in state)
+    metadata = json.loads((output / "mariana-finetune.json").read_text())
+    assert metadata["lora"]["use_dora"] is True
+    fresh = AutoModelForCausalLM.from_pretrained(base).eval()
+    names = load_adapter(fresh, output / "adapter")
+    assert names
+    tokens = torch.randint(0, 200, (1, 8))
+    with torch.no_grad():
+        assert torch.isfinite(fresh(tokens).logits).all()
 
 
 def test_full_and_last_layer_methods(tmp_path, base, corpus):

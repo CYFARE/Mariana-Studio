@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import hashlib
 import io
+import json
 import os
 import shlex
 import shutil
@@ -330,6 +331,29 @@ def test_symlinks_cannot_expose_files_outside_the_sandbox(tmp_path):
     assert inside["content"] == "inside\n"
 
 
+def test_file_edit_and_delete_refuse_writes_through_symlinks(tmp_path):
+    if os.name == "nt":
+        pytest.skip("creating symlinks needs extra privileges on Windows")
+    project = tmp_path / "project"
+    (project / "src").mkdir(parents=True)
+    (project / "other").mkdir()
+    # ``src`` stands in for a swarm member's write scope; the target sits outside it.
+    target = project / "other" / "target.txt"
+    target.write_text("outside the src scope\n", encoding="utf-8")
+    real = project / "src" / "real.txt"
+    real.write_text("plain\n", encoding="utf-8")
+    (project / "src" / "link.txt").symlink_to(target)
+    (project / "src" / "inside-link.txt").symlink_to(real)
+
+    for path in ("src/link.txt", "src/inside-link.txt"):
+        with pytest.raises(ToolError, match="symlink"):
+            run(tmp_path, "file.edit", {"path": path, "old": "plain", "new": "changed"})
+        with pytest.raises(ToolError, match="symlink"):
+            run(tmp_path, "file.delete", {"path": path})
+    assert target.read_text(encoding="utf-8") == "outside the src scope\n"
+    assert real.read_text(encoding="utf-8") == "plain\n"
+
+
 def test_search_falls_back_to_literal_text_for_an_invalid_regex(tmp_path):
     project = tmp_path / "project"
     project.mkdir()
@@ -567,6 +591,34 @@ def test_the_connected_peer_is_checked_after_dns_resolution(tmp_path):
             allowed.connect()
         finally:
             allowed.close()
+
+
+def test_url_validation_rejects_authority_smuggling(tmp_path):
+    fetch = {"id": "fetch", "type": "http.fetch", "config": {}}
+    context = {"agent": {"id": "test"}}
+    with pytest.raises(ToolError, match="backslash"):
+        execute_ability(fetch, {"url": "https://127.0.0.1\\@example.com/"},
+                        context, tmp_path, dry_run=True)
+    with pytest.raises(ToolError, match="control characters"):
+        execute_ability(fetch, {"url": "https://example.com/\x7f"},
+                        context, tmp_path, dry_run=True)
+
+
+def test_http_headers_reject_split_and_client_managed_fields(tmp_path):
+    fetch = {"id": "fetch", "type": "http.fetch", "config": {}}
+    context = {"agent": {"id": "test"}}
+    with pytest.raises(ToolError, match="header"):
+        execute_ability(fetch, {"url": "https://example.com",
+                                "headers": {"X-Test": "ok\r\nInjected: 1"}},
+                        context, tmp_path, dry_run=True)
+    with pytest.raises(ToolError, match="managed"):
+        execute_ability(fetch, {"url": "https://example.com",
+                                "headers": {"Host": "internal.example"}},
+                        context, tmp_path, dry_run=True)
+    accepted = execute_ability(fetch, {"url": "https://example.com",
+                                       "headers": {"X-Test": "ok"}},
+                               context, tmp_path, dry_run=True)
+    assert accepted["ok"] is True
 
 
 def test_model_input_cannot_widen_the_private_network_opt_in(tmp_path):
@@ -1903,6 +1955,47 @@ def test_memory_actions_are_scoped_and_handle_none_values(tmp_path):
     assert run(tmp_path, "memory", {"action": "get", "key": "dry"})["found"] is False
 
 
+def test_concurrent_memory_writes_keep_every_key(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    workers = 8
+    start = threading.Barrier(workers)
+    failures: list[Exception] = []
+
+    # A slow read widens the read-modify-write window, so a missing lock loses
+    # keys deterministically instead of relying on thread scheduling luck.
+    real_read_text = Path.read_text
+
+    def slow_read_text(self, *args, **kwargs):
+        if self.parent.name == "memory":
+            time.sleep(0.02)
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", slow_read_text)
+
+    def store(index: int) -> None:
+        try:
+            start.wait(timeout=5)
+            execute_ability(
+                {"id": "p", "type": "memory"},
+                {"action": "set", "key": f"key-{index}", "value": index},
+                {"agent": {"id": "test"}}, tmp_path, files_root=project,
+            )
+        except Exception as error:  # noqa: BLE001 - collected for the assertion
+            failures.append(error)
+
+    threads = [threading.Thread(target=store, args=(index,)) for index in range(workers)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+
+    assert failures == []
+    listed = run(tmp_path, "memory", {"action": "list"})
+    assert sorted(listed["keys"]) == [f"key-{index}" for index in range(workers)]
+
+
 def test_math_eval_rejects_code_execution_and_bad_values(tmp_path):
     assert run(tmp_path, "math.eval", {"expression": "2 + 3 * 4"})["value"] == 14
     with pytest.raises(ToolError, match="expression"):
@@ -2087,6 +2180,25 @@ def test_json_safe_bounds_a_large_result():
     assert bounded["truncated"] is True and bounded["chars"] > 20
     assert isinstance(bounded["preview"], str) and len(bounded["preview"]) == 20
     assert json_safe({"ok": True}, limit=20) == {"ok": True}
+
+
+def test_json_safe_turns_non_finite_floats_into_null():
+    safe = json_safe({
+        "nan": float("nan"), "infinity": float("inf"),
+        "negative": [float("-inf"), {"nested": float("nan")}],
+        "finite": 1.5,
+    })
+    assert safe == {"nan": None, "infinity": None,
+                    "negative": [None, {"nested": None}], "finite": 1.5}
+
+    def reject_constant(token):
+        raise AssertionError(f"invalid JSON constant: {token}")
+
+    # JSON.parse rejects these tokens; allow_nan=False and parse_constant are the
+    # Python equivalents of that strictness.
+    text = json.dumps(safe, allow_nan=False)
+    assert "NaN" not in text and "Infinity" not in text
+    assert json.loads(text, parse_constant=reject_constant) == safe
 
 
 def test_download_fetch_dry_run_reports_its_sandbox_and_skips_bytes(tmp_path):

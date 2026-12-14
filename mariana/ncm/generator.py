@@ -50,6 +50,9 @@ class NCMGenerator(nn.Module):
         self.level_embedding = nn.Embedding(cfg.n_levels, cfg.dim)
         self.queries = nn.Parameter(torch.empty(1, cfg.levels[0], cfg.latent_dim))
         nn.init.normal_(self.queries, std=0.02)
+        lengths = torch.tensor(cfg.levels, dtype=torch.float32)
+        weights = lengths ** (1.0 - cfg.level_alpha)
+        self.register_buffer("level_weights", weights / weights.sum(), persistent=False)
         self.input_refiners = nn.ModuleList([
             ZeroConv(cfg.latent_dim) for _ in range(cfg.n_levels)
         ])
@@ -72,6 +75,7 @@ class NCMGenerator(nn.Module):
         self.register_buffer("codebook_scales", torch.empty(cfg.n_levels), persistent=False)
         self._refresh_codebook_stats()
         chunks, target_positions = self._target_layout(cfg.prefix_len)
+        self.level_chunks = tuple(chunks)
         sequence_positions = torch.cat((
             torch.arange(cfg.prefix_len), *target_positions,
         ))
@@ -190,18 +194,41 @@ class NCMGenerator(nn.Module):
             prompt_length += length
         return chunks, positions
 
-    def forward(self, prompt, codes, has_padding=None, perturb=True):
+    def _layout(self, active, device):
+        """Chunks, RoPE positions and block-diagonal mask for a level subset."""
+        if len(active) == self.cfg.n_levels:
+            return self.level_chunks, self.sequence_positions, self.attention_mask
+        prompt_len = self.cfg.prefix_len
+        positions = [torch.arange(prompt_len, device=device)]
+        chunks = []
+        cursor = prompt_len
+        for level in active:
+            length = self.cfg.levels[level]
+            chunks.append((cursor, cursor + length))
+            positions.append(torch.arange(length, device=device))
+            cursor += length
+        mask = torch.zeros(1, 1, cursor, cursor, dtype=torch.bool, device=device)
+        mask[:, :, :prompt_len, :prompt_len] = True
+        for start, end in chunks:
+            mask[:, :, start:end, :prompt_len] = True
+            mask[:, :, start:end, start:end] = True
+        return tuple(chunks), torch.cat(positions), mask
+
+    def forward(self, prompt, codes, has_padding=None, perturb=True, levels=None):
         if len(codes) != self.cfg.n_levels:
             raise ValueError("expected one target code tensor per level")
+        active = self._active_levels(levels)
+        subset = len(active) < self.cfg.n_levels
         prompt_x, _, prompt_valid = self._prompt_data(prompt)
         B = prompt.shape[0]
+        highest = active[-1]
         with torch.no_grad():
-            if len(codes) > 1:
-                partials = self.tokenizer.quantizer.reconstruct_prefixes(codes[:-1])
-            else:
-                partials = None
+            partials = (
+                self.tokenizer.quantizer.reconstruct_prefixes(codes[:highest])
+                if highest > 0 else None
+            )
         inputs = []
-        for level in range(self.cfg.n_levels):
+        for level in active:
             if level == 0:
                 cumulative = torch.zeros(
                     B, self.cfg.ctx_len, self.cfg.latent_dim,
@@ -214,17 +241,18 @@ class NCMGenerator(nn.Module):
             inputs.append(self._level_input(cumulative, level, B))
         x = torch.cat((prompt_x, *inputs), dim=1)
         P = prompt.shape[1]
-        chunks, _ = self._target_layout(P)
-        positions = self.sequence_positions.expand(B, -1)
+        chunks, sequence_positions, attention_mask = self._layout(active, prompt.device)
+        positions = sequence_positions.expand(B, -1)
         if has_padding is None:
             has_padding = not bool(prompt_valid.all())
         if has_padding:
             key_valid = F.pad(prompt_valid, (0, x.shape[1] - P), value=True)
-            mask = self.attention_mask & key_valid[:, None, None, :]
+            mask = attention_mask & key_valid[:, None, None, :]
         else:
-            mask = self.attention_mask
+            mask = attention_mask
+        use_flex = self.use_flex and not subset
         score_mod = None
-        if self.use_flex and has_padding:
+        if use_flex and has_padding:
             def mask_padded_prompt(score, batch, head, q, kv):
                 prompt_key = kv.clamp(max=P - 1)
                 valid = (kv >= P) | prompt_valid[batch, prompt_key]
@@ -234,7 +262,7 @@ class NCMGenerator(nn.Module):
         for block in self.blocks:
             x = block(
                 x, positions, mask,
-                block_mask=self.flex_block_mask if self.use_flex else None,
+                block_mask=self.flex_block_mask if use_flex else None,
                 score_mod=score_mod,
             )
         x = self.norm(x)
@@ -243,8 +271,34 @@ class NCMGenerator(nn.Module):
                 x[:, start:end], self.tokenizer.quantizer.embeddings[level].weight,
                 self.codebook_entries_sq[level], self.codebook_scales[level],
             )
-            for level, (start, end) in enumerate(chunks)
+            for level, (start, end) in zip(active, chunks)
         ]
+
+    def _active_levels(self, levels):
+        """Normalize a level subset to sorted, unique, in-range indices."""
+        if levels is None:
+            return list(range(self.cfg.n_levels))
+        active = sorted({int(level) for level in levels})
+        if not active:
+            raise ValueError("active_levels must name at least one level")
+        if active[0] < 0 or active[-1] >= self.cfg.n_levels:
+            raise ValueError(
+                f"active levels must be in [0, {self.cfg.n_levels - 1}]; "
+                f"got {active}"
+            )
+        return active
+
+    def forward_levels(self, prompt, codes, levels=None, has_padding=None,
+                       perturb=True):
+        """Return logits for a subset of levels packed into one forward pass.
+
+        Levels are independent under the block-diagonal hierarchy mask, so a
+        subset is exactly the same computation as the full forward restricted
+        to those levels.
+        """
+        return self.forward(
+            prompt, codes, has_padding=has_padding, perturb=perturb, levels=levels,
+        )
 
     def corrupt_codes(self, codes):
         flat = torch.cat(codes, dim=1)
@@ -294,10 +348,20 @@ class NCMGenerator(nn.Module):
         student = self.forward(prompt, predicted, perturb=False)
         return self._byte_loss(student, target, valid)
 
-    def loss(self, prompt, codes, target=None):
+    def loss(self, prompt, codes, target=None, active_levels=None):
         B = prompt.shape[0]
-        if (self.cfg.byte_weight > 0 or self.cfg.free_byte_weight > 0) and target is None:
+        if len(codes) != self.cfg.n_levels:
+            raise ValueError("expected one target code tensor per level")
+        active = self._active_levels(active_levels)
+        subset = len(active) < self.cfg.n_levels
+        byte_auxiliary = self.cfg.byte_weight > 0 or self.cfg.free_byte_weight > 0
+        if byte_auxiliary and target is None:
             raise ValueError("byte_weight and free_byte_weight require target bytes")
+        if byte_auxiliary and subset:
+            raise ValueError(
+                "byte_weight and free_byte_weight need every level; "
+                "disable level sampling for byte-auxiliary training"
+            )
         if self.training and self.cfg.prompt_dropout > 0:
             drop = torch.rand(B, device=prompt.device) < self.cfg.prompt_dropout
             prompt = torch.where(drop[:, None], self.null_prompt(prompt), prompt)
@@ -307,49 +371,71 @@ class NCMGenerator(nn.Module):
         consistency = prompt.new_zeros((), dtype=self.queries.dtype)
         if self_step:
             with torch.no_grad():
+                # A sampled student's prefix may include levels outside the
+                # sampled set, and the full objective mixes predictions into
+                # every level.  Compute the teacher over the whole hierarchy so
+                # the conditioning distribution is the same; the student pass
+                # is still restricted to the sampled levels.
                 teacher = self.forward(prompt, codes, has_padding=has_padding)
-                teacher_flat = torch.cat(teacher, dim=1)
-                predicted = teacher_flat.argmax(-1)
-            corrupted = torch.cat(conditioning, dim=1)
-            use_predicted = torch.rand(
-                B, self.cfg.n_levels, device=prompt.device,
-            ) < 0.5
-            use_predicted = use_predicted[:, self.level_ids]
-            conditioning = list(torch.where(
-                use_predicted, predicted, corrupted,
-            ).split(self.cfg.levels, dim=1))
-            logits = self.forward(prompt, conditioning, has_padding=has_padding)
-            student_log = F.log_softmax(torch.cat(logits, dim=1).float(), dim=-1)
-            teacher_log = F.log_softmax(teacher_flat.float(), dim=-1)
-            point_kl = (teacher_log.exp() * (teacher_log - student_log)).sum(-1)
+                predicted = {
+                    level: logit.argmax(-1)
+                    for level, logit in enumerate(teacher)
+                }
+            student_conditioning = list(conditioning)
+            for level in range(self.cfg.n_levels):
+                # One decision per row and level, broadcast over codes: this is
+                # the reference self-conditioning mix, not a per-position mix.
+                use_predicted = torch.rand(B, 1, device=prompt.device) < 0.5
+                student_conditioning[level] = torch.where(
+                    use_predicted, predicted[level], conditioning[level],
+                )
+            logits = self.forward_levels(
+                prompt, student_conditioning, active, has_padding=has_padding,
+            ) if subset else self.forward(
+                prompt, student_conditioning, has_padding=has_padding,
+            )
             consistency = torch.stack([
-                level.mean() for level in point_kl.split(self.cfg.levels, dim=1)
+                F.kl_div(
+                    F.log_softmax(student.float(), dim=-1),
+                    F.log_softmax(teacher[level].float(), dim=-1),
+                    log_target=True, reduction="batchmean",
+                ) / student.shape[1]
+                for level, student in zip(active, logits)
             ]).mean()
         else:
-            logits = self.forward(prompt, conditioning, has_padding=has_padding)
+            logits = self.forward_levels(
+                prompt, conditioning, active, has_padding=has_padding,
+            ) if subset else self.forward(prompt, conditioning, has_padding=has_padding)
 
-        flat_logits = torch.cat(logits, dim=1)
-        flat_codes = torch.cat(codes, dim=1)
-        position_losses = F.cross_entropy(
-            flat_logits.float().reshape(-1, flat_logits.shape[-1]),
-            flat_codes.reshape(-1), reduction="none",
-        ).view(B, -1)
         level_losses = torch.stack([
-            level.mean() for level in position_losses.split(self.cfg.levels, dim=1)
+            F.cross_entropy(
+                logit.float().reshape(-1, logit.shape[-1]),
+                codes[level].reshape(-1),
+            )
+            for level, logit in zip(active, logits)
         ])
-        lengths = torch.tensor(
-            self.cfg.levels, device=prompt.device, dtype=level_losses.dtype,
-        )
-        weights = lengths ** (1.0 - self.cfg.level_alpha)
-        code_loss = (weights / weights.sum() * level_losses).sum()
+        weights = self.level_weights.to(level_losses.dtype)
+        if subset:
+            # Uniformly sampled levels, K/m scaling: E[code_loss] is the full
+            # weighted level sum, so sampling does not change the objective.
+            code_loss = (self.cfg.n_levels / len(active)) * (
+                weights[active] * level_losses
+            ).sum()
+        else:
+            code_loss = (weights * level_losses).sum()
         total = code_loss + self.cfg.consistency_weight * consistency
         with torch.no_grad():
-            correct = (flat_logits.argmax(-1) == flat_codes).float().mean()
+            correct_sum = sum(
+                (logit.argmax(-1) == codes[level]).sum()
+                for level, logit in zip(active, logits)
+            )
+            positions = sum(codes[level].numel() for level in active)
+            correct = correct_sum.float() / max(positions, 1)
         result = {
             "total": total, "code": code_loss, "consistency": consistency,
             "acc": correct, "self": total.new_tensor(float(self_step)),
         }
-        if target is not None and (self.cfg.byte_weight > 0 or self.cfg.free_byte_weight > 0):
+        if byte_auxiliary:
             target = target.long()
             valid = target != self.cfg.pad_token
             if self.cfg.byte_weight > 0:
@@ -361,7 +447,7 @@ class NCMGenerator(nn.Module):
                 total = total + self.cfg.free_byte_weight * free_byte
                 result["free_byte"] = free_byte.detach()
             result["total"] = total
-        result.update({f"l{i}": value for i, value in enumerate(level_losses)})
+        result.update({f"l{level}": value for level, value in zip(active, level_losses)})
         return result
 
     def encode_prompt(self, prompt):

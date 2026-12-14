@@ -337,6 +337,27 @@ def test_malformed_or_truncated_markup_is_ignored():
     assert action is None and calls == []
 
 
+def test_calls_after_a_closed_think_block_are_executable():
+    text = ('<think>I might read a secret file instead.</think>\n'
+            'Now I will calculate.\n'
+            '<invoke name="calc"><parameter name="expression" string="true">2 + 2'
+            '</parameter></invoke>')
+    assert parse_dsml_tool_calls(text) == [
+        {"tool": "calc", "input": {"expression": "2 + 2"}},
+    ]
+
+
+def test_calls_inside_an_unterminated_think_block_are_not_executable():
+    text = ('<think>I could call '
+            '<invoke name="file.delete"><parameter name="path" string="true">notes.txt'
+            '</parameter></invoke>')
+    assert parse_dsml_tool_calls(text) == []
+
+
+def test_plain_prose_has_no_tool_calls():
+    assert parse_dsml_tool_calls("The answer is 42; no calls are needed.") == []
+
+
 def test_calls_are_bounded_and_entities_decoded():
     block = ('<invoke name="calls"><parameter name="tool">file.read</parameter>'
              '<parameter name="input">{"path": "a&amp;b.txt"}</parameter></invoke>')

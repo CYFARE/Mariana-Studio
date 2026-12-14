@@ -11,7 +11,9 @@ Rooms live in the Studio process: a restart ends active rooms and calls. A room
 has one owner and up to `max_members` participants. Creating or joining a
 room returns a member id and a one-time token. Every action sends both; the
 server stores only the SHA-256 digest of the token. A missing heartbeat for two
-minutes removes a non-owner member.
+minutes removes a non-owner member. The owner leaving closes the room, because a
+room without an owner could never be closed and would still count against the
+room limit.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
@@ -79,6 +81,11 @@ which is outside Studio's stdlib server.
   no signalling at all.
 - A heartbeat publishes a `media` event only when a flag actually changed;
   presence polls no longer wake every stream with duplicate state.
+- A member's SSE stream ends when the member leaves or is pruned: revoking the
+token also revokes the event feed. WebRTC signalling is rate-limited to 240
+messages per minute per member (offers, answers and candidates); `bye` has a
+separate 10/minute allowance so a peer can still leave after the main quota is
+exhausted.
 - Stale-member pruning runs at most every five seconds, and the transport probe
   cache lasts thirty seconds, so polling the lobby does not scan executables or
   interfaces each time.
@@ -117,6 +124,9 @@ Limits, stated plainly:
   team policy.
 - Room ids and member tokens are separate secrets; tokens are stored hashed.
 - Host input is validated against a strict hostname pattern and a 1-65535 port.
+- Closing a room marks it closed and removes it from the registry under one
+  lock, so a concurrent join cannot attach a member to a room that has just
+  disappeared.
 - The general settings response reports only `has_turn_credential`. The team
   endpoint returns the ICE configuration needed by a local, authenticated
   client, so use access control when Studio is shared.

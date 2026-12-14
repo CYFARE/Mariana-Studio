@@ -358,6 +358,25 @@ def _clean_swarm_criteria(raw) -> list | None:
     return rows or None
 
 
+def _clean_swarm_context(raw) -> dict | None:
+    """The bounded context-pool snapshot: counters plus each member's grant."""
+    if not isinstance(raw, dict):
+        return None
+    context = {}
+    for key in ("capacity", "per_agent", "used", "free", "items", "chars"):
+        if _finite(raw.get(key)):
+            context[key] = raw[key]
+    grants = raw.get("agents")
+    if isinstance(grants, dict):
+        cleaned = {}
+        for key, value in list(grants.items())[:MAX_SWARM_AGENTS]:
+            if _finite(value):
+                cleaned[_swarm_text(key, 48)] = value
+        if cleaned:
+            context["agents"] = cleaned
+    return context or None
+
+
 def _clean_swarm(raw) -> dict | None:
     """Keep the bounded, renderable parts of a Chat swarm card."""
     if not isinstance(raw, dict):
@@ -395,6 +414,33 @@ def _clean_swarm(raw) -> dict | None:
         for key in ("version", "steps"):
             if isinstance(item.get(key), int):
                 agent[key] = item[key]
+        if item.get("lead"):
+            agent["lead"] = _swarm_text(item["lead"], 48)
+        plan = []
+        if isinstance(item.get("plan"), list):
+            for step in item["plan"][:40]:
+                if isinstance(step, str):
+                    step = {"text": step}
+                if not isinstance(step, dict):
+                    continue
+                text = _swarm_text(step.get("text") or step.get("title"), 300)
+                if not text:
+                    continue
+                status = _swarm_text(step.get("status"), 20).lower()
+                plan.append({
+                    "text": text,
+                    "status": (status if status in {"pending", "active", "done"}
+                               else "pending"),
+                })
+        if plan:
+            agent["plan"] = plan
+        if isinstance(item.get("tool_retries"), int):
+            agent["tool_retries"] = max(0, item["tool_retries"])
+        for key in ("context_granted", "contextGranted"):
+            if isinstance(item.get(key), int):
+                agent[key] = max(0, item[key])
+        if isinstance(item.get("usage"), dict):
+            agent["usage"] = _clean_usage(item["usage"])
         if agent["agent"] or agent["label"] or agent["output"]:
             agents.append(agent)
     meta = {}
@@ -431,6 +477,40 @@ def _clean_swarm(raw) -> dict | None:
     if isinstance(raw_meta.get("tools"), list):
         meta["tools"] = [_swarm_text(value, 80) for value in raw_meta["tools"][:12]
                         if value]
+    if isinstance(raw_meta.get("cache"), dict):
+        cache = _clean_usage(raw_meta["cache"])
+        if cache:
+            meta["cache"] = cache
+    context = _clean_swarm_context(raw_meta.get("context"))
+    if context:
+        meta["context"] = context
+    if isinstance(raw_meta.get("verification"), list):
+        verification = []
+        for item in raw_meta["verification"][:12]:
+            if not isinstance(item, dict):
+                continue
+            verification.append({
+                "command": _swarm_text(item.get("command"), 300),
+                "kind": _swarm_text(item.get("kind") or "test", 40),
+                "ok": item.get("ok") is not False,
+                "output": _swarm_text(item.get("output"), 600),
+            })
+        if verification:
+            meta["verification"] = verification
+    if isinstance(raw_meta.get("conflicts"), list):
+        conflicts = []
+        for item in raw_meta["conflicts"][:6]:
+            if not isinstance(item, dict):
+                continue
+            conflicts.append({
+                "path": _swarm_text(item.get("path"), 400),
+                "first": _swarm_text(item.get("first"), 48),
+                "second": _swarm_text(item.get("second"), 48),
+            })
+        if conflicts:
+            meta["conflicts"] = conflicts
+    if raw_meta.get("final"):
+        meta["final"] = _swarm_text(raw_meta["final"], MAX_SWARM_AGENT_OUTPUT)
     reviews = []
     raw_reviews = raw.get("reviews") if isinstance(raw.get("reviews"), list) else []
     for item in raw_reviews[-MAX_SWARM_ITEMS:]:

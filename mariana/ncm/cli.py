@@ -50,6 +50,15 @@ def add_compilation(p):
     )
 
 
+def add_sampling(p):
+    p.add_argument(
+        "--sample-levels", type=int, default=0, metavar="N",
+        help="train the generator on N uniformly sampled levels per micro-batch "
+             "(0 = every level); the reweighted loss is unbiased, and byte "
+             "auxiliaries need every level",
+    )
+
+
 def add_architecture(p):
     p.add_argument("--ctx", type=int, default=128)
     p.add_argument("--prefix", type=int, default=64)
@@ -64,8 +73,11 @@ def add_architecture(p):
     p.add_argument("--generator-layers", type=int, default=6)
     p.add_argument("--dropout", type=float, default=0.0)
     p.add_argument("--nested-dropout", type=float, default=0.5)
-    p.add_argument("--corruption", type=float, default=0.5)
-    p.add_argument("--self-condition", type=float, default=0.25)
+    p.add_argument("--robust-recon", type=float, default=0.5,
+                   help="weight of a tokenizer decoder loss on latents built from "
+                        "corrupted codes, matching the generator's own error distribution")
+    p.add_argument("--corruption", type=float, default=0.7)
+    p.add_argument("--self-condition", type=float, default=0.5)
     p.add_argument("--prefix-noise", type=float, default=0.0,
                    help="train with Gaussian noise on the cumulative prefix latent")
     p.add_argument("--prefix-dropout", type=float, default=0.0,
@@ -89,6 +101,7 @@ def build_parser():
     p = sub.add_parser("train", help="train both NCM stages in one command")
     add_training(p, GENERATOR_PATH)
     add_compilation(p)
+    add_sampling(p)
     add_architecture(p)
     p.add_argument("--tokenizer", default=TOKENIZER_PATH)
     p.add_argument("--tokenizer-steps", type=int, default=1000)
@@ -103,6 +116,7 @@ def build_parser():
     p = sub.add_parser("generator", help="train only stage 2: frozen-tokenizer next-concept generator")
     add_training(p, GENERATOR_PATH)
     add_compilation(p)
+    add_sampling(p)
     p.set_defaults(lr=1e-3)
     p.add_argument("--tokenizer", default=TOKENIZER_PATH)
     p.add_argument("--cache-codes", action="store_true", help="cache frozen tokenizer codes for repeated epochs")
@@ -157,6 +171,7 @@ def cfg_from_args(args):
         encoder_layers=args.encoder_layers, decoder_layers=args.decoder_layers,
         refiner_layers=args.refiner_layers, generator_layers=args.generator_layers,
         dropout=args.dropout, nested_dropout=args.nested_dropout,
+        robust_recon=args.robust_recon,
         corruption=args.corruption, self_condition=args.self_condition,
         prefix_noise=args.prefix_noise, prefix_dropout=args.prefix_dropout,
         byte_weight=args.byte_weight, free_byte_weight=args.free_byte_weight,
@@ -243,7 +258,7 @@ def cmd_train_all(args):
             args, checkpoint=args.tokenizer, steps=args.tokenizer_steps,
             batch=getattr(args, "tokenizer_batch", None) or args.batch,
             grad_accum=getattr(args, "tokenizer_grad_accum", None) or args.grad_accum,
-            compile=False, flex=False,
+            compile=False, flex=False, sample_levels=0,
         )
         cmd_tokenizer(tokenizer_args)
         if args.pause_file and os.path.exists(args.pause_file):

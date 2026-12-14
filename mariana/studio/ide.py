@@ -577,6 +577,28 @@ def _content_text(value) -> str:
     return "" if value is None else str(value)
 
 
+def _is_user_turn(item) -> bool:
+    """Whether a protocol message starts a real user turn, not tool data."""
+    if not isinstance(item, dict) or item.get("role") != "user":
+        return False
+    if item.get("tool_result") or item.get("internal"):
+        return False
+    return not any(_content_text(item.get("content")).lstrip().startswith(prefix)
+                   for prefix in _INTERNAL_USER_PREFIXES)
+
+
+def _message_matches_turn(item, entry) -> bool:
+    """Whether a saved protocol message carries one transcript turn's text."""
+    content = _content_text(item.get("content")).strip()
+    wanted = str(entry.get("text") or "").strip()
+    if not content or not wanted:
+        return False
+    if content == wanted or content.endswith(wanted):
+        return True
+    # A long message is stored head-first, so compare its bounded prefix.
+    return len(content) >= MAX_MESSAGE_CHARS and wanted.startswith(content)
+
+
 def _recap_task(content: str) -> str:
     """The original task kept at the top of a previous recap, if present."""
     text = str(content or "")
@@ -1098,7 +1120,7 @@ class IdeRun:
         request = {"event": threading.Event(), "decision": ""}
         with self.condition:
             if self.status in FINISHED:
-                return False
+                return ""
             self.permissions[request_id] = request
             self._append("permission_request", {
                 "request_id": request_id, "tool": tool_type,
@@ -1122,6 +1144,16 @@ class IdeRun:
                 self.last_permission_decision = ""
             if self.last_permission_decision == "allow_thread":
                 self.allowed_tools.add(tool_type)
+            if self.status not in FINISHED:
+                # A replayed event log must be able to close a dialog whose
+                # request was already answered, declined or timed out.
+                decision = self.last_permission_decision or "deny"
+                self._append("permission_resolved", {
+                    "request_id": request_id, "tool": tool_type, "decision": decision,
+                    "message": (f"{tool_type} was approved" if decision != "deny"
+                                else f"{tool_type} was not approved"),
+                })
+                self.condition.notify_all()
         return self.last_permission_decision
 
     def answer_permission(self, request_id: str, decision: str) -> bool:
@@ -1161,11 +1193,19 @@ class IdeRun:
                 self.event("log", level="warning", message="The user question timed out")
                 break
         with self.condition:
+            answer = request.get("answer")
+            resolved = str(answer) if answer not in (None, "") else None
             if self.elicitation is request:
                 self.elicitation = None
                 self.elicitation_id = ""
-        answer = request.get("answer")
-        return str(answer) if answer not in (None, "") else None
+            if self.status not in FINISHED:
+                self._append("elicitation_resolved", {
+                    "request_id": request_id, "answered": resolved is not None,
+                    "message": ("The agent question was answered" if resolved is not None
+                                else "The agent question was declined or timed out"),
+                })
+                self.condition.notify_all()
+        return resolved
 
     def answer_elicitation(self, request_id: str, answer: str) -> bool:
         """Resolve a waiting question; false when it is no longer live."""
@@ -2035,8 +2075,12 @@ class IdeService:
                     "Stop the terminal command in this worktree before removing it")
         path = self.workspaces_dir / entry["id"]
         sessions = self._load_sessions(None, entry["id"])
-        active = [session for session in sessions
-                  if session.get("status") == "running" or session.get("active_run_id")]
+        with self._lock:
+            live_sessions = {run.session_id for run in self._runs.values()
+                             if run.status not in FINISHED}
+        # A saved status can say "running" after a crash; only a live run in
+        # this process blocks removal, matching the interrupted view elsewhere.
+        active = [session for session in sessions if session.get("id") in live_sessions]
         if active:
             raise ConflictError("Stop the subagent running in this worktree first")
         parent_root = Path(entry["parent_root"])
@@ -2439,12 +2483,12 @@ class IdeService:
             limit = max(0, min(MAX_READ_LINES, int(limit or 0)))
             if total_lines is not None:
                 start = min(start, max(0, total_lines - 1))
-            if limit:
-                lines = content.split("\n")
-                content = "\n".join(lines[start:start + limit])
-                truncated = text_truncated or start + limit < len(lines)
-            else:
-                truncated = text_truncated
+            lines = content.split("\n")
+            # Like read_file, a start without a limit still returns the range
+            # from that line so start_line/end_line describe the actual slice.
+            end = start + limit if limit else len(lines)
+            content = "\n".join(lines[start:end])
+            truncated = text_truncated or (bool(limit) and end < len(lines))
             end_line = start + content.count("\n") + 1
             data.update({
                 "content": content,
@@ -2496,14 +2540,12 @@ class IdeService:
         total_lines = content.count("\n") + 1
         start = max(0, min(total_lines - 1, int(start or 0)))
         limit = max(0, min(MAX_READ_LINES, int(limit or 0)))
-        truncated = False
-        if limit and start + limit < total_lines:
-            lines = content.split("\n")
-            content = "\n".join(lines[start:start + limit])
-            truncated = True
-        elif limit:
-            lines = content.split("\n")
-            content = "\n".join(lines[start:start + limit])
+        lines = content.split("\n")
+        # A start without a limit still asks for the range from that line;
+        # returning the whole file would make the line metadata lie.
+        end = start + limit if limit else len(lines)
+        content = "\n".join(lines[start:end])
+        truncated = bool(limit) and end < len(lines)
         end_line = start + (content.count("\n") + 1)
         return {
             "path": path.relative_to(self.workspace_path(workspace_id)).as_posix(),
@@ -2529,21 +2571,26 @@ class IdeService:
         payload = content.encode("utf-8")
         if len(payload) > MAX_FILE_BYTES:
             raise BadRequestError(f"Content exceeds the {MAX_FILE_BYTES // 1000} KB editor limit")
-        if path.exists():
-            if not force:
-                if version is None:
-                    raise ConflictError(
-                        f"{relative} already exists; reload it before saving to avoid overwriting changes"
-                    )
-                if _file_version(path) != str(version):
-                    raise ConflictError(
-                        f"{relative} changed on disk; reload it before saving, or save with force"
-                    )
-        elif version not in (None, ""):
-            raise ConflictError(f"{relative} was deleted on disk; create it again from the editor")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_write(path, payload)
+        # Serialise the version check with the write: two editors that read the
+        # same version must not both pass the check and silently overwrite each
+        # other.  The lock is also used by the agent change-review path, so the
+        # key is the normalised workspace path.
         relative_path = path.relative_to(self.workspace_path(workspace_id)).as_posix()
+        with self._change_lock(relative_path):
+            if path.exists():
+                if not force:
+                    if version is None:
+                        raise ConflictError(
+                            f"{relative} already exists; reload it before saving to avoid overwriting changes"
+                        )
+                    if _file_version(path) != str(version):
+                        raise ConflictError(
+                            f"{relative} changed on disk; reload it before saving, or save with force"
+                        )
+            elif version not in (None, ""):
+                raise ConflictError(f"{relative} was deleted on disk; create it again from the editor")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write(path, payload)
         self._watch_note_write(workspace_id, relative_path)
         self._touch(workspace_id)
         return {
@@ -3095,7 +3142,9 @@ class IdeService:
             result["hint"] = (f"The skill continues at character {end}; call skill.read "
                               f"again with start={end} to read the rest.")
         if include_instructions:
-            result["instructions"] = _skill_body(text)[:MAX_SKILL_CHARS]
+            # The editor replaces the whole body on save, so it must receive all
+            # of it; the skill file itself is capped at MAX_SKILL_BYTES.
+            result["instructions"] = _skill_body(text)
         return result
 
     # -- sessions --------------------------------------------------------
@@ -3934,7 +3983,8 @@ class IdeService:
                 "swarm_agent_tool",
                 "swarm_agent_end", "swarm_message", "swarm_memory", "swarm_review",
                 "swarm_end", "log", "run_completed", "run_failed", "run_cancelled",
-                "permission_request", "elicitation_request",
+                "permission_request", "permission_resolved",
+                "elicitation_request", "elicitation_resolved",
             ],
             "specification": "docs/ide.md",
             "spec_url": "/api/ide/spec",
@@ -4410,24 +4460,41 @@ class IdeService:
             1 for entry in transcript[:index]
             if isinstance(entry, dict) and entry.get("role") == "user"
         )
-        kept_messages: list[dict] = []
-        users = 0
-        for item in session.get("messages") or []:
-            if not isinstance(item, dict):
-                continue
-            # Tool observations, repairs, plan continuations and consolidation
-            # recaps are protocol messages with role=user.  They belong to the
-            # turn that produced them and must not be counted as new user turns.
-            internal = bool(item.get("tool_result") or item.get("internal"))
-            if not internal and item.get("role") == "user":
-                content = item.get("content")
-                text_value = _content_text(content).lstrip()
-                internal = any(text_value.startswith(prefix) for prefix in _INTERNAL_USER_PREFIXES)
-            if item.get("role") == "user" and not internal:
-                if users >= prior_user_turns:
+        total_user_turns = sum(
+            1 for entry in transcript
+            if isinstance(entry, dict) and entry.get("role") == "user"
+        )
+        later_user_turns = max(0, total_user_turns - prior_user_turns - 1)
+        # The saved protocol window is a suffix of the conversation: trimming
+        # drops its oldest messages and consolidation replaces them with one
+        # recap.  Counting user turns from the window's start would then keep
+        # turns that came after the edited one.  Walk from the end instead:
+        # the (later+1)-th real user message is the turn being replaced.
+        messages = session.get("messages")
+        messages = messages if isinstance(messages, list) else []
+        cutoff = 0
+        if later_user_turns:
+            seen = 0
+            for position in range(len(messages) - 1, -1, -1):
+                if not _is_user_turn(messages[position]):
+                    continue
+                seen += 1
+                if seen > later_user_turns:
+                    cutoff = position
                     break
-                users += 1
-            kept_messages.append(item)
+        else:
+            # Editing the newest turn normally finds its own user message last.
+            # A run that failed before its first model request leaves a
+            # transcript turn with no protocol messages; keep the history then.
+            newest = next((position for position in range(len(messages) - 1, -1, -1)
+                           if _is_user_turn(messages[position])), None)
+            if newest is None:
+                cutoff = 0
+            elif _message_matches_turn(messages[newest], transcript[index]):
+                cutoff = newest
+            else:
+                cutoff = len(messages)
+        kept_messages = messages[:cutoff]
         session["transcript"] = transcript[:index]
         session["messages"] = self._trim_history(kept_messages)
         session["plan"] = []
@@ -5738,8 +5805,20 @@ class IdeService:
         calls = normalised_calls
         read_batch = all(call.get("tool") in _PARALLEL_TOOLS
                          and call.get("tool") in definitions for call in calls)
-        write_paths = [str((call.get("input") or {}).get("path") or "")
-                       for call in calls]
+
+        def write_target(call: dict) -> str:
+            """The resolved file a write call touches, or '' when it is invalid."""
+            value = str((call.get("input") or {}).get("path") or "")
+            if not value:
+                return ""
+            try:
+                return self._workspace_file(workspace_id, value).as_posix()
+            except (BadRequestError, NotFoundError, OSError, RuntimeError, ValueError):
+                return ""
+
+        # Compare resolved paths: "a.py" and "./a.py" are one file, and two
+        # parallel writes to it would race on the snapshot and the final bytes.
+        write_paths = [write_target(call) for call in calls]
         write_batch = (all(call.get("tool") in _PARALLEL_WRITE_TOOLS
                            and call.get("tool") in definitions for call in calls)
                        and all(write_paths)
@@ -6214,7 +6293,17 @@ class IdeService:
                 if len(changed) >= 20:
                     break
         else:
-            changed = self._adopt_delegate_changes(session, child_session, workspace_id)
+            if child_workspace == workspace_id:
+                changed = self._adopt_delegate_changes(session, child_session, workspace_id)
+            else:
+                # A continued subagent can live in another workspace, such as an
+                # isolated worktree, so its paths are relative to that
+                # workspace.  Adopting them here would point this
+                # conversation's review at unrelated files.
+                changed = [
+                    path for path, change in (child_session.get("changes") or {}).items()
+                    if isinstance(change, dict) and not change.get("reverted")
+                ][:20]
         observation = {
             "subagent": {
                 "session_id": child_session["id"], "run_id": child_run.id,

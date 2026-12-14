@@ -8,6 +8,7 @@ Transformers, so planning works before the optional dependency is installed.
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -61,6 +62,9 @@ PRECISIONS = ("auto", "fp32", "bf16", "fp16")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,80}")
 _LAYER_INDEX = re.compile(r"(?:^|\.)(?:h|layers|layer|blocks|block)\.(\d+)\.")
 _FINAL_NORM = re.compile(r"(?:^|\.)(?:ln_f|norm|final_layer_norm|final_norm|norm_f)\.")
+_EMBEDDING_NAMES = frozenset({
+    "wte", "embed_tokens", "word_embeddings", "embedding", "embeddings", "shared",
+})
 
 
 def _slug(name: str) -> str:
@@ -102,7 +106,42 @@ def _count(shape: tuple) -> int:
     return total
 
 
-def estimate_trainable(folder: Path, method: str, targets, rank: int, layers: int) -> tuple[int, int]:
+_CONV1D_MODEL_TYPES = frozenset({"gpt2"})
+_GPT2_STYLE_WEIGHTS = (".c_attn.weight", ".c_fc.weight", ".c_proj.weight")
+
+
+def _conv1d_weight_layout(folder: Path, shapes: dict[str, tuple] | None = None) -> bool:
+    """Whether the checkpoint stores GPT-2-style ``(in, out)`` Conv1D weights.
+
+    A ``gpt2`` config is definitive. Other models reuse the ``c_attn``/``c_fc``
+    names with different layouts: GPT-Neo and GPT-BigCode store ordinary
+    ``(out, in)`` linear weights, while GPT-Sw3-style checkpoints keep Conv1D.
+    The first non-square up projection decides, because its two dimensions
+    differ by the expansion factor.
+    """
+    try:
+        config = json.loads((folder / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        config = {}
+    model_type = str(config.get("model_type") or "").lower()
+    if model_type in _CONV1D_MODEL_TYPES:
+        return True
+    names = shapes if shapes is not None else _tensor_shapes(folder)
+    for name, shape in names.items():
+        if len(shape) != 2 or not name.endswith(_GPT2_STYLE_WEIGHTS):
+            continue
+        # Attention/MLP c_proj is square when the projection is square; only
+        # the qkv and MLP up projections carry the orientation.
+        if shape[1] > shape[0]:
+            return True   # Conv1D: (in, out)
+        if shape[0] > shape[1]:
+            return False  # Linear: (out, in)
+    return False
+
+
+def estimate_trainable(folder: Path, method: str, targets, rank: int, layers: int,
+                       use_dora: bool = False,
+                       fan_in_fan_out: bool | None = None) -> tuple[int, int]:
     """Return ``(total, trainable)`` weights from safetensors headers (0, 0 if unknown)."""
     shapes = _tensor_shapes(folder)
     total = sum(_count(shape) for shape in shapes.values())
@@ -117,9 +156,20 @@ def estimate_trainable(folder: Path, method: str, targets, rank: int, layers: in
             names = select_target_names(linear, targets)
         except ValueError:
             names = []
-        embedding_like = {name for name, shape in linear.items() if shape[0] > 4 * shape[1]}
+        embedding_like = {
+            name for name, shape in linear.items()
+            if shape[0] > 4 * shape[1]
+            or name.rpartition(".")[2] in _EMBEDDING_NAMES
+        }
         chosen = {name: linear[name] for name in names if name not in embedding_like}
-        return total, estimate_lora_parameters(chosen, rank)
+        if use_dora:
+            if fan_in_fan_out is None:
+                fan_in_fan_out = _conv1d_weight_layout(folder, shapes)
+            if fan_in_fan_out:
+                # GPT-2/GPT-Neo store Conv1D weights as (in, out); DoRA's
+                # magnitude has one entry per output feature.
+                chosen = {name: (shape[1], shape[0]) for name, shape in chosen.items()}
+        return total, estimate_lora_parameters(chosen, rank, dora=use_dora)
     indices = sorted({int(match.group(1)) for name in shapes if (match := _LAYER_INDEX.search(name))})
     wanted = set(indices[-max(1, layers):])
     trainable = sum(
@@ -184,6 +234,9 @@ def plan(root: Path, entry: dict, config: dict) -> dict:
     alpha = number(config, "lora_alpha", 2 * rank, 1, 4096, float)
     dropout = number(config, "lora_dropout", 0.05, 0.0, 0.9, float)
     targets = choice(config, "lora_targets", "auto", TARGET_MODES, "LoRA targets")
+    use_dora = flag(config, "use_dora", preset.get("use_dora", False))
+    if use_dora and method != "lora":
+        raise ModelError("DoRA needs the LoRA method; choose LoRA first")
     layer_count = int(info["layers"] or 0)
     trainable_layers = number(config, "trainable_layers", 2, 1, max(1, layer_count or 1024))
     train_on = choice(config, "train_on", "assistant", ("assistant", "all"), "Train on")
@@ -204,7 +257,9 @@ def plan(root: Path, entry: dict, config: dict) -> dict:
     max_examples = number(config, "max_examples", 500_000, 1, 20_000_000)
     merge = flag(config, "merge", preset.get("merge", True))
 
-    total, trainable = estimate_trainable(base, method, targets, rank, trainable_layers)
+    total, trainable = estimate_trainable(
+        base, method, targets, rank, trainable_layers, use_dora=use_dora,
+    )
     total = total or int(info["parameters"] or 0)
     warnings = []
     if not info["available"]:
@@ -225,6 +280,13 @@ def plan(root: Path, entry: dict, config: dict) -> dict:
         warnings.append("Full fine-tuning above 1e-4 often forgets the base model's behaviour.")
     if method == "lora" and learning_rate < 0.00002:
         warnings.append("LoRA usually needs a higher learning rate (1e-4 to 3e-4) to learn.")
+    if use_dora:
+        warnings.append(
+            "DoRA adds one magnitude per adapted output and recomputes the weight norm "
+            "each forward; with 4-bit weights that dequantizes the adapted layers every "
+            "step, so it trains slower than plain QLoRA. Keep gradient checkpointing on "
+            "a 6-8 GB card."
+        )
     if output.exists():
         warnings.append("The output model exists and will be moved to backups/ before writing.")
 
@@ -257,17 +319,24 @@ def plan(root: Path, entry: dict, config: dict) -> dict:
             "Run: pip install accelerate")
 
     scope = {
-        "lora": f"LoRA r={rank}, alpha={alpha:g} on {targets} layers",
+        "lora": (
+            f"DoRA r={rank}, alpha={alpha:g} on {targets} layers" if use_dora
+            else f"LoRA r={rank}, alpha={alpha:g} on {targets} layers"
+        ),
         "last_layers": f"Last {trainable_layers} of {layer_count or '?'} blocks",
         "full": "Every weight",
     }[method]
     trainer = {
         "method": method,
-        "lora": {"r": rank, "alpha": alpha, "dropout": dropout, "targets": targets},
+        "lora": {
+            "r": rank, "alpha": alpha, "dropout": dropout, "targets": targets,
+            "use_dora": use_dora,
+        },
         "trainable_layers": trainable_layers, "steps": steps, "batch": batch,
         "grad_accum": grad_accum, "lr": learning_rate, "warmup": warmup,
         "block_size": block_size, "eval_every": eval_every, "device": config.get("device", "auto"),
         "precision": precision, "quantization": quantization, "auto_memory": auto_memory,
+        "chunked_logits": flag(config, "chunked_logits", True),
         "parameters": total, "max_tokens": max_tokens, "max_examples": max_examples,
         "gradient_checkpointing": gradient_checkpointing,
         "merge": merge, "train_on": train_on,

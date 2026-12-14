@@ -717,3 +717,35 @@ def test_mission_snapshot_and_report_include_all_views():
     blocked_report = mission_report(graph, todos, trace, timeline)
     assert "Blocked hint" in blocked_report
     assert "Blocked work" in blocked_report and "Blocked intent" in blocked_report
+
+
+def test_graph_derived_views_refresh_after_a_mutation():
+    graph = SwarmGraph()
+    goal = graph.add_node("goal", "Goal", status="active", author="leader")
+    assert graph.coverage()["nodes"] == 1
+    graph.add_node("criterion", "Criterion", parent=goal["id"])
+    coverage = graph.coverage()
+    assert coverage["nodes"] == 2 and coverage["criteria"] == 1
+    graph.update(goal["id"], status="done")
+    intent = graph.add_node("intent", "Work", status="active", author="leader")
+    assert [node["id"] for node in graph.frontier()] == [intent["id"]]
+    assert graph.contributors()[0]["nodes"] >= 2
+
+
+def test_trace_derived_views_refresh_after_records():
+    trace = SwarmTrace()
+    assert trace.stats()["entries"] == 0
+    trace.record("reader", "file.read", {"path": "a.py"}, "ok")
+    assert trace.stats()["entries"] == 1
+    assert trace.agents()[0]["member"] == "reader"
+    trace.record("checker", "file.read", {"path": "b.py"}, "failed", ok=False)
+    stats = trace.stats()
+    assert stats["entries"] == 2 and stats["failures"] == 1 and stats["members"] == 2
+    assert trace.tools()[0]["calls"] == 2
+
+
+def test_trace_record_reuses_a_precomputed_input_json():
+    trace = SwarmTrace()
+    trace.record("reader", "file.read", {"path": "a.py"}, "ok",
+                 inputs_json='{"path":"a.py"}')
+    assert trace.get("tr-1")[0]["input"] == '{"path":"a.py"}'
