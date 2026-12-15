@@ -1,4 +1,4 @@
-"""Agent Management Language (AML) v1.20.
+"""Agent Management Language (AML) v1.22.
 
 AML is a portable JSON (or YAML, when PyYAML is available) document that
 describes an agent as a directed flowchart plus abilities, schedules and run
@@ -21,11 +21,12 @@ import time
 from datetime import datetime, timedelta
 
 from .schema import schema_errors, validate_value
+from .web_search import search_source_options
 
-AML_VERSION = "1.20"
+AML_VERSION = "1.22"
 SUPPORTED_VERSIONS = ("1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7", "1.8",
                       "1.9", "1.10", "1.11", "1.12", "1.13", "1.14", "1.15", "1.16", "1.17",
-                      "1.18", "1.19", "1.20")
+                      "1.18", "1.19", "1.20", "1.21", "1.22")
 # The leader may plan a large team, but the runtime still governs how many model
 # and tool calls run at once.  Sixty-four keeps the thread and memory footprint
 # bounded on a laptop while covering broad repository-wide audits.
@@ -333,7 +334,8 @@ ABILITY_TYPES = {
     "news.headlines": {
         "label": "News headlines", "icon": "🗞",
         "description": ("Read a public RSS/Atom news feed and return dated headlines with "
-                        "sources and links. Defaults to Google News; set region=IN for India."),
+                        "sources and links. Defaults to Google News; set region=IN for India. "
+                        "Use web.search for combined web and news search with fallback."),
         "danger": False,
         "config": {"url": "", "query": "", "region": "IN", "language": "en",
                    "source": "auto", "limit": 10, "date": "",
@@ -355,6 +357,47 @@ ABILITY_TYPES = {
             {"key": "include_summary", "label": "Include summaries", "type": "boolean",
              "help": "Off by default: titles, sources, dates and links cost far fewer tokens."},
             {"key": "timeout", "label": "Timeout (seconds)", "type": "number",
+             "min": 1, "max": 30},
+        ],
+    },
+    "web.search": {
+        "label": "Web search", "icon": "⌕",
+        "description": ("Search the public web, news, papers and developer sources in one call "
+                        "and return merged, deduplicated results with titles, links, "
+                        "snippets, sources and dates. A provider registry covers general web "
+                        "search (Bing, DuckDuckGo, Mojeek, Wikipedia, Hacker News), developer "
+                        "and reference sources (GitHub, Stack Overflow, Reddit), academic "
+                        "indexes (arXiv, Crossref, OpenAlex, PubMed, Semantic Scholar), "
+                        "world/India/technology/science/business/sports RSS feeds and a custom "
+                        "RSS/Atom URL. Choose providers or groups with source, merge web and "
+                        "news with scope, and fall back per family on failure."),
+        "danger": False,
+        "config": {"query": "", "url": "", "source": "auto", "scope": "auto",
+                   "region": "IN", "language": "en", "limit": 10, "date": "",
+                   "include_summary": True, "timeout": 15, "allow_private": False},
+        "params": [
+            {"key": "query", "label": "Search query", "type": "template", "rows": 1,
+             "help": "What to search for; combine words and dates or a site name for precision."},
+            {"key": "scope", "label": "Search scope", "type": "select",
+             "options": [["auto", "Auto (web + news)"], ["all", "Web + news"],
+                         ["web", "Web pages"], ["news", "News headlines"]]},
+            {"key": "source", "label": "Search source", "type": "select",
+             "options": search_source_options(),
+             "help": "Pick one provider, a group (india, world, tech, academic, "
+                     "developer, science, business, sports) or a comma-separated list of "
+                     "providers and groups. auto tries the default web and news fallbacks."},
+            {"key": "url", "label": "Custom feed URL", "type": "template", "rows": 1,
+             "help": "Any public RSS/Atom feed; query filters it. Combined with source=auto."},
+            {"key": "region", "label": "Region", "type": "text",
+             "help": "ISO country code such as IN or US; empty uses the feed default."},
+            {"key": "language", "label": "Language", "type": "text",
+             "help": "Language code such as en or hi; selects the Wikipedia edition too."},
+            {"key": "limit", "label": "Results", "type": "number", "min": 1, "max": 50},
+            {"key": "date", "label": "Only this date", "type": "text",
+             "help": "YYYY-MM-DD. If no item matches, the newest items are returned with a note."},
+            {"key": "include_summary", "label": "Include snippets", "type": "boolean",
+             "help": "Off returns only titles, links, sources and dates to save tokens."},
+            {"key": "timeout", "label": "Timeout per provider (seconds)", "type": "number",
              "min": 1, "max": 30},
         ],
     },

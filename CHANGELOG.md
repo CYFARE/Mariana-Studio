@@ -2,6 +2,217 @@
 
 All notable changes to Mariana Studio are recorded here, newest first.
 
+## v2.3.7 — 2026-12-15
+
+### Performance
+
+- IDE prompt and file hot paths: project maps, pinned-context candidate walks,
+  parsed manifests, instruction files (by stat signature), skill directory
+  listings and the prompt's browser-panel snapshot are cached and cleared by
+  Studio writes, settings changes and watcher batches; SKILL.md stats still run
+  on every scan so a skill edit is visible immediately. Editor reads reuse a
+  bounded strict-decode/split/digest cache keyed by the file stat signature and
+  return the full file without a re-join, save conflict checks reuse the shared
+  byte cache, and read-only session documents and transcript summaries are
+  cached by file signature/transcript identity. The workspace watcher, tree,
+  file index, stats, session listing and the agent file tools walk with
+  `os.scandir` directory entries instead of building a `Path` and extra
+  `stat`/`lstat`/`resolve` calls per entry, keeping symlink containment checks.
+  On the development machine a 1,644-file project map walk took 0.89 ms with a
+  cached repeat at 1.1 µs, a cached full read of a 60,000-line file fell from
+  1.15 ms to 0.12 ms, and the bounded watch scan took 4.2 ms.
+- Swarm coordination stops redoing shared work: leader-prefetched files seed
+  the member run cache and cross-run hot cache, identical long context-bank
+  payloads share one handle, and each member sees newly finished or revised peer
+  results once in its next tool observation instead of waiting for the next
+  phase. Cross-member duplicate mission claims are merged atomically and attach
+  attributed corroboration edges; consolidation counts distinct-member support.
+  Graph claim lookups use exact and normalised indexes, no-op anchors/edges/
+  updates no longer bump the revision or discard cached views, node eviction
+  removes edges in one pass and anchor eviction visits only holders, todo
+  progress/frontier are revision-cached, trace writes tokenise outside the lock,
+  and `AgentMemory` deduplicates through key/text indexes instead of scanning
+  every stored item.
+- IDE frontend: explorer lookups use a shared path-to-node index kept in sync by
+  lazy folder loads, refreshes, unloads and tree replacement instead of a tree
+  walk; syntax highlighting keys its bounded LRU directly by source string with
+  per-grammar buckets (no large combined key string); and streaming tool output
+  appends its delta to the existing text node instead of replacing up to 24 KB
+  per chunk. See `docs/frontend-performance.md`.
+
+### Studio
+
+- The provider sign-in dialog opens and copies the device-flow
+  `verification_url` when a session has no `auth_url`, so the Kimi Code
+  sign-in page no longer opens Studio itself and the link is no longer copied
+  empty.
+- The browser panel sends the Chrome user agent of the running build instead of
+  Playwright's `HeadlessChrome` marker, so headless sessions no longer receive
+  HTTP 403 from sites such as x.com before the sign-in page can render.
+- The browser panel collapse chevron updates its icon and **Expand** label in
+  both the docked header and the floating title bar, so a collapsed panel no
+  longer looks unchanged.
+- The browser worker stays responsive: link and form snapshots are read in one
+  page-side pass, timed-out queued commands are cancelled instead of executed
+  late, a busy worker reuses the cached JPEG frame, status polls skip the
+  dependency probe while the browser is running, input skips the extra title
+  round-trip, and navigation settling is bounded instead of waiting seconds for
+  network-idle on polling pages.
+- `browser.act` selects a visible enabled match when a selector matches hidden
+  duplicates and fails immediately with the reason when a field is hidden,
+  disabled or inert, instead of waiting out a 60–90 s timeout. `browser.session`
+  ignores `kind: cookie` for cookie actions and maps `no_restriction`/`lax`
+  SameSite values.
+
+### Agents
+
+- A peer's identical mission fact or finding is now corroboration instead of a
+  duplicate node: the existing claim keeps its author, the peer's anchors and
+  lineage edge are recorded with that member as the support author, and a fact
+  corroborated by two distinct members promotes during consolidation. Concurrent
+  duplicate claims are serialized under the mission lock, and live peer results
+  reach a member's next observation without reprinting a previous version.
+
+### IDE
+
+- Agent-tab bug sweep: moving a tab with a conversation, draft, queue or
+  attachment now confirms before the workspace-bound state is cleared, and the
+  16-tab limit guards the replacement tab created when the last tab leaves a
+  project. Closing, reassigning or disposing a tab releases its wake lock and
+  composer/transcript overlays; stale view callbacks can no longer render into
+  a reassigned tab; deleting a conversation clears every tab showing it (and is
+  refused while another tab is still sending); auto-generated and renamed titles
+  sync to the tab strip; and every running agent tab resumes its stream after
+  leaving and re-entering the IDE view. A background agent tab now refreshes
+  the shared workspace UI of the visible sibling tab (tree, open files, editor
+  callbacks, terminal output, session list and diagnostics), tabs whose saved
+  conversation was deleted clear the stale session id instead of retrying a 404,
+  background permission dialogs answer from the keyboard, visibility changes
+  reacquire wake locks for every running tab, and nested subagent runs reserve
+  their session so two concurrent delegates cannot start the same subagent.
+- The agent panel supports multiple agent tabs. Each tab is bound to a project
+  and owns its conversation, draft, queue, review, plan, model settings and live
+  run, while tabs assigned to the same project share that project's explorer,
+  editor tabs, terminal and open files. Open a tab with **+**, assign a project
+  from the header folder menu, the tab context menu, a project tab's context
+  menu, or by dragging a project tab onto an agent tab; project tabs show a count
+  badge and clicking one activates its last agent tab. Tabs and assignments are
+  restored on reload. The backend now counts active runs per workspace so
+  different conversations in one project can run concurrently from separate
+  tabs (each conversation still allows one active turn).
+- Agent edit tool cards now show the pending diff live: the service publishes a
+  `tool_preview` event with the computed unified diff before the write lands,
+  the card expands with it while the edit is in flight, and an unsuccessful edit
+  is marked **Interrupted edit** with a dashed border. Streaming terminal tool
+  cards carry a **Stop** button that cancels only that command through
+  `POST /api/ide/runs/{run_id}/tools/{call_id}/stop`; `tool_result` reports
+  `stopped: true`, the partial stdout/stderr is kept and the run continues.
+  Live command output now flushes within 120 ms even when the process pauses.
+- Web search and the news collection are unified behind the new `web.search`
+  ability/tool. A provider registry covers 52 built-in providers across general
+  web search (Bing, DuckDuckGo, Mojeek, Wikipedia, Hacker News),
+  developer/reference sources (GitHub repositories and issues, Stack Overflow,
+  Reddit), academic indexes (arXiv, Crossref, OpenAlex, PubMed, Semantic
+  Scholar) and RSS news feeds for world, India, technology, science, business
+  and sports (Google News, Bing News, Yahoo News, BBC, CNN, NPR, Guardian, Al
+  Jazeera, France 24, DW, Sky News, CNBC, TechCrunch, The Verge, Wired, Ars
+  Technica, MIT Technology Review, Hacker News RSS, The Hindu, Times of India,
+  Indian Express, NDTV, Hindustan Times, Mint, Economic Times, Firstpost, Reddit
+  r/news, ScienceDaily, NASA, Nature, ESPN) plus a custom RSS/Atom feed.
+  `source` selects a provider, a group (`india`, `world`, `tech`, `science`,
+  `academic`, `developer`, `business`, `sports`, and more) or a comma-separated
+  list of providers and groups; the default web chain is Bing, DuckDuckGo,
+  Mojeek, Wikipedia, Hacker News and the news chain is Google News, Bing News,
+  Yahoo News. Results are merged and deduplicated, partial provider failures
+  are reported in `fallbacks`/`note`, and an actionable error is raised only
+  when every provider fails. `news.headlines` stays as the compatible
+  feed-only path. Chat, the IDE (all modes), Swarm retrieval families,
+  permissions, native tool schemas and the IDE transcript (clickable result
+  rows with title/source/snippet) are wired to it; AML and AMP advance to
+  1.22.
+- Inline agent-edit review now paints live diffs over the actual file:
+  full-row forest-green backgrounds behind added lines, red backgrounds at
+  removed-line anchors (green with a red edge on modified lines), word-level
+  green highlights over rewritten spans, and matching editor gutters. The file
+  content and editing behaviour stay unchanged, and agent-panel tool and hunk
+  diffs drop the textual `+`/`-` marker column in favour of full-row backgrounds.
+- **Follow agent edits** now uses a crosshair button and follows reads as well as
+  edits: completed `file.read` and `go_to_definition` calls open at the line the
+  agent saw, the active file is auto-revealed in the explorer when switching
+  tabs, and the explorer context menu opens a folder in the terminal.
+- An opened conversation keeps the full saved thread reachable: scrolling to the
+  top or pressing **Load older** prepends the next page without jumping to the
+  bottom, preserves the reader's scroll anchor, and keeps loaded history
+  instead of trimming it back to the newest 160 entries.
+- The IDE tool path guard only resolves `path` inside the workspace for
+  file-oriented tools, so `browser.session` cookie paths such as `/` are no
+  longer rejected as outside the workspace. Browser tool descriptions now list
+  valid `browser.act`, `browser.dom`, `browser.context` and `browser.session`
+  actions, and common session-verb aliases are accepted.
+- The IDE agent panel keeps live thinking in normal transcript flow: the
+  thought no longer claims the full panel height or pushes the conversation
+  out of view, the transcript simply scrolls to the newest output, and the
+  thought stays expanded when the answer starts and after the turn completes
+  instead of auto-collapsing to its summary row. The header toggle still
+  collapses it to the four-line tail.
+- The IDE agent panel follows a queue-first conversation flow: a collapsible
+  **N Queued Messages** block with **Clear All**, next-message marker, **Steer**
+  toggle, **Edit**, **Remove** and **Send Now**; editing or `Up` in an empty
+  composer moves a queued message back into the draft; and queue shortcuts
+  (`Ctrl+Alt+Shift+Enter`, `Ctrl+Shift+Backspace`, `Ctrl+Alt+E`,
+  `Ctrl+Alt+S`, `Ctrl+Alt+Backspace`).
+- Composer and transcript controls now match an editor agent panel: `Enter`
+  sends, `Shift+Enter` adds a line, `Ctrl+Enter` sends and follows agent edits,
+  `Ctrl+Shift+Enter` interrupts and sends now, `Shift+Alt+Escape` or the expand
+  button grows the editor, `/compact` consolidates without an extra turn, and
+  an **Expand Message Editor** / **Minimize Message Editor** button shows the
+  state. Assistant turns expose hover/focus copy and scroll-to-user controls, a
+  right-click message menu (copy, copy as Markdown, scroll, open thread as
+  Markdown), page/line/home/end transcript scrolling with
+  `Shift+PageUp`/`Shift+PageDown` message jumps, a **Scroll to top** button, an
+  expandable **Context Compacted** notice, dismissible errors and inline thread
+  title editing. Alt-only shortcuts such as `Alt+Up` now reach the active view
+  and arrow-key combos resolve consistently.
+- The agent panel gains in-thread search (`Ctrl+F`, `Enter`/`F3`, `Shift+Enter`/
+  `Shift+F3`, `Escape`) with CSS Custom Highlight matches that do not rebuild
+  the transcript, plus a **Recent prompt** corner button and **Copy Link** /
+  **Copy Code** message-menu actions.
+- The composer completes slash commands (`/compact`, `/new`, `/summary` and
+  `/help`, with arrow/Enter/Tab/Escape navigation) and shows a dismissible
+  auto-compact banner with **Compact now** and **New from summary** near the
+  context threshold. Context compaction now refreshes the token estimate
+  immediately after finishing.
+- Editing a user message opens an inline editor (Enter resends, Shift+Enter
+  adds a line, Escape/Cancel restores the bubble) instead of a modal dialog.
+  Error callouts offer **Retry Generation**, and assistant turns/menus offer
+  **Regenerate Response**, resending from the matching user turn.
+- Review and permission workflows have keyboard shortcuts: `Shift+Alt+A/Q/X`
+  allow once/thread/deny; `Alt+Y` or `Ctrl+Alt+Y` keep a focused hunk/file,
+  `Ctrl+Alt+X` rejects one, `Alt+Shift+Y`/`Z` keep/reject all and `Alt+Shift+U`
+  undoes the last reject. `Ctrl+Alt+Z` rejects inside a focused review panel and
+  keeps its focus-mode role elsewhere. The backend keeps a bounded reject-undo
+  stack (without leaving `*.orig` files) behind
+  `POST /api/ide/sessions/{session_id}/changes/undo-reject`.
+- Composer and agent navigation shortcuts cover page/line/top/bottom scrolling,
+  user-message jumps, mode/model/effort cycling and fast-mode toggling
+  (`Ctrl+Alt+M/L/R/F` and Shift variants). Conversations switch with
+  `Ctrl+Alt+[` / `Ctrl+Alt+]`, and the agent panel includes a **Worktrees…**
+  picker to open, create, start a thread in or remove delegation worktrees.
+- Empty conversations use a centred empty state, thinking headers reveal their
+  disclosure icon on hover/focus, and the composer no longer runs duplicate
+  token estimation while updating the compact banner.
+- Agent tool cards use a consistent structured presentation: non-streaming
+  pending tools show a compact running state instead of a fake live console;
+  shell/env cards show working directory, command, exit code, timeout and
+  separate stdout/stderr; `code.verify` renders per-check rows;
+  `go_to_definition`, code actions, skill search, Git status/diff/log,
+  HTTP/browser fetches, `ask_user`, MCP and ACP replies render structured output
+  instead of raw JSON; delegated subagents get a card with model, worktree
+  status, output, changed files and **Open subagent**; and cards surface
+  shortened-output markers, retry attempts and success hints/warnings. Fast
+  tools no longer show a `0:00` elapsed time, and Git diff results without an
+  edit snapshot are rendered as diffs instead of disappearing into raw JSON.
+
 ## v2.3.6 — 2026-12-14
 
 ### Performance

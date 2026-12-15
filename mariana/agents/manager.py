@@ -22,7 +22,7 @@ from .swarm import MESSAGE_KINDS, SWARM_STRATEGIES
 from .tools import required_arguments
 
 ACTIVE_STATUSES = frozenset({"queued", "running", "paused"})
-AMP_VERSION = "1.20"
+AMP_VERSION = "1.22"
 MAX_REPORTED_INPUT_ISSUES = 5
 
 

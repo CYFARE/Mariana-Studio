@@ -98,3 +98,26 @@ def test_terms_are_normalised_and_bounded():
     assert "retry_timeout" in values
     assert values.count("file") <= 1
     assert len(values) <= 96
+
+
+def test_key_and_text_indexes_recover_after_forget_and_consolidation():
+    memory = AgentMemory()
+    first = memory.remember("auth uses bearer tokens", key="auth", layer="episodic")
+    assert memory.remember("  AUTH   uses bearer tokens ", layer="working")["id"] == first["id"]
+    assert memory.forget(first["id"])
+    again = memory.remember("auth uses bearer tokens", key="auth", layer="episodic")
+    assert again["id"] != first["id"]
+    assert memory.remember("auth uses bearer tokens", key="auth")["id"] == again["id"]
+    assert len(memory) == 1
+
+    memory.load([
+        {"id": "mem-a", "text": "retry bound is five", "key": "bound",
+         "layer": "episodic", "importance": 0.7, "source": "a"},
+        {"id": "mem-b", "text": "retry bound is five and tested", "key": "bound",
+         "layer": "episodic", "importance": 0.8, "source": "b"},
+    ])
+    assert memory.consolidate()["groups"] == 1
+    merged = memory.snapshot()[0]
+    updated = memory.remember("a newer retry note", key="bound")
+    assert updated["id"] == merged["id"]
+    assert len(memory) == 1

@@ -1,6 +1,6 @@
 # Swarm mission ledger: graph, criteria, traces, todolist and timeline
 
-**Whitepaper · Mariana v2.3.4 · 2026-12-08**
+**Whitepaper · Mariana v2.3.7 · 2026-12-15**
 
 A Mariana swarm is a leader model plus member models that run tools in
 parallel, exchange messages, review each other and return one synthesis. The
@@ -186,6 +186,21 @@ Example:
              "anchors": ["path:src/parser.py"]}}
 ```
 
+Concurrent members often discover the same claim. `add` first looks up the
+member's exact claim and then a case/whitespace-normalised equivalent from any
+author under one mission lock, so only one node is created. A peer's anchors and
+a lineage edge are attached to the existing node as corroboration; the edge
+carries the corroborating member as `support_author`, and consolidation counts
+those distinct-member support edges when deciding whether to promote a fact to a
+finding. The response names the existing author instead of duplicating the work.
+
+Newly completed or revised peer results also reach a running member without
+waiting for its next phase: each member records which peer result versions it
+has seen, and the next tool observation includes a bounded "New peer results"
+block for each unseen version once. Automatic `result.*` blackboard entries stay
+out of the incremental blackboard digest because the peer block already carries
+them.
+
 The goal and the leader's criteria are read-only to members. A member cannot
 rewrite another member's node, and a criterion is verified by the leader, not
 declared done by the agent that happens to be inspecting it. Adding a finding
@@ -215,7 +230,13 @@ review round, keeping a re-review distinguishable from the first pass.
 ## Cost and failure behaviour
 
 - The ledger adds no model call. It adds O(1) bookkeeping per tool step and one
-  bounded snapshot to state-changing events (`swarm_mission`).
+  bounded snapshot to state-changing events (`swarm_mission`). Claim lookups
+  use exact and normalised indexes rather than scanning every node; no-op
+  anchors, edges and updates keep the graph revision unchanged so derived views
+  stay cached, and todo progress/frontier, coverage, frontier, contributors and
+  digests are revision-cached with detached copies returned to callers. Anchor
+  eviction touches only the holders of the dropped anchor, and node eviction
+  removes incident edges in a single pass.
 - A ledger failure is swallowed at the tool boundary: it can never fail a tool
   call or the run.
 - Traces and graph text are untrusted model output. They stay in the run, carry
@@ -304,12 +325,14 @@ the payload stays small on a large repository.
   `env.inspect`, `env.create`/`env.run`, browser action validation, the Chromium
   screenshot fallback and `vision.analyze` against a local endpoint.
 - `tests/test_agents_swarm.py` covers successful and failing verification,
-  conflict reporting, batched edit plans, the project survey in the result and
+  conflict reporting, batched edit plans, the project survey in the result,
+  prefetch cache seeding, live peer-result updates, shared context handles and
   the automatic read-hash guard on a member's next write.
 - `tests/test_agents_mission.py` covers lineage, anchors, eviction, frontier,
   graph search/neighbourhood/contributors, criterion protection, claims,
   blockers, priority, progress, cycle breaking, append-only adds, bounded trace
-  search/filters/statistics, timeline bounds and the report.
+  search/filters/statistics, timeline bounds, revision no-ops, claim indexes,
+  corroboration support and the report.
 - `tests/test_agents_swarm.py` runs a two-member swarm where the second member
   discovers the first member's file observation through `trace search`, and a
   member that records a finding, claims a todo and completes it with evidence;
@@ -330,7 +353,7 @@ the payload stays small on a large repository.
   author      = {{Mariana contributors}},
   institution = {Mariana},
   year        = {2026},
-  version     = {2.3.4},
+  version     = {2.3.7},
   url         = {https://github.com/CYFARE/Mariana/blob/main/docs/whitepapers/swarm-mission.md}
 }
 ```

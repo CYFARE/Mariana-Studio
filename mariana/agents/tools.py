@@ -22,6 +22,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import sqlite3
 import subprocess
 import sys
@@ -36,10 +37,10 @@ from . import coding
 from . import transfer
 from .coding import IGNORED_DIRS
 from .toolcalls import clean_tool_text, clean_tool_value
-import xml.etree.ElementTree as ET
+from .web_search import (
+    WebSearchError, html_to_text, run_news_headlines, run_web_search,
+)
 from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
-from html.parser import HTMLParser
 from collections import OrderedDict, deque
 from pathlib import Path
 
@@ -114,11 +115,7 @@ BROWSER_SESSION_ACTIONS = frozenset({
     "set_storage", "remove_storage", "clear_storage", "save", "list", "restore",
     "delete", "clear",
 })
-_SKIPPED_TAGS = frozenset({"script", "style", "noscript", "svg", "head", "template", "iframe"})
-_BLOCK_TAGS = frozenset({
-    "p", "div", "br", "li", "ul", "ol", "tr", "table", "section", "article", "header", "footer",
-    "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre", "hr", "nav", "main", "aside",
-})
+
 
 
 class ToolError(ValueError):
@@ -172,6 +169,9 @@ def tool_failure_hint(tool_id: str, error) -> str:
         return "List the directory or project tree, then retry with an exact existing path."
     if "outside" in text or "denied" in text or "permission" in text or "read-only" in text:
         return "Choose a path or operation inside the granted workspace and scope."
+    if "no web search results" in text or "no news items" in text:
+        return ("Change the query or source, or try another scope; report the provider "
+                "failure instead of repeating the same call.")
     if "unknown" in text and "tool" in text:
         return "Use one of the available tool ids exactly as listed."
     if "needs" in text or "required" in text or "invalid" in text or "must be" in text:
@@ -242,7 +242,21 @@ _TOOL_ALIASES = {
         "language": {"language", "lang"},
         "limit": {"limit", "count", "max", "max_results", "maxresults"},
         "date": {"date", "day", "published"},
-        "include_summary": {"include_summary", "includesummary", "summary", "summaries"},
+        "include_summary": {"include_summary", "includesummary", "summary", "summaries",
+                            "include_snippets", "includesnippets", "snippets"},
+        "timeout": {"timeout", "timeout_seconds", "seconds"},
+    },
+    "web.search": {
+        "url": {"url", "feed", "feed_url"},
+        "query": {"query", "q", "topic", "search", "term", "keywords"},
+        "source": {"source", "provider", "engine"},
+        "scope": {"scope", "kind", "mode", "category"},
+        "region": {"region", "country", "locale"},
+        "language": {"language", "lang"},
+        "limit": {"limit", "count", "max", "max_results", "maxresults"},
+        "date": {"date", "day", "published"},
+        "include_summary": {"include_summary", "includesummary", "summary", "summaries",
+                            "include_snippets", "includesnippets", "snippets"},
         "timeout": {"timeout", "timeout_seconds", "seconds"},
     },
     "browser.fetch": {
@@ -481,8 +495,8 @@ _TOOL_ALIASES = {
 # The key a bare string argument means for each tool ({"tool": "file.read",
 # "input": "src/main.py"} is a common model shortcut).
 _TOOL_PRIMARY_ARGUMENT = {
-    "http.fetch": "url", "news.headlines": "query", "browser.fetch": "url",
-    "download.fetch": "url",
+    "http.fetch": "url", "news.headlines": "query", "web.search": "query",
+    "browser.fetch": "url", "download.fetch": "url",
     "code.outline": "path", "code.verify": "commands",
     "browser.act": "url", "browser.screenshot": "url",
     "browser.dom": "selector", "browser.eval": "expression",
@@ -504,7 +518,8 @@ _TOOL_PRIMARY_ARGUMENT = {
 # missing one here produces a precise correction prompt instead of a failed
 # execution that the model has to diagnose from an error string.
 _REQUIRED_TOOL_INPUTS = {
-    "http.fetch": ("url",), "browser.fetch": ("url",), "download.fetch": ("url",),
+    "http.fetch": ("url",), "web.search": ("query",), "browser.fetch": ("url",),
+    "download.fetch": ("url",),
     "code.outline": ("path",), "code.verify": (),
     "browser.act": ("url",), "browser.screenshot": ("url",),
     "browser.dom": ("selector",), "browser.eval": ("expression",),
@@ -764,112 +779,6 @@ def describe_abilities() -> dict:
     return ABILITY_TYPES
 
 
-class _ReadableText(HTMLParser):
-    """Collect the visible text of an HTML document, one block per line."""
-
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.parts: list[str] = []
-        self.skipping = 0
-
-    def handle_starttag(self, tag, attrs):
-        if tag in _SKIPPED_TAGS:
-            self.skipping += 1
-        elif tag in _BLOCK_TAGS:
-            self.parts.append("\n")
-
-    def handle_endtag(self, tag):
-        if tag in _SKIPPED_TAGS:
-            self.skipping = max(0, self.skipping - 1)
-        elif tag in _BLOCK_TAGS:
-            self.parts.append("\n")
-
-    def handle_data(self, data):
-        if not self.skipping:
-            self.parts.append(data)
-
-
-def html_to_text(document: str, max_chars: int = DEFAULT_TEXT_CHARS) -> str:
-    """Readable text of an HTML page: no scripts or styles, whitespace collapsed."""
-    parser = _ReadableText()
-    try:
-        parser.feed(document)
-        parser.close()
-    except Exception:  # noqa: BLE001 - malformed markup still yields the text seen so far
-        pass
-    lines = (" ".join(line.split()) for line in "".join(parser.parts).splitlines())
-    text = "\n".join(line for line in lines if line)
-    return text if len(text) <= max_chars else text[:max_chars].rstrip() + "…"
-
-
-def _feed_local_name(tag) -> str:
-    """An XML tag without its namespace, lowercased."""
-    return str(tag or "").rsplit("}", 1)[-1].lower()
-
-
-def _feed_text(value, limit: int = 600) -> str:
-    """Readable, whitespace-collapsed feed text (descriptions often contain HTML)."""
-    text = html_to_text(str(value or ""), limit)
-    return " ".join(text.split())[:limit]
-
-
-def _feed_date(value) -> str:
-    """A feed timestamp as ``YYYY-MM-DD``, for filtering and grouping."""
-    text = str(value or "").strip()
-    if not text:
-        return ""
-    try:
-        parsed = parsedate_to_datetime(text)
-        if parsed is not None:
-            return parsed.date().isoformat()
-    except (TypeError, ValueError, OverflowError):
-        pass
-    match = re.search(r"\d{4}-\d{2}-\d{2}", text)
-    return match.group(0) if match else ""
-
-
-def _feed_child(node, names: tuple[str, ...], limit: int = 600) -> str:
-    """The first non-empty child whose local name is in ``names``."""
-    for child in list(node):
-        if _feed_local_name(child.tag) not in names:
-            continue
-        value = child.text or child.get("href") or ""
-        if str(value).strip():
-            return _feed_text(value, limit)
-    return ""
-
-
-def _feed_items(root, include_summary: bool = False) -> list[dict]:
-    """RSS ``item`` and Atom ``entry`` elements as compact headline records."""
-    items = []
-    for node in root.iter():
-        if _feed_local_name(node.tag) not in {"item", "entry"}:
-            continue
-        title = _feed_child(node, ("title",), 300)
-        link = _feed_child(node, ("link", "id"), 1_000)
-        source = _feed_child(node, ("source",), 120)
-        published = _feed_child(node, ("pubdate", "published", "updated", "date"), 120)
-        if not title and not link:
-            continue
-        item = {"title": title, "link": link, "source": source,
-                "published": published, "date": _feed_date(published)}
-        if include_summary:
-            item["summary"] = _feed_child(node, ("description", "summary", "content"), 400)
-        items.append(item)
-    return items
-
-
-def _feed_title(root) -> str:
-    """The channel or feed title, if the document names one."""
-    for node in root.iter():
-        if _feed_local_name(node.tag) not in {"channel", "feed"}:
-            continue
-        title = _feed_child(node, ("title",), 200)
-        if title:
-            return title
-    return ""
-
-
 def execute_ability(ability: dict, node_input, context: dict, root: Path,
                     dry_run: bool = False, files_root: Path | None = None,
                     cancelled=None, deny: list[str | Path] | None = None,
@@ -903,14 +812,14 @@ def execute_ability(ability: dict, node_input, context: dict, root: Path,
     if isinstance(node_input, dict):
         params.update(node_input)
     elif node_input not in (None, ""):
-        if ability_type == "news.headlines" and node_input not in (None, ""):
+        if ability_type in {"news.headlines", "web.search"} and node_input not in (None, ""):
             params.setdefault("query", node_input)
         else:
             params["input"] = node_input
             primary = _TOOL_PRIMARY_ARGUMENT.get(ability_type)
             if primary:
                 params.setdefault(primary, node_input)
-    if ability_type in {"http.fetch", "news.headlines", "browser.fetch", "browser.act",
+    if ability_type in {"http.fetch", "news.headlines", "web.search", "browser.fetch", "browser.act",
                        "browser.screenshot", "browser.dom", "browser.eval",
                        "browser.context", "browser.session", "vision.analyze",
                        "download.fetch"}:
@@ -1629,6 +1538,33 @@ class _AbilityRunner:
         HOT_CACHE.invalidate(str(actual))
         return result
 
+    def _web_fetcher(self, context: dict):
+        """Adapt this runner's guarded http.fetch into the search provider fetcher."""
+        def fetcher(url: str, timeout: float, allow_private: bool) -> dict:
+            return self.http_fetch({
+                "url": url, "method": "GET", "timeout": timeout,
+                "allow_private": allow_private,
+            }, context)
+        return fetcher
+
+    def web_search(self, params: dict, context: dict) -> dict:
+        """Search the web, news, papers and developer sources through the shared registry.
+
+        The default web providers (Bing, DuckDuckGo, Mojeek, Wikipedia, Hacker News)
+        and news feeds (Google News, Bing News, Yahoo News, an optional custom feed)
+        are merged and deduplicated; ``source`` can also name any built-in provider,
+        a group such as ``india`` or ``academic``, or a comma-separated list.  A
+        provider failure falls through to the next source and is reported in
+        ``fallbacks`` instead of failing the whole search; total failure raises
+        an actionable error.
+        """
+        self._check_cancelled()
+        try:
+            return run_web_search(params, self._web_fetcher(context),
+                                  dry_run=self.dry_run, cancelled=self.cancelled)
+        except WebSearchError as error:
+            raise ToolError(str(error)) from error
+
     def news_headlines(self, params: dict, context: dict) -> dict:
         """Read a public RSS/Atom feed as dated, linked headlines.
 
@@ -1637,139 +1573,12 @@ class _AbilityRunner:
         its search term.  Only public addresses are reached unless the server
         is in OS-access mode or the ability explicitly opts in.
         """
-        url = str(params.get("url") or "").strip()
-        query = str(params.get("query") or "").strip()
-        source = str(params.get("source") or "auto").strip().lower()
-        requested_date = str(params.get("date") or "").strip()
-        include_summary = _truthy(params.get("include_summary"), False)
-        region = str(params.get("region") or "").strip().upper()
-        language = str(params.get("language") or "en").strip().lower() or "en"
+        self._check_cancelled()
         try:
-            limit = max(1, min(50, int(params.get("limit") or 10)))
-        except (TypeError, ValueError, OverflowError):
-            limit = 10
-        try:
-            timeout = min(30.0, max(1.0, float(params.get("timeout") or 15)))
-        except (TypeError, ValueError):
-            timeout = 15.0
-
-        def google_url() -> str:
-            base = "https://news.google.com/rss"
-            separator = "?"
-            if query:
-                base = ("https://news.google.com/rss/search?q="
-                        + urllib.parse.quote_plus(query))
-                separator = "&"
-            if region:
-                code = language.split("-")[0]
-                hl = language if "-" in language else f"{code}-{region}"
-                return (f"{base}{separator}hl={urllib.parse.quote_plus(hl)}"
-                        f"&gl={urllib.parse.quote_plus(region)}"
-                        f"&ceid={urllib.parse.quote_plus(region)}:"
-                        f"{urllib.parse.quote_plus(code)}")
-            return base
-
-        def bing_url() -> str:
-            search = urllib.parse.quote_plus(query or "world news")
-            market = f"&setmkt=en-{region}" if region else ""
-            return f"https://www.bing.com/news/search?q={search}&format=RSS{market}"
-
-        if url:
-            candidates = [(url, "custom")]
-            if source == "auto" and query:
-                candidates.extend([(google_url(), "google"), (bing_url(), "bing")])
-        elif source == "bing":
-            if not query:
-                raise ToolError("news.headlines with source=bing needs a query")
-            candidates = [(bing_url(), "bing")]
-        elif source == "google":
-            candidates = [(google_url(), "google")]
-        else:
-            candidates = [(google_url(), "google")]
-            if query:
-                candidates.append((bing_url(), "bing"))
-        if self.dry_run:
-            return {"dry_run": True, "url": candidates[0][0],
-                    "urls_tried": [candidate for candidate, _ in candidates],
-                    "source": source, "query": query, "region": region,
-                    "requested_date": requested_date, "date_matched": None,
-                    "items": [], "count": 0, "total": 0, "truncated": False,
-                    "note": "News feed skipped in test mode"}
-        items: list[dict] = []
-        feed_title = ""
-        used_url = candidates[0][0]
-        used_source = candidates[0][1]
-        failures: list[str] = []
-        for candidate_url, name in candidates:
-            try:
-                fetched = self.http_fetch({
-                    "url": candidate_url, "method": "GET", "timeout": timeout,
-                    "allow_private": _truthy(params.get("allow_private"), False),
-                }, context)
-                if fetched.get("ok") is False:
-                    raise ToolError(str(fetched.get("error") or fetched.get("status")))
-                raw = str(fetched.get("body") or "")
-                if not raw.strip():
-                    raise ToolError("empty body")
-                try:
-                    root = ET.fromstring(raw)
-                except ET.ParseError as error:
-                    raise ToolError("not valid RSS or Atom XML") from error
-                parsed = _feed_items(root, include_summary=include_summary)
-                if not any(_feed_local_name(node.tag) in {"rss", "feed", "channel", "rdf"}
-                           for node in root.iter()):
-                    raise ToolError("XML is not an RSS or Atom feed")
-                if query and name == "custom":
-                    words = [word for word in re.split(r"\W+", query.lower())
-                             if len(word) >= 2]
-                    if words:
-                        parsed = [item for item in parsed
-                                  if all(word in f"{item['title']} "
-                                         f"{item.get('summary') or ''}".lower()
-                                         for word in words)]
-                        if not parsed:
-                            failures.append("custom: no items matched the query")
-                            continue
-                if parsed:
-                    items = parsed
-                    feed_title = _feed_title(root)
-                    used_url, used_source = candidate_url, name
-                    break
-                failures.append(f"{name}: no items")
-            except ToolError as failure:
-                failures.append(f"{name}: {failure}")
-        if not items:
-            raise ToolError("No news items returned; " + "; ".join(failures or ["empty feed"]))
-        total = len(items)
-        dates: dict[str, int] = {}
-        for item in items:
-            if item.get("date"):
-                dates[item["date"]] = dates.get(item["date"], 0) + 1
-        latest_date = max(dates, default="")
-        date_matched = None
-        note = ""
-        if requested_date:
-            matched = [item for item in items if item.get("date") == requested_date]
-            date_matched = bool(matched)
-            if matched:
-                items = matched
-            else:
-                note = (f"No items dated {requested_date}; the newest available item is "
-                        f"{latest_date or 'undated'}. Returned the newest items instead; "
-                        "state the date mismatch in the answer.")
-        available = len(items)
-        items = items[:limit]
-        return {
-            "ok": True, "as_of": datetime.now(timezone.utc).date().isoformat(),
-            "url": used_url, "urls_tried": [candidate for candidate, _ in candidates],
-            "source_used": used_source, "feed_title": feed_title,
-            "query": query, "region": region,
-            "requested_date": requested_date, "date_matched": date_matched,
-            "latest_date": latest_date, "dates": dict(sorted(dates.items(), reverse=True)[:10]),
-            "items": items, "count": len(items), "total": total,
-            "truncated": len(items) < available, "note": note,
-            "fallbacks": failures,
-        }
+            return run_news_headlines(params, self._web_fetcher(context),
+                                      dry_run=self.dry_run, cancelled=self.cancelled)
+        except WebSearchError as error:
+            raise ToolError(str(error)) from error
 
     def browser_fetch(self, params: dict, context: dict) -> dict:
         """Render a page in a headless browser and return its visible text.
@@ -2479,7 +2288,9 @@ class _AbilityRunner:
         """Read or change elements in the shared authenticated page."""
         action = str(params.get("action") or "query").strip().lower()
         if action not in BROWSER_DOM_ACTIONS:
-            raise ToolError("Unknown browser.dom action " + repr(action))
+            raise ToolError(
+                "Unknown browser.dom action " + repr(action) + "; use one of "
+                + ", ".join(sorted(BROWSER_DOM_ACTIONS)))
         selector = str(params.get("selector") or params.get("input") or "").strip()
         if not selector:
             raise ToolError("browser.dom needs a selector")
@@ -2522,7 +2333,9 @@ class _AbilityRunner:
         """Inspect or change tabs, viewport and emulation in the shared browser."""
         action = str(params.get("action") or "info").strip().lower()
         if action not in BROWSER_CONTEXT_ACTIONS:
-            raise ToolError("Unknown browser.context action " + repr(action))
+            raise ToolError(
+                "Unknown browser.context action " + repr(action) + "; use one of "
+                + ", ".join(sorted(BROWSER_CONTEXT_ACTIONS)))
         url = str(params.get("url") or "").strip()
         allow_private = _truthy(params.get("allow_private"), False)
         if action == "open" and url:
@@ -2539,9 +2352,25 @@ class _AbilityRunner:
 
     def browser_session(self, params: dict, context: dict) -> dict:
         """Inspect or change cookies, storage and session snapshots."""
-        action = str(params.get("action") or "info").strip().lower()
+        raw_action = str(params.get("action") or "info").strip().lower()
+        kind = str(params.get("kind") or "").strip().lower()
+        action = raw_action
+        # Accept the natural verbs models reach for while the canonical names
+        # stay explicit in the error and the tool description.
+        if action in {"inspect", "show", "summary"}:
+            action = "info"
+        elif action in {"list_cookies", "get_cookies", "cookie"}:
+            action = "cookies"
+        elif action in {"set", "write"}:
+            action = "set_storage" if kind in {"local", "session"} else "set_cookie"
+        elif action == "remove":
+            action = "remove_storage" if kind in {"local", "session"} else "remove_cookie"
+        elif action == "snapshots":
+            action = "list"
         if action not in BROWSER_SESSION_ACTIONS:
-            raise ToolError("Unknown browser.session action " + repr(action))
+            raise ToolError(
+                "Unknown browser.session action " + repr(raw_action) + "; use one of "
+                + ", ".join(sorted(BROWSER_SESSION_ACTIONS)))
         url = str(params.get("url") or "").strip()
         allow_private = _truthy(params.get("allow_private"), False)
         if url:
@@ -2553,8 +2382,10 @@ class _AbilityRunner:
             return {"dry_run": True, "ok": True, "action": action, "url": url,
                     "engine": "test", "shared": self.browser is not None,
                     "note": "Session action skipped in test mode"}
+        request = dict(params)
+        request["action"] = action
         return self._panel_browser(
-            "session", params=dict(params), guard=self._panel_guard(allow_private),
+            "session", params=request, guard=self._panel_guard(allow_private),
             allow_private=allow_private)
 
     def vision_analyze(self, params: dict, context: dict) -> dict:
@@ -3025,39 +2856,59 @@ class _AbilityRunner:
             limit = max(1, min(MAX_LIST_ENTRIES, int(params.get("max_entries") or 200)))
         except (TypeError, ValueError, OverflowError):
             limit = 200
-        if directory.is_file():
-            paths = [directory]
-        elif pattern in {"*", "."} and not recursive:
-            paths = sorted(directory.iterdir())
-        elif recursive:
-            paths = sorted(directory.rglob(pattern))
-        else:
-            paths = sorted(directory.glob(pattern))
         entries: list[dict] = []
         files: list[dict] = []
         truncated = False
-        for child in paths:
+        if directory.is_file():
+            candidates = [(directory, False)]
+        elif pattern in {"*", "."} and not recursive:
+            try:
+                with os.scandir(directory) as scan:
+                    raw = sorted(scan, key=lambda entry: entry.name)
+            except OSError:
+                raw = []
+            candidates = [(Path(entry.path), True) for entry in raw]
+        else:
+            paths = sorted(directory.rglob(pattern)) if recursive \
+                else sorted(directory.glob(pattern))
+            candidates = [(child, False) for child in paths]
+        deny = self.deny
+        for child, scanned in candidates:
             if len(entries) >= limit:
                 truncated = True
                 break
             if child.name == ".mariana-ide.json" or child.is_symlink():
                 continue
-            try:
-                resolved = child.resolve()
-                resolved.relative_to(self.files)
-            except (OSError, ValueError):
-                continue
-            if self._denied(resolved):
-                continue
-            item = {"name": child.name, "path": self._relative(child)}
-            if resolved.is_dir():
-                item.update({"type": "dir"})
-                entries.append(item)
-            elif resolved.is_file():
+            if scanned:
+                try:
+                    info = child.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(info.st_mode):
+                    continue
+                is_dir = stat.S_ISDIR(info.st_mode)
+                is_file = stat.S_ISREG(info.st_mode)
+                if deny and self._denied(child):
+                    continue
+            else:
+                try:
+                    resolved = child.resolve()
+                    resolved.relative_to(self.files)
+                except (OSError, ValueError):
+                    continue
+                if self._denied(resolved):
+                    continue
                 try:
                     info = resolved.stat()
                 except OSError:
                     continue
+                is_dir = resolved.is_dir()
+                is_file = resolved.is_file()
+            item = {"name": child.name, "path": self._relative(child)}
+            if is_dir:
+                item.update({"type": "dir"})
+                entries.append(item)
+            elif is_file:
                 modified = datetime.fromtimestamp(info.st_mtime).isoformat(timespec="seconds")
                 item.update({"type": "file", "bytes": info.st_size, "modified": modified})
                 entries.append(item)
@@ -3318,52 +3169,76 @@ class _AbilityRunner:
                 raise ToolError(
                     f"Not a directory: {self._relative(root)}; file.tree needs a folder path")
         entries, truncated = [], False
-        for base, directories, names in os.walk(root, followlinks=False):
-            base_path = Path(base)
+        try:
+            root_relative = root.relative_to(self.files).as_posix()
+        except ValueError:
+            root_relative = ""
+        if root_relative == ".":
+            root_relative = ""
+        deny = self.deny
+        stack = [(root_relative, root, 0)]
+        while stack and not truncated:
+            relative_folder, base_path, folder_depth = stack.pop()
             try:
-                relative_base = base_path.relative_to(self.files)
-                walk_base = base_path.relative_to(root)
-            except ValueError:
-                directories[:] = []
+                with os.scandir(base_path) as scan:
+                    raw_entries = list(scan)
+            except OSError:
                 continue
-            directories[:] = sorted(
-                name for name in directories
-                if name not in IGNORED_DIRS
-                and not (base_path / name).is_symlink()
-                and not self._denied((base_path / name).resolve()))
-            if len(walk_base.parts) >= depth:
-                directories[:] = []
-            for name in directories:
+            directories = []
+            regular = []
+            for entry in raw_entries:
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                except OSError:
+                    continue
+                if is_dir:
+                    if entry.name in IGNORED_DIRS:
+                        continue
+                    try:
+                        if entry.is_symlink():
+                            continue
+                    except OSError:
+                        continue
+                    if deny and self._denied(Path(entry.path)):
+                        continue
+                    directories.append(entry)
+                else:
+                    regular.append(entry)
+            directories.sort(key=lambda item: item.name)
+            if folder_depth >= depth:
+                directories = []
+            base = f"{relative_folder}/" if relative_folder else ""
+            for entry in directories:
                 if len(entries) >= limit:
                     truncated = True
                     break
-                entries.append({"path": (relative_base / name).as_posix(), "type": "dir"})
+                entries.append({"path": f"{base}{entry.name}", "type": "dir"})
             if truncated:
                 break
-            for name in sorted(names):
+            for entry in sorted(regular, key=lambda item: item.name):
                 if len(entries) >= limit:
                     truncated = True
                     break
-                path = base_path / name
-                if name == ".mariana-ide.json" or path.is_symlink():
+                name = entry.name
+                if name == ".mariana-ide.json":
                     continue
                 if name.startswith(".") and name.endswith(".tmp"):
                     continue
                 try:
-                    resolved = path.resolve()
-                    resolved.relative_to(self.files)
-                except (OSError, ValueError):
-                    continue
-                if self._denied(resolved) or not resolved.is_file():
-                    continue
-                try:
-                    size = resolved.stat().st_size
+                    if entry.is_symlink():
+                        continue
+                    if deny and self._denied(Path(entry.path)):
+                        continue
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    size = entry.stat(follow_symlinks=False).st_size
                 except OSError:
                     continue
-                entries.append({"path": (relative_base / name).as_posix(),
-                                "type": "file", "bytes": size})
+                entries.append({"path": f"{base}{name}", "type": "file", "bytes": size})
             if truncated:
                 break
+            for entry in reversed(directories):
+                stack.append((f"{base}{entry.name}", entry.path, folder_depth + 1))
         return {"entries": entries, "truncated": truncated, "depth": depth}
 
     def file_delete(self, params: dict, context: dict) -> dict:
@@ -3746,22 +3621,61 @@ class _AbilityRunner:
                 "truncated": truncated}
 
     def _walk_files(self):
-        """Every regular file under the sandbox, without ignored or denied folders."""
-        for path in self._walk_paths():
+        """Every regular file under the sandbox, without ignored or denied folders.
+
+        Directory entries answer the type and symlink checks from ``d_type`` on
+        Linux, avoiding a ``resolve()`` and extra stat calls per file.  A real
+        symlink is still resolved and kept only when it stays inside the sandbox.
+        """
+        deny = self.deny
+        stack = [self.files]
+        while stack:
+            folder = stack.pop()
             try:
-                resolved = path.resolve()
-                resolved.relative_to(self.files)
-            except (OSError, ValueError):
+                with os.scandir(folder) as scan:
+                    entries = list(scan)
+            except OSError:
                 continue
-            if resolved.is_symlink() or not resolved.is_file():
-                continue
-            if resolved.name == ".mariana-ide.json":
-                continue
-            if resolved.name.startswith(".") and resolved.name.endswith(".tmp"):
-                continue
-            if self._denied(resolved):
-                continue
-            yield resolved
+            directories = []
+            files = []
+            for entry in entries:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        if entry.name in IGNORED_DIRS or entry.is_symlink():
+                            continue
+                        path = Path(entry.path)
+                        if deny and self._denied(path):
+                            continue
+                        directories.append(path)
+                    else:
+                        files.append(entry)
+                except OSError:
+                    continue
+            for entry in sorted(files, key=lambda item: item.name):
+                path = Path(entry.path)
+                try:
+                    if entry.is_symlink():
+                        resolved = path.resolve()
+                        resolved.relative_to(self.files)
+                        if not resolved.is_file():
+                            continue
+                    else:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        resolved = path
+                except (OSError, ValueError):
+                    continue
+                name = resolved.name
+                if name == ".mariana-ide.json":
+                    continue
+                if name.startswith(".") and name.endswith(".tmp"):
+                    continue
+                if deny and self._denied(resolved):
+                    continue
+                yield resolved
+            directories.sort()
+            for directory in reversed(directories):
+                stack.append(directory)
 
     def _memory_path(self, context: dict) -> Path:
         agent_id = (context.get("agent") or {}).get("id") or "agent"

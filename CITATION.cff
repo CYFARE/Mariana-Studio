@@ -9,8 +9,11 @@ abstract: >-
   training, chat, fine-tuning (LoRA, QLoRA and DoRA), agents, and deployment.
   The zero-build Studio frontend keeps live streaming, token estimation, chart
   painting and syntax highlighting off the full-document path. The Studio also
-  provides an IDE coding agent with reviewable snapshots, an authenticated
-  browser panel, a workbench dock, team rooms, and MCP/ACP integrations. The
+  provides an IDE coding agent with reviewable snapshots, multi-project agent
+  tabs, inline live edit review, an authenticated browser panel, a workbench
+  dock, team rooms, and MCP/ACP integrations. Web and news search run through
+  a unified provider registry with more than fifty built-in web, developer,
+  academic and RSS news sources, provider groups and per-family fallback. The
   repository includes whitepapers for Sprint-DRV, CF-LoopT, SAINT, AXIOM,
   Next-Concept Modeling, the AML/AMP agent language and protocol, and the swarm
   mission ledger.
@@ -18,8 +21,8 @@ authors:
   - name: "Mariana contributors"
 repository-code: "https://github.com/CYFARE/Mariana"
 license: AGPL-3.0-only
-version: "2.3.6"
-date-released: "2026-12-14"
+version: "2.3.7"
+date-released: "2026-12-15"
 keywords:
   - language-model
   - diffusion
@@ -38,6 +41,9 @@ keywords:
   - acp
   - ide
   - browser-automation
+  - web-search
+  - rss
+  - agent-tabs
   - collaboration
   - frontend
   - performance

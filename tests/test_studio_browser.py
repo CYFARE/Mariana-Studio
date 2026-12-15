@@ -6,6 +6,7 @@ import base64
 import json
 import sys
 import threading
+import time
 import types
 from pathlib import Path
 
@@ -284,6 +285,33 @@ def test_the_panel_prefers_full_chromium_headless_and_container_flags(tmp_path, 
             "--disable-dev-shm-usage",
             "--disable-blink-features=AutomationControlled",
         ]
+    finally:
+        engine.close()
+
+
+def test_a_headless_panel_sends_a_normal_chrome_user_agent(tmp_path, monkeypatch):
+    class Chromium:
+        executable_path = "/opt/chrome"
+
+        def __init__(self):
+            self.calls = []
+
+        def launch_persistent_context(self, **options):
+            self.calls.append(options)
+            return _FakeContext()
+
+    chromium = Chromium()
+    _fake_playwright(monkeypatch, chromium)
+    monkeypatch.setattr(
+        browser_module.browser_runtime, "binary_version",
+        lambda binary: "159.0.8154.6" if binary == "/opt/chrome" else "")
+    engine = browser_module.PlaywrightEngine({
+        "profile": str(tmp_path / "profile"), "headless": True})
+    try:
+        engine.start()
+        user_agent = chromium.calls[0]["user_agent"]
+        assert "Chrome/159.0.8154.6" in user_agent
+        assert "HeadlessChrome" not in user_agent
     finally:
         engine.close()
 
@@ -653,6 +681,7 @@ def test_the_ide_does_not_require_a_url_for_panel_browser_tools(tmp_path):
         prompt = "\n".join(section["text"] for section in sections)
         assert "Shared browser panel" in prompt
         assert "https://example.com/" in prompt
+        assert "set_cookie" in prompt and "cookie path" in prompt
     finally:
         instance.close()
 
@@ -923,3 +952,191 @@ def test_restore_keeps_the_active_tab_when_applying_other_origins(tmp_path):
     assert result["warnings"] == []
     assert engine._page is active
     assert active.front is True
+
+
+def test_cookie_actions_accept_browser_style_arguments(service):
+    service.start()
+    engine = service._engine
+    service.session({"action": "cookies", "kind": "cookie", "url": "https://x.com"})
+    assert engine.calls[-1][0] == "session_action"
+    assert engine.calls[-1][1] == "cookies"
+    service.session({"action": "set_cookie", "name": "auth_token", "value": "v",
+                     "domain": ".x.com", "path": "/", "same_site": "no_restriction"})
+    assert engine.last_session["same_site"] == "None"
+    assert engine.last_session["path"] == "/"
+    service.session({"action": "set_cookie", "name": "ct0", "value": "v",
+                     "url": "https://x.com", "same_site": "lax"})
+    assert engine.last_session["same_site"] == "Lax"
+    with pytest.raises(BadRequestError, match="kind must be local or session"):
+        service.session({"action": "set_storage", "kind": "cookie", "key": "k",
+                         "value": "v"})
+
+
+def test_actions_pick_visible_match_and_fail_fast_on_inert_fields(tmp_path):
+    class Target:
+        def __init__(self, page, index):
+            self.page = page
+            self.index = index
+
+        def click(self, timeout=None):
+            self.page.clicked.append((self.index, timeout))
+
+        def fill(self, value, timeout=None):
+            self.page.filled.append((self.index, value, timeout))
+
+    class Locator:
+        def __init__(self, page, selector):
+            self.page = page
+            self.selector = selector
+            self.first = self
+
+        def count(self):
+            return len(self.page.states)
+
+        def evaluate_all(self, script):
+            return self.page.states
+
+        def wait_for(self, **kwargs):
+            self.page.waited.append(kwargs)
+            raise RuntimeError("Timeout 90000ms exceeded\nCall log:\n  - waiting")
+
+        def nth(self, index):
+            return Target(self.page, index)
+
+    class Page:
+        url = "https://x.com/"
+
+        def __init__(self):
+            self.states = []
+            self.clicked = []
+            self.filled = []
+            self.waited = []
+
+        def is_closed(self):
+            return False
+
+        def locator(self, selector):
+            return Locator(self, selector)
+
+    engine = browser_module.PlaywrightEngine({"profile": str(tmp_path / "profile")})
+    page = Page()
+    engine._page = page
+    page.states = [
+        {"index": 0, "visible": False, "enabled": True, "inert": False, "readOnly": False},
+        {"index": 1, "visible": True, "enabled": True, "inert": False, "readOnly": False},
+    ]
+    outcome = engine.perform([{"type": "click", "selector": "button[type=submit]"}],
+                             timeout_ms=60_000)
+    assert outcome == [{"index": 0, "type": "click", "ok": True}]
+    assert page.clicked == [(1, 6000)]
+
+    page.states = [{"index": 0, "visible": True, "enabled": True, "inert": True,
+                    "readOnly": False}]
+    outcome = engine.perform([{"type": "fill", "selector": "[name=password]",
+                               "value": "secret"}], timeout_ms=90_000)
+    assert outcome[0]["ok"] is False
+    assert "inert" in outcome[0]["error"]
+    assert "Call log" not in outcome[0]["error"]
+    assert page.filled == []
+
+    page.states = []
+    outcome = engine.perform([{"type": "click", "selector": "button"}], timeout_ms=90_000)
+    assert outcome[0]["ok"] is False
+    assert "No element matches 'button' within 6.0s" in outcome[0]["error"]
+    assert "Call log" not in outcome[0]["error"]
+    assert page.waited == [{"state": "attached", "timeout": 6000}]
+
+
+def test_snapshot_reads_links_and_forms_in_single_page_passes(tmp_path):
+    calls = []
+
+    class Page:
+        url = "https://example.com/"
+
+        def is_closed(self):
+            return False
+
+        def title(self):
+            return "Example"
+
+        def inner_text(self, selector):
+            return "Hello\n\n  World "
+
+        def evaluate(self, expression, *args):
+            calls.append(expression)
+            if "querySelectorAll('a[href]')" in expression:
+                return [{"text": "Next", "href": "/next", "selector": 'text="Next"'}]
+            if "querySelectorAll('input, textarea, select, button')" in expression:
+                return [{"tag": "input", "type": "text", "name": "q",
+                         "placeholder": "", "label": "", "selector": '[name="q"]'}]
+            return None
+
+    engine = browser_module.PlaywrightEngine({"profile": str(tmp_path / "profile")})
+    engine._page = Page()
+    result = engine.snapshot({"include_links": True, "include_forms": True})
+    assert result["text"] == "Hello\nWorld"
+    assert result["links"] == [{"text": "Next", "href": "/next", "selector": 'text="Next"'}]
+    assert result["forms"] == [{"tag": "input", "type": "text", "name": "q",
+                                "placeholder": "", "label": "", "selector": '[name="q"]'}]
+    assert len(calls) == 2
+
+
+def test_a_timed_out_command_is_not_executed_and_busy_frames_use_cache(tmp_path):
+    entered = threading.Event()
+    release = threading.Event()
+
+    class SlowEngine(FakeEngine):
+        def evaluate(self, expression, **kwargs):
+            if expression == "block":
+                entered.set()
+                release.wait(5)
+            return super().evaluate(expression, **kwargs)
+
+    service = BrowserService(tmp_path, engine_factory=lambda config: SlowEngine(config))
+    try:
+        service.start()
+        engine = service._engine
+        data, _meta = service.frame()
+        assert data == PNG
+        with service._lock:
+            service._frame_at = 0.0
+        worker = threading.Thread(
+            target=lambda: service._submit("evaluate", timeout=5, expression="block"))
+        worker.start()
+        assert entered.wait(2)
+        started = time.monotonic()
+        cached, meta = service.frame()
+        assert cached == PNG and meta
+        assert time.monotonic() - started < 0.5
+        with pytest.raises(UnavailableError, match="did not answer in time"):
+            service._submit("evaluate", timeout=0.05, expression="dropped")
+        release.set()
+        worker.join(5)
+        service._submit("evaluate", timeout=5, expression="sentinel")
+        assert ("evaluate", "sentinel") in engine.calls
+        assert ("evaluate", "dropped") not in engine.calls
+    finally:
+        release.set()
+        service.close()
+
+
+def test_navigation_settle_never_stalls_on_network_idle():
+    calls = []
+
+    class Page:
+        def wait_for_load_state(self, state, timeout=None):
+            calls.append(("state", state, timeout))
+
+        def wait_for_timeout(self, milliseconds):
+            calls.append(("wait", milliseconds))
+
+    browser_module.PlaywrightEngine._settle(Page(), 30_000)
+    assert calls == [("state", "networkidle", 900), ("wait", 120)]
+
+
+def test_control_selector_quotes_exact_button_labels():
+    class Control:
+        def get_attribute(self, name):
+            return ""
+
+    assert browser_module._control_selector(Control(), "Continue") == 'text="Continue"'

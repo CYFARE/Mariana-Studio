@@ -102,7 +102,7 @@ is inspectable, starts without a toolchain and cannot silently pull remote code.
 | Remote network → the server | Loopback bind by default. A non-loopback bind requires `--allow-remote` or `MARIANA_ALLOW_REMOTE=1`; enable optional access control in Settings → Access so the bind asks for a sign-in. |
 | Browser → rendered markup | Strict CSP, no inline script/style/handlers, DOM built with `textContent`/`Studio.h`; `innerHTML` only after the Markdown renderer escapes. |
 | Agent/imported document → filesystem | Resolved workspace paths, symlink and `..` checks, per-ability write scopes, opt-in OS access, denied private subtrees. |
-| Agent → network | `http.fetch`/`news.headlines`/`browser.fetch` block loopback, private, link-local, metadata and reserved addresses unless the ability opts in; redirects and the connected peer are checked. |
+| Agent → network | `web.search`/`http.fetch`/`news.headlines`/`browser.fetch` block loopback, private, link-local, metadata and reserved addresses unless the ability opts in; redirects and the connected peer are checked. |
 | Agent → authenticated browser | The IDE panel shares one persistent Playwright profile with the user. Browser abilities require the same OS-access opt-in, the panel exposes frames and page text but never cookie values, and the user can stop the browser at any time. |
 | Model/checkpoint file → process | `mariana/checkpoint.py` loads with `weights_only=True`; a checkpoint containing arbitrary Python objects is rejected with an actionable error. |
 | API response → browser | API keys are write-only (`has_api_key`, never the key); error responses carry no traceback. |

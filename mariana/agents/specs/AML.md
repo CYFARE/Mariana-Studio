@@ -1,4 +1,4 @@
-# Agent Management Language (AML) v1.20
+# Agent Management Language (AML) v1.22
 
 AML is a portable, human-readable format for describing an agent as a directed
 flowchart with abilities, model settings, schedules and run controls. The
@@ -6,7 +6,7 @@ canonical encoding is JSON; YAML is accepted on import when PyYAML is
 installed. Studio stores the normalized JSON form.
 
 - Media type: `application/vnd.mariana.aml+json`
-- Current version: `1.20` (a superset of `1.19`, `1.18`, `1.17`, `1.16`, `1.15`, `1.14`, `1.13`, `1.12`, `1.11`, `1.10`, `1.9`, `1.8`, `1.7`, `1.6`, `1.5`, `1.4`, `1.3`, `1.2`, `1.1` and `1.0`; see [Changelog](#9-changelog))
+- Current version: `1.22` (a superset of `1.21`, `1.20`, `1.19`, `1.18`, `1.17`, `1.16`, `1.15`, `1.14`, `1.13`, `1.12`, `1.11`, `1.10`, `1.9`, `1.8`, `1.7`, `1.6`, `1.5`, `1.4`, `1.3`, `1.2`, `1.1` and `1.0`; see [Changelog](#9-changelog))
 - Transport for execution: [Agent Management Protocol (AMP)](./AMP.md)
 - Studio location: **Agents** workspace → **Spec** panel
 
@@ -19,7 +19,7 @@ debug an automation entirely through HTTP.
 
 ```json
 {
-  "aml": "1.20",
+  "aml": "1.22",
   "kind": "agent",
   "id": "daily-digest",
   "name": "Daily digest",
@@ -79,7 +79,7 @@ debug an automation entirely through HTTP.
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
-| `aml` | string | recommended | `"1.20"`, `"1.19"`, `"1.18"`, `"1.17"`, `"1.16"`, `"1.15"`, `"1.14"`, `"1.13"`, `"1.12"`, `"1.11"`, `"1.10"`, `"1.9"`, `"1.8"`, `"1.7"`, `"1.6"`, `"1.5"`, `"1.4"`, `"1.3"`, `"1.2"`, `"1.1"` or `"1.0"`. An omitted value defaults to the current version; documents are normalized to `1.20`, and an unknown value validates with a warning. |
+| `aml` | string | recommended | `"1.22"`, `"1.21"`, `"1.20"`, `"1.19"`, `"1.18"`, `"1.17"`, `"1.16"`, `"1.15"`, `"1.14"`, `"1.13"`, `"1.12"`, `"1.11"`, `"1.10"`, `"1.9"`, `"1.8"`, `"1.7"`, `"1.6"`, `"1.5"`, `"1.4"`, `"1.3"`, `"1.2"`, `"1.1"` or `"1.0"`. An omitted value defaults to the current version; documents are normalized to `1.22`, and an unknown value validates with a warning. |
 | `kind` | string | yes | Must be `"agent"`. |
 | `id` | slug | recommended | Lowercase letters, digits and dashes. Derived from `name` when omitted. |
 | `name` | string | yes | Display name, max 120 chars. |
@@ -393,8 +393,8 @@ warning. The leader's plan seeds the team's starting plans on the blackboard.
 
 **Tool grants.** The runtime never offers a tool the node did not grant. A member
 that names any retrieval tool receives the whole retrieval family
-(`news.headlines`, `http.fetch`, `browser.fetch`) when those abilities are
-available, so an empty or blocked feed has a fallback. A task that asks for a
+(`web.search`, `news.headlines`, `http.fetch`, `browser.fetch`) when those
+abilities are available, so an empty or blocked feed has a fallback. A task that asks for a
 file or a blackboard hand-off receives `file.write` when the swarm allows writes
 and the member has a write scope (or the server grants OS access); the executor
 still enforces the scope on every write. `tools: ["*"]` on a member grants every
@@ -687,7 +687,8 @@ unconstrained, so an array input such as `sqlite.query.params` is valid.
 |---|---|---|
 | `http.fetch` | `url` or node input, `method`, `headers`, `body`, `timeout`, `allow_private`, `extract` (`raw`/`text`), `max_chars` | `status`, `headers`, `body`, `json` when parseable; with `extract: "text"`, `text` (readable text, HTML stripped) replaces `body` |
 | `download.fetch` | `url`, `path` (file or folder), `connections` (1–16), `tool` (`auto`/`builtin`/`aria2c`/`axel`/`lftp`/`bits`/`powershell`/`curl`/`wget`/`wget2`/`bitsadmin`/`certutil`), `sha256`, `expected_bytes`, `resume`, `overwrite`, `timeout`, `probe` | `path`, `bytes`, `sha256`, `tool`, `parallel`, `native`, `platform`, `connections`, `ranges`, `resumed`, `verified`, `seconds`, `url`, `content_type`, and the help-derived `command` when a native tool ran; a checksum mismatch removes the file |
-| `news.headlines` | `url` (empty = Google News), `query`, `source` (`auto`/`google`/`bing`), `region`, `language`, `date`, `limit` (1–50), `include_summary`, `timeout` | `url`, `source_used`, `feed_title`, `items[{title, link, source, published, date}]`, `count`, `total`, `date_matched`, `latest_date`, `dates`, `note`; `auto` tries Google News then Bing News |
+| `news.headlines` | `url` (empty = Google News), `query`, `source` (`auto`/`google`/`bing`), `region`, `language`, `date`, `limit` (1–50), `include_summary`, `timeout` | `url`, `source_used`, `feed_title`, `items[{title, link, source, published, date}]`, `count`, `total`, `date_matched`, `latest_date`, `dates`, `note`; `auto` tries Google News then Bing News. Compatibility feed-only path; prefer `web.search` for combined results |
+| `web.search` | `query`, `source` (`auto`/`all`/`web`/`news`, a provider id such as `wikipedia`/`hackernews`/`arxiv`/`bbc`, a group such as `india`/`world`/`tech`/`academic`/`developer`, or a comma-separated list of those), `scope` (`auto`/`all`/`web`/`news`), `url` (custom RSS/Atom feed), `region`, `language`, `date`, `limit` (1–50), `include_summary`, `timeout` | `ok`, `query`, `as_of`, `source_used`, `providers_used`, `providers_tried`, `fallbacks`, `feed_title`, `results[{title, url, snippet?, source, published?, date?, kind, provider}]`, `count`, `total`, `truncated`, `requested_date`, `date_matched`, `latest_date`, `dates`, `note`; built-in providers cover general web (Bing, DuckDuckGo, Mojeek, Wikipedia, Hacker News), developer/reference (GitHub repositories and issues, Stack Overflow, Reddit), academic (arXiv, Crossref, OpenAlex, PubMed, Semantic Scholar) and RSS news (Google News, Bing News, Yahoo News, BBC, CNN, NPR, Guardian, Al Jazeera, France 24, DW, Sky News, CNBC, TechCrunch, The Verge, Wired, Ars Technica, MIT Technology Review, Hacker News RSS, The Hindu, Times of India, Indian Express, NDTV, Hindustan Times, Mint, Economic Times, Firstpost, Reddit r/news, ScienceDaily, NASA, Nature, ESPN); merges web and news providers, deduplicates URLs, falls back per family and reports partial provider failures instead of failing when results arrived |
 | `browser.fetch` | `url`, `timeout`, `max_chars` | `title`, `text`, `chars`, `truncated`, `engine`; renders JavaScript in Playwright or a Chromium binary and requires OS access |
 | `browser.act` | `url`, `actions` (up to 20 objects: `click`, `fill`, `press`, `select`, `check`, `uncheck`, `hover`, `wait`, `wait_for`, `scroll`, `goto`, `reload`, `back`, `forward`, `upload`, `focus`, `blur`), `timeout`, `max_chars`, `include_links`, `include_forms`, `include_aria`, `screenshot`, `screenshot_path`, `full_page` | `url`, `title`, `text`, `links`, `forms`, `aria?`, `actions[{index, type, ok, error?}]`, optional `screenshot`; requires Playwright and OS access, and a route guard aborts private-address requests made by page JavaScript |
 | `browser.screenshot` | `url`, `path`, `actions`, `width`, `height`, `full_page`, `ocr`, `timeout` | `path`, `bytes`, `mime`, `width`, `height`, `analysis` (brightness, contrast, dominant colours), `ocr?`; saves under the sandbox and requires OS access |
@@ -728,6 +729,7 @@ unconstrained, so an array input such as `sqlite.query.params` is valid.
 - HTTP blocks localhost/private/link-local/reserved addresses by default. Set
   `allow_private: true` on that specific ability to opt in. Cloud metadata
   addresses (`169.254.169.254`, `metadata.google.internal`) are always blocked.
+- `web.search` runs through a provider registry. Default web providers (Bing web RSS, DuckDuckGo, Mojeek, Wikipedia, Hacker News) and default news providers (Google News, Bing News, Yahoo News, or a custom RSS/Atom feed) are tried in fallback order per family; `source` can instead name one provider, a group (for example `india`, `world`, `tech`, `science`, `academic`, `developer`, `business`, `sports`, `general`) or a comma-separated list of providers and groups, which are tried in that order. News feeds that do not take a query in the URL are filtered locally and skipped when nothing matches. Results are normalised, merged and deduplicated by URL. A failed provider is reported in `fallbacks` and partial results still succeed; only total failure raises an actionable error. It needs a `query`, sends every request through the guarded HTTP path, and blocks private addresses unless the server owner enables **OS access** or the ability opts in.
 - `news.headlines` reads a public RSS/Atom feed and returns structured, dated
   headlines. With no URL it uses Google News for `region` and `language`; a
   `query` becomes a Google News search or filters a supplied feed. `source: auto`
@@ -883,6 +885,39 @@ input. Overlapping runs for the same agent are skipped.
 ---
 
 ## 9. Changelog
+
+### 1.22
+
+- Expanded `web.search` from four providers to a catalog of 52 built-in
+  providers across general web search (Bing, DuckDuckGo, Mojeek, Wikipedia,
+  Hacker News), developer/reference sources (GitHub repositories and issues,
+  Stack Overflow, Reddit), academic indexes (arXiv, Crossref, OpenAlex, PubMed,
+  Semantic Scholar) and RSS news feeds covering world, India, technology,
+  science, business and sports (BBC, CNN, NPR, Guardian, Al Jazeera, France 24,
+  DW, Sky News, CNBC, TechCrunch, The Verge, Wired, Ars Technica, MIT Technology
+  Review, Hacker News RSS, The Hindu, Times of India, Indian Express, NDTV,
+  Hindustan Times, Mint, Economic Times, Firstpost, Reddit r/news, ScienceDaily,
+  NASA, Nature and ESPN).
+- `source` accepts provider ids, groups (`india`, `world`, `tech`, `science`,
+  `academic`, `developer`, `business`, `sports`, `reference`, `social`,
+  `general`, `startups`, `europe`, `middle_east`, `space`, `medical`, `hindi`)
+  and comma-separated provider/group lists; provider metadata is published in
+  the ability discovery document and the designer's source picker. The default
+  fallback chains are now Bing→DuckDuckGo→Mojeek→Wikipedia→Hacker News for web
+  and Google News→Bing News→Yahoo News for news. RSS feeds without query
+  parameters are filtered locally by the query and skipped when nothing
+  matches. `news.headlines` and the `web.search` response shape are unchanged;
+  the change is additive.
+
+### 1.21
+
+- New `web.search` ability unifies public web search and the news collection
+  behind one provider registry. It merges general web results (Bing web RSS,
+  DuckDuckGo fallback) with dated news feeds (Google News, Bing News, optional
+  custom RSS/Atom URL), deduplicates URLs, and returns one normalised result
+  shape with provider fallback notes. `news.headlines` remains as a compatible
+  feed-only path over the same news providers. The change is additive: existing
+  abilities, configs and routes are unchanged.
 
 ### 1.20
 

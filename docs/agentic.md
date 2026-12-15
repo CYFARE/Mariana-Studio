@@ -7,9 +7,9 @@
 Mariana Studio's **Agents** workspace is a visual and programmatic automation suite.
 It has two public specifications:
 
-- [Agent Management Language (AML) v1.20](../mariana/agents/specs/AML.md) — the
+- [Agent Management Language (AML) v1.22](../mariana/agents/specs/AML.md) — the
   portable agent/flow document.
-- [Agent Management Protocol (AMP) v1.20](../mariana/agents/specs/AMP.md) — the
+- [Agent Management Protocol (AMP) v1.22](../mariana/agents/specs/AMP.md) — the
   HTTP/JSON protocol for creating, validating, running, testing, debugging and
   scheduling AML agents.
 
@@ -18,9 +18,21 @@ provider-native function calls. AMP discovery publishes the accepted formats
 under `tool_calling`; every format shares the same allow-list, sandbox and event
 stream.
 
-Public web retrieval is available to Chat and the IDE: `http.fetch` reads a
-specific page, `news.headlines` reads an RSS/Atom feed (Google News by
-default, with Bing News as the automatic alternate) as dated headlines, and
+Public web retrieval is available to Chat and the IDE: `web.search` merges 52
+built-in providers across general web search (Bing, DuckDuckGo, Mojeek,
+Wikipedia, Hacker News), developer/reference sources (GitHub, Stack Overflow,
+Reddit), academic indexes (arXiv, Crossref, OpenAlex, PubMed, Semantic Scholar)
+and dated RSS news feeds covering world, India, technology, science, business
+and sports (Google News, Bing News, Yahoo News, BBC, CNN, NPR, Guardian, Al
+Jazeera, France 24, DW, Sky News, CNBC, TechCrunch, The Verge, Wired, Ars
+Technica, MIT Technology Review, Hacker News RSS, The Hindu, Times of India,
+Indian Express, NDTV, Hindustan Times, Mint, Economic Times, Firstpost, Reddit
+r/news, ScienceDaily, NASA, Nature and ESPN), plus any custom RSS/Atom URL.
+Results are normalised and deduplicated, and per-provider fallbacks are
+reported. `source` selects one provider, a group (`india`, `world`, `tech`,
+`science`, `academic`, `developer`, `business`, `sports`, and more) or a
+comma-separated list of providers and groups. `news.headlines` remains the
+compatible feed-only path, `http.fetch` reads a specific page, and
 `download.fetch` moves a large public file into the sandbox (write permission
 required). Shell
 commands, a headless browser (`browser.fetch`) and private-network HTTP are a
@@ -57,7 +69,7 @@ For the coding workspace and its dedicated `/api/ide` protocol, see
 
 ## Coding, browser and environment abilities
 
-AML 1.14–1.20 add the abilities a long coding task needs beyond reading
+AML 1.14–1.22 add the abilities a long coding task needs beyond reading
 and editing text:
 
 - `file.inspect` is type-aware metadata for any file. It reports the MIME type,
@@ -257,6 +269,25 @@ prompt-cache hit rate; Chat swarm cards and the IDE's bounded swarm observation
 surface the hits and hit rate while the run is live. The cache is never written
 to disk.
 
+Leader-prefetched files seed the same run cache the members use, so a member
+that still requests one of those files (even with a model spelling such as
+`filePath`) gets the cached observation instead of a second executor read; the
+prefetch also fills the cross-run file hot cache when the file signature is
+unchanged. While a member surveys those files, its blackboard recall skips the
+matching `read.` notes so the same text is not repeated in its prompt.
+
+Concurrent members also see each other's results between phases. Each member
+tracks the peer result versions already shown in its phase prompt; when a peer
+finishes or revises mid-phase, the next tool observation carries one bounded
+"New peer results" block for that version and never repeats it. The observation's
+blackboard digest skips automatic `result.*` entries, so peer prose is sent once
+from the peer block rather than duplicated. Identical mission claims from two
+members are merged atomically under the mission lock: the existing claim keeps
+its author, while the peer's anchors and a lineage edge attributed to that
+member are attached as corroboration. Consolidation counts those distinct-member
+support edges and can promote a corroborated fact to a finding without waiting
+for duplicate nodes to appear and be merged.
+
 The leader has a free hand to plan a large team. The safety ceiling is 64
 agents (default 16 in AML, 16 in Chat and 32 in the IDE); the leader is told to
 size the team to the work, give every independent workstream its own member in
@@ -302,11 +333,21 @@ around a few cheap primitives rather than polling:
   outside the lock, and recall takes an entry snapshot before scoring. A long
   recall no longer blocks every writer or the `epoch` check.
 - **Working memory** uses a deque for context-bank eviction, caches each item's
-  lowercase haystack, and shares one anchor extraction between the evidence
-  index and the context bank instead of scanning the same observation twice.
-  Graph coverage/frontier/contributors and trace stats/agents/tools are cached
-  by revision; mission events no longer rescan a 600-entry ledger several times
-  per second.
+  lowercase haystack and body, stores identical long content under one shared
+  handle, and shares one anchor extraction between the evidence index and the
+  context bank instead of scanning the same observation twice. AgentMemory
+  deduplicates through key and normalised-text indexes instead of scanning and
+  normalising every stored item on write, and hoists the query lowercasing out
+  of recall's item loop.
+- **Mission ledger** keeps exact and case/whitespace-normalised claim indexes;
+  no-op anchors, edges and updates do not bump the graph revision or discard
+  cached coverage/frontier/contributors/digest views, anchor eviction visits only
+  the anchor's holders, and node eviction filters edges in one pass. Todo
+  progress and frontier views are revision-cached and returned as detached
+  copies; trace record tokenises outside its lock and summaries reuse a stored
+  lowercase result for snippets. Graph coverage/frontier/contributors and trace
+  stats/agents/tools are cached by revision; mission events no longer rescan a
+  600-entry ledger several times per second.
 - **Tool dispatch** resolves ability types through a fixed id map, computes one
   canonical compact JSON signature and SHA-256 per call and reuses it for both
   the run cache and the cross-run hot cache, and finds reply JSON with

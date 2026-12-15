@@ -94,6 +94,10 @@ class AgentMemory:
         self._lock = threading.RLock()
         self._items: dict[str, dict] = {}
         self._order: list[str] = []
+        # O(1) dedup indexes.  Every insert used to normalise and compare every
+        # stored item's full text, which made a burst of memories quadratic.
+        self._by_key: dict[str, str] = {}
+        self._by_text: dict[str, str] = {}
 
     # -- write -----------------------------------------------------------
     def remember(self, text, *, layer: str = "episodic", source: str = "",
@@ -122,8 +126,12 @@ class AgentMemory:
                 existing["anchors"] = list(dict.fromkeys(
                     [*existing["anchors"], *item_anchors]))[:MAX_ANCHORS]
                 if len(body) > len(existing["text"]):
+                    old_normal = self._normalise_text(existing["text"])
+                    if self._by_text.get(old_normal) == existing["id"]:
+                        self._by_text.pop(old_normal, None)
                     existing["text"] = body
                     existing["terms"] = item_terms
+                    self._by_text.setdefault(self._normalise_text(body), existing["id"])
                 return dict(existing)
             item = {
                 "id": f"mem-{uuid.uuid4().hex[:12]}",
@@ -134,18 +142,47 @@ class AgentMemory:
             }
             self._items[item["id"]] = item
             self._order.append(item["id"])
+            self._index_locked(item)
             self._prune_locked(now)
             return dict(item)
 
-    def _find_locked(self, key: str, body: str, layer: str) -> dict | None:
-        normal = " ".join(body.lower().split())
+    @staticmethod
+    def _normalise_text(text) -> str:
+        return " ".join(str(text or "").lower().split())
+
+    def _index_locked(self, item: dict) -> None:
+        key = item.get("key") or ""
+        if key:
+            self._by_key.setdefault(key, item["id"])
+        normal = self._normalise_text(item.get("text"))
+        if normal:
+            self._by_text.setdefault(normal, item["id"])
+
+    def _unindex_locked(self, item: dict) -> None:
+        key = item.get("key") or ""
+        if key and self._by_key.get(key) == item["id"]:
+            self._by_key.pop(key, None)
+        normal = self._normalise_text(item.get("text"))
+        if normal and self._by_text.get(normal) == item["id"]:
+            self._by_text.pop(normal, None)
+
+    def _rebuild_indexes_locked(self) -> None:
+        self._by_key = {}
+        self._by_text = {}
         for item_id in self._order:
             item = self._items.get(item_id)
-            if item is None:
-                continue
-            if key and item.get("key") == key:
+            if item is not None:
+                self._index_locked(item)
+
+    def _find_locked(self, key: str, body: str, layer: str) -> dict | None:
+        if key:
+            item = self._items.get(self._by_key.get(key, ""))
+            if item is not None and item.get("key") == key:
                 return item
-            if " ".join(str(item.get("text") or "").lower().split()) == normal:
+        normal = self._normalise_text(body)
+        if normal:
+            item = self._items.get(self._by_text.get(normal, ""))
+            if item is not None and self._normalise_text(item.get("text")) == normal:
                 return item
         return None
 
@@ -156,6 +193,7 @@ class AgentMemory:
         now = time.time() if now is None else float(now)
         query_text = str(query or "")
         query_terms = set(terms(query_text))
+        lowered = query_text.lower()
         allowed = {str(layer) for layer in layers or LAYERS}
         rows = []
         with self._lock:
@@ -166,10 +204,9 @@ class AgentMemory:
                 overlap = len(query_terms & item_terms)
                 denominator = math.sqrt(max(1, len(query_terms)) * max(1, len(item_terms)))
                 lexical = overlap / denominator if denominator else 0.0
-                anchors = [str(anchor) for anchor in item.get("anchors") or []]
-                lowered = query_text.lower()
+                anchors = [str(anchor).lower() for anchor in item.get("anchors") or []]
                 anchor_hits = sum(1 for anchor in anchors
-                                  if anchor.lower() and anchor.lower() in lowered)
+                                  if anchor and anchor in lowered)
                 anchor_score = min(0.24, 0.12 * anchor_hits)
                 age = max(0.0, now - float(item.get("accessed") or now))
                 half_life = max(1.0, float(self.half_life.get(item["layer"], 86400)))
@@ -231,6 +268,7 @@ class AgentMemory:
                 # Remove the source episodes before writing the merged item so the
                 # deduper cannot match and update one of the items being replaced.
                 for group_item in group:
+                    self._unindex_locked(group_item)
                     self._items.pop(group_item["id"], None)
                 item = self.remember(
                     text, layer="semantic", source="consolidated:"
@@ -251,6 +289,7 @@ class AgentMemory:
             for item_id in removed:
                 self._items.pop(item_id, None)
             self._order = [item_id for item_id in self._order if item_id in self._items]
+            self._rebuild_indexes_locked()
             promoted = sum(1 for item in self._items.values()
                            if item.get("layer") == "semantic")
             self._prune_locked(now)
@@ -270,6 +309,7 @@ class AgentMemory:
         self._items = {item_id: item for item_id, item in self._items.items()
                        if item_id in keep_ids}
         self._order = [item_id for item_id in self._order if item_id in keep_ids]
+        self._rebuild_indexes_locked()
 
     # -- persistence -----------------------------------------------------
     def load(self, items) -> None:
@@ -304,6 +344,7 @@ class AgentMemory:
         with self._lock:
             self._items = loaded
             self._order = order
+            self._rebuild_indexes_locked()
             self._prune_locked(time.time())
 
     def snapshot(self) -> list[dict]:
@@ -313,9 +354,16 @@ class AgentMemory:
 
     def forget(self, item_id: str) -> bool:
         with self._lock:
-            if self._items.pop(str(item_id or ""), None) is None:
+            key = str(item_id or "")
+            removed = self._items.pop(key, None)
+            if removed is None:
                 return False
-            self._order = [value for value in self._order if value != item_id]
+            self._order = [value for value in self._order if value != key]
+            # A duplicate key or text loaded from a snapshot may still hold the
+            # index slot; rebuild so the surviving item remains findable.
+            if (self._by_key.get(removed.get("key") or "") == key
+                    or self._by_text.get(self._normalise_text(removed.get("text"))) == key):
+                self._rebuild_indexes_locked()
             return True
 
     def __len__(self) -> int:

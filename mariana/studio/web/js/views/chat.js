@@ -2819,7 +2819,7 @@
       type: "checkbox", value: state.tools.write, ariaLabel: "Edit files in the conversation workspace",
     });
     const toolWeb = Studio.form.control({
-      type: "checkbox", value: state.tools.web, ariaLabel: "Fetch public web pages and news headlines",
+      type: "checkbox", value: state.tools.web, ariaLabel: "Fetch public web pages, search the web and news headlines",
     });
     body.append(Studio.components.sectionHeading({
       title: "Chat tools",
@@ -2828,7 +2828,7 @@
     body.append(h("div", { class: "row wrap" },
       h("label", { class: "check" }, toolFiles, "Read files"),
       h("label", { class: "check" }, toolWrite, "Edit files"),
-      h("label", { class: "check" }, toolWeb, "Fetch public web pages and news headlines")));
+      h("label", { class: "check" }, toolWeb, "Fetch public web pages and search web/news")));
     body.append(Studio.ui.callout("info", "Files live in the conversation workspace. File edits are permanent, web access is limited to public URLs unless OS access is enabled, and shell commands follow the same OS-access setting."));
     const workspace = state.doc.id
       ? `agent-workspace/files/chats/${state.doc.id}`

@@ -2118,6 +2118,21 @@ def test_a_single_web_tool_grant_extends_to_the_retrieval_family():
         "news.headlines", "http.fetch", "browser.fetch"}
 
 
+def test_a_web_search_grant_extends_to_the_available_retrieval_family():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-web-search-family", goal="research",
+        model="fake",
+        tools=[{"id": "web.search", "type": "web.search"},
+               {"id": "http.fetch", "type": "http.fetch"},
+               {"id": "file.read", "type": "file.read"}],
+        limits=LIMITS,
+    )
+    specs = coordinator._normalise_agents([
+        {"id": "a1", "task": "research", "tools": ["web.search"]}])
+    coordinator._build_members(specs)
+    assert set(coordinator._members[0].tools) == {"web.search", "http.fetch"}
+
+
 def test_the_web_family_skips_tools_that_are_disabled_or_absent():
     coordinator = SwarmCoordinator(
         gateway=SwarmGateway(), swarm_id="swarm-web-partial", goal="research", model="fake",
@@ -5740,3 +5755,110 @@ def test_blackboard_recall_uses_the_new_version_after_a_write():
     recalled = board.recall("beta", limit=1)
     assert "beta" in recalled
     assert "alpha" not in recalled
+
+
+def test_prefetched_reads_seed_the_run_cache_for_members():
+    calls = []
+
+    def executor(member, tool_id, arguments):
+        calls.append((member["id"], tool_id, arguments.get("path")))
+        return {"path": arguments["path"], "content": "PREFETCHED"}, True
+
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-prefetch-cache", goal="read a", model="fake",
+        tools=[{"id": "file.read", "type": "file.read"}], executor=executor,
+        limits=SwarmLimits(max_agents=1, max_steps=4, max_rounds=0, max_seconds=20,
+                           max_messages=40, max_message_chars=200, max_memory_entries=20),
+    )
+    coordinator.planned_reads = [{"path": "a.py",
+                                  "args": {"path": "a.py", "start_line": 1}}]
+    coordinator._prefetch_reads()
+    member = SwarmMember(id="a1", label="A1", role="reader", task="read",
+                         tools=["file.read"], phase="work")
+    coordinator._members = [member]
+    coordinator._by_id = {"a1": member}
+    result = coordinator._member_tool(
+        member, {"tool": "file.read",
+                 "input": {"filePath": "a.py", "startLine": "1"}}, {}, 1)
+    assert calls == [("leader", "file.read", "a.py")]
+    assert "PREFETCHED" in result
+    assert coordinator._cache_stats()["hits"] >= 1
+
+
+def test_cross_member_duplicate_claims_are_corroborated_not_duplicated():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-claim-corroborate", goal="x", model="fake",
+        limits=SwarmLimits(max_agents=3),
+    )
+    goal = coordinator._graph.add_node("goal", "Goal")
+    intent_b = coordinator._graph.add_node("intent", "B", author="leader",
+                                           parent=goal["id"])
+    intent_c = coordinator._graph.add_node("intent", "C", author="leader",
+                                           parent=goal["id"])
+    member_a = SwarmMember(id="a", label="A", role="checker", task="check",
+                           intent_id=goal["id"])
+    member_b = SwarmMember(id="b", label="B", role="checker", task="check",
+                           intent_id=intent_b["id"])
+    member_c = SwarmMember(id="c", label="C", role="checker", task="check",
+                           intent_id=intent_c["id"])
+    payload = {"action": "add", "kind": "fact", "label": "Retry bound",
+               "text": "MAX_RETRIES is five"}
+    first = coordinator._member_mission(member_a, dict(payload), "work")
+    assert "recorded" in first
+    second = coordinator._member_mission(
+        member_b, {**payload, "label": "  retry BOUND ",
+                   "anchors": ["path:src/backoff.py:42"]}, "work")
+    assert "already recorded by a" in second
+    third = coordinator._member_mission(member_c, dict(payload), "work")
+    assert "already recorded by a" in third
+    facts = coordinator._graph.find("fact")
+    assert len(facts) == 1 and facts[0]["author"] == "a"
+    assert "path:src/backoff.py:42" in facts[0]["anchors"]
+    edges = coordinator._graph.snapshot()["edges"]
+    corroborated = [edge for edge in edges
+                    if edge.get("support_author") in {"b", "c"}]
+    assert len(corroborated) == 2
+    summary = coordinator._graph.consolidate(author="leader")
+    assert summary["promoted"] == 1
+    assert coordinator._graph.get(facts[0]["id"])["kind"] == "finding"
+
+
+def test_live_peer_result_reaches_the_member_observation_once():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-live-peers", goal="x", model="fake",
+        limits=SwarmLimits(max_agents=2),
+    )
+    first = SwarmMember(id="a1", label="A1", role="reader", task="trace retry")
+    second = SwarmMember(id="a2", label="A2", role="checker", task="retry fix")
+    coordinator._members = [first, second]
+    coordinator._by_id = {"a1": first, "a2": second}
+    coordinator._member_messages(second, "work", [])
+    first.output = "Found the retry cap in src/backoff.py"
+    first.version = 1
+    changed = coordinator._member_observation(second, "work")
+    assert "New peer results" in changed
+    assert "retry cap" in changed
+    assert "New peer results" not in coordinator._member_observation(second, "work")
+    first.output = "Revised: timeout path also covered"
+    first.version = 2
+    revised = coordinator._member_observation(second, "work")
+    assert "New peer results" in revised and "timeout path" in revised
+
+
+def test_context_bank_reuses_a_handle_for_identical_content():
+    bank = SwarmContextBank(max_chars=50_000, max_items=10)
+    first = bank.put("a1", "tool", "read a", "shared payload " * 100)
+    second = bank.put("a2", "result", "peer result", "shared payload " * 100)
+    assert first == second
+    assert len(bank) == 1
+    assert bank.put("a1", "tool", "empty", "") == ""
+
+
+def test_custom_network_tool_ids_use_the_network_cache_namespace():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-net-id", goal="x", model="fake",
+        tools=[{"id": "web_get", "type": "http.fetch"}],
+        limits=SwarmLimits(max_agents=1),
+    )
+    assert coordinator._tool_cache_key("web_get", "http.fetch", "digest") == "net:digest"
+    assert coordinator._tool_cache_key("file.read", "file.read", "digest").startswith("ws")

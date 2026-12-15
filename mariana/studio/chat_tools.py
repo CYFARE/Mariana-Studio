@@ -35,7 +35,7 @@ READ_TOOLS = (
 )
 WRITE_TOOLS = ("file.write", "file.edit", "file.delete", "download.fetch")
 FILE_TOOLS = frozenset((*READ_TOOLS, *WRITE_TOOLS))
-WEB_TOOLS = ("http.fetch", "news.headlines")
+WEB_TOOLS = ("web.search", "http.fetch", "news.headlines")
 OS_TOOLS = ("shell.exec", "browser.fetch", "browser.act", "browser.screenshot",
             "vision.analyze", "env.create", "env.run", "code.verify")
 TOOL_META = {tool_id: ABILITY_TYPES[tool_id]
@@ -173,13 +173,29 @@ def tool_definitions(files: bool, write: bool, web: bool,
             description = ("Fetch a public http(s) URL. Private and local addresses "
                            "are blocked unless OS access is enabled; use extract=text "
                            "for readable output.")
+        elif tool_id == "web.search":
+            config.update({"allow_private": bool(os_access), "region": "IN",
+                           "language": "en", "limit": 10, "include_summary": True,
+                           "timeout": 15})
+            description = ("Search the public web, news, papers and developer sources in one "
+                           "call. Merges 52 built-in providers across general web (Bing, "
+                           "DuckDuckGo, Mojeek, Wikipedia, Hacker News), developer/reference "
+                           "(GitHub, Stack Overflow, Reddit), academic (arXiv, Crossref, "
+                           "OpenAlex, PubMed, Semantic Scholar) and RSS news feeds for world, "
+                           "India, technology, science, business and sports; set source to a "
+                           "provider id, a group (india, world, tech, academic, developer, "
+                           "science, business, sports) or a comma-separated list, or a custom "
+                           "feed URL. Deduplicates URLs and returns titles, links, snippets, "
+                           "sources and dates. A failed provider falls back and is reported in "
+                           "fallbacks.")
         elif tool_id == "news.headlines":
             config.update({"allow_private": bool(os_access), "region": "IN",
                            "language": "en", "limit": 10, "include_summary": False,
                            "timeout": 15})
             description = ("Read a public RSS/Atom news feed and return dated headlines with "
                            "sources and links. Defaults to Google News for India; set region "
-                           "and query as needed.")
+                           "and query as needed. Prefer web.search for combined web and news "
+                           "search; news.headlines remains for feed-only compatibility.")
         elif tool_id == "download.fetch":
             config.update({"allow_private": bool(os_access), "connections": 8,
                            "timeout": 300})
@@ -407,16 +423,24 @@ def tool_guidance(system_prompt: str, tools: list[dict], web: bool,
         note += ("Call a tool only when its result is needed, read the observation, "
                  "and never claim a result you did not receive. ")
         if web:
-            note += ("Public web access is enabled. For current headlines or a news list, call "
-                     "news.headlines (set region=IN and language=en for India, and use query "
-                     "for a topic); for a specific page use http.fetch with extract=text, and "
-                     "cite the URL. News results include title, source, date and link; set "
-                     "include_summary only when you need article summaries. If a requested "
-                     "date has no items, use the newest items and state the date mismatch "
-                     "instead of searching again. news.headlines uses Google News then Bing "
-                     "News automatically; set source=bing or a feed URL if you need an "
-                     "alternate source. If a page needs JavaScript, use browser.fetch when "
-                     "it is available. A fetch is not a search unless it returned results. ")
+            note += ("Public web access is enabled. For current web or news research, call "
+                     "web.search first with query (set region=IN and language=en for India; "
+                     "scope=web for pages, scope=news for headlines or leave scope=auto to "
+                     "merge both). It covers 52 providers across web, developer, academic "
+                     "and RSS news feeds; set source to a provider id (wikipedia, "
+                     "hackernews, arxiv, bbc, the_hindu), a group (india, world, tech, "
+                     "academic, developer, science, business, sports) or a comma-separated "
+                     "list to search specific sources, and leave source=auto for the "
+                     "default web and news fallbacks. It deduplicates URLs and falls back "
+                     "between providers; check providers_used and fallbacks and cite result "
+                     "URLs. news.headlines remains available for a custom RSS/Atom feed or "
+                     "feed-only compatibility (set source=google/bing or a feed URL). "
+                     "For a specific page use http.fetch with extract=text; if it needs "
+                     "JavaScript use browser.fetch when available. Results include title, "
+                     "source, date and link; include_summary=false returns compact results. "
+                     "If a requested date has no items, use the newest items and state the "
+                     "date mismatch instead of searching again. A fetch is not a search unless "
+                     "it returned results. ")
         else:
             note += "Web access is disabled; do not claim to browse or know live data. "
         if any(tool["id"] in WRITE_TOOLS for tool in tools):

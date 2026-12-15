@@ -33,14 +33,17 @@
     return Boolean(target && target.closest && target.closest("input, textarea, select, [contenteditable='true']"));
   }
 
+  const KEY_ALIASES = { arrowup: "up", arrowdown: "down", arrowleft: "left", arrowright: "right" };
+
   document.addEventListener("keydown", event => {
     const modifier = event.ctrlKey || event.metaKey;
-    const key = event.key.toLowerCase();
+    const raw = event.key.toLowerCase();
+    const key = KEY_ALIASES[raw] || raw;
     // F12 is a navigation key, not text: it should reach the IDE even while the
     // code editor has focus.  Other function keys keep the typing guard.
     const navigationKey = key === "f12";
-    if (!modifier && (event.altKey || (isTyping(event.target) && !navigationKey))) return;
-    const combo = `${modifier ? "mod+" : ""}${event.altKey ? "alt+" : ""}${event.shiftKey && modifier ? "shift+" : ""}${key}`;
+    if (!modifier && isTyping(event.target) && !navigationKey) return;
+    const combo = `${modifier ? "mod+" : ""}${event.altKey ? "alt+" : ""}${event.shiftKey && (modifier || event.altKey) ? "shift+" : ""}${key}`;
     const handlers = shortcuts.get(combo);
     if (!handlers) return;
     let handled = false;

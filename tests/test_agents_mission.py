@@ -749,3 +749,82 @@ def test_trace_record_reuses_a_precomputed_input_json():
     trace.record("reader", "file.read", {"path": "a.py"}, "ok",
                  inputs_json='{"path":"a.py"}')
     assert trace.get("tr-1")[0]["input"] == '{"path":"a.py"}'
+
+
+def test_graph_noop_mutations_do_not_invalidate_derived_views():
+    graph = SwarmGraph()
+    goal = graph.add_node("goal", "Goal", "stay")
+    fact = graph.add_node("fact", "Fact", "body", author="a")
+    assert graph.anchor(fact["id"], "path:src/a.py")
+    assert graph.add_edge(goal["id"], fact["id"], "yields")
+    graph.coverage()
+    graph.digest()
+    revision = graph._revision
+    assert not graph.anchor(fact["id"], "path:src/a.py")
+    assert not graph.add_edge(goal["id"], fact["id"], "yields")
+    assert graph.update(fact["id"], status="done")
+    revision += 1
+    assert graph._revision == revision
+    assert graph.update(fact["id"], status="done")
+    assert graph._revision == revision
+    assert "Fact" in graph.digest()
+    # A real mutation still refreshes the cached digest.
+    graph.update(fact["id"], text="changed body")
+    assert graph._revision == revision + 1
+    assert "changed body" in graph.digest()
+
+
+def test_graph_claim_and_similar_indexes_survive_updates_and_eviction():
+    graph = SwarmGraph(max_nodes=3)
+    goal = graph.add_node("goal", "Goal")
+    first = graph.add_node("fact", "Parser error", "line 42 raises", author="a",
+                           parent=goal["id"])
+    assert graph.find_similar_claim("fact", " parser error ", "LINE 42 RAISES")["id"] == first["id"]
+    assert graph.update(first["id"], text="line 43 raises")
+    assert graph.find_claim("fact", "Parser error", "line 42 raises", author="a") is None
+    assert graph.find_similar_claim("fact", "Parser error", "LINE 43 RAISES")["id"] == first["id"]
+    graph.add_node("fact", "Second", "two", author="b", parent=goal["id"])
+    graph.add_node("fact", "Third", "three", author="b", parent=goal["id"])
+    assert graph.get(first["id"]) is None
+    assert graph.find_similar_claim("fact", "Parser error", "line 43 raises") is None
+
+
+def test_graph_corroboration_attributes_support_to_distinct_members():
+    graph = SwarmGraph()
+    goal = graph.add_node("goal", "Goal")
+    fact = graph.add_node("fact", "Bound applied", "MAX_RETRIES caps the loop",
+                          author="reader-a", parent=goal["id"])
+    intent_b = graph.add_node("intent", "B", "confirm", author="leader",
+                              parent=goal["id"])
+    intent_c = graph.add_node("intent", "C", "confirm too", author="leader",
+                              parent=goal["id"])
+    assert graph.corroborate(fact["id"], "reader-b", parent=intent_b["id"],
+                             edge_kind="proves", anchors=["path:src/a.py"])
+    assert graph.corroborate(fact["id"], "reader-c", parent=intent_c["id"],
+                             edge_kind="proves")
+    assert graph.corroborate(fact["id"], "reader-b", parent=intent_b["id"],
+                             edge_kind="proves") is False
+    summary = graph.consolidate(author="leader")
+    assert summary["promoted"] == 1
+    promoted = graph.get(fact["id"])
+    assert promoted["kind"] == "finding" and promoted["status"] == "active"
+
+
+def test_todo_derived_views_refresh_after_each_mutation():
+    todos = SwarmTodos(limit=8)
+    todos.replace([
+        {"id": "a", "text": "first", "owner": "reader", "priority": 9},
+        {"id": "b", "text": "second", "owner": "reader", "depends_on": ["a"]},
+    ])
+    assert todos.progress()["percent"] == 0
+    assert [step["id"] for step in todos.frontier()] == ["a"]
+    assert todos.claim("a", "reader")["status"] == "active"
+    assert [step["id"] for step in todos.frontier()] == ["a"]
+    assert todos.complete("a", evidence="src/a.py:1")
+    progress = todos.progress()
+    assert progress["done"] == 1 and progress["percent"] == 50
+    assert [step["id"] for step in todos.frontier()] == ["b"]
+    assert todos.mark_owner("reader", "blocked") is True
+    snapshot = todos.snapshot()
+    assert snapshot["progress"]["counts"]["blocked"] == 1
+    assert snapshot["done"] == 1

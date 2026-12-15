@@ -191,6 +191,11 @@ def test_native_tool_schemas_follow_per_tool_required_fields_and_free_json():
             {"key": "query", "type": "text"},
             {"key": "limit", "type": "number"},
         ]},
+        {"id": "search", "type": "web.search", "params": [
+            {"key": "query", "type": "template"},
+            {"key": "scope", "type": "select"},
+            {"key": "limit", "type": "number"},
+        ]},
         {"id": "db", "type": "sqlite.query", "params": [
             {"key": "sql", "type": "template"},
             {"key": "params", "type": "json"},
@@ -206,8 +211,9 @@ def test_native_tool_schemas_follow_per_tool_required_fields_and_free_json():
          ]},
     ]
     schemas, _ = native_tools(tools)
-    news, db, write, fetch = [item["function"]["parameters"] for item in schemas]
+    news, search, db, write, fetch = [item["function"]["parameters"] for item in schemas]
     assert "required" not in news  # query is optional on news.headlines
+    assert search["required"] == ["query"]
     assert db["required"] == ["sql"]
     assert "type" not in db["properties"]["params"]  # any JSON value is allowed
     assert write["required"] == ["path", "content"]

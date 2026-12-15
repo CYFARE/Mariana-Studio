@@ -52,6 +52,7 @@
     urlDirty: false,
     statusTimer: 0,
     inputQueue: Promise.resolve(),
+    inputPending: 0,
     textBuffer: "",
     textTimer: 0,
     scrollDx: 0,
@@ -200,6 +201,17 @@
     return state.status;
   }
 
+  function boostFrames() {
+    state.frameBoostUntil = Date.now() + FRAME_BOOST_MS;
+    if (state.destroyed || !state.open || !state.viewActive || document.hidden
+        || state.frameBusy || state.inputPending) return;
+    if (state.frameTimer) {
+      clearTimeout(state.frameTimer);
+      state.frameTimer = 0;
+    }
+    startFrames();
+  }
+
   async function ensureRunning(autoStart) {
     if (state.busy) return Boolean(state.status && state.status.running);
     if (state.status && state.status.running) return true;
@@ -226,6 +238,7 @@
     try {
       const data = await api("/api/ide/browser/start", { body: {} });
       paintStatus(data.browser);
+      if (data.browser && data.browser.running) boostFrames();
       return Boolean(data.browser && data.browser.running);
     } catch (error) {
       state.error = error.message;
@@ -259,6 +272,7 @@
     try {
       const data = await api("/api/ide/browser/open", { body: { url } });
       paintStatus(data.browser);
+      boostFrames();
       focusViewport();
     } catch (error) {
       toastError(error.message);
@@ -289,6 +303,7 @@
     try {
       const data = await api("/api/ide/browser/action", { body: { action } });
       paintStatus(data.browser);
+      boostFrames();
     } catch (error) {
       toastError(error.message);
     } finally {
@@ -333,7 +348,7 @@
 
   async function afterBrowserChange() {
     await refreshStatus();
-    if (state.status && state.status.running) startFrames();
+    if (state.status && state.status.running) boostFrames();
   }
 
   async function openNewTab() {
@@ -453,10 +468,12 @@
       flushClick();
     }
     state.frameBoostUntil = Date.now() + FRAME_BOOST_MS;
+    state.inputPending += 1;
+    // Do not request a screenshot while input is in flight: it used to race the
+    // click or keystroke in the single browser worker and make the panel lag.
     if (state.open && state.viewActive && !state.frameBusy && state.frameTimer) {
       clearTimeout(state.frameTimer);
       state.frameTimer = 0;
-      startFrames();
     }
     state.inputQueue = state.inputQueue
       .then(() => api("/api/ide/browser/input", { body: event }))
@@ -465,6 +482,10 @@
       })
       .catch(error => {
         toastError(error.message);
+      })
+      .finally(() => {
+        state.inputPending = Math.max(0, state.inputPending - 1);
+        if (!state.inputPending) boostFrames();
       });
   }
 
@@ -634,7 +655,7 @@
       state.frameTimer = window.setTimeout(frameTick, FRAME_HIDDEN_MS);
       return;
     }
-    if (state.frameBusy) {
+    if (state.frameBusy || state.inputPending) {
       state.frameTimer = window.setTimeout(frameTick, FRAME_VISIBLE_MS);
       return;
     }

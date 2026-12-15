@@ -6,7 +6,7 @@ import pytest
 
 from mariana.studio.review import (
     HunkConflict, _locate, added_line_numbers, hunk_summaries, parse_hunks,
-    removed_anchors, revert_hunks,
+    removed_anchors, revert_hunks, word_spans,
 )
 
 ORIGINAL = "alpha\nbeta\ngamma\ndelta\n"
@@ -59,6 +59,16 @@ def test_added_and_removed_line_hints_follow_the_new_file():
     assert added and all(line >= 1 for line in added)
     assert anchors and all(line >= 1 for line in anchors)
     assert 2 in added  # BETA replaced beta on line 2
+
+
+def test_word_spans_mark_only_changed_words_in_replaced_lines():
+    diff = diff_of(ORIGINAL, CHANGED)
+    spans = word_spans(diff)
+    assert {"line": 2, "start": 0, "end": 4} in spans  # beta -> BETA
+    assert all(span["line"] != 5 for span in spans)  # epsilon is a whole-line addition
+
+    single = diff_of("return a - b\n", "return a + b\n")
+    assert word_spans(single) == [{"line": 1, "start": 9, "end": 10}]
 
 
 def test_a_hunk_at_the_search_margin_is_still_found():

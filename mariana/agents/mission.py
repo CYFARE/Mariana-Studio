@@ -147,6 +147,11 @@ class SwarmGraph:
         self._nodes: OrderedDict[str, dict] = OrderedDict()
         self._edges: OrderedDict[tuple[str, str, str], dict] = OrderedDict()
         self._by_anchor: OrderedDict[str, OrderedDict[str, None]] = OrderedDict()
+        # Claim lookups are hot on every member mission add.  Keep exact and
+        # case/whitespace-normalised indexes so neither an idempotent repeat nor
+        # a peer's corroborating claim needs a scan over the whole graph.
+        self._claims: dict[tuple[str, str, str, str], str] = {}
+        self._similar: dict[tuple[str, str, str], str] = {}
         self._counter = 0
         #: Post-round node signatures, for the round-to-round convergence score.
         self._round_signatures: deque[str] = deque(maxlen=CONVERGENCE_WINDOW + 1)
@@ -157,6 +162,7 @@ class SwarmGraph:
         self._coverage_cache: tuple[int, dict] | None = None
         self._frontier_cache: tuple[int, list[dict], list[dict]] | None = None
         self._contributors_cache: tuple[int, list[dict]] | None = None
+        self._digest_cache: tuple[int, int, int, str] | None = None
 
     # -- nodes -----------------------------------------------------------
     def add_node(self, kind: str, label, text="", *, author="", round_no=0,
@@ -173,15 +179,21 @@ class SwarmGraph:
         elif not isinstance(anchors, (list, tuple)):
             anchors = []
         with self._lock:
-            self._revision += 1
             if node_id and node_id in self._nodes:
-                self._patch_locked(node_id, label=label, text=text, status=status,
-                                   author=author, round_no=round_no)
+                node = self._nodes[node_id]
+                old_keys = self._claim_keys_locked(node)
+                changed = self._patch_locked(
+                    node_id, label=label, text=text, status=status,
+                    author=author, round_no=round_no)
                 for ref in list(anchors or [])[:MAX_ANCHORS_PER_NODE]:
-                    self._anchor_locked(node_id, ref)
+                    changed = self._anchor_locked(node_id, ref) or changed
                 if parent:
-                    self._add_edge_locked(parent, node_id, edge_kind)
-                return self._view_locked(self._nodes[node_id])
+                    changed = self._add_edge_locked(parent, node_id, edge_kind) or changed
+                if changed:
+                    self._reindex_node_locked(node, old_keys)
+                    self._revision += 1
+                return self._view_locked(node)
+            self._revision += 1
             self._counter += 1
             identifier = _clean(node_id, 24) if node_id else ""
             if not identifier or identifier in self._nodes:
@@ -197,6 +209,7 @@ class SwarmGraph:
             }
             self._nodes[identifier] = node
             self._evict_nodes_locked()
+            self._index_node_locked(node)
             for ref in list(anchors or [])[:MAX_ANCHORS_PER_NODE]:
                 self._anchor_locked(identifier, ref)
             if parent:
@@ -206,23 +219,57 @@ class SwarmGraph:
     def update(self, node_id: str, **fields) -> bool:
         """Patch a known node; unknown fields and invalid statuses are ignored."""
         with self._lock:
-            if node_id not in self._nodes:
+            node = self._nodes.get(node_id)
+            if node is None:
                 return False
-            self._revision += 1
-            self._patch_locked(node_id, **fields)
+            old_keys = self._claim_keys_locked(node)
+            if self._patch_locked(node_id, **fields):
+                self._reindex_node_locked(node, old_keys)
+                self._revision += 1
             return True
 
     def anchor(self, node_id: str, ref) -> bool:
         """Tie a node to a file, tool or artifact; duplicates are free."""
         with self._lock:
+            if not self._anchor_locked(node_id, ref):
+                return False
             self._revision += 1
-            return self._anchor_locked(node_id, ref)
+            return True
 
     def add_edge(self, source: str, target: str, kind: str = "related",
                  label: str = "") -> bool:
         with self._lock:
+            if not self._add_edge_locked(source, target, kind, label):
+                return False
             self._revision += 1
-            return self._add_edge_locked(source, target, kind, label)
+            return True
+
+    def corroborate(self, node_id: str, author: str, *, parent: str = "",
+                    edge_kind: str = "proves", anchors=()) -> bool:
+        """Attach a peer's anchors and attributed support to an existing claim.
+
+        The edge records the corroborating member as its support author even
+        when the lineage source is a shared intent node, so consolidation can
+        promote a fact that independent members confirmed.
+        """
+        author = _clean(author, 48)
+        if not author:
+            return False
+        if not isinstance(anchors, (list, tuple)):
+            anchors = []
+        with self._lock:
+            if node_id not in self._nodes:
+                return False
+            changed = False
+            for ref in list(anchors or [])[:MAX_ANCHORS_PER_NODE]:
+                changed = self._anchor_locked(node_id, ref) or changed
+            if parent and parent in self._nodes and parent != node_id:
+                kind = edge_kind if edge_kind in EDGE_KINDS else "proves"
+                changed = self._add_edge_locked(
+                    parent, node_id, kind, "", support_author=author) or changed
+            if changed:
+                self._revision += 1
+            return changed
 
     def get(self, node_id: str) -> dict | None:
         with self._lock:
@@ -240,11 +287,37 @@ class SwarmGraph:
         label = _clean(label, MAX_LABEL) or kind
         text = _clean(text, MAX_NODE_TEXT)
         author = _clean(author, 48)
+        key = (kind, label, text, author)
         with self._lock:
-            for node in self._nodes.values():
-                if (node["kind"] == kind and node["label"] == label
-                        and node["text"] == text and node["author"] == author):
-                    return self._view_locked(node)
+            node = self._nodes.get(self._claims.get(key, ""))
+            if node is not None and self._claim_tuple(node) == key:
+                return self._view_locked(node)
+            for candidate in self._nodes.values():
+                if self._claim_tuple(candidate) == key:
+                    self._claims.setdefault(key, candidate["id"])
+                    return self._view_locked(candidate)
+        return None
+
+    def find_similar_claim(self, kind: str, label, text="") -> dict | None:
+        """A claim with the same kind and normalised label/text from any author.
+
+        Concurrent members often record the same fact with different casing or
+        whitespace.  Returning the existing node lets the coordinator attach the
+        peer's anchor and lineage edge as corroboration instead of adding a
+        duplicate that consolidation would have to merge later.
+        """
+        kind = kind if kind in NODE_KINDS else "fact"
+        label = _clean(label, MAX_LABEL) or kind
+        text = _clean(text, MAX_NODE_TEXT)
+        key = (kind, self._normalise_claim(label), self._normalise_claim(text))
+        with self._lock:
+            node = self._nodes.get(self._similar.get(key, ""))
+            if node is not None and self._similar_tuple(node) == key:
+                return self._view_locked(node)
+            for candidate in self._nodes.values():
+                if self._similar_tuple(candidate) == key:
+                    self._similar.setdefault(key, candidate["id"])
+                    return self._view_locked(candidate)
         return None
 
     def search(self, query, *, kinds=None, limit: int = 8) -> list[dict]:
@@ -358,19 +431,21 @@ class SwarmGraph:
             if cached is not None and cached[0] == self._revision:
                 intents, hints = cached[1], cached[2]
             else:
-                intents = [self._view_locked(node) for node in self._nodes.values()
-                           if node["kind"] == "intent"
-                           and node["status"] in {"open", "active"}]
-                hints = [self._view_locked(node) for node in self._nodes.values()
-                         if node["kind"] == "hint"
-                         and node["status"] in {"open", "blocked"}]
+                intents: list[dict] = []
+                hints: list[dict] = []
+                for node in self._nodes.values():
+                    if node["kind"] == "intent" and node["status"] in {"open", "active"}:
+                        intents.append(self._view_locked(node))
+                    elif node["kind"] == "hint" and node["status"] in {"open", "blocked"}:
+                        hints.append(self._view_locked(node))
                 self._frontier_cache = (self._revision, intents, hints)
             # Intents are a member's own assigned work, so they lead the frontier
             # and are kept first when the view is truncated; the newest hints fill
             # whatever space remains.
             chosen = intents[-limit:]
             room = max(0, limit - len(chosen))
-            return [dict(node) for node in chosen + (hints[-room:] if room else [])]
+            return [{**node, "anchors": list(node["anchors"])}
+                    for node in chosen + (hints[-room:] if room else [])]
 
     # -- summaries -------------------------------------------------------
     def coverage(self) -> dict:
@@ -381,44 +456,55 @@ class SwarmGraph:
             counts = {kind: 0 for kind in NODE_KINDS}
             files = tools = 0
             contributors = set()
+            open_criteria = met_criteria = blocked_intents = 0
+            blocked_hints = open_intents = 0
             for node in self._nodes.values():
-                counts[node["kind"]] = counts.get(node["kind"], 0) + 1
+                kind = node["kind"]
+                status = node["status"]
+                counts[kind] = counts.get(kind, 0) + 1
                 if node["author"]:
                     contributors.add(node["author"])
+                if kind == "criterion":
+                    if status in {"open", "active"}:
+                        open_criteria += 1
+                    elif status == "done":
+                        met_criteria += 1
+                elif kind == "intent":
+                    if status == "blocked":
+                        blocked_intents += 1
+                    if status in {"open", "active"}:
+                        open_intents += 1
+                elif kind == "hint" and status == "blocked":
+                    blocked_hints += 1
             for ref in self._by_anchor:
                 if ref.startswith(("file:", "path:")):
                     files += 1
                 elif ref.startswith("tool:"):
                     tools += 1
-            criteria = [node for node in self._nodes.values()
-                        if node["kind"] == "criterion"]
             result = {
                 "nodes": len(self._nodes), "edges": len(self._edges),
                 "anchors": len(self._by_anchor), "files": files, "tools": tools,
                 "intents": counts["intent"], "facts": counts["fact"],
                 "findings": counts["finding"], "hints": counts["hint"],
                 "criteria": counts["criterion"],
-                "open_criteria": sum(1 for node in criteria
-                                     if node["status"] in {"open", "active"}),
-                "met_criteria": sum(1 for node in criteria
-                                    if node["status"] == "done"),
+                "open_criteria": open_criteria,
+                "met_criteria": met_criteria,
                 "contributors": len(contributors),
-                "blocked_intents": sum(1 for node in self._nodes.values()
-                                       if node["kind"] == "intent"
-                                       and node["status"] == "blocked"),
-                "blocked_hints": sum(1 for node in self._nodes.values()
-                                     if node["kind"] == "hint"
-                                     and node["status"] == "blocked"),
-                "open_intents": sum(1 for node in self._nodes.values()
-                                    if node["kind"] == "intent"
-                                    and node["status"] in {"open", "active"}),
+                "blocked_intents": blocked_intents,
+                "blocked_hints": blocked_hints,
+                "open_intents": open_intents,
             }
             self._coverage_cache = (self._revision, result)
             return dict(result)
 
     def digest(self, limit: int = 14, text_chars: int = 220) -> str:
         """A compact planner/member prompt view, never larger than ~3.5 KB."""
+        limit = max(1, int(limit or 14))
+        text_chars = max(40, int(text_chars or 220))
         with self._lock:
+            cached = self._digest_cache
+            if cached is not None and cached[:3] == (self._revision, limit, text_chars):
+                return cached[3]
             coverage = self.coverage()
             lines = [
                 (f"Mission graph: {coverage['intents']} intents, {coverage['facts']} facts, "
@@ -445,11 +531,10 @@ class SwarmGraph:
                               and node["status"] in {"open", "blocked"}))]
             recent = []
             for node in reversed(self._nodes.values()):
-                if len(recent) >= max(1, int(limit or 14)):
+                if len(recent) >= limit:
                     break
                 if node["kind"] in {"fact", "finding"}:
                     recent.append(node)
-            limit = max(1, int(limit or 14))
             # Criteria drive the acceptance decision; keep them even when a
             # long run has produced more hints or intents than the digest fits.
             chosen.extend(criteria_open[:limit])
@@ -467,7 +552,9 @@ class SwarmGraph:
                 lines.append(
                     f"- [{node['kind']}/{node['status']}] {node['id']} {node['label']}"
                     + (f": {text}" if text else "") + anchors)
-            return "\n".join(lines)[:3_500]
+            result = "\n".join(lines)[:3_500]
+            self._digest_cache = (self._revision, limit, text_chars, result)
+            return result
 
     def snapshot(self, node_limit: int = 48, edge_limit: int = 80) -> dict:
         """Bounded UI state: recent nodes, the edges among them and coverage."""
@@ -522,7 +609,6 @@ class SwarmGraph:
         gains enough supporting edges to be promoted to a verified finding.
         """
         with self._lock:
-            self._revision += 1
             merged = 0
             promoted = 0
             linked = 0
@@ -559,8 +645,12 @@ class SwarmGraph:
                         continue
                     edge_key = (source, target, kind)
                     if edge_key not in self._edges:
-                        self._edges[edge_key] = {"source": source, "target": target,
-                                                  "kind": kind, "label": ""}
+                        redirected = dict(self._edges.get(key) or {
+                            "source": source, "target": target, "kind": kind,
+                            "label": ""})
+                        redirected["source"] = source
+                        redirected["target"] = target
+                        self._edges[edge_key] = redirected
                         linked += 1
                 # Drop the duplicate's anchor index entries before removing the node.
                 for ref in node["anchors"]:
@@ -577,8 +667,10 @@ class SwarmGraph:
                 if edge["kind"] not in SUPPORT_EDGE_KINDS:
                     continue
                 source = self._nodes.get(edge["source"])
-                if source is not None and source["author"]:
-                    support.setdefault(edge["target"], set()).add(source["author"])
+                support_author = edge.get("support_author") or (
+                    source["author"] if source is not None else "")
+                if support_author:
+                    support.setdefault(edge["target"], set()).add(support_author)
             for node in self._nodes.values():
                 if node["kind"] != "fact":
                     continue
@@ -588,7 +680,10 @@ class SwarmGraph:
                         node["status"] = "active"
                     promoted += 1
 
-            self._record_refinement(author, round_no, merged, promoted, linked)
+            if merged or promoted or linked:
+                self._record_refinement(author, round_no, merged, promoted, linked)
+                self._rebuild_claim_index_locked()
+                self._revision += 1
             return {"merged": merged, "promoted": promoted, "linked": linked}
 
     def record_round(self) -> None:
@@ -645,23 +740,84 @@ class SwarmGraph:
         self._evict_nodes_locked()
 
     # -- internals -------------------------------------------------------
-    def _patch_locked(self, node_id: str, **fields) -> None:
+    @staticmethod
+    def _normalise_claim(text) -> str:
+        return " ".join(str(text or "").lower().split())
+
+    @classmethod
+    def _claim_tuple(cls, node: dict) -> tuple[str, str, str, str]:
+        return (node["kind"], node["label"], node["text"], node["author"])
+
+    @classmethod
+    def _similar_tuple(cls, node: dict) -> tuple[str, str, str]:
+        return (node["kind"], cls._normalise_claim(node["label"]),
+                cls._normalise_claim(node["text"]))
+
+    def _claim_keys_locked(self, node: dict) -> tuple[tuple, tuple]:
+        return self._claim_tuple(node), self._similar_tuple(node)
+
+    def _index_node_locked(self, node: dict) -> None:
+        if self._nodes.get(node["id"]) is not node:
+            return
+        self._claims.setdefault(self._claim_tuple(node), node["id"])
+        self._similar.setdefault(self._similar_tuple(node), node["id"])
+
+    def _unindex_node_locked(self, node: dict) -> None:
+        exact = self._claim_tuple(node)
+        if self._claims.get(exact) == node["id"]:
+            self._claims.pop(exact, None)
+        similar = self._similar_tuple(node)
+        if self._similar.get(similar) == node["id"]:
+            self._similar.pop(similar, None)
+
+    def _reindex_node_locked(self, node: dict,
+                             old_keys: tuple[tuple, tuple]) -> None:
+        old_exact, old_similar = old_keys
+        if self._claims.get(old_exact) == node["id"]:
+            self._claims.pop(old_exact, None)
+        if self._similar.get(old_similar) == node["id"]:
+            self._similar.pop(old_similar, None)
+        self._index_node_locked(node)
+
+    def _rebuild_claim_index_locked(self) -> None:
+        self._claims = {}
+        self._similar = {}
+        for node in self._nodes.values():
+            self._index_node_locked(node)
+
+    def _patch_locked(self, node_id: str, **fields) -> bool:
         node = self._nodes.get(node_id)
         if node is None:
-            return
+            return False
+        changed = False
         if "label" in fields:
-            node["label"] = _clean(fields["label"], MAX_LABEL) or node["label"]
+            label = _clean(fields["label"], MAX_LABEL) or node["label"]
+            if label != node["label"]:
+                node["label"] = label
+                changed = True
         if "text" in fields:
-            node["text"] = _clean(fields["text"], MAX_NODE_TEXT)
+            text = _clean(fields["text"], MAX_NODE_TEXT)
+            if text != node["text"]:
+                node["text"] = text
+                changed = True
         if "status" in fields and fields["status"] in NODE_STATUSES:
-            node["status"] = fields["status"]
+            if fields["status"] != node["status"]:
+                node["status"] = fields["status"]
+                changed = True
         if "author" in fields:
-            node["author"] = _clean(fields["author"], 48)
+            author = _clean(fields["author"], 48)
+            if author != node["author"]:
+                node["author"] = author
+                changed = True
         if "round_no" in fields:
             try:
-                node["round"] = int(fields["round_no"] or 0)
+                round_no = int(fields["round_no"] or 0)
             except (TypeError, ValueError):
-                pass
+                round_no = None
+            if round_no is not None and round_no != node["round"]:
+                node["round"] = round_no
+                changed = True
+        return changed
 
     def _view_locked(self, node: dict) -> dict:
         return {
@@ -672,17 +828,26 @@ class SwarmGraph:
         }
 
     def _add_edge_locked(self, source: str, target: str, kind: str,
-                         label: str = "") -> bool:
+                         label: str = "", support_author: str = "") -> bool:
         if source not in self._nodes or target not in self._nodes or source == target:
             return False
         kind = kind if kind in EDGE_KINDS else "related"
         key = (source, target, kind)
         if key in self._edges:
+            if support_author:
+                edge = self._edges[key]
+                previous = edge.get("support_author") or ""
+                if not previous:
+                    edge["support_author"] = _clean(support_author, 48)
+                    return True
             return False
-        self._edges[key] = {
+        edge = {
             "source": source, "target": target, "kind": kind,
             "label": _clean(label, MAX_LABEL),
         }
+        if support_author:
+            edge["support_author"] = _clean(support_author, 48)
+        self._edges[key] = edge
         while len(self._edges) > self.max_edges:
             self._edges.popitem(last=False)
         return True
@@ -700,10 +865,11 @@ class SwarmGraph:
             self._drop_anchor_ref_locked(dropped, node_id)
         self._by_anchor.setdefault(ref, OrderedDict())[node_id] = None
         while len(self._by_anchor) > self.max_anchors:
-            dropped, _ = self._by_anchor.popitem(last=False)
-            for linked in list(self._nodes):
-                if dropped in self._nodes[linked]["anchors"]:
-                    self._nodes[linked]["anchors"].remove(dropped)
+            dropped, holders = self._by_anchor.popitem(last=False)
+            for linked in list(holders):
+                holder = self._nodes.get(linked)
+                if holder is not None and dropped in holder["anchors"]:
+                    holder["anchors"].remove(dropped)
         return True
 
     def _drop_anchor_ref_locked(self, ref: str, node_id: str) -> None:
@@ -720,22 +886,40 @@ class SwarmGraph:
         # several goal nodes push out every intent and fact while the graph
         # still claims to be bounded.  Criteria are bounded by the size of the
         # success-criteria list and are seeded once.
+        if len(self._nodes) <= self.max_nodes:
+            return
         protected = {key for key, node in self._nodes.items() if node["kind"] == "criterion"}
         anchor = next((key for key, node in self._nodes.items()
                        if node["kind"] == "goal"), None)
         if anchor is not None:
             protected.add(anchor)
-        while len(self._nodes) > self.max_nodes:
-            victim = next((key for key in self._nodes if key not in protected), None)
-            if victim is None:
-                victim = next(iter(self._nodes))
-            node = self._nodes.pop(victim)
+        excess = len(self._nodes) - self.max_nodes
+        victims: list[str] = []
+        for key in self._nodes:
+            if len(victims) >= excess:
+                break
+            if key not in protected:
+                victims.append(key)
+        # If every surviving node is protected, the oldest one still yields so
+        # the store stays inside its hard cap.
+        for key in self._nodes:
+            if len(victims) >= excess:
+                break
+            if key not in victims:
+                victims.append(key)
+        victim_set = set(victims)
+        for victim in victims:
+            node = self._nodes.pop(victim, None)
+            if node is None:
+                continue
             protected.discard(victim)
+            self._unindex_node_locked(node)
             for ref in node["anchors"]:
                 self._drop_anchor_ref_locked(ref, victim)
-            for key in [key for key in self._edges
-                        if victim in (key[0], key[1])]:
-                self._edges.pop(key, None)
+        # One pass over the edge list instead of one scan per evicted node.
+        self._edges = OrderedDict(
+            (key, edge) for key, edge in self._edges.items()
+            if key[0] not in victim_set and key[1] not in victim_set)
 
 
 class SwarmTrace:
@@ -782,16 +966,20 @@ class SwarmTrace:
         except (TypeError, ValueError):
             result = str(observation or "")
         result = _clip(result, self.max_chars)
+        # Tokenising a multi-kilobyte result is the expensive part of a trace
+        # write; keep it outside the lock so concurrent members do not queue on
+        # the regex while stats/agents readers are waiting.
+        terms = _terms(f"{tool_id} {inputs} {result}")[:96]
+        lowered = result.lower()
         with self._lock:
             self._counter += 1
             identifier = f"tr-{self._counter}"
-            terms = _terms(f"{tool_id} {inputs} {result}")[:96]
             entry = {
                 "id": identifier, "member": member_id, "intent": _clean(intent, 48),
                 "tool": tool_id, "input": inputs, "result": result, "ok": bool(ok),
                 "phase": _clean(phase, 24) or "work", "round": int(round_no or 0),
                 "step": int(step or 0), "cached": bool(cached),
-                "at": _now(), "terms": terms,
+                "at": _now(), "terms": terms, "lowered": lowered,
             }
             self._entries[identifier] = entry
             for term in terms:
@@ -966,7 +1154,8 @@ class SwarmTrace:
             "id": entry["id"], "member": entry["member"], "tool": entry["tool"],
             "phase": entry["phase"], "round": entry["round"], "step": entry["step"],
             "ok": entry["ok"], "cached": entry["cached"], "at": entry["at"],
-            "snippet": _snippet(entry["result"], entry["terms"]),
+            "snippet": _snippet(entry["result"], entry["terms"],
+                                lowered=entry.get("lowered")),
         }
 
     def _entry_locked(self, entry: dict) -> dict:
@@ -992,11 +1181,13 @@ class SwarmTrace:
                     entry["terms"].remove(term)
 
 
-def _snippet(text: str, terms: list[str], limit: int = 280) -> str:
+def _snippet(text: str, terms: list[str], limit: int = 280,
+             lowered: str | None = None) -> str:
     """A short result window around the first matching term."""
     if not text:
         return ""
-    lowered = text.lower()
+    if lowered is None:
+        lowered = text.lower()
     position = -1
     for term in terms:
         found = lowered.find(term)
@@ -1027,6 +1218,16 @@ class SwarmTodos:
         self._lock = threading.RLock()
         self._steps: list[dict] = []
         self._counter = 0
+        # Mission events ask for progress, frontier and snapshot together, often
+        # several times per tool burst while no step has changed.
+        self._revision = 0
+        self._progress_cache: tuple[int, dict] | None = None
+        self._frontier_cache: tuple[int, list[dict]] | None = None
+
+    def _touch_locked(self) -> None:
+        self._revision += 1
+        self._progress_cache = None
+        self._frontier_cache = None
 
     def replace(self, value) -> list[dict]:
         """Replace the list while preserving known statuses by id or text."""
@@ -1089,6 +1290,7 @@ class SwarmTodos:
                 # leave its dependants blocked on an id that no longer exists.
                 step["depends_on"] = [dep for dep in step["depends_on"] if dep in known]
             self._steps = self._break_cycles_locked(steps)
+            self._touch_locked()
             return self.snapshot()["steps"]
 
     def update(self, value) -> list[dict]:
@@ -1156,6 +1358,7 @@ class SwarmTodos:
                 step["status"] = "active"
                 step["blocked_reason"] = ""
                 step["updated"] = _now()
+                self._touch_locked()
                 return dict(step)
         return None
 
@@ -1193,6 +1396,7 @@ class SwarmTodos:
             known = {step["id"] for step in kept}
             for step in kept:
                 step["depends_on"] = [dep for dep in step["depends_on"] if dep in known]
+            self._touch_locked()
             return True
 
     def prune_owners(self, known) -> int:
@@ -1211,6 +1415,8 @@ class SwarmTodos:
                     step["owner"] = ""
                     step["updated"] = _now()
                     changed += 1
+            if changed:
+                self._touch_locked()
         return changed
 
     def mark_owner(self, owner: str, status: str, evidence: str = "") -> bool:
@@ -1223,10 +1429,12 @@ class SwarmTodos:
         if not owner or status not in TODO_STATUSES:
             return False
         changed = False
+        mutated = False
         with self._lock:
             for step in self._steps:
                 if step["owner"] != owner:
                     continue
+                step_changed = False
                 if step["status"] != status:
                     if step["status"] == "done" and status != "done":
                         continue  # no later phase may reopen or block completed work
@@ -1237,12 +1445,19 @@ class SwarmTodos:
                         # phase-imposed, so a later successful phase clears it.
                         continue
                     step["status"] = status
+                    step_changed = True
                     changed = True
                 if status == "done" and evidence and not step.get("evidence"):
                     step["evidence"] = _clean(evidence, MAX_TODO_EVIDENCE)
+                    step_changed = True
                 if status != "blocked" and step.get("blocked_reason"):
                     step["blocked_reason"] = ""
-                step["updated"] = _now()
+                    step_changed = True
+                if step_changed:
+                    step["updated"] = _now()
+                    mutated = True
+            if mutated:
+                self._touch_locked()
         return changed
 
     def set_status(self, step_id: str, status: str, evidence: str = "",
@@ -1260,23 +1475,20 @@ class SwarmTodos:
                 step["blocked_reason"] = (
                     _clean(reason, MAX_TODO_REASON) if status == "blocked" else "")
                 step["updated"] = _now()
+                self._touch_locked()
                 return True
         return False
 
     def frontier(self) -> list[dict]:
         """Ready pending/active steps, highest priority first."""
         with self._lock:
-            done = {step["id"] for step in self._steps if step["status"] == "done"}
-            rows = []
-            for index, step in enumerate(self._steps):
-                if step["status"] not in {"pending", "active"}:
-                    continue
-                if all(dep in done for dep in step["depends_on"]):
-                    priority = step.get("priority")
-                    priority = 5 if priority is None else int(priority)
-                    rows.append((-priority, index, step))
-            rows.sort(key=lambda row: (row[0], row[1]))
-            return [dict(row[2]) for row in rows]
+            cached = self._frontier_cache
+            if cached is None or cached[0] != self._revision:
+                progress, rows = self._derive_locked()
+                self._progress_cache = (self._revision, progress)
+                self._frontier_cache = (self._revision, rows)
+                cached = self._frontier_cache
+            return [self._step_copy(row) for row in cached[1]]
 
     def blocked(self, limit: int = 12) -> list[dict]:
         """Steps that cannot start, with the prerequisites still missing."""
@@ -1292,7 +1504,13 @@ class SwarmTodos:
 
     def progress(self) -> dict:
         with self._lock:
-            return self._progress_locked()
+            cached = self._progress_cache
+            if cached is None or cached[0] != self._revision:
+                progress, rows = self._derive_locked()
+                self._progress_cache = (self._revision, progress)
+                self._frontier_cache = (self._revision, rows)
+                cached = self._progress_cache
+            return self._copy_progress(cached[1])
 
     def search(self, query, limit: int = 12) -> list[dict]:
         """Rank steps by text, owner, evidence or blocker overlap."""
@@ -1313,8 +1531,14 @@ class SwarmTodos:
 
     def snapshot(self) -> dict:
         with self._lock:
-            steps = [dict(step) for step in self._steps]
-            progress = self._progress_locked()
+            steps = [self._step_copy(step) for step in self._steps]
+            cached = self._progress_cache
+            if cached is None or cached[0] != self._revision:
+                progress, rows = self._derive_locked()
+                self._progress_cache = (self._revision, progress)
+                self._frontier_cache = (self._revision, rows)
+                cached = self._progress_cache
+            progress = self._copy_progress(cached[1])
             return {
                 "steps": steps, "counts": dict(progress["counts"]),
                 "total": progress["total"], "done": progress["done"],
@@ -1363,10 +1587,30 @@ class SwarmTodos:
                     step["owner"] = ""
                 step["blocked_reason"] = ""
                 step["updated"] = _now()
+                self._touch_locked()
                 return True
         return False
 
-    def _progress_locked(self) -> dict:
+    @staticmethod
+    def _step_copy(step: dict) -> dict:
+        item = dict(step)
+        item["depends_on"] = list(step.get("depends_on") or [])
+        return item
+
+    @classmethod
+    def _copy_progress(cls, progress: dict) -> dict:
+        return {
+            "total": progress["total"], "done": progress["done"],
+            "percent": progress["percent"],
+            "counts": dict(progress["counts"]),
+            "frontier": list(progress["frontier"]),
+            "next": cls._step_copy(progress["next"]) if progress["next"] else None,
+            "active": list(progress["active"]),
+            "blocked": [cls._step_copy(item) for item in progress["blocked"]],
+            "owners": [dict(item) for item in progress["owners"]],
+        }
+
+    def _derive_locked(self) -> tuple[dict, list[dict]]:
         counts = {state: 0 for state in TODO_STATUSES}
         for step in self._steps:
             counts[step["status"]] = counts.get(step["status"], 0) + 1
@@ -1382,15 +1626,14 @@ class SwarmTodos:
                 ready.append((-priority, index, step))
         ready.sort(key=lambda row: (row[0], row[1]))
         active = [step["id"] for step in self._steps if step["status"] == "active"]
-        next_step = dict(ready[0][2]) if ready else None
+        next_step = self._step_copy(ready[0][2]) if ready else None
         blocked = []
+        owners: dict[str, dict] = {}
         for step in self._steps:
             waiting = [dep for dep in step["depends_on"] if dep not in done_ids]
             if step["status"] == "blocked" or (
                     step["status"] in {"pending", "active"} and waiting):
                 blocked.append({**dict(step), "waiting_on": waiting})
-        owners: dict[str, dict] = {}
-        for step in self._steps:
             owner = step["owner"] or "(unassigned)"
             row = owners.get(owner)
             if row is None:
@@ -1399,7 +1642,7 @@ class SwarmTodos:
                 owners[owner] = row
             row["total"] += 1
             row[step["status"]] += 1
-        return {
+        progress = {
             "total": total, "done": done,
             "percent": int(round(100.0 * done / total)) if total else 0,
             "counts": counts, "frontier": [row[2]["id"] for row in ready],
@@ -1407,6 +1650,11 @@ class SwarmTodos:
             "owners": sorted(owners.values(),
                              key=lambda item: (-item["total"], item["owner"])),
         }
+        frontier_rows = [self._step_copy(row[2]) for row in ready]
+        return progress, frontier_rows
+
+    def _progress_locked(self) -> dict:
+        return self._derive_locked()[0]
 
     @staticmethod
     def _break_cycles_locked(steps: list[dict]) -> list[dict]:

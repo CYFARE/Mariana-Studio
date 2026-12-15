@@ -197,6 +197,7 @@ def _primary_values(tool_type: str, arguments: dict) -> list[str]:
         "browser.screenshot": ("url",),
         "vision.analyze": ("path",),
         "news.headlines": ("url", "query"),
+        "web.search": ("query", "url", "source", "scope"),
         "file.read": ("path",),
         "file.inspect": ("path",),
         "image.inspect": ("path",),
@@ -216,7 +217,7 @@ def _primary_values(tool_type: str, arguments: dict) -> list[str]:
     if keys:
         values = [str(arguments.get(key) or "") for key in keys]
         if tool_type not in {"shell.exec", "env.run"} and not tool_type.startswith(
-                ("http.", "browser.", "news.", "vision.")):
+                ("http.", "browser.", "news.", "web.", "vision.")):
             values = [_permission_path(value) for value in values]
     else:
         values = [str(value) for value in arguments.values()

@@ -54,7 +54,7 @@ MAX_OBSERVATION_TOTAL_CHARS = 18_000
 PARALLEL_TOOLS = frozenset({
     "file.read", "file.inspect", "file.list", "file.tree", "file.search",
     "code.outline", "code.diagnostics", "csv.read", "image.inspect", "env.inspect",
-    "http.fetch", "news.headlines", "browser.fetch",
+    "web.search", "http.fetch", "news.headlines", "browser.fetch",
 })
 MAX_PARALLEL_TOOLS = 8
 MAX_REPLY_CHARS = 400_000

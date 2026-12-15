@@ -532,7 +532,7 @@ def test_web_only_tools_do_not_advertise_a_file_workspace(tmp_path):
     assert "Conversation workspace:" not in request.system
     assert "agent-workspace/files/chats/chat-webonly1" not in request.system
     assert "Public web access is enabled" in request.system
-    assert "news.headlines" in request.system
+    assert "web.search" in request.system and "news.headlines" in request.system
     assert not (tmp_path / "agent-workspace" / "files" / "chats"
                 / "chat-webonly1").exists()
 

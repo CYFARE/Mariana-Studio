@@ -127,3 +127,38 @@ def test_launch_failure_falls_back_to_the_first_candidate_and_an_empty_list():
         [RuntimeError("first failure"), RuntimeError("last failure")]
     ) == "first failure"
     assert browser_runtime.launch_failure([]) == "Playwright launched no browser"
+
+
+def test_a_chrome_user_agent_drops_the_headless_marker(monkeypatch):
+    monkeypatch.setattr(browser_runtime.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(browser_runtime.platform, "machine", lambda: "x86_64")
+    ua = browser_runtime.chrome_user_agent("159.0.8154.6")
+    assert ua == (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/159.0.8154.6 Safari/537.36")
+    assert "HeadlessChrome" not in ua
+    assert browser_runtime.chrome_user_agent("") == ""
+
+
+def test_the_browser_version_is_read_from_the_binary_once(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        return types.SimpleNamespace(
+            stdout="Google Chrome for Testing 159.0.8154.6\n", stderr="")
+
+    monkeypatch.setattr(browser_runtime.subprocess, "run", fake_run)
+    binary = str(tmp_path / "chrome")
+    assert browser_runtime.binary_version(binary) == "159.0.8154.6"
+    assert browser_runtime.binary_version(binary) == "159.0.8154.6"
+    assert calls == [[binary, "--version"]]
+
+
+def test_an_unreadable_binary_has_no_user_agent(tmp_path, monkeypatch):
+    def unavailable(command, **kwargs):
+        raise OSError("not executable")
+
+    monkeypatch.setattr(browser_runtime.subprocess, "run", unavailable)
+    assert browser_runtime.binary_version(str(tmp_path / "missing")) == ""
+    assert browser_runtime.chrome_user_agent("") == ""

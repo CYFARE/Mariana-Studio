@@ -2175,6 +2175,26 @@ def test_new_browser_abilities_require_the_shared_ide_panel(tmp_path):
                 {"agent": {"id": "test"}}, tmp_path, os_access=True)
 
 
+def test_browser_session_accepts_common_aliases_and_lists_valid_actions(tmp_path):
+    panel = SharedPanel()
+    execute_ability(
+        {"id": "session", "type": "browser.session", "config": {}},
+        {"action": "inspect"}, {"agent": {"id": "test"}}, tmp_path,
+        os_access=True, browser=panel)
+    assert panel.calls[-1][1]["action"] == "info"
+    execute_ability(
+        {"id": "session", "type": "browser.session", "config": {}},
+        {"action": "set", "kind": "cookie", "name": "sid", "value": "v",
+         "url": "https://example.com/"}, {"agent": {"id": "test"}}, tmp_path,
+        os_access=True, browser=panel)
+    assert panel.calls[-1][1]["action"] == "set_cookie"
+    with pytest.raises(ToolError, match="use one of.*set_cookie"):
+        execute_ability(
+            {"id": "session", "type": "browser.session", "config": {}},
+            {"action": "teleport"}, {"agent": {"id": "test"}}, tmp_path,
+            os_access=True, browser=panel)
+
+
 def test_json_safe_bounds_a_large_result():
     bounded = json_safe({"text": "x" * 100}, limit=20)
     assert bounded["truncated"] is True and bounded["chars"] > 20
@@ -2287,3 +2307,23 @@ def test_download_fetch_writes_a_verified_file_inside_the_sandbox(tmp_path):
     assert result["path"] == "downloads/file.bin"
     assert result["written"] is True
     assert result["verified"] is True
+
+
+def test_directory_entry_walks_keep_sorted_tree_list_and_search_output(tmp_path):
+    project = tmp_path / "project"
+    (project / "sub").mkdir(parents=True)
+    for relative in ("b.py", "a.py", "sub/c.py", "sub/a.py"):
+        (project / relative).write_text("value = 1\n", encoding="utf-8")
+    (project / ".git").mkdir()
+    (project / ".git" / "ignored.py").write_text("value = 1\n", encoding="utf-8")
+
+    tree = run(tmp_path, "file.tree", {})
+    assert [item["path"] for item in tree["entries"]] == [
+        "sub", "a.py", "b.py", "sub/a.py", "sub/c.py"]
+
+    listed = run(tmp_path, "file.list", {"path": "."})
+    assert [item["name"] for item in listed["entries"]] == [".git", "a.py", "b.py", "sub"]
+
+    found = run(tmp_path, "file.search", {"query": "value", "regex": False})
+    assert [item["path"] for item in found["matches"]] == [
+        "a.py", "b.py", "sub/a.py", "sub/c.py"]

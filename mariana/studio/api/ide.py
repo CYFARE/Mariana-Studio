@@ -347,6 +347,12 @@ def revert_change(app, request):
                                  str(request.json.get("path") or ""))
 
 
+@router.post("/api/ide/sessions/{session_id}/changes/undo-reject")
+def undo_last_reject(app, request):
+    """Undo the latest rejected file or hunk change in a conversation."""
+    return app.ide.undo_last_reject(request.params["session_id"])
+
+
 @router.post("/api/ide/sessions/{session_id}/changes/hunks")
 def review_hunks(app, request):
     """Accept or revert selected hunks in one changed file."""
@@ -424,6 +430,12 @@ def answer_elicitation(app, request):
 def cancel_run(app, request):
     """Ask a running coding agent to stop after its current tool."""
     return app.ide.cancel_run(request.params["run_id"])
+
+
+@router.post("/api/ide/runs/{run_id}/tools/{call_id}/stop")
+def stop_tool(app, request):
+    """Stop one running tool command without cancelling the whole run."""
+    return app.ide.stop_tool(request.params["run_id"], request.params["call_id"])
 
 
 @router.get("/api/ide/sessions/{session_id}")

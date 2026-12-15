@@ -1,10 +1,10 @@
 # AML and AMP: a portable language and protocol for local agent automation
 
-**Whitepaper · Mariana v2.3.5 · 2026-12-11**
+**Whitepaper · Mariana v2.3.7 · 2026-12-15**
 
 | | |
 | --- | --- |
-| Status | Implemented; AML 1.20 and AMP 1.20 |
+| Status | Implemented; AML 1.22 and AMP 1.22 |
 | Canonical specifications | [`mariana/agents/specs/AML.md`](../../mariana/agents/specs/AML.md), [`mariana/agents/specs/AMP.md`](../../mariana/agents/specs/AMP.md) |
 | Guide | [agentic.md](../agentic.md) |
 | Live specifications | `GET /api/agents/spec/aml`, `GET /api/agents/spec/amp` |
@@ -45,7 +45,14 @@ their own subagents, and the default model/tool concurrency rises so a large
 first wave can call the provider together. AML 1.20 adds direct DOM reads and
 mutations, page JavaScript evaluation, tab/context control, and redacted
 cookie/storage plus named session snapshots for the IDE's persistent
-authenticated browser panel.
+authenticated browser panel. AML 1.21 adds `web.search`, one provider-registry
+tool that merges general web results and dated news feeds with per-family
+fallback, URL deduplication and partial-failure reporting. AML 1.22 expands
+the registry to 52 built-in providers across web search, developer and
+reference sources, academic indexes and world, India, technology, science,
+business and sports RSS feeds, adds provider groups and comma-separated source
+lists, and keeps URL deduplication, per-family fallback and partial-failure
+reporting.
 
 This paper describes the design, the document and execution models, the
 security boundary, and the tradeoffs. The canonical specifications remain the
@@ -95,7 +102,7 @@ name, nodes, and edges:
 
 ```json
 {
-  "aml": "1.20",
+  "aml": "1.22",
   "kind": "agent",
   "id": "daily-digest",
   "name": "Daily digest",
@@ -213,7 +220,7 @@ implemented set includes:
 
 | Area | Abilities |
 | --- | --- |
-| Web | `http.fetch`, `news.headlines`, `browser.fetch` |
+| Web | `web.search`, `http.fetch`, `news.headlines`, `browser.fetch` |
 | Browser panel | `browser.act`, `browser.screenshot`, `browser.dom`, `browser.eval`, `browser.context`, `browser.session` |
 | Transfer | `download.fetch` (parallel ranges, resume, checksum; optional aria2c/axel) |
 | Files | `file.read`, `file.write`, `file.list`, `file.edit`, `file.search`, `file.tree`, `file.delete` |
@@ -567,9 +574,9 @@ behind them.
 
 ## References
 
-1. Mariana. *Agent Management Language (AML) v1.20.*
+1. Mariana. *Agent Management Language (AML) v1.22.*
    [`mariana/agents/specs/AML.md`](../../mariana/agents/specs/AML.md).
-2. Mariana. *Agent Management Protocol (AMP) v1.20.*
+2. Mariana. *Agent Management Protocol (AMP) v1.22.*
    [`mariana/agents/specs/AMP.md`](../../mariana/agents/specs/AMP.md).
 3. Mariana. *Agents in Mariana Studio: AML and AMP.*
    [`docs/agentic.md`](../agentic.md).
@@ -586,7 +593,7 @@ behind them.
   author      = {{Mariana contributors}},
   institution = {Mariana},
   year        = {2026},
-  version     = {2.3.5},
+  version     = {2.3.7},
   url         = {https://github.com/CYFARE/Mariana/blob/main/docs/whitepapers/aml-amp.md}
 }
 ```

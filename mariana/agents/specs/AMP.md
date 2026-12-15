@@ -1,14 +1,14 @@
-# Agent Management Protocol (AMP) v1.20
+# Agent Management Protocol (AMP) v1.22
 
 AMP is the HTTP/JSON protocol for creating, validating, running, testing,
 debugging and scheduling AML agents in Mariana Studio. It is intentionally
 small enough for another LLM to use from a prompt and complete enough for a
 local automation suite.
 
-- Current version: `1.20` (a superset of `1.19`, `1.18`, `1.17`, `1.16`, `1.15`, `1.14`, `1.13`, `1.12`, `1.11`, `1.10`, `1.9`, `1.8`, `1.7`, `1.6`, `1.5`, `1.4`, `1.3`, `1.2`, `1.1` and `1.0`; see [Changes in 1.20](#120))
+- Current version: `1.22` (a superset of `1.21`, `1.20`, `1.19`, `1.18`, `1.17`, `1.16`, `1.15`, `1.14`, `1.13`, `1.12`, `1.11`, `1.10`, `1.9`, `1.8`, `1.7`, `1.6`, `1.5`, `1.4`, `1.3`, `1.2`, `1.1` and `1.0`; see [Changes in 1.22](#122))
 - Transport: HTTP/1.1, JSON bodies, UTF-8
 - Base path: `/api/agents`
-- Language: [Agent Management Language (AML) v1.20](./AML.md)
+- Language: [Agent Management Language (AML) v1.22](./AML.md)
 - Discovery: `GET /api/agents/protocol`
 - Server default: `http://127.0.0.1:8765`
 
@@ -31,8 +31,8 @@ instead of hardcoding the schema.
 ```json
 {
   "protocol": "AMP",
-  "version": "1.20",
-  "aml_version": "1.20",
+  "version": "1.22",
+  "aml_version": "1.22",
   "tool_calling": {
     "formats": ["json", "dsml", "native"],
     "native_backends": ["openai-compatible", "anthropic", "ollama"],
@@ -75,6 +75,9 @@ instead of hardcoding the schema.
                                "params": [{"key": "url", "label": "URL", "type": "template"}]},
                 "news.headlines": {"label": "News headlines", "description": "...", "config": {},
                                    "params": [{"key": "query", "label": "Search or topic", "type": "text"}]},
+                "web.search": {"label": "Web search", "description": "...", "config": {},
+                               "required": ["query"],
+                               "params": [{"key": "query", "label": "Search query", "type": "template"}]},
                 "browser.fetch": {"label": "Headless browser", "description": "...", "config": {},
                                   "params": [{"key": "url", "label": "URL", "type": "template"}]}},
   "swarm": {
@@ -141,6 +144,19 @@ feed (Google News by default) and returns dated headlines with sources and
 links. Public web tools are available to Chat and the IDE; shell access is
 controlled by the server-wide `allow_os_access` setting or
 `MARIANA_AGENT_ALLOW_OS=1` / `MARIANA_AGENT_ALLOW_SHELL=1`.
+
+AMP 1.21 publishes the unified `web.search` ability. It merges general web
+search and dated news feeds through one provider registry, returns
+normalised/deduplicated results, and records per-family fallback failures.
+`news.headlines` remains available as the compatible feed-only path.
+
+AMP 1.22 expands the `web.search` registry to 52 built-in providers, including
+general web search, developer/reference sources, academic indexes and RSS news
+feeds for world, India, technology, science, business and sports. `source`
+accepts provider ids, provider groups and comma-separated provider/group lists;
+discovery publishes the provider metadata and selectable source options in the
+`web.search` parameter schema. The result shape and `news.headlines` are
+unchanged.
 
 ### `GET /api/agents/spec/aml` and `GET /api/agents/spec/amp`
 
@@ -560,8 +576,8 @@ skipped and the run continues.
 - Context grants and the context bank are run-scoped. Handles are opaque, reads
   are size-capped by the pool and never become tool calls, and the bank is
   discarded with the coordinator.
-- `news.headlines` and `http.fetch` reach only public addresses by default.
-  Cloud metadata addresses are always blocked. The server owner may enable OS
+- `web.search`, `news.headlines` and `http.fetch` reach only public addresses
+  by default. Cloud metadata addresses are always blocked. The server owner may enable OS
   access to allow shell commands and private-network targets; a node input or an
   imported AML document cannot widen that permission.
 - Members can use only the tools in their plan. When the node and
@@ -618,8 +634,8 @@ Use `dry_run: true`:
   empty member list and does not plan or spend model calls.
 - `human` nodes do not wait: they use their `default`, else approve / the first
   choice / an empty string.
-- `http.fetch`, `file.write`, `sqlite.query` with `write: true`, `shell.exec`,
-  memory writes and `delay` are skipped.
+- `web.search`, `news.headlines`, `http.fetch`, `file.write`, `sqlite.query`
+  with `write: true`, `shell.exec`, memory writes and `delay` are skipped.
 - `file.read`, `file.list`, `csv.read`, read-only `sqlite.query`, `git.inspect`,
   `math.eval`, `time.now` and expressions still run.
 - The run is persisted with `dry_run: true` for inspection.
@@ -808,6 +824,21 @@ Errors are `{"error": "<actionable detail>", "code": "<coarse code>"}`.
 ---
 
 ## 12. Changes
+
+### 1.22
+
+- Discovery reports `version: "1.22"` and `aml_version: "1.22"`. `web.search`
+  adds 52 built-in providers across web, developer, academic and RSS news
+  sources, provider groups and comma-separated source lists, while keeping the
+  existing response fields and `news.headlines` compatibility path. Existing
+  routes, events and the document schema are unchanged.
+
+### 1.21
+
+- Discovery reports `version: "1.21"` and `aml_version: "1.21"`. The new
+  `web.search` ability is additive; existing routes, events and the document
+  schema are unchanged. Chat, the IDE and swarm retrieval families now offer
+  `web.search` alongside `http.fetch` and `news.headlines`.
 
 ### 1.20
 

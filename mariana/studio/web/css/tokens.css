@@ -84,6 +84,13 @@
   --code-line: #ebebecbf;
   --code-find: #f0c36d66;
   --code-find-current: #e39b3f8c;
+  /* inline agent-edit diff: forest green additions, red removals */
+  --editor-diff-added: #d9eed1;
+  --editor-diff-added-strong: #abd69d;
+  --editor-diff-added-border: #2f7d3a;
+  --editor-diff-deleted: #fbdfe2;
+  --editor-diff-deleted-strong: #f3b2b9;
+  --editor-diff-deleted-border: #b8242f;
 
   /* chat */
   --user-bg: #e8edfb;
@@ -220,6 +227,12 @@
   --code-line: #2f343ebf;
   --code-find: #e5c07b33;
   --code-find-current: #e5c07b66;
+  --editor-diff-added: #253a2c;
+  --editor-diff-added-strong: #2f5a3c;
+  --editor-diff-added-border: #4ea86a;
+  --editor-diff-deleted: #3b2529;
+  --editor-diff-deleted-strong: #5c2b33;
+  --editor-diff-deleted-border: #d65a64;
   --user-bg: #293b5b;
   --user-border: #47679e;
   --user-text: #dce0e5;
@@ -383,6 +396,12 @@
   --editor-bg: #121820;
   --editor-gutter: #121820;
   --editor-active-line: #1d2430bf;
+  --editor-diff-added: #172c22;
+  --editor-diff-added-strong: #1f4431;
+  --editor-diff-added-border: #45a06a;
+  --editor-diff-deleted: #321c22;
+  --editor-diff-deleted-strong: #51242c;
+  --editor-diff-deleted-border: #e06c75;
   --tab-bar-bg: #171d27;
   --ide-sidebar-bg: #171d27;
   --status-bg: #222b3a;

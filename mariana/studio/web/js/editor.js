@@ -101,11 +101,15 @@
     }
     let indentUnit = indentMode === "tab" ? "\t" : " ".repeat(tabSize);
 
+    const gutterReviewInner = Studio.h("div", { class: "code-gutter-review-inner", "aria-hidden": "true" });
+    const gutterReview = Studio.h("div", { class: "code-gutter-review", "aria-hidden": "true" }, gutterReviewInner);
     const gutterCurrent = Studio.h("div", { class: "code-gutter-current", "aria-hidden": "true" });
     const gutterInner = Studio.h("div", { class: "code-gutter-inner", "aria-hidden": "true" });
     const gutter = Studio.h("div", {
       class: "code-gutter", "aria-hidden": "true", title: "Click a line number to select that line",
-    }, gutterCurrent, gutterInner);
+    }, gutterReview, gutterCurrent, gutterInner);
+    const reviewInner = Studio.h("div", { class: "code-review-inner", "aria-hidden": "true" });
+    const reviewLayer = Studio.h("div", { class: "code-review", "aria-hidden": "true" }, reviewInner);
     const highlightInner = Studio.h("div", { class: "code-highlight-inner", "aria-hidden": "true" });
     const highlightLayer = Studio.h("div", { class: "code-highlight", "aria-hidden": "true" }, highlightInner);
     const lineBand = Studio.h("div", { class: "code-line-band", "aria-hidden": "true" });
@@ -125,7 +129,7 @@
     const initialEol = options.eol || detectEol(options.value || "");
     const eolInfo = Studio.h("span", { class: "code-eol", text: initialEol === "\r\n" ? "CRLF" : "LF" });
     const position = Studio.h("span", { class: "code-position numeric", text: "Ln 1, Col 1" });
-    const scroll = Studio.h("div", { class: "code-scroll" }, lineBand, highlightLayer, input);
+    const scroll = Studio.h("div", { class: "code-scroll" }, reviewLayer, lineBand, highlightLayer, input);
     const status = Studio.h("div", { class: "code-status" },
       languageButton, Studio.h("span", { class: "grow" }), selectionInfo, indentButton, eolInfo, position);
     const editor = Studio.h("div", { class: `code-editor${options.readOnly ? " readonly" : ""}` },
@@ -150,9 +154,10 @@
     let gutterDirty = true;
     let checkpoints = [{ line: 0, state: null }];
     let rendered = { first: -1, last: -1, content: -1, decor: -1, language: "", scrollLeft: -1, scrollTop: -1 };
+    let reviewKey = "";
     let currentLine = 0;
     let brackets = [];
-    const review = { added: new Set(), removed: new Set() };
+    const review = { added: new Set(), removed: new Set(), addedSpans: new Map() };
     // Scrolling repaints the visible range; bracket matching only changes with
     // the text, grammar or selection, so those three values key the cache.
     let bracketKey = "";
@@ -372,8 +377,14 @@
 
     function decorationsForLine(line, length) {
       const ranges = [];
-      if (review.added.has(line)) ranges.push({ start: 0, end: length, type: "review-add" });
-      if (review.removed.has(line)) ranges.push({ start: 0, end: length, type: "review-del" });
+      const spans = review.addedSpans.get(line);
+      if (spans) {
+        for (const span of spans) {
+          const start = clamp(Number(span.start) || 0, 0, length);
+          const end = clamp(span.end === undefined ? length : Number(span.end) || 0, 0, length);
+          if (end > start) ranges.push({ start, end, type: "review-word-add" });
+        }
+      }
       const found = find.byLine && find.byLine.get(line);
       if (found) ranges.push(...found);
       for (const bracket of brackets) {
@@ -471,6 +482,53 @@
       }
       highlightInner.replaceChildren(fragment);
       setClass(editor, "overlay", true);
+    }
+
+    function reviewClasses(line) {
+      const added = review.added.has(line);
+      const removed = review.removed.has(line);
+      if (!added && !removed) return "";
+      if (added && removed) return "review-add review-del review-mod";
+      return added ? "review-add" : "review-del";
+    }
+
+    /* Full-row diff backgrounds live in their own virtualised layer so the
+       textarea keeps the real file content, caret and selection untouched. */
+    function renderReview(force = false) {
+      measure();
+      const active = review.added.size || review.removed.size || review.addedSpans.size;
+      if (!active) {
+        if (reviewKey !== "") {
+          reviewInner.replaceChildren();
+          gutterReviewInner.replaceChildren();
+          reviewKey = "";
+        }
+        return;
+      }
+      const { first, last, scrollTop } = visibleRange();
+      const offset = Math.round(paddingTop + first * lineHeight - scrollTop);
+      if (reviewInner.style) reviewInner.style.transform = `translateY(${offset}px)`;
+      if (gutterReviewInner.style) gutterReviewInner.style.transform = `translateY(${offset}px)`;
+      const key = `${first}:${last}:${contentVersion}:${decorVersion}:${lineHeight}`;
+      if (!force && key === reviewKey) return;
+      reviewKey = key;
+      const rows = [];
+      const gutterRows = [];
+      for (let line = first; line < last; line += 1) {
+        const classes = reviewClasses(line);
+        if (!classes) continue;
+        const top = (line - first) * lineHeight;
+        rows.push(Studio.h("div", {
+          class: `code-review-row ${classes}`,
+          style: { top: `${top}px`, height: `${lineHeight}px` },
+        }));
+        gutterRows.push(Studio.h("div", {
+          class: `code-gutter-review-row ${classes}`,
+          style: { top: `${top}px`, height: `${lineHeight}px` },
+        }));
+      }
+      reviewInner.replaceChildren(...rows);
+      gutterReviewInner.replaceChildren(...gutterRows);
     }
 
     function updateBands() {
@@ -573,6 +631,7 @@
 
     function paint(force) {
       renderGutter(Boolean(force));
+      renderReview(Boolean(force));
       cursor();
       renderHighlight(Boolean(force));
       updateBands();
@@ -1534,15 +1593,30 @@
       setEol(eol) {
         eolInfo.textContent = eol === "\r\n" ? "CRLF" : "LF";
       },
-      setReview(addedLines, removedAnchors) {
-        review.added = new Set((addedLines || []).map(line => Math.max(0, (Number(line) || 1) - 1)));
-        review.removed = new Set((removedAnchors || []).map(line => Math.max(0, (Number(line) || 1) - 1)));
+      setReview(addedLines, removedAnchors, details = {}) {
+        const lines = source => new Set((source || []).map(line => Math.max(0, (Number(line) || 1) - 1)));
+        review.added = lines(addedLines);
+        review.removed = lines(removedAnchors);
+        review.addedSpans = new Map();
+        const spans = details && Array.isArray(details.word_spans) ? details.word_spans
+          : details && Array.isArray(details.added_spans) ? details.added_spans : [];
+        for (const span of spans) {
+          if (!span || typeof span !== "object") continue;
+          const line = Math.max(0, (Number(span.line) || 1) - 1);
+          const start = Math.max(0, Number(span.start) || 0);
+          const end = Math.max(start, Number(span.end) || 0);
+          if (end <= start) continue;
+          const list = review.addedSpans.get(line);
+          if (list) list.push({ start, end });
+          else review.addedSpans.set(line, [{ start, end }]);
+        }
         decorVersion += 1;
         paint(false);
       },
       clearReview() {
         review.added.clear();
         review.removed.clear();
+        review.addedSpans.clear();
         decorVersion += 1;
         paint(false);
       },

@@ -14,7 +14,10 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import platform
+import re
 import shutil
+import subprocess
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -24,6 +27,10 @@ HEADLESS_ARGS = ("--disable-dev-shm-usage",)
 # The panel also masks the one automation flag that every page can read.
 PANEL_ARGS = ("--disable-blink-features=AutomationControlled",)
 MAX_DETAIL_CHARS = 600
+_VERSION_TIMEOUT = 5.0
+_CHROME_VERSION = re.compile(r"(\d+\.\d+\.\d+\.\d+)")
+# Probing a binary costs a process start, so remember one answer per path.
+_VERSIONS: dict[str, str] = {}
 _CHROME_NAMES = (
     "google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
     "microsoft-edge", "microsoft-edge-stable", "chrome", "msedge",
@@ -169,6 +176,60 @@ def runtime_ready() -> bool:
     return bool(system_chromium()) or browser_present()
 
 
+def binary_version(binary: str) -> str:
+    """The version reported by a Chrome/Chromium binary, or an empty string.
+
+    ``--version`` is the only way to know the version before a context exists:
+    Playwright expects the user agent at context creation, and exposes the
+    browser version only after it has launched.
+    """
+    path = str(binary or "").strip()
+    if not path:
+        return ""
+    if path in _VERSIONS:
+        return _VERSIONS[path]
+    try:
+        completed = subprocess.run(
+            [path, "--version"], capture_output=True, text=True,
+            timeout=_VERSION_TIMEOUT, check=False)
+    except (OSError, subprocess.SubprocessError):
+        version = ""
+    else:
+        match = _CHROME_VERSION.search(
+            f"{completed.stdout or ''}\n{completed.stderr or ''}")
+        version = match.group(1) if match else ""
+    _VERSIONS[path] = version
+    return version
+
+
+def _ua_platform() -> str:
+    """The platform token Chrome puts in its desktop user agent."""
+    system = platform.system()
+    machine = platform.machine().lower()
+    if system == "Windows":
+        return "Windows NT 10.0; Win64; x64"
+    if system == "Darwin":
+        return "Macintosh; Intel Mac OS X 10_15_7"
+    if machine in {"aarch64", "arm64"}:
+        return "X11; Linux aarch64"
+    return "X11; Linux x86_64"
+
+
+def chrome_user_agent(version: str) -> str:
+    """A desktop Chrome user agent without Playwright's automation marker.
+
+    Playwright's headless Chromium identifies as ``HeadlessChrome`` even in the
+    new headless mode.  Public sites such as x.com answer that UA with HTTP 403,
+    so the panel presents the same UA as the Chrome build it is actually
+    running.  An unknown version yields an empty string and leaves the default.
+    """
+    text = str(version or "").strip()
+    if not text:
+        return ""
+    return (f"Mozilla/5.0 ({_ua_platform()}) AppleWebKit/537.36 "
+            f"(KHTML, like Gecko) Chrome/{text} Safari/537.36")
+
+
 def launch_options(headless: bool = True, executable: str = "",
                    channel: str = "", extra_args: Iterable[str] = ()) -> dict:
     """One ``launch``/``launch_persistent_context`` option set.
@@ -190,10 +251,11 @@ def headless_attempts(executable: str = "",
     """Launch option sets for a headless browser, most faithful first.
 
     Playwright's full Chromium in the new headless mode is preferred over the
-    old headless shell: it reports a normal Chrome user agent and supports the
-    same features as a visible page.  The shell is the compact fallback, and a
-    Chrome or Edge installation is the last resort for machines that installed
-    a browser outside Playwright.
+    old headless shell: it supports the same features as a visible page, even
+    though it still reports a ``HeadlessChrome`` user agent.  The panel
+    overrides that UA with ``chrome_user_agent``; abilities set their own.  The
+    shell is the compact fallback, and a Chrome or Edge installation is the last
+    resort for machines that installed a browser outside Playwright.
     """
     attempts: list[dict] = []
 

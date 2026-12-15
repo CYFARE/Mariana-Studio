@@ -105,7 +105,7 @@
       shell: null,
       body: null,
       observer: null,
-      collapsedButton: null,
+      collapseButtons: [],
       floatButton: null,
     };
 
@@ -173,7 +173,7 @@
       document.body.append(shell);
       state.shell = shell;
       state.body = body;
-      state.collapsedButton = collapse;
+      state.collapseButtons.push(collapse);
       dock.addEventListener("click", () => controller.dock());
       collapse.addEventListener("click", () => controller.toggleCollapsed());
       wireDrag(head);
@@ -184,15 +184,23 @@
       return shell;
     }
 
-    function syncShell() {
-      if (!state.shell) return;
-      state.shell.classList.toggle("collapsed", state.collapsed);
-      if (state.collapsedButton) {
-        state.collapsedButton.setAttribute("aria-expanded", String(!state.collapsed));
-        state.collapsedButton.title = state.collapsed ? `Expand ${title}` : `Collapse ${title}`;
-        state.collapsedButton.setAttribute(
-          "aria-label", state.collapsed ? `Expand ${title}` : `Collapse ${title}`);
+    function paintCollapseButton(button) {
+      if (!button) return;
+      const label = state.collapsed ? `Expand ${title}` : `Collapse ${title}`;
+      const chevron = state.collapsed ? "chevron-right" : "chevron-down";
+      button.setAttribute("aria-expanded", String(!state.collapsed));
+      button.title = label;
+      button.setAttribute("aria-label", label);
+      if (button.dataset.collapseIcon !== chevron) {
+        button.replaceChildren(icon(chevron, "small"));
+        button.dataset.collapseIcon = chevron;
       }
+    }
+
+    function syncShell() {
+      if (state.shell) state.shell.classList.toggle("collapsed", state.collapsed);
+      for (const button of state.collapseButtons) paintCollapseButton(button);
+      if (!state.shell) return;
       if (state.floatButton) {
         state.floatButton.title = state.floating ? `Dock ${title}` : `Float ${title}`;
         state.floatButton.setAttribute(
@@ -436,7 +444,7 @@
           "aria-expanded": "true",
         }, icon("chevron-down", "small"));
         collapseButton.addEventListener("click", () => controller.toggleCollapsed());
-        state.collapsedButton = collapseButton;
+        state.collapseButtons.push(collapseButton);
         controls.append(collapseButton);
       }
     }

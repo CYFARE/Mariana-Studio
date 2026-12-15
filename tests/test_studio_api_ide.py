@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import shlex
 import shutil
@@ -100,6 +101,10 @@ def test_ide_discovery_and_workspace_file_routes(tmp_path):
         assert "go_to_definition" in overview["tool_schemas"]
         assert "permission_request" in overview["event_types"]
         assert "elicitation_request" in overview["event_types"]
+        assert "tool_preview" in overview["event_types"]
+        assert "tool_stop" in overview["event_types"]
+        assert overview["features"]["live_edit_preview"] is True
+        assert overview["features"]["tool_stop"] is True
         assert overview["profiles"] == []
         assert "context_consolidated" in overview["event_types"]
         assert "The **IDE** workspace" in request(base + "/api/ide/spec")
@@ -307,6 +312,42 @@ def test_workspace_operations_context_and_session_crud_routes(tmp_path):
         assert gone["files"] == []
 
 
+def test_tool_stop_route_stops_only_one_running_command(tmp_path, monkeypatch):
+    monkeypatch.setenv("MARIANA_AGENT_ALLOW_SHELL", "1")
+    with studio(tmp_path) as (server, base):
+        workspace = create(base, "tool-stop-route")
+        server.app.ide.gateway = ScriptedGateway([
+            json.dumps({"tool": "shell.exec", "input": {
+                "command": "printf 'route-partial\\n'; sleep 5", "timeout": 20}}),
+            '{"final": "Command stopped."}',
+        ])
+        started = request(base + f"/api/ide/workspaces/{workspace['id']}/runs", {
+            "message": "Run a command", "mode": "auto",
+        })
+        run_id = started["run"]["id"]
+
+        def ready():
+            snapshot = request(base + f"/api/ide/runs/{run_id}")
+            calls = [event for event in snapshot["events"] if event["type"] == "tool_call"]
+            shown = [event for event in snapshot["events"]
+                     if event["type"] == "tool_output"
+                     and "route-partial" in str(event.get("text") or "")]
+            return calls[-1]["call"] if calls and shown else None
+
+        call_id = wait_for(ready, timeout=10)
+        stopped = request(
+            base + f"/api/ide/runs/{run_id}/tools/{call_id}/stop", {}, method="POST")
+        assert stopped["stopped"] is True and stopped["call"] == call_id
+        status, _ = request_error(
+            base + f"/api/ide/runs/{run_id}/tools/missing/stop", {}, method="POST")
+        assert status in {404, 409}
+        final = wait_for_run(base, run_id)
+        assert final["status"] == "completed", final.get("error")
+        results = [event for event in final["events"] if event["type"] == "tool_result"]
+        assert results and results[0]["stopped"] is True
+        assert "route-partial" in (results[0]["output"].get("stdout") or "")
+
+
 def test_run_without_a_chat_model_fails_with_actionable_events(tmp_path):
     with studio(tmp_path) as (server, base):
         server.app.ide.gateway = NoModelGateway()
@@ -407,6 +448,7 @@ def test_review_routes_keep_and_revert_files_and_hunks(tmp_path):
         review = request(base + f"/api/ide/sessions/{session_id}/review")
         assert review["changed"] == 1 and len(review["files"][0]["hunks"]) == 2
         assert review["files"][0]["existed"] is True
+        assert review["files"][0]["word_spans"]
         status, error = request_error(
             base + f"/api/ide/sessions/{session_id}/changes/hunks",
             {"path": "big.py", "action": "delete", "hunks": [0]})
@@ -437,6 +479,43 @@ def test_review_routes_keep_and_revert_files_and_hunks(tmp_path):
         status, error = request_error(
             base + f"/api/ide/sessions/{session_id}/changes/keep", {"path": "missing.py"})
         assert status == 404 and "no pending change" in error["error"]
+
+
+def test_undo_reject_route_restores_the_last_rejected_change(tmp_path):
+    with studio(tmp_path) as (server, base):
+        workspace = create(base, "undo-route")
+        original = "\n".join(f"value-{index:02d}" for index in range(1, 11)) + "\n"
+        request(base + f"/api/ide/workspaces/{workspace['id']}/file", {
+            "path": "big.py", "content": original, "version": "",
+        }, method="PUT")
+        server.app.ide.gateway = ScriptedGateway([
+            '{"tool": "file.edit", "input": {"path": "big.py", '
+            '"old": "value-03", "new": "value-three"}}',
+            '{"final": "Edited one line."}',
+        ])
+        started = request(base + f"/api/ide/workspaces/{workspace['id']}/runs", {
+            "message": "Edit one line", "mode": "edit",
+        })
+        session_id = started["session"]["id"]
+        assert wait_for_run(base, started["run"]["id"])["status"] == "completed"
+
+        reverted = request(base + f"/api/ide/sessions/{session_id}/changes/revert", {
+            "path": "big.py",
+        })
+        assert reverted["reverted"] is True
+        content = request(base + f"/api/ide/workspaces/{workspace['id']}/file?path=big.py")["content"]
+        assert content == original
+
+        undone = request(base + f"/api/ide/sessions/{session_id}/changes/undo-reject", {})
+        assert undone["undone"] is True and undone["paths"] == ["big.py"]
+        assert undone["review"]["changed"] == 1
+        assert undone["review"]["undo_available"] == 0
+        content = request(base + f"/api/ide/workspaces/{workspace['id']}/file?path=big.py")["content"]
+        assert "value-three" in content
+
+        status, error = request_error(
+            base + f"/api/ide/sessions/{session_id}/changes/undo-reject", {})
+        assert status == 404 and "no rejected change" in error["error"]
 
 
 def _git_repo(root):

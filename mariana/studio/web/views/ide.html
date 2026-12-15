@@ -207,16 +207,27 @@
         aria-label="Resize agent panel" aria-controls="ide-agent ide-editor-column" tabindex="0"></div>
 
       <aside id="ide-agent" class="ide-agent" aria-label="Coding agent">
+        <div class="ide-agent-tabs-bar">
+          <div id="ide-agent-tabs" class="ide-agent-tabs" role="tablist" aria-label="Agent tabs"></div>
+          <button id="ide-agent-new-tab" class="icon-button small" type="button"
+            aria-label="New agent tab" title="New agent tab for this project"></button>
+        </div>
         <header class="ide-agent-head">
           <div class="ide-agent-head-main">
             <div class="grow ide-agent-title">
-              <h2 id="ide-session-title">New conversation</h2>
+              <div class="ide-agent-title-row">
+                <h2 id="ide-session-title">New conversation</h2>
+                <button id="ide-session-title-edit" class="icon-button small ide-title-edit" type="button"
+                  aria-label="Rename conversation" title="Rename conversation"></button>
+              </div>
               <p id="ide-agent-status" class="muted tiny">Ask for a change; the agent reads, edits and verifies.</p>
             </div>
             <span id="ide-run-badge" class="badge running hidden"><span class="dot" aria-hidden="true"></span>Running</span>
             <div class="ide-agent-head-actions">
+              <button id="ide-agent-assign" class="icon-button small" type="button" aria-label="Assign project to this agent tab"
+                aria-haspopup="menu" title="Assign a project to this agent tab"></button>
               <button id="ide-follow-agent" class="icon-button small" type="button" aria-label="Follow agent edits" aria-pressed="false"
-                title="Follow agent edits: open and scroll to each changed file"></button>
+                title="Track the agent's location as it reads and edits files"></button>
               <button id="ide-voice-auto" class="icon-button small" type="button" aria-label="Read replies aloud automatically" aria-pressed="false" title="Read replies aloud automatically"></button>
               <button id="ide-agent-layout" class="icon-button small" type="button"
                 aria-label="Move, resize or stack agent panel" aria-haspopup="menu"
@@ -268,14 +279,33 @@
             </div>
             <p id="ide-3d-status" class="sr-only" role="status"></p>
           </div>
-          <div id="ide-transcript" class="ide-transcript" aria-live="polite"></div>
-          <button id="ide-scroll-latest" class="button small ide-scroll-latest hidden" type="button"
-            title="Scroll to the latest output">Jump to latest</button>
+          <div id="ide-thread-search" class="ide-thread-search hidden" role="search" aria-label="Search thread">
+            <input id="ide-thread-search-input" class="ide-thread-search-input" type="search"
+              placeholder="Search thread…" aria-label="Search thread" autocomplete="off" spellcheck="false">
+            <span id="ide-thread-search-count" class="muted tiny numeric" aria-live="polite">0 / 0</span>
+            <button id="ide-thread-search-prev" class="icon-button small" type="button"
+              aria-label="Previous match" title="Previous match (Shift+Enter)"></button>
+            <button id="ide-thread-search-next" class="icon-button small" type="button"
+              aria-label="Next match" title="Next match (Enter / F3)"></button>
+            <button id="ide-thread-search-close" class="icon-button small" type="button"
+              aria-label="Close search" title="Close search (Escape)"></button>
+          </div>
+          <div id="ide-transcript" class="ide-transcript" aria-live="polite" tabindex="0"></div>
+          <div class="ide-scroll-controls">
+            <button id="ide-scroll-user" class="button small ide-scroll-user hidden" type="button"
+              title="Scroll to your most recent message">Recent prompt</button>
+            <button id="ide-scroll-top" class="button small ide-scroll-top hidden" type="button"
+              title="Scroll to the top of the conversation">Scroll to top</button>
+            <button id="ide-scroll-latest" class="button small ide-scroll-latest hidden" type="button"
+              title="Scroll to the latest output">Jump to latest</button>
+          </div>
         </div>
         <div class="ide-compose">
+          <div id="ide-compact-banner" class="ide-compact-banner hidden" role="status"></div>
           <div id="ide-queue" class="ide-queue hidden" role="list" aria-label="Queued messages"></div>
           <div id="ide-context-chips" class="ide-context-chips" role="group" aria-label="Pinned context"></div>
-          <textarea id="ide-message" rows="3" aria-label="Coding task" placeholder="Describe a task. Ctrl+Enter sends; Shift+Enter adds a line." disabled></textarea>
+          <textarea id="ide-message" rows="3" aria-label="Coding task" placeholder="Describe a task. Enter sends; Shift+Enter adds a line." disabled></textarea>
+          <div id="ide-slash-menu" class="ide-slash-menu hidden" role="listbox" aria-label="Slash commands"></div>
           <div id="ide-attachments" class="ide-attachments hidden" role="group" aria-label="Attached files"></div>
           <div class="ide-context-line">
             <span id="ide-context" class="ide-context muted tiny"></span>
@@ -290,6 +320,9 @@
                 aria-haspopup="menu" title="Pin files or folders to the agent context"></button>
               <button id="ide-prompt-menu" class="icon-button small" type="button" aria-label="Prompt presets"
                 aria-haspopup="menu" title="Prompt presets"></button>
+              <button id="ide-compose-expand" class="icon-button small" type="button"
+                aria-label="Expand Message Editor" aria-pressed="false"
+                title="Expand Message Editor (Shift+Alt+Escape)"></button>
               <span class="ide-action-sep" aria-hidden="true"></span>
               <select id="ide-effort" class="ide-effort" aria-label="Reasoning effort" title="Reasoning effort">
                 <option value="">Effort: auto</option>

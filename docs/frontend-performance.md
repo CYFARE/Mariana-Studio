@@ -19,6 +19,9 @@ rules a future change must keep.
 | Highlighter (`js/highlight.js`) | The generic scanner uses typed-array character-class tables for whitespace, operators, word characters and identifier starts, guarded first-character sets for strings and comments, direct identifier scanning, and code-unit string terminators. | Removes per-character regex tests and per-word sticky regexes while producing identical token ranges. |
 | Agent graph (`js/agent-graph.js`) | Tool input/output JSON is fully stringified only when small; a large payload is summarised from its top-level keys because the label keeps 260 characters. | A huge tool result no longer costs a full serialisation per label. |
 | Shared primitives (`js/dom.js`, `js/ui.js`, `js/format.js`) | `h()` iterates own keys instead of allocating entry pairs; meters and progress bars skip identical ARIA, class and width writes; integer counts group digits without the ICU formatter. | Less churn on live dashboard ticks, tables and large renders. |
+| Explorer tree index (`js/views/ide.js`) | A shared path-to-node `Map` answers `findNode` in O(1); lazy folder loads, directory refreshes, unloads and tree replacement keep it in sync. | Expanded-folder restore, watcher folder refreshes, drag/drop and reveal no longer walk the whole tree per lookup. |
+| Syntax token cache (`js/views/ide.js`) | The bounded LRU keys sources directly and stores one token bucket per grammar instead of concatenating a large `grammar + source` key string. | Re-rendering a transcript reuses token ranges without copying the source for a cache key. |
+| Streaming tool output (`js/views/ide.js`) | `paintToolLiveOutput` appends new chunks to the existing text node while the bounded output grows; it replaces the node only when output slides past its cap or resets. | Shell and verify output no longer rebuilds a multi-kilobyte text node on every stream tick. |
 
 ## Measurement protocol
 

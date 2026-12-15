@@ -36,6 +36,13 @@
     }
   }
 
+  /* OAuth sessions carry the browser URL as auth_url; device sessions carry
+     the verification page as verification_url.  Open whichever exists so the
+     link and copy button never act on an empty href. */
+  function loginUrl(session) {
+    return (session && (session.auth_url || session.verification_url)) || "";
+  }
+
   /* The single add/edit endpoint dialog used by every view. */
   async function addEndpointDialog(options = {}) {
     let providers;
@@ -314,13 +321,14 @@
         return;
       }
       const instructions = h("p", { class: "help", text: session.instructions });
-      const link = h("a", {
-        class: "button", href: session.auth_url, target: "_blank", rel: "noopener noreferrer",
-      }, "Open sign-in page");
-      const copy = Studio.ui.button("Copy link", {
+      const authUrl = loginUrl(session);
+      const link = authUrl ? h("a", {
+        class: "button", href: authUrl, target: "_blank", rel: "noopener noreferrer",
+      }, "Open sign-in page") : null;
+      const copy = authUrl ? Studio.ui.button("Copy link", {
         small: true,
-        onclick: () => Studio.copy(session.auth_url, "Sign-in link copied."),
-      });
+        onclick: () => Studio.copy(authUrl, "Sign-in link copied."),
+      }) : null;
       if (session.flow === "oauth_code") {
         const code = h("input", { "data-auth-code": "", placeholder: "Paste the authorization code" });
         const finish = Studio.ui.button("Finish sign-in", {
@@ -505,5 +513,5 @@
     ], { label: "Model providers", align: options.align || "end" });
   }
 
-  Studio.providers = { ensure, addEndpointDialog, menu, refreshCatalog };
+  Studio.providers = { ensure, addEndpointDialog, menu, refreshCatalog, loginUrl };
 })();

@@ -13,12 +13,19 @@ makes the line arithmetic testable in isolation.
 from __future__ import annotations
 
 import re
+from difflib import SequenceMatcher
 from typing import Iterable
 
 _HUNK = re.compile(
     r"^@@ -(?P<old_start>\d+)(?:,(?P<old_count>\d+))? "
     r"\+(?P<new_start>\d+)(?:,(?P<new_count>\d+))? @@"
 )
+
+# Word-level highlighting compares paired lines character by character.  A
+# minified line can be huge, so skip the expensive comparison rather than block
+# the review request; the row-level background still marks the whole line.
+_MAX_WORD_DIFF_LINE = 4000
+_MAX_WORD_SPANS = 4000
 
 
 class HunkConflict(ValueError):
@@ -130,6 +137,56 @@ def removed_anchors(diff: str) -> list[int]:
             elif item.startswith(" "):
                 line += 1
     return sorted(set(anchors))
+
+
+def word_spans(diff: str) -> list[dict]:
+    """Character spans of added text inside replaced lines.
+
+    Each item is ``{"line": new_line, "start": start, "end": end}`` using a
+    one-based new-file line number and zero-based character offsets.  Whole-line
+    additions have no span because the editor already paints the whole row; only
+    paired removed/added lines are compared, so the inline highlight covers just
+    the rewritten words like a word-level diff.
+    """
+    spans: list[dict] = []
+    for hunk in parse_hunks(diff):
+        line = hunk["new_start"]
+        items = hunk["lines"]
+        index = 0
+        while index < len(items) and len(spans) < _MAX_WORD_SPANS:
+            item = items[index]
+            if item.startswith(("-", "+")):
+                old_lines: list[str] = []
+                new_lines: list[str] = []
+                start = line
+                while index < len(items) and (
+                    items[index].startswith(("-", "+")) or items[index].startswith("\\")
+                ):
+                    if items[index].startswith("-"):
+                        old_lines.append(items[index][1:].rstrip("\r\n"))
+                    elif items[index].startswith("+"):
+                        new_lines.append(items[index][1:].rstrip("\r\n"))
+                    index += 1
+                for offset in range(min(len(old_lines), len(new_lines))):
+                    old = old_lines[offset]
+                    new = new_lines[offset]
+                    if len(old) + len(new) > _MAX_WORD_DIFF_LINE:
+                        continue
+                    matcher = SequenceMatcher(None, old, new, autojunk=False)
+                    new_line = start + offset
+                    for tag, _old_start, _old_end, new_start, new_end in matcher.get_opcodes():
+                        if tag in {"replace", "insert"} and new_end > new_start:
+                            spans.append({"line": new_line, "start": new_start, "end": new_end})
+                            if len(spans) >= _MAX_WORD_SPANS:
+                                break
+                    if len(spans) >= _MAX_WORD_SPANS:
+                        break
+                line += len(new_lines)
+                continue
+            if item.startswith(" "):
+                line += 1
+            index += 1
+    return spans
 
 
 def revert_hunks(current_text: str, diff: str, indices: Iterable[int]) -> str:

@@ -45,6 +45,10 @@ MAX_PAGES = 20
 MAX_STORAGE_ITEMS = 500
 MAX_SESSIONS = 50
 FRAME_MAX_AGE = 0.22
+# Interactive actions fail fast on a missing, hidden or inert control instead
+# of burning the whole caller timeout; wait_for and navigation still use the
+# requested timeout.
+ACTION_WAIT_MS = 6_000
 DOM_ACTIONS = frozenset({
     "query", "text", "html", "attribute", "value", "bbox", "set_text", "set_html",
     "insert_html", "set_attribute", "remove_attribute", "fill", "select", "check",
@@ -64,16 +68,95 @@ _SESSION_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,48}\Z")
 _SAFE_SCHEMES = frozenset({"http", "https"})
 _STATE_KEYS = ("url", "title", "headless", "dialog", "viewport")
 
+_LINKS_SCRIPT = r"""
+() => {
+  const out = [];
+  const seen = new Set();
+  const clean = value => String(value || '').replace(/\s+/g, ' ').trim();
+  const quote = value => String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  for (const anchor of document.querySelectorAll('a[href]')) {
+    const href = String(anchor.getAttribute('href') || '').trim();
+    if (!href || href.startsWith('javascript:') || href.startsWith('#') || seen.has(href)) continue;
+    seen.add(href);
+    const text = clean(anchor.innerText || anchor.textContent || '').slice(0, 160);
+    const item = {text: text, href: href.slice(0, 1000)};
+    const id = String(anchor.id || '').trim();
+    const name = String(anchor.getAttribute('name') || '').trim();
+    const aria = String(anchor.getAttribute('aria-label') || '').trim();
+    let selector = '';
+    if (/^[A-Za-z][A-Za-z0-9_-]{0,80}$/.test(id)) selector = '#' + id;
+    else if (name) selector = '[name="' + quote(name.slice(0, 100)) + '"]';
+    else if (aria) selector = '[aria-label="' + quote(aria.slice(0, 120)) + '"]';
+    else if (text) selector = 'text="' + quote(text.slice(0, 100)) + '"';
+    if (selector) item.selector = selector;
+    out.push(item);
+    if (out.length >= 50) break;
+  }
+  return out;
+}
+"""
+
+_FORMS_SCRIPT = r"""
+() => {
+  const out = [];
+  const clean = value => String(value || '').replace(/\s+/g, ' ').trim();
+  const quote = value => String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  for (const control of document.querySelectorAll('input, textarea, select, button')) {
+    const style = window.getComputedStyle(control);
+    const rect = control.getBoundingClientRect();
+    if (!(rect.width > 0 && rect.height > 0) || style.visibility === 'hidden' || style.display === 'none') continue;
+    const tag = String(control.tagName || '').toLowerCase();
+    const type = String(control.getAttribute('type') || '').slice(0, 40);
+    const name = String(control.getAttribute('name') || '').slice(0, 100);
+    const placeholder = String(control.getAttribute('placeholder') || '').slice(0, 160);
+    const rawAria = String(control.getAttribute('aria-label') || '').trim();
+    let label = clean(rawAria).slice(0, 160);
+    if (!label && tag === 'button') label = clean(control.innerText || control.textContent || '').slice(0, 160);
+    const id = String(control.id || '').trim();
+    let selector = '';
+    if (/^[A-Za-z][A-Za-z0-9_-]{0,80}$/.test(id)) selector = '#' + id;
+    else if (name) selector = '[name="' + quote(name) + '"]';
+    else if (rawAria) selector = '[aria-label="' + quote(rawAria.slice(0, 120)) + '"]';
+    else if (label) selector = 'text="' + quote(label.slice(0, 100)) + '"';
+    const item = {tag: tag, type: type, name: name, placeholder: placeholder, label: label};
+    if (control.disabled) item.disabled = true;
+    if (control.inert === true || (control.hasAttribute && control.hasAttribute('inert'))
+        || (control.closest && control.closest('[inert]'))) item.inert = true;
+    if (selector) item.selector = selector;
+    if (item.name || item.placeholder || item.label || selector) out.push(item);
+    if (out.length >= 40) break;
+  }
+  return out;
+}
+"""
+
+_ELEMENT_STATE_SCRIPT = r"""
+(els) => els.slice(0, 50).map((el, index) => {
+  const style = window.getComputedStyle(el);
+  const rect = el.getBoundingClientRect();
+  return {
+    index: index,
+    tag: String(el.tagName || '').toLowerCase(),
+    visible: rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none',
+    enabled: !el.disabled,
+    inert: el.inert === true || (el.hasAttribute && el.hasAttribute('inert'))
+      || !!(el.closest && el.closest('[inert]')),
+    readOnly: !!el.readOnly,
+  };
+})
+"""
+
 
 class _Box:
     """One queued command's result slot."""
 
-    __slots__ = ("event", "value", "error")
+    __slots__ = ("event", "value", "error", "cancelled")
 
     def __init__(self):
         self.event = threading.Event()
         self.value = None
         self.error = None
+        self.cancelled = False
 
 
 def playwright_available() -> bool:
@@ -259,6 +342,7 @@ class PlaywrightEngine:
         self._dialog = ""
         self._last_url = ""
         self._last_title = ""
+        self._user_agent = ""
 
     # -- lifecycle --------------------------------------------------------
     def start(self) -> dict:
@@ -266,6 +350,16 @@ class PlaywrightEngine:
 
         self.profile.mkdir(parents=True, exist_ok=True)
         self._playwright = sync_playwright().start()
+        binary = self.executable
+        if not binary:
+            try:
+                binary = str(getattr(self._playwright.chromium, "executable_path", "") or "")
+            except Exception:  # noqa: BLE001 - a driver without a resolved path
+                binary = ""
+        # Headless Chromium otherwise sends `HeadlessChrome/...`, which sites such
+        # as x.com reject with HTTP 403 before the page can render.
+        self._user_agent = browser_runtime.chrome_user_agent(
+            browser_runtime.binary_version(binary))
         attempts = _launch_attempts(self.headless, self.executable)
         failures = []
         for options in attempts:
@@ -277,6 +371,8 @@ class PlaywrightEngine:
                 "ignore_default_args": ["--enable-automation"],
                 **options,
             }
+            if options["headless"] and self._user_agent:
+                attempt["user_agent"] = self._user_agent
             try:
                 self._context = self._playwright.chromium.launch_persistent_context(**attempt)
                 self.headless = bool(options["headless"])
@@ -422,14 +518,15 @@ class PlaywrightEngine:
         route.continue_()
 
     def _with_guard(self, guard, allow_private: bool, action):
-        if guard is None:
+        if guard is None or allow_private:
             # A normal panel navigation is an explicit opt-in; it lifts any guard
-            # left by an earlier agent call.
+            # left by an earlier agent call.  When private addresses are allowed
+            # the route guard never blocks anything, so skip the settle wait too.
             self._guard = None
             self._allow_private = True
             return action()
         self._guard = guard
-        self._allow_private = bool(allow_private)
+        self._allow_private = False
         try:
             return action()
         finally:
@@ -443,9 +540,6 @@ class PlaywrightEngine:
                     page.wait_for_timeout(250)
             except Exception:  # noqa: BLE001
                 pass
-            if allow_private:
-                self._guard = None
-                self._allow_private = True
 
     # -- navigation -------------------------------------------------------
     def _safe_url(self) -> str:
@@ -476,12 +570,14 @@ class PlaywrightEngine:
 
     @staticmethod
     def _settle(page, timeout_ms: int) -> None:
+        # Real pages poll or stream forever, so network-idle is a short courtesy
+        # wait rather than a multi-second stall before every navigation.
         try:
-            page.wait_for_load_state("networkidle", timeout=min(3_000, timeout_ms))
+            page.wait_for_load_state("networkidle", timeout=min(900, timeout_ms))
         except Exception:  # noqa: BLE001 - many real pages never go network-idle
             pass
         try:
-            page.wait_for_timeout(180)
+            page.wait_for_timeout(120)
         except Exception:  # noqa: BLE001
             pass
 
@@ -556,63 +652,25 @@ class PlaywrightEngine:
 
     @staticmethod
     def _links(page) -> list[dict]:
-        links, seen = [], set()
+        # One page-side pass instead of hundreds of protocol round-trips: reading
+        # every attribute of 200 anchors cost several seconds on a busy page.
         try:
-            anchors = page.locator("a[href]").all()[:200]
+            value = page.evaluate(_LINKS_SCRIPT)
         except Exception:  # noqa: BLE001
-            return links
-        for anchor in anchors:
-            try:
-                href = str(anchor.get_attribute("href") or "").strip()
-                if not href or href.startswith(("javascript:", "#")) or href in seen:
-                    continue
-                seen.add(href)
-                label = " ".join(str(anchor.inner_text() or "").split())[:160]
-                item = {"text": label, "href": href[:1_000]}
-                selector = _control_selector(anchor, label)
-                if selector:
-                    item["selector"] = selector
-                links.append(item)
-            except Exception:  # noqa: BLE001 - a detached node is not fatal
-                continue
-            if len(links) >= 50:
-                break
-        return links
+            return []
+        if not isinstance(value, list):
+            return []
+        return [item for item in value if isinstance(item, dict)][:50]
 
     @staticmethod
     def _forms(page) -> list[dict]:
-        fields = []
         try:
-            controls = page.locator("input, textarea, select, button").all()[:200]
+            value = page.evaluate(_FORMS_SCRIPT)
         except Exception:  # noqa: BLE001
-            return fields
-        for control in controls:
-            try:
-                tag = str(control.evaluate("node => node.tagName") or "").lower()
-                label = " ".join(
-                    str(control.get_attribute("aria-label") or "").split())[:160]
-                if not label and tag == "button":
-                    try:
-                        label = " ".join(str(control.inner_text() or "").split())[:160]
-                    except Exception:  # noqa: BLE001 - a detached node is not fatal
-                        label = ""
-                item = {
-                    "tag": tag,
-                    "type": str(control.get_attribute("type") or "")[:40],
-                    "name": str(control.get_attribute("name") or "")[:100],
-                    "placeholder": str(control.get_attribute("placeholder") or "")[:160],
-                    "label": label,
-                }
-                selector = _control_selector(control, item["label"])
-                if selector:
-                    item["selector"] = selector
-                if item["name"] or item["placeholder"] or item["label"] or selector:
-                    fields.append(item)
-            except Exception:  # noqa: BLE001
-                continue
-            if len(fields) >= 40:
-                break
-        return fields
+            return []
+        if not isinstance(value, list):
+            return []
+        return [item for item in value if isinstance(item, dict)][:40]
 
     def fetch(self, url: str | None = None, guard=None, allow_private: bool = True,
               timeout_ms: int = 30_000, params: dict | None = None) -> dict:
@@ -623,10 +681,78 @@ class PlaywrightEngine:
         result.update({"ok": True, "engine": "panel", "shared": True})
         return result
 
+    @staticmethod
+    def _element_states(page, selector: str) -> list[dict]:
+        states = page.locator(selector).evaluate_all(_ELEMENT_STATE_SCRIPT)
+        return [item for item in states if isinstance(item, dict)] \
+            if isinstance(states, list) else []
+
+    def _action_target(self, page, selector: str, kind: str, timeout_ms: int):
+        """Pick the first actionable match, failing fast on hidden/inert fields.
+
+        A selector that matches a hidden duplicate or an inert field used to
+        wait out the whole caller timeout (60-90 s in real sessions).  Inspect
+        all matches once, prefer a visible enabled control, and explain exactly
+        why none can be used instead of returning Playwright's call log.
+        """
+        requires_visible = kind not in {"upload", "focus", "blur"}
+        locator = page.locator(selector)
+        try:
+            total = int(locator.count())
+        except Exception as failure:  # noqa: BLE001 - an invalid selector is reported
+            raise RuntimeError(
+                f"Invalid selector {selector!r}: {_short_error(failure)}") from None
+        if total == 0:
+            wait_ms = min(max(0, int(timeout_ms)), ACTION_WAIT_MS)
+            try:
+                locator.first.wait_for(state="attached", timeout=wait_ms)
+                total = int(locator.count())
+            except Exception:  # noqa: BLE001
+                raise RuntimeError(
+                    f"No element matches {selector!r} within {wait_ms / 1000:.1f}s; "
+                    "check the selector or use wait_for") from None
+        if total == 0:
+            raise RuntimeError(f"No element matches {selector!r}")
+        try:
+            states = self._element_states(page, selector)
+        except Exception as failure:  # noqa: BLE001
+            raise RuntimeError(
+                f"Invalid selector {selector!r}: {_short_error(failure)}") from None
+        if not states:
+            raise RuntimeError(f"No element matches {selector!r}")
+
+        def problems(item: dict) -> list[str]:
+            reasons = []
+            if requires_visible and not item.get("visible"):
+                reasons.append("hidden")
+            if item.get("inert"):
+                reasons.append("inert (not enabled yet)")
+            if not item.get("enabled", True):
+                reasons.append("disabled")
+            if kind == "fill" and item.get("readOnly"):
+                reasons.append("read-only")
+            return reasons
+
+        details = []
+        for item in states:
+            reasons = problems(item)
+            if not reasons:
+                index = int(item.get("index") or 0)
+                return page.locator(selector).nth(index)
+            details.append(f"#{item.get('index', len(details))} {'/'.join(reasons)}")
+        summary = ", ".join(details[:4])
+        if len(details) > 4:
+            summary += f" (+{len(details) - 4} more)"
+        matched = max(total, len(states))
+        raise RuntimeError(
+            f"Selector {selector!r} matched {matched} element(s), but none are usable "
+            f"for {kind}: {summary}. Wait for the page to update or choose another selector.")
+
     def perform(self, actions: list[dict], timeout_ms: int = 15_000) -> list[dict]:
         page = self.page
         if page is None:
             raise UnavailableError("The browser window was closed")
+        action_timeout = min(int(timeout_ms), ACTION_WAIT_MS)
         results = []
         for index, action in enumerate(actions):
             kind = str(action.get("type") or "") if isinstance(action, dict) else ""
@@ -637,27 +763,33 @@ class PlaywrightEngine:
                 elif kind == "wait_for":
                     page.wait_for_selector(action["selector"], timeout=timeout_ms)
                 elif kind == "click":
-                    page.locator(action["selector"]).first.click(timeout=timeout_ms)
+                    self._action_target(page, action["selector"], kind, timeout_ms).click(
+                        timeout=action_timeout)
                 elif kind == "fill":
-                    page.locator(action["selector"]).first.fill(
-                        action.get("value", ""), timeout=timeout_ms)
+                    self._action_target(page, action["selector"], kind, timeout_ms).fill(
+                        action.get("value", ""), timeout=action_timeout)
                 elif kind == "press":
                     if action.get("selector"):
-                        page.locator(action["selector"]).first.press(
-                            action["key"], timeout=timeout_ms)
+                        self._action_target(
+                            page, action["selector"], kind, timeout_ms).press(
+                                action["key"], timeout=action_timeout)
                     else:
                         page.keyboard.press(action["key"])
                 elif kind == "select":
-                    page.locator(action["selector"]).first.select_option(
-                        action.get("value", ""), timeout=timeout_ms)
+                    self._action_target(page, action["selector"], kind, timeout_ms).select_option(
+                        action.get("value", ""), timeout=action_timeout)
                 elif kind in {"check", "uncheck"}:
-                    getattr(page.locator(action["selector"]).first, kind)(timeout=timeout_ms)
+                    target = self._action_target(page, action["selector"], kind, timeout_ms)
+                    getattr(target, kind)(timeout=action_timeout)
                 elif kind == "hover":
-                    page.locator(action["selector"]).first.hover(timeout=timeout_ms)
+                    self._action_target(page, action["selector"], kind, timeout_ms).hover(
+                        timeout=action_timeout)
                 elif kind == "focus":
-                    page.locator(action["selector"]).first.focus(timeout=timeout_ms)
+                    self._action_target(page, action["selector"], kind, timeout_ms).focus(
+                        timeout=action_timeout)
                 elif kind == "blur":
-                    page.locator(action["selector"]).first.blur(timeout=timeout_ms)
+                    self._action_target(page, action["selector"], kind, timeout_ms).blur(
+                        timeout=action_timeout)
                 elif kind == "scroll":
                     page.mouse.wheel(int(action.get("dx") or 0), int(action.get("dy") or 600))
                 elif kind == "goto":
@@ -670,12 +802,12 @@ class PlaywrightEngine:
                 elif kind == "forward":
                     page.go_forward(wait_until="domcontentloaded", timeout=timeout_ms)
                 elif kind == "upload":
-                    page.locator(action["selector"]).first.set_input_files(
-                        action["path"], timeout=timeout_ms)
+                    self._action_target(page, action["selector"], kind, timeout_ms).set_input_files(
+                        action["path"], timeout=action_timeout)
                 else:
                     raise BadRequestError(f"Unknown browser action {kind!r}")
             except Exception as failure:  # noqa: BLE001 - report the page's own error
-                outcome.update({"ok": False, "error": str(failure)[:500]})
+                outcome.update({"ok": False, "error": _short_error(failure)})
                 results.append(outcome)
                 break
             results.append(outcome)
@@ -823,7 +955,9 @@ class PlaywrightEngine:
         else:
             raise BadRequestError(
                 "Unknown browser input; use click, dblclick, move, scroll, text or key")
-        return self.state()
+        # Input does not change the document title; skip the extra protocol
+        # round-trip that made every click and keystroke feel sluggish.
+        return self._frame_state()
 
     # -- DOM, page JavaScript, tabs and sessions --------------------------
     def _pages(self) -> list:
@@ -1401,7 +1535,10 @@ def _control_selector(control, label: str) -> str:
         if aria:
             return '[aria-label="' + aria.replace('"', '\\"')[:120] + '"]'
         if label:
-            return "text=" + label.replace("\n", " ")[:100]
+            text = " ".join(str(label).split())[:100]
+            if text:
+                escaped = text.replace("\\", "\\\\").replace('"', '\\"')
+                return f'text="{escaped}"'
     except Exception:  # noqa: BLE001
         return ""
     return ""
@@ -1419,6 +1556,13 @@ def _coordinate(value, limit: int) -> float:
 
 def _bounded_int(value, default: int, minimum: int, maximum: int) -> int:
     return bounded_int(value, default, minimum, maximum)
+
+
+def _short_error(failure: Exception) -> str:
+    """One concise line instead of a multiline Playwright call log."""
+    text = str(failure or "").strip()
+    line = next((part.strip() for part in text.splitlines() if part.strip()), "")
+    return (line or type(failure).__name__)[:400]
 
 
 class BrowserService:
@@ -1457,6 +1601,7 @@ class BrowserService:
         self._frame_meta: dict = {}
         self._frame_at = 0.0
         self._frame_busy = False
+        self._working = False
 
     # -- availability and status -----------------------------------------
     def _install_hint(self) -> str:
@@ -1473,7 +1618,6 @@ class BrowserService:
 
     def status(self) -> dict:
         """Cached panel state; never blocks on the browser thread."""
-        hint = self._install_hint()
         with self._lock:
             engine = self._engine
         if engine is not None and not getattr(engine, "running", True):
@@ -1504,6 +1648,11 @@ class BrowserService:
             state = dict(self._state)
             viewport = dict(state.get("viewport") or VIEWPORT)
             profile = self.profile
+            running = bool(self._engine is not None or state.get("running"))
+        # Probing for Playwright and a matching Chromium build touches the filesystem
+        # and imports the driver; a running session is already available and does
+        # not need that probe on every status or input response.
+        hint = "" if running else self._install_hint()
         return {
             **state,
             "available": not hint,
@@ -1606,6 +1755,10 @@ class BrowserService:
             raise UnavailableError(
                 "The browser is busy with another operation; wait for the page to settle") from None
         if not box.event.wait(timeout):
+            # Drop a command the caller already gave up on instead of running it
+            # later (a stale click or a stack of old frame screenshots) and
+            # delaying the next live request.
+            box.cancelled = True
             raise UnavailableError(
                 "The browser did not answer in time; wait for the page to load and try again")
         if box.error is not None:
@@ -1627,6 +1780,11 @@ class BrowserService:
                         pass
                 box.event.set()
                 return
+            if box.cancelled:
+                box.event.set()
+                continue
+            with self._lock:
+                self._working = True
             try:
                 if name == "start":
                     if engine is not None and not getattr(engine, "running", False):
@@ -1685,6 +1843,8 @@ class BrowserService:
                 with self._lock:
                     self._state["last_error"] = str(error)[:600]
             finally:
+                with self._lock:
+                    self._working = False
                 box.event.set()
 
     def _engine_state(self, engine) -> dict:
@@ -1722,7 +1882,7 @@ class BrowserService:
             self._state["last_command_at"] = time.time()
             self._state["last_error"] = ""
             if name in {"navigate", "back", "forward", "reload", "act", "fetch", "shot",
-                        "input", "dom", "evaluate", "context_action", "session_action"}:
+                        "dom", "evaluate", "context_action", "session_action"}:
                 self._frame_at = 0.0  # the next frame must show the new page
 
     # -- navigation used by the panel ------------------------------------
@@ -1752,13 +1912,19 @@ class BrowserService:
             if not self._state.get("running"):
                 raise ConflictError(
                     "The browser is not running; open the browser panel first")
-            if self._frame is not None and time.monotonic() - self._frame_at < FRAME_MAX_AGE:
-                return self._frame, dict(self._frame_meta)
+            cached = self._frame
+            cached_meta = dict(self._frame_meta)
+            if cached is not None and time.monotonic() - self._frame_at < FRAME_MAX_AGE:
+                return cached, cached_meta
             if self._frame_busy:
-                return self._frame, dict(self._frame_meta)
+                return cached, cached_meta
+            if self._working and cached is not None:
+                # A long agent call or navigation owns the worker; show the last
+                # frame immediately instead of blocking an HTTP thread behind it.
+                return cached, cached_meta
             self._frame_busy = True
         try:
-            data, meta = self._submit("frame", timeout=6.0, priority=1)
+            data, meta = self._submit("frame", timeout=2.5, priority=1)
         except UnavailableError:
             with self._lock:
                 cached = self._frame
@@ -1903,9 +2069,13 @@ class BrowserService:
         if action not in SESSION_ACTIONS:
             raise BadRequestError(
                 "Session action must be one of: " + ", ".join(sorted(SESSION_ACTIONS)))
+        storage_actions = {"storage", "set_storage", "remove_storage", "clear_storage"}
         kind = str(params.get("kind") or "local").strip().lower()
         if kind not in {"local", "session"}:
-            raise BadRequestError("kind must be local or session")
+            if action in storage_actions:
+                raise BadRequestError("kind must be local or session")
+            # Cookie actions ignore kind; a caller echoing "cookie" is harmless.
+            kind = "local"
         snapshot = str(params.get("snapshot") or "").strip()
         if snapshot and not _SESSION_NAME.fullmatch(snapshot):
             raise BadRequestError(
@@ -1919,12 +2089,17 @@ class BrowserService:
             raise BadRequestError("set_cookie needs a url or domain")
         if domain and not re.fullmatch(r"\.?[A-Za-z0-9.-]+", domain):
             raise BadRequestError("Cookie domain must be a plain host name")
-        path = str(params.get("path") or "/")[:500]
-        if not path.startswith("/"):
+        raw_path = str(params.get("path") or "/")[:500]
+        if action == "set_cookie" and not raw_path.startswith("/"):
             raise BadRequestError("Cookie path must start with /")
-        same_site = str(params.get("same_site") or "Lax").strip().title()
+        path = raw_path if raw_path.startswith("/") else "/"
+        site_key = str(params.get("same_site") or "Lax").strip().lower().replace("-", "_").replace(" ", "_")
+        same_site = {"lax": "Lax", "strict": "Strict", "none": "None",
+                     "no_restriction": "None", "norestriction": "None",
+                     "unspecified": "Lax", "": "Lax"}.get(site_key, site_key.title())
         if same_site not in {"Lax", "Strict", "None"}:
-            raise BadRequestError("same_site must be Lax, Strict or None")
+            raise BadRequestError(
+                "same_site must be Lax, Strict or None (no_restriction maps to None)")
         expires = _bounded_int(params.get("expires"), -1, -1, 10**10)
         timeout_ms = _bounded_int(params.get("timeout"), 30, 5, 120) * 1_000
         if action in {"save", "restore", "delete"} and not snapshot:

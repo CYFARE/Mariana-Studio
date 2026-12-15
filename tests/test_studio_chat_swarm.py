@@ -519,7 +519,9 @@ def test_web_fetch_stays_public_only(tmp_path):
 
 def test_web_tools_include_news_and_os_access_adds_shell(tmp_path):
     tools = {tool["id"]: tool for tool in tool_definitions(True, False, True)}
-    assert {"http.fetch", "news.headlines"} <= set(tools)
+    assert {"web.search", "http.fetch", "news.headlines"} <= set(tools)
+    assert tools["web.search"]["config"]["region"] == "IN"
+    assert tools["web.search"]["config"]["include_summary"] is True
     assert "shell.exec" not in tools
 
     os_tools = {tool["id"]: tool for tool in tool_definitions(True, False, True, True)}
@@ -528,6 +530,7 @@ def test_web_tools_include_news_and_os_access_adds_shell(tmp_path):
     assert {"file.inspect", "image.inspect", "env.inspect", "code.outline"} <= set(os_tools)
     assert "file.write" in os_tools  # OS access includes workspace writes
     assert os_tools["http.fetch"]["config"]["allow_private"] is True
+    assert os_tools["web.search"]["config"]["allow_private"] is True
     assert os_tools["news.headlines"]["config"]["region"] == "IN"
 
 
@@ -536,7 +539,7 @@ def test_os_access_is_a_server_setting(tmp_path):
                         settings=lambda: {"allow_os_access": True})
     request = service.prepare(chat_config(chat_id="chat-tool08", tools={"files": True}))
     ids = {tool["id"] for tool in request.tools}
-    assert {"shell.exec", "browser.fetch", "file.write", "http.fetch", "news.headlines"} <= ids
+    assert {"shell.exec", "browser.fetch", "file.write", "http.fetch", "web.search", "news.headlines"} <= ids
     assert request.os_access is True and request.allow_write is True
     assert "OS access is enabled" in request.system
 

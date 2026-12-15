@@ -265,7 +265,7 @@ def test_ide_agent_panel_has_clean_composer_and_empty_state_affordances():
     assert 'id="ide-run-badge" class="badge running hidden"' in page
     assert 'class="dot" aria-hidden="true"' in page
     assert 'id="ide-send" class="button primary" type="button" disabled' in page
-    assert 'placeholder="Describe a task. Ctrl+Enter sends; Shift+Enter adds a line." disabled' in page
+    assert 'placeholder="Describe a task. Enter sends; Shift+Enter adds a line." disabled' in page
     assert 'id="ide-agent-toggle"' in page and 'aria-controls="ide-agent"' in page
     css = (WEB / "css/ide.css").read_text(encoding="utf-8")
     assert "@container ide-agent (max-width: 360px)" in css
@@ -1646,6 +1646,33 @@ def test_every_model_picker_uses_the_shared_provider_flow():
     assert "addEndpointDialog" in providers and "Studio.providers =" in providers
 
 
+def test_provider_login_opens_the_verification_url_for_device_sign_ins():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: { api: async () => ({}) } }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const loginUrl = sandbox.window.Studio.providers.loginUrl;
+console.log(JSON.stringify({
+  device: loginUrl({ flow: "device_code", auth_url: "",
+    verification_url: "https://example.com/device?code=ABCD-1234" }),
+  code: loginUrl({ flow: "oauth_code", auth_url: "https://example.com/authorize?state=1",
+    verification_url: "" }),
+  empty: loginUrl({ flow: "device_code", auth_url: "", verification_url: "" }),
+  missing: loginUrl(null),
+}));
+"""
+    result = node_script(script, WEB / "js/providers.js")
+    assert result == {
+        "device": "https://example.com/device?code=ABCD-1234",
+        "code": "https://example.com/authorize?state=1",
+        "empty": "",
+        "missing": "",
+    }
+    source = (WEB / "js/providers.js").read_text(encoding="utf-8")
+    assert "href: authUrl" in source and "Studio.copy(authUrl" in source
+
+
 def test_ide_modules_register_with_the_shared_studio_namespace():
     if not shutil.which("node"):
         pytest.skip("Node.js is not installed")
@@ -2001,7 +2028,7 @@ def test_ide_follows_agent_edits_at_the_changed_line():
     assert "function toggleFollowAgent()" in source
     assert 'Studio.store.set("ide-follow-agent"' in source
     assert "void applyAgentFileChange(project, event);" in source
-    assert "openFile(path, Number(event.line) || 0)" in source
+    assert "openFile(path, Number(event.line) || 0, project)" in source
     assert "focused.focus({ preventScroll: true })" in source
 
 
@@ -2235,6 +2262,34 @@ console.log(JSON.stringify({ afterSave, afterOptOut, f12, shifted }));
         "afterOptOut": 1,
         "f12": 2,
         "shifted": True,
+    }
+
+
+def test_shortcuts_allow_alt_combos_outside_text_fields():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const document = { addEventListener(type, handler) { this.handler = handler; }, hidden: false };
+const sandbox = { window: { Studio: {} }, document, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const Studio = sandbox.window.Studio;
+let count = 0, prevented = 0;
+Studio.shortcut("alt+up", () => { count += 1; });
+function press(target) {
+  document.handler({ key: "ArrowUp", ctrlKey: false, metaKey: false, altKey: true,
+    shiftKey: false, target, preventDefault() { prevented += 1; } });
+}
+press({});
+const afterPanel = { count, prevented };
+const typing = { closest: () => ({ tag: "textarea" }) };
+press(typing);
+const afterTyping = { count, prevented };
+console.log(JSON.stringify({ afterPanel, afterTyping }));
+"""
+    result = node_script(script, WEB / "js/events.js")
+    assert result == {
+        "afterPanel": {"count": 1, "prevented": 1},
+        "afterTyping": {"count": 1, "prevented": 1},
     }
 
 
@@ -3465,6 +3520,104 @@ console.log(JSON.stringify({
     assert result == {"keyword": True, "function": True, "number": True, "brackets": 2}
 
 
+def test_editor_paints_inline_review_rows_and_word_spans():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+class TextNode { constructor(value) { this.textContent = value; this.isText = true; } }
+class Element {
+  constructor(tag) {
+    this.tag = tag; this.children = []; this.listeners = {};
+    this.classList = { toggle() {} }; this.style = {}; this.textContent = "";
+    this.value = ""; this.selectionStart = 0; this.selectionEnd = 0;
+    this.scrollTop = 0; this.scrollLeft = 0; this.clientHeight = 400; this.clientWidth = 800;
+    this.readOnly = false; this.className = "";
+  }
+  append(...nodes) {
+    for (const node of nodes) {
+      if (node === null || node === undefined) continue;
+      if (node.isFragment) this.append(...node.children);
+      else this.children.push(node);
+    }
+  }
+  replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
+  addEventListener(type, handler) { (this.listeners[type] = this.listeners[type] || []).push(handler); }
+  setAttribute(name, value) { this[name] = value; }
+  focus() {}
+}
+const document = {
+  createElement: tag => new Element(tag),
+  createTextNode: value => new TextNode(value),
+  createDocumentFragment: () => { const fragment = new Element("#fragment"); fragment.isFragment = true; return fragment; },
+};
+function h(tag, attributes, ...children) {
+  const element = new Element(tag);
+  Object.assign(element, attributes || {});
+  element.append(...children);
+  return element;
+}
+const Studio = { h };
+const sandbox = { window: { Studio }, document, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const host = new Element("div");
+const editor = Studio.editor.create(host, { value: "alpha\nbeta\ngamma\ndelta\n", language: "Plain text" });
+editor.setReview([2, 4], [3], { word_spans: [{ line: 2, start: 0, end: 4 }] });
+function classes(node, found) {
+  if (node.isText) return found;
+  for (const name of String(node.className || node.class || "").split(/\s+/)) {
+    if (name) found.push(name);
+  }
+  for (const child of node.children || []) classes(child, found);
+  return found;
+}
+function rows(node, found) {
+  if (node.isText) return found;
+  const names = String(node.className || node.class || "").split(/\s+/);
+  if (names.includes("code-review-row")) found.push(names);
+  for (const child of node.children || []) rows(child, found);
+  return found;
+}
+const painted = classes(host, []);
+const rowList = rows(host, []);
+editor.clearReview();
+const cleared = classes(host, []);
+editor.setReview([1], []);
+const legacy = classes(host, []);
+console.log(JSON.stringify({
+  addRows: rowList.filter(names => names.includes("review-add")).length,
+  delRows: rowList.filter(names => names.includes("review-del")).length,
+  word: painted.includes("review-word-add"),
+  layers: painted.includes("code-review") && painted.includes("code-gutter-review"),
+  cleared: !cleared.some(name => name.startsWith("review-")),
+  legacy: legacy.includes("review-add"),
+}));
+"""
+    result = node_script(script, WEB / "js/editor.js")
+    assert result == {
+        "addRows": 2, "delRows": 1, "word": True, "layers": True,
+        "cleared": True, "legacy": True,
+    }
+
+
+def test_ide_inline_review_uses_row_and_word_backgrounds_without_diff_markers():
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    assert "word_spans: file.word_spans" in source
+    assert "diff-marker" not in source
+    editor = (WEB / "js/editor.js").read_text(encoding="utf-8")
+    for marker in ("code-review-row", "code-gutter-review-row", "review-word-add",
+                   "review-mod", "function renderReview"):
+        assert marker in editor, marker
+    css = (WEB / "css/ide.css").read_text(encoding="utf-8")
+    for marker in (".code-review-row.review-add", ".code-review-row.review-del",
+                   ".code-gutter-review-row", ".review-word-add",
+                   ".diff-line.add", ".diff-line.del"):
+        assert marker in css, marker
+    assert ".diff-marker" not in css
+    tokens = (WEB / "css/tokens.css").read_text(encoding="utf-8")
+    for marker in ("--editor-diff-added:", "--editor-diff-deleted:"):
+        assert marker in tokens, marker
+
+
 def test_editor_round_trips_crlf_line_endings():
     script = r"""
 const fs = require("fs"), vm = require("vm");
@@ -3648,7 +3801,7 @@ def test_ide_plan_defaults_collapsed_and_changes_stay_inline():
     source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
     assert re.search(r"planCollapsed:\s*true", source)
     for marker in (
-        "THINKING_LIVE_CHARS", "thinking-live", "thinking-full", "syncLayout",
+        "THINKING_LIVE_CHARS", "thinking-live", "syncLayout",
         'paintTail(lastSource || "")', "Studio.markdown.enhance(body",
         "diagrams: false", "const hasDiff", "has-change",
         "Boolean(pending || ok === false || hasDiff)", 'row.kind || "context"',
@@ -3656,11 +3809,30 @@ def test_ide_plan_defaults_collapsed_and_changes_stay_inline():
         assert marker in source, marker
     css = (WEB / "css/ide.css").read_text(encoding="utf-8")
     for marker in (
-        ".ide-entry.thinking-full", ".ide-thinking.live.expanded",
-        ".ide-thinking.live.expanded .ide-thinking-body", ".diff-line.add",
+        ".ide-entry.live.thinking-live .ide-thinking-body", ".diff-line.add",
         ".diff-line.del", ".diff-line.context",
     ):
         assert marker in css, marker
+
+
+def test_ide_live_thinking_stays_inline_and_does_not_auto_collapse():
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    assert "if (!userSet) setOpen(false);" not in source
+    assert "thinking-full" not in source
+    for marker in (
+        "if (live && !expanded && !userSet) setOpen(true);",
+        'thinkingBlock(entry.text || "", { seconds: entry.seconds, open: true })',
+        'class: "ide-entry thinking live thinking-live"',
+        "scrollTranscript(project);",
+    ):
+        assert marker in source, marker
+    css = (WEB / "css/ide.css").read_text(encoding="utf-8")
+    for stale in (
+        ".ide-entry.thinking-full", ".ide-thinking.live.expanded",
+        ".ide-entry.live.thinking-live { min-height: 100%; }",
+    ):
+        assert stale not in css, stale
+    assert ".ide-thinking-body { max-height: 260px" in css
 
 
 def test_ide_queue_threads_review_and_agent_settings_are_wired():
@@ -3698,6 +3870,71 @@ def test_ide_queue_threads_review_and_agent_settings_are_wired():
     editor = (WEB / "js/editor.js").read_text(encoding="utf-8")
     for marker in ("setReview", "clearReview", "review-add", "review-del"):
         assert marker in editor, marker
+
+
+def test_ide_agent_panel_matches_zed_queue_composer_and_transcript_flow():
+    page = render_index()
+    for dom_id in ("ide-session-title-edit", "ide-scroll-top", "ide-compose-expand"):
+        assert page.count(f'id="{dom_id}"') == 1, dom_id
+    assert 'id="ide-transcript" class="ide-transcript" aria-live="polite" tabindex="0"' in page
+    assert 'id="ide-compose-expand" class="icon-button small"' in page
+    assert 'aria-label="Expand Message Editor" aria-pressed="false"' in page
+    assert 'title="Scroll to the top of the conversation"' in page
+    assert 'placeholder="Describe a task. Enter sends; Shift+Enter adds a line." disabled' in page
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in (
+        "Queued Message", "Clear All", "Send Now", "function clearQueue",
+        "function sendQueuedNow", "function restoreLastQueued", "function firstQueueIndex",
+        "function removeFirstQueued", "function editFirstQueued", "function steerFirstQueued",
+        "function sendNextQueued", "function editQueued", "function updateComposerExpand",
+        "function toggleComposerExpand", "Expand Message Editor", "Minimize Message Editor",
+        "Shift+Alt+Escape", "function handleComposerCommand", "/compact",
+        "Context Compacted", "function messageMenu", "Copy This Agent Response",
+        "Scroll to User Message", "Scroll to Top", "Scroll to Bottom",
+        "Open Thread as Markdown", "function openThreadMarkdown", "function scrollTranscriptBy",
+        "function scrollTranscriptTo", "function startTitleEdit", "ide-title-input",
+        "function selectedTextWithin", 'event.key === "PageDown"', 'event.key === "Home"',
+        'Studio.shortcut("mod+alt+shift+enter"', 'Studio.shortcut("mod+shift+backspace"',
+        'Studio.shortcut("mod+alt+e"', 'Studio.shortcut("mod+alt+s"',
+        'Studio.shortcut("mod+alt+backspace"', "sendMessage({ immediate: true })",
+        "project.queue.unshift(immediate)", "function stopRun",
+        "if (!project.immediate) maybeAutoTitle(project, status);",
+        "project.sending || project.immediate", "function cancelTitleEdit",
+        "input.__cancelled", "The run could not be stopped; your message will send when it finishes.",
+        "Wait for the current message to start before compacting",
+        'if (command === "/compact")',
+        "if (project && !isActive(project)) return;",
+        "(project.queue || []).some(item => !item.steering)",
+        "A message is already waiting to send as soon as the run stops.",
+        "if (project.running && options.immediate && !project.immediate)",
+        "Steer is available while a run is active.",
+        "Scroll to the top to load the earlier user message, then try again.",
+        'const button = isActive(project) ? $("ide-stop") : null;',
+        "if (!project.session || project.session.id === session.id) title.textContent = previous;",
+        "if (existing) {",
+    ):
+        assert marker in source, marker
+    css = (WEB / "css/ide.css").read_text(encoding="utf-8")
+    for marker in (
+        ".ide-queue-head", ".ide-queue-toggle", ".ide-queue-item.next",
+        ".ide-queue-actions", ".ide-queue-steer", ".ide-compose.expanded",
+        ".ide-turn-controls", ".ide-scroll-controls", ".ide-title-edit",
+        ".ide-title-input", ".ide-notice-summary", ".ide-thread-markdown",
+    ):
+        assert marker in css, marker
+
+
+def test_ide_agent_panel_render_paths_are_cached_and_avoid_quadratic_scans():
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in (
+        "function hasEarlierUser", "hasPreviousUser: seenUser",
+        "queueProject === project && queueKey === key",
+        "attachmentsProject === project && attachmentsKey === key",
+        "__composerSizedValue", "__composerExpandedSized",
+        "updateComposerExpand(project, false)",
+    ):
+        assert marker in source, marker
+    assert "transcript.slice(0, position)" not in source
 
 
 def test_ide_closes_permission_and_elicitation_dialogs_when_they_resolve():
@@ -4053,6 +4290,17 @@ def test_chat_swarm_tools_are_scoped_and_opt_in():
     assert "tools: { ...state.tools }" in source
     page = render_index()
     assert 'id="chat-mode-swarm"' in page
+
+
+def test_web_search_ui_renders_merged_results_in_ide_and_chat():
+    ide = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in ('"web.search": "search"', 'case "web.search"',
+                   "ide-search-link", "ide-search-snippet", "providers_used"):
+        assert marker in ide, marker
+    chat = (WEB / "js/views/chat.js").read_text(encoding="utf-8")
+    assert "Fetch public web pages" in chat and "search the web and news" in chat
+    css = (WEB / "css/ide.css").read_text(encoding="utf-8")
+    assert ".ide-search-link" in css and ".ide-search-snippet" in css
 
 
 def test_chat_solo_uses_the_same_conversation_tools():
@@ -4521,7 +4769,7 @@ def test_ide_saves_watch_reloads_and_background_runs_are_state_safe():
         "if (current === sent)",
         "if (!startedDirty && tab.dirty)",
         "const data = tab.kind === \"text\" && !tab.partial",
-        "const active = isActive(project);",
+        "const view = activeWorkspaceView(project);",
         "async function openFile(path, line, target)",
         "openFile(path, 0, project)",
         "openFile(result.path, 0, project)",
@@ -4581,4 +4829,1075 @@ console.log(JSON.stringify({
         "jsxAttr": True,
         "jsxExpression": True,
         "markdownScript": True,
+    }
+
+
+def test_panel_collapse_button_switches_icon_and_label():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+class ClassList {
+  constructor() { this.values = new Set(); }
+  toggle(name, force) {
+    const on = force === undefined ? !this.values.has(name) : Boolean(force);
+    if (on) this.values.add(name); else this.values.delete(name);
+    return on;
+  }
+  add(...names) { for (const name of names) this.values.add(name); }
+  remove(...names) { for (const name of names) this.values.delete(name); }
+  contains(name) { return this.values.has(name); }
+}
+class Element {
+  constructor(tag) {
+    this.tagName = tag;
+    this.children = [];
+    this.attrs = {};
+    this.dataset = {};
+    this.listeners = {};
+    this.classList = new ClassList();
+    this.style = {};
+    this.title = "";
+    this.textContent = "";
+    this.parentNode = null;
+    this.nextSibling = null;
+  }
+  setAttribute(name, value) { this.attrs[name] = String(value); }
+  getAttribute(name) { return name in this.attrs ? this.attrs[name] : null; }
+  append(...nodes) {
+    for (const node of nodes) {
+      if (!node) continue;
+      node.parentNode = this;
+      this.children.push(node);
+    }
+  }
+  replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
+  addEventListener(type, handler) {
+    (this.listeners[type] = this.listeners[type] || []).push(handler);
+  }
+  removeEventListener() {}
+  querySelector(selector) {
+    if (selector === ".ide-browser-head") return this.header || null;
+    return null;
+  }
+  querySelectorAll() { return []; }
+  dispatch(type, event = {}) {
+    for (const handler of this.listeners[type] || []) {
+      handler({ currentTarget: this, target: this, preventDefault() {},
+        stopPropagation() {}, ...event });
+    }
+  }
+}
+const store = {
+  values: {},
+  get(key, fallback) { return key in this.values ? this.values[key] : fallback; },
+  set(key, value) { this.values[key] = value; },
+};
+const document = {
+  body: new Element("body"),
+  querySelector() { return null; },
+  addEventListener() {},
+  removeEventListener() {},
+};
+const window = {
+  innerWidth: 1200,
+  innerHeight: 800,
+  Studio: {
+    store,
+    h(tag, attrs = {}, ...children) {
+      const node = new Element(tag);
+      for (const [key, value] of Object.entries(attrs || {})) {
+        if (key === "class") String(value).split(/\s+/).filter(Boolean).forEach(name => node.classList.add(name));
+        else if (key === "dataset") Object.assign(node.dataset, value);
+        else if (key === "text") node.textContent = value;
+        else if (key === "title") node.title = value;
+        else if (key.startsWith("on") && typeof value === "function") node.addEventListener(key.slice(2), value);
+        else if (value !== undefined && value !== null && value !== false) node.setAttribute(key, value);
+      }
+      node.append(...children);
+      return node;
+    },
+    icon(name) {
+      const node = new Element("svg");
+      node.iconName = name;
+      return node;
+    },
+  },
+  addEventListener() {},
+  removeEventListener() {},
+};
+const sandbox = { window, document, console, requestAnimationFrame: task => { task(); return 1; },
+  cancelAnimationFrame() {}, setTimeout, clearTimeout };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const panel = new Element("section");
+panel.id = "ide-browser";
+const header = new Element("header");
+panel.header = header;
+sandbox.window.Studio.panels.attach(panel, {
+  id: "ide-browser", title: "Browser", controls: ".ide-browser-head",
+  minWidth: 240, minHeight: 160,
+});
+const button = header.children.find(child => child.getAttribute("aria-label") === "Collapse Browser");
+const capture = () => ({
+  icon: button.children[0] && button.children[0].iconName,
+  label: button.getAttribute("aria-label"),
+  expanded: button.getAttribute("aria-expanded"),
+  collapsed: panel.classList.contains("panel-collapsed"),
+});
+const before = capture();
+button.dispatch("click");
+const after = capture();
+button.dispatch("click");
+const restored = capture();
+console.log(JSON.stringify({ before, after, restored }));
+"""
+    result = node_script(script, WEB / "js/panel.js")
+    assert result["before"] == {
+        "icon": "chevron-down", "label": "Collapse Browser",
+        "expanded": "true", "collapsed": False,
+    }
+    assert result["after"] == {
+        "icon": "chevron-right", "label": "Expand Browser",
+        "expanded": "false", "collapsed": True,
+    }
+    assert result["restored"] == {
+        "icon": "chevron-down", "label": "Collapse Browser",
+        "expanded": "true", "collapsed": False,
+    }
+
+
+def test_ide_transcript_loads_older_history_without_jumping_to_the_bottom():
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in (
+        "const SCROLL_TOP_LOAD = 48;",
+        "const MAX_TRANSCRIPT_DOM = 1000;",
+        "function revealOlderEntries",
+        "renderTranscript(project, { preserveScroll: metrics });",
+        "const delta = root.scrollHeight - preserve.height;",
+        "root.scrollTop = Math.max(0, preserve.top + delta);",
+        "if (root.scrollTop <= SCROLL_TOP_LOAD)",
+        "Load ${more} older",
+    ):
+        assert marker in source, marker
+
+
+def test_shortcuts_include_shift_with_alt_combos():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const document = { addEventListener(type, handler) { this.handler = handler; }, hidden: false };
+const sandbox = { window: { Studio: {} }, document, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const Studio = sandbox.window.Studio;
+let count = 0, prevented = 0;
+Studio.shortcut("alt+shift+a", () => { count += 1; });
+document.handler({ key: "A", ctrlKey: false, metaKey: false, altKey: true,
+  shiftKey: true, target: {}, preventDefault() { prevented += 1; } });
+console.log(JSON.stringify({ count, prevented }));
+"""
+    result = node_script(script, WEB / "js/events.js")
+    assert result == {"count": 1, "prevented": 1}
+
+
+def test_ide_thread_search_slash_commands_and_compact_banner_are_wired():
+    page = render_index()
+    for dom_id in ("ide-thread-search", "ide-thread-search-input",
+                   "ide-thread-search-count", "ide-thread-search-prev",
+                   "ide-thread-search-next", "ide-thread-search-close",
+                   "ide-compact-banner", "ide-slash-menu", "ide-scroll-user"):
+        assert f'id="{dom_id}"' in page, dom_id
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in (
+        "function openThreadSearch", "function closeThreadSearch",
+        "function runThreadSearch", "function stepThreadSearch",
+        "function threadSearchRanges", "CSS.highlights", "ide-search-hit",
+        "function scrollToRecentPrompt", 'Studio.shortcut("mod+f"',
+        'Studio.shortcut("f3"', "clearThreadSearchHighlights",
+        "SLASH_COMMANDS", '"/compact"', '"/new"', '"/summary"', '"/help"',
+        "function showSlashMenu", "function hideSlashMenu",
+        "function renderSlashMenu", "function moveSlashSelection",
+        "function chooseSlashCommand", "ide-slash-option-",
+        "function compactProject", "function compactBannerInfo",
+        "function renderCompactBanner", "ide-compact-banner",
+        "auto_consolidate_percent", "compactDismissed", "New from summary",
+        "Compact now",
+    ):
+        assert marker in source, marker
+    css = (WEB / "css/ide.css").read_text(encoding="utf-8")
+    for marker in (
+        "::highlight(ide-thread-search)", ".ide-entry.ide-search-hit.active",
+        ".ide-compact-banner", ".ide-slash-menu", ".ide-slash-item",
+        ".ide-slash-code", ".ide-slash-hint",
+    ):
+        assert marker in css, marker
+
+
+def test_ide_inline_edit_retry_and_review_shortcuts_are_wired():
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in (
+        "function editMessage(project, entry, article)", "ide-inline-edit",
+        "Enter resends", "rewindTo: index", "ide-inline-edit-actions",
+        "ide-inline-edit-hint", "function retryEntry", "userEntryBefore",
+        "Retry Generation", "Regenerate Response",
+        "function keepFocusedChange", "function rejectFocusedChange",
+        "function keepAllChanges", "function rejectAllChanges",
+        "function undoLastReject", "changes/undo-reject", "Undo reject",
+        "function pendingChangeTarget", "dataset: { path, hunk: String(hunk.index) }",
+        'Studio.shortcut("alt+y"', 'Studio.shortcut("mod+alt+y"',
+        'Studio.shortcut("mod+alt+x"', 'Studio.shortcut("alt+shift+y"',
+        'Studio.shortcut("alt+shift+z"', 'Studio.shortcut("alt+shift+u"',
+        'Studio.shortcut("alt+shift+a"', 'Studio.shortcut("alt+shift+q"',
+        'Studio.shortcut("alt+shift+x"', "answerActivePermission",
+        "function activePermissionDialog", "Allow once (Shift+Alt+A)",
+    ):
+        assert marker in source, marker
+    assert "pendingChanges(activeProject()).length" in source
+    assert "Ctrl+Alt+Z" in source and "Reject in a focused review panel" in source
+
+
+def test_ide_worktrees_thread_switching_navigation_and_polish_are_wired():
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in (
+        "function otherSessions", "function cycleRecentThread",
+        'Studio.shortcut("mod+alt+["', 'Studio.shortcut("mod+alt+]"',
+        "function openWorktreePicker", "/api/ide/worktrees?workspace=",
+        "New worktree", "New thread", "Create worktree",
+        "function handleAgentNavigationKey", "Ctrl+Alt+PageUp / PageDown",
+        "Ctrl+Alt+Shift+PageUp / PageDown", "Ctrl+Alt+Home / End",
+        "Ctrl+Alt+Up / Down", "function scrollToRecentPrompt",
+        "ide-scroll-user", "Copy Link", "Copy Code",
+        "function setThreadEmptyState", "empty-thread", "thread-empty",
+        "function cycleAgentMode", "function cycleAgentModel",
+        "function cycleAgentEffort", "function toggleFastMode",
+        'Studio.shortcut("mod+alt+m"', 'Studio.shortcut("mod+alt+l"',
+        'Studio.shortcut("mod+alt+r"', 'Studio.shortcut("mod+alt+f"',
+        "Search this conversation", "Keep focused change",
+        "Reject focused change", "Undo last rejected change",
+    ):
+        assert marker in source, marker
+    css = (WEB / "css/ide.css").read_text(encoding="utf-8")
+    for marker in (
+        ".ide-agent.empty-thread .ide-transcript",
+        ".ide-compose.thread-empty",
+        ".ide-thinking-toggle:hover .icon, .ide-thinking-toggle:focus-visible .icon",
+        ".ide-thinking-toggle .icon { flex: none; opacity: .55;",
+    ):
+        assert marker in css, marker
+
+
+def test_ide_tool_cards_render_zed_style_status_results_and_subagents():
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in (
+        "const STREAMING_TOOLS = new Set", "TOOL_ELAPSED_MIN_SECONDS",
+        "function toolElapsedText", "function toolTruncationText",
+        "function toolOutputNotes", "function markdownOutput",
+        "function openSubagentSession",
+        "const streaming = STREAMING_TOOLS.has(entry.tool) || Boolean(entry.liveOutput);",
+        "ide-tool-pending", "ide-tool-location", "ide-tool-warning-icon",
+        "Copy command", "Open subagent",
+        "Retried after a temporary failure",
+        "Result shortened for the model",
+        "entry.tool === \"code.verify\" || Array.isArray(output.checks)",
+        "entry.tool === \"agent.delegate\"",
+        "entry.tool === \"go_to_definition\"",
+        "entry.tool === \"get_code_actions\" && Array.isArray(output.actions)",
+        "entry.tool === \"skill.search\" && Array.isArray(output.skills)",
+        "entry.tool === \"ask_user\"",
+        "entry.tool === \"git.inspect\"",
+        "startsWith(\"mcp:\")",
+        "startsWith(\"browser.\")",
+        "ide-tool-shell-meta", "exit ${code}", "timeout clamped to ${output.timeout}s",
+        "output.stdout_truncated", "output.stderr_truncated", "output.next_start_line",
+        "target.attempts = Math.max(1, Number(event.attempts) || 1)",
+        "if (!entry.change) parts.append(outputDetails(\"Diff\"",
+        "No definition found for",
+        "Changed files · ${changed.length}",
+        "Working tree clean.",
+        "MCP ·", "openSubagentSession(subagent)",
+        "function rawDetails(label, text, language = \"json\", options = {}) {\n    return h(\"details\", { class: \"ide-tool-io\", open: Boolean(options.open) },",
+    ):
+        assert marker in source, marker
+    css = (WEB / "css/ide.css").read_text(encoding="utf-8")
+    for marker in (
+        ".ide-tool-location.icon-button.small",
+        ".ide-tool-warning-icon",
+        ".ide-tool-pending",
+        ".ide-tool-markdown",
+        ".ide-tool-check > summary",
+        ".ide-tool-skill, .ide-tool-commit",
+        ".ide-tool-shell-meta",
+    ):
+        assert marker in css, marker
+
+
+def test_ide_zed_parity_live_edit_stop_follow_reads_and_explorer_actions():
+    page = render_index()
+    assert 'id="i-crosshair"' in page
+    assert "Track the agent&#x27;s location as it reads and edits files" in page or "Track the agent's location as it reads and edits files" in page
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in (
+        "const EDIT_TOOLS = new Set",
+        'case "tool_preview": {',
+        'case "tool_stop": {',
+        'ide-tool-stop',
+        "Stop this command and keep its output",
+        "Stopped by the user; the command and its children were stopped.",
+        'Studio.ui.badge("Interrupted edit", "warning")',
+        "tools/${encodeURIComponent(entry.call)}/stop",
+        "async function stopTool(project, entry)",
+        "function toolFollowTarget(entry)",
+        "async function followAgentToolResult(project, entry, event)",
+        'entry.tool === "file.read"',
+        'entry.tool === "go_to_definition" && output.found',
+        "void followAgentToolResult(project, target, event);",
+        "function revealActiveInExplorer(project, path)",
+        "revealActiveInExplorer(project, path);",
+        "function openTerminalAt(project, path)",
+        'label: "Open in terminal"',
+        'label: "Open folder in terminal"',
+        '"ide-follow-agent": "crosshair"',
+        'add("Toggle follow agent edits", "Action", "crosshair"',
+        "tool_preview",
+        "entry.stopping",
+    ):
+        assert marker in source, marker
+    css = (WEB / "css/ide.css").read_text(encoding="utf-8")
+    for marker in (
+        ".ide-entry.tool.interrupted",
+        ".ide-entry.tool.stopped",
+        ".ide-tool-stop.button.small",
+    ):
+        assert marker in css, marker
+
+
+def test_ide_agent_tabs_assign_projects_and_keep_per_tab_state():
+    page = render_index()
+    for dom_id in ("ide-agent-tabs", "ide-agent-new-tab", "ide-agent-assign"):
+        assert f'id="{dom_id}"' in page, dom_id
+    assert 'aria-label="Agent tabs"' in page
+    assert 'aria-label="Assign project to this agent tab"' in page
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in (
+        "const AGENT_FIELDS = new Set",
+        "views: new Map(),",
+        "workspaces: new Map(),",
+        "agentTabs: [],",
+        "new Proxy(base, {",
+        "function ensureWorkspace(id)",
+        "function createAgentView(base, descriptor)",
+        "function addAgentTab(workspaceId, options = {})",
+        "function assignViewToWorkspace(viewId, workspaceId)",
+        "function renderAgentTabs()",
+        "function cycleAgentTab(direction = 1)",
+        "async function newAgentTab(workspaceId)",
+        "async function closeAgentTab(viewId)",
+        "async function activateView(viewId)",
+        "function disposeWorkspace(workspaceId)",
+        "function preferredWorkspaceView(workspaceId)",
+        "function rememberAgentTabs()",
+        'Studio.store.set("ide-agent-tabs"',
+        'Studio.store.set("ide-active-agent-tab"',
+        "projectDragWorkspace",
+        "New agent tab for this project",
+        "Assign active agent tab to this project",
+        "Assign project to agent tab",
+        "Open and assign",
+        "agentTabMenu(event, tab)",
+        "ide-project-count",
+        "application/x-ide-workspace",
+        "\"ide-agent-new-tab\": \"plus\"",
+        "\"ide-agent-assign\": \"folder\"",
+        "new Map()",
+    ):
+        assert marker in source, marker
+    assert "state.data" not in source
+    css = (WEB / "css/ide.css").read_text(encoding="utf-8")
+    for marker in (
+        ".ide-agent-tabs-bar",
+        ".ide-agent-tabs ",
+        ".ide-agent-tab ",
+        ".ide-agent-tab.drop-target",
+        ".ide-agent-tab-project",
+        ".ide-project-tab.dragging",
+        ".ide-project-count",
+    ):
+        assert marker in css, marker
+
+
+def test_ide_agent_view_state_isolates_conversations_and_shares_workspace_files():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const source = fs.readFileSync(process.argv[1], "utf8");
+const stored = {};
+const Studio = {
+  store: {
+    get(key, fallback) { return key in stored ? stored[key] : fallback; },
+    set(key, value) { stored[key] = value; },
+    remove(key) { delete stored[key]; },
+    removePrefix() {},
+  },
+  ui: { render() {} },
+  views: { register(name, object) { Studio.__view = object; } },
+  h() { return {}; }, $() { return null; }, api() { return Promise.resolve({}); },
+  format: {}, icon() { return {}; },
+};
+const window = { Studio, addEventListener() {}, requestAnimationFrame(fn) { fn(); return 1; } };
+const document = {
+  body: { classList: { add() {}, remove() {}, toggle() {} } },
+  querySelectorAll() { return []; }, querySelector() { return null; },
+  getElementById() { return null; }, addEventListener() {},
+};
+const sandbox = { window, document, console, Studio, Map, Set, Proxy, Promise,
+  setTimeout, clearTimeout, requestAnimationFrame: window.requestAnimationFrame };
+vm.createContext(sandbox);
+const injected = source.replace(/\}\)\(\);\s*$/, `
+  window.__ide = { state, ensureWorkspace, addAgentTab, createAgentView,
+    viewsForWorkspace, preferredWorkspaceView, rememberAgentTabs, viewAlive };
+})();`);
+vm.runInContext(injected, sandbox);
+const api = window.__ide;
+api.state.info = { workspaces: [{ id: "ws-a", name: "A" }] };
+const base = api.ensureWorkspace("ws-a");
+base.loaded = true;
+const first = api.addAgentTab("ws-a", { sessionId: "s1" });
+const second = api.addAgentTab("ws-a");
+second.activePath = "shared.py";
+first.draft = "part one";
+second.draft = "part two";
+first.sessionId = "s1";
+second.sessionId = "";
+base.activeViewId = second.viewId;
+const preferred = api.preferredWorkspaceView("ws-a") === second;
+api.state.active = first.viewId;
+const activePreferred = api.preferredWorkspaceView("ws-a") === first;
+api.state.projects = ["ws-a"];
+api.rememberAgentTabs();
+const tabs = stored["ide-agent-tabs"];
+console.log(JSON.stringify({
+  distinct: Boolean(first && second && first.viewId !== second.viewId),
+  views: api.viewsForWorkspace("ws-a").length,
+  sharedOpen: first.open === second.open && second.open === base.open,
+  sharedActivePath: first.activePath === "shared.py",
+  drafts: [first.draft, second.draft],
+  sessions: [first.sessionId, second.sessionId],
+  noWorkspaceDraft: !("draft" in base),
+  preferred,
+  activePreferred,
+  alive: api.viewAlive(first),
+  storedTabs: Array.isArray(tabs) ? tabs.length : 0,
+  storedSession: tabs && tabs[0].session,
+}));
+"""
+    result = node_script(script, WEB / "js/views/ide.js")
+    assert result == {
+        "distinct": True,
+        "views": 2,
+        "sharedOpen": True,
+        "sharedActivePath": True,
+        "drafts": ["part one", "part two"],
+        "sessions": ["s1", ""],
+        "noWorkspaceDraft": True,
+        "preferred": True,
+        "activePreferred": True,
+        "alive": True,
+        "storedTabs": 2,
+        "storedSession": "s1",
+    }
+
+
+def test_ide_agent_tabs_guard_reassign_cleanup_and_cross_tab_state():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const source = fs.readFileSync(process.argv[1], "utf8");
+const stored = {};
+const confirmations = [];
+const toasts = [];
+const subscriptions = [];
+const apiCalls = [];
+let confirmResult = true;
+let apiHandler = () => Promise.resolve({});
+
+function fakeElement() {
+  const el = {
+    classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+    dataset: {}, style: {}, children: [], childElementCount: 0,
+    append(...items) { el.children.push(...items); el.childElementCount = el.children.length; },
+    appendChild(item) { el.append(item); },
+    replaceChildren(...items) { el.children = [...items]; el.childElementCount = items.length; },
+    querySelector() { return null; }, querySelectorAll() { return []; },
+    addEventListener() {}, removeEventListener() {}, setAttribute() {}, removeAttribute() {},
+    hasAttribute() { return false; }, focus() {}, select() {}, blur() {}, click() {},
+    contains() { return false; }, closest() { return null; }, getAttribute() { return ""; },
+    remove() {}, scrollIntoView() {}, value: "", textContent: "", title: "",
+    hidden: false, disabled: false, scrollTop: 0, scrollHeight: 0, clientHeight: 0,
+    offsetWidth: 0, offsetHeight: 0,
+  };
+  return el;
+}
+
+const Studio = {
+  store: {
+    get(key, fallback) { return key in stored ? stored[key] : fallback; },
+    set(key, value) { stored[key] = value; },
+    remove(key) { delete stored[key]; },
+    removePrefix() {},
+  },
+  ui: {
+    render() {}, selectOptions() {}, fillModels() {},
+    empty() { return fakeElement(); }, loading() { return fakeElement(); },
+    button() { return fakeElement(); }, badge() { return fakeElement(); },
+  },
+  views: { register(name, object) { Studio.__view = object; } },
+  h() { return fakeElement(); },
+  $() { return fakeElement(); },
+  api(...args) { return apiHandler(...args); },
+  format: { ago() { return ""; }, bytes() { return ""; } },
+  icon() { return fakeElement(); },
+  toast(message) { toasts.push(String(message)); },
+  confirm(options) { confirmations.push(options); return Promise.resolve(confirmResult); },
+  subscribe(url) {
+    subscriptions.push(typeof url === "function" ? url() : url);
+    return { close() {} };
+  },
+  markdown: {},
+  models: { ensure() { return Promise.resolve(); } },
+};
+const window = {
+  Studio, addEventListener() {}, innerWidth: 1200, innerHeight: 800,
+  requestAnimationFrame(fn) { fn(); return 1; },
+};
+const document = {
+  body: { classList: { add() {}, remove() {}, toggle() {} }, append() {} },
+  querySelectorAll() { return []; }, querySelector() { return null; },
+  getElementById() { return null; }, addEventListener() {}, hidden: true,
+  contains() { return false; }, activeElement: null,
+};
+const sandbox = {
+  window, document, console, Studio, Map, Set, Proxy, Promise,
+  setTimeout, clearTimeout, clearInterval,
+  requestAnimationFrame: window.requestAnimationFrame,
+  cancelAnimationFrame() {}, navigator: {},
+};
+vm.createContext(sandbox);
+const injected = source.replace(/\}\)\(\);\s*$/, `
+  window.__ide = { state, ensureWorkspace, addAgentTab, createAgentView,
+    viewsForWorkspace, preferredWorkspaceView, rememberAgentTabs, viewAlive, isActive,
+    assignViewToWorkspace, regenerateTitle, deleteSession, disposeWorkspace,
+    resumeRunningFeeds, loadSession };
+})();`);
+vm.runInContext(injected, sandbox);
+const api = window.__ide;
+
+(async () => {
+  api.state.info = { workspaces: [{ id: "ws-a", name: "A" }, { id: "ws-b", name: "B" }] };
+  api.state.projects = ["ws-a", "ws-b"];
+  const baseA = api.ensureWorkspace("ws-a");
+  const baseB = api.ensureWorkspace("ws-b");
+  baseA.loaded = true;
+  baseB.loaded = true;
+
+  // Moving the last tab out of A creates a fresh tab for A and detaches the old proxy.
+  const first = api.addAgentTab("ws-a");
+  const firstId = first.viewId;
+  api.state.active = "";
+  const moved = await api.assignViewToWorkspace(firstId, "ws-b");
+  const movedView = api.state.views.get(firstId);
+  const replacement = api.viewsForWorkspace("ws-a")[0];
+  const movedTab = api.state.agentTabs.find(tab => tab.id === firstId);
+  api.state.active = firstId;
+  const identity = {
+    moved,
+    noConfirm: confirmations.length === 0,
+    newProxy: movedView !== first && Boolean(movedView),
+    oldDead: api.viewAlive(first) === false && api.isActive(first) === false,
+    newLive: api.viewAlive(movedView) === true && api.isActive(movedView) === true,
+    oldWorkspaceKeepsTab: Boolean(replacement) && replacement.id === "ws-a",
+    assigned: movedTab.workspace === "ws-b",
+    targetHasTab: baseB.views.includes(firstId) && !baseA.views.includes(firstId),
+  };
+  api.state.active = "";
+
+  // A tab with work asks before discarding it; cancelling keeps everything.
+  const second = api.addAgentTab("ws-a");
+  second.draft = "finish the parser";
+  confirmResult = false;
+  const kept = await api.assignViewToWorkspace(second.viewId, "ws-b");
+  const cancelled = {
+    result: kept === false,
+    asked: confirmations.length === 1,
+    mentionsBoth: /A/.test(confirmations[0].message) && /B/.test(confirmations[0].message),
+    stillHome: api.state.views.get(second.viewId) === second
+      && api.state.agentTabs.find(tab => tab.id === second.viewId).workspace === "ws-a",
+    draftKept: second.draft === "finish the parser",
+  };
+  confirmResult = true;
+  const movedSecond = await api.assignViewToWorkspace(second.viewId, "ws-b");
+  const confirmed = {
+    result: movedSecond === true,
+    askedAgain: confirmations.length === 2,
+    fresh: api.state.views.get(second.viewId).draft === "",
+    assigned: api.state.agentTabs.find(tab => tab.id === second.viewId).workspace === "ws-b",
+  };
+
+  // The 16-tab cap blocks a move that would add a replacement tab.
+  const extra = [];
+  for (let index = 0; index < 13; index += 1) extra.push(api.addAgentTab("ws-b"));
+  const soleA = api.viewsForWorkspace("ws-a")[0];
+  soleA.draft = "keep me";
+  const confirmCount = confirmations.length;
+  const capped = await api.assignViewToWorkspace(soleA.viewId, "ws-b");
+  const cap = {
+    total: api.state.agentTabs.length,
+    refused: capped === false,
+    noDialog: confirmations.length === confirmCount,
+    stayed: api.state.agentTabs.find(tab => tab.id === soleA.viewId).workspace === "ws-a",
+    draftKept: soleA.draft === "keep me",
+    toastMentionsCap: toasts.some(message => message.includes("16 agent tabs")),
+  };
+
+  // A late auto-title updates the tab strip data and persisted tab title.
+  soleA.session = { id: "s-title", title: "Old title", transcript: [], changes: {} };
+  soleA.sessionId = "s-title";
+  baseA.sessions = [{ id: "s-title", title: "Old title" }];
+  apiHandler = () => Promise.resolve({ session: {
+    id: "s-title", title: "Fresh title", titled: true, updated: 2, transcript: [], changes: {},
+  } });
+  await api.regenerateTitle(soleA, "s-title", { quiet: true });
+  const storedAfterTitle = stored["ide-agent-tabs"] || [];
+  const title = {
+    session: soleA.session.title,
+    tabTitle: (storedAfterTitle.find(tab => tab.id === soleA.viewId) || {}).title,
+  };
+
+  // Deleting a conversation clears every tab that had it open and refuses while one is busy.
+  const movedOther = api.state.views.get(second.viewId);
+  const shared = () => ({ id: "s-del", title: "Shared", transcript: [], changes: {} });
+  movedView.session = shared();
+  movedView.sessionId = "s-del";
+  movedOther.session = shared();
+  movedOther.sessionId = "s-del";
+  extra[0].sessionId = "s-del";
+  extra[0].session = null;
+  baseB.sessions = [{ id: "s-del", title: "Shared" }];
+  apiHandler = (url, options) => {
+    apiCalls.push({ url, method: (options && options.method) || "GET" });
+    return Promise.resolve({});
+  };
+  movedOther.running = true;
+  const beforeConfirm = confirmations.length;
+  await api.deleteSession(movedView, "s-del");
+  const busy = {
+    refused: confirmations.length === beforeConfirm && apiCalls.length === 0,
+    kept: Boolean(movedView.session) && Boolean(movedOther.session),
+    toast: toasts.some(message => message.includes("Stop the active run")),
+  };
+  movedOther.running = false;
+  confirmResult = true;
+  await api.deleteSession(movedView, "s-del");
+  const deleted = {
+    called: apiCalls.some(call => call.method === "DELETE" && call.url.endsWith("/s-del")),
+    sessionsGone: baseB.sessions.length === 0,
+    firstCleared: movedView.session === null && movedView.sessionId === "",
+    secondCleared: movedOther.session === null && movedOther.sessionId === "",
+    thirdCleared: extra[0].sessionId === "",
+  };
+
+  // A saved conversation that no longer exists clears the tab's stale id.
+  movedView.sessionId = "missing-session";
+  apiHandler = () => Promise.reject({ status: 404, message: "Conversation not found" });
+  await api.loadSession(movedView, "missing-session");
+  const missing = { cleared: movedView.sessionId === "" };
+
+  // Re-entering the IDE resumes every running tab's feed, once each.
+  movedView.running = true;
+  movedView.runId = "run-1";
+  movedView.lastSeq = 4;
+  movedOther.running = true;
+  movedOther.runId = "run-2";
+  movedOther.lastSeq = 7;
+  api.resumeRunningFeeds();
+  api.resumeRunningFeeds();
+  const feeds = {
+    count: subscriptions.length,
+    hasFirst: subscriptions.some(url => url.includes("run-1") && url.includes("since=4")),
+    hasSecond: subscriptions.some(url => url.includes("run-2") && url.includes("since=7")),
+    bothLive: Boolean(movedView.feed) && Boolean(movedOther.feed),
+  };
+
+  // Disposing a workspace releases the tab's wake lock.
+  let released = 0;
+  soleA.wakeLock = { release() { released += 1; return Promise.resolve(); } };
+  const activeClosed = api.disposeWorkspace("ws-a");
+  const disposed = {
+    notActive: activeClosed === false,
+    released,
+    removed: !api.state.views.has(soleA.viewId)
+      && !api.state.workspaces.has("ws-a")
+      && !api.state.projects.includes("ws-a"),
+  };
+
+  console.log(JSON.stringify({ identity, cancelled, confirmed, cap, title, busy, deleted, missing, feeds, disposed }));
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+    result = node_script(script, WEB / "js/views/ide.js")
+    assert result == {
+        "identity": {
+            "moved": True,
+            "noConfirm": True,
+            "newProxy": True,
+            "oldDead": True,
+            "newLive": True,
+            "oldWorkspaceKeepsTab": True,
+            "assigned": True,
+            "targetHasTab": True,
+        },
+        "cancelled": {
+            "result": True,
+            "asked": True,
+            "mentionsBoth": True,
+            "stillHome": True,
+            "draftKept": True,
+        },
+        "confirmed": {
+            "result": True,
+            "askedAgain": True,
+            "fresh": True,
+            "assigned": True,
+        },
+        "cap": {
+            "total": 16,
+            "refused": True,
+            "noDialog": True,
+            "stayed": True,
+            "draftKept": True,
+            "toastMentionsCap": True,
+        },
+        "title": {"session": "Fresh title", "tabTitle": "Fresh title"},
+        "busy": {"refused": True, "kept": True, "toast": True},
+        "deleted": {
+            "called": True,
+            "sessionsGone": True,
+            "firstCleared": True,
+            "secondCleared": True,
+            "thirdCleared": True,
+        },
+        "missing": {"cleared": True},
+        "feeds": {"count": 2, "hasFirst": True, "hasSecond": True, "bothLive": True},
+        "disposed": {"notActive": True, "released": 1, "removed": True},
+    }
+
+
+def test_ide_shared_workspace_ui_follows_the_active_agent_tab():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const source = fs.readFileSync(process.argv[1], "utf8");
+const stored = {};
+const elements = new Map();
+let apiHandler = () => Promise.resolve({});
+
+function makeElement() {
+  const classes = new Set();
+  const el = {
+    classList: {
+      add(...names) { names.forEach(name => classes.add(name)); },
+      remove(...names) { names.forEach(name => classes.delete(name)); },
+      toggle(name, force) {
+        const on = force === undefined ? !classes.has(name) : Boolean(force);
+        if (on) classes.add(name); else classes.delete(name);
+        return on;
+      },
+      contains(name) { return classes.has(name); },
+    },
+    dataset: {}, style: {}, children: [], childElementCount: 0,
+    textContent: "", value: "", title: "", hidden: false, disabled: false,
+    scrollTop: 0, scrollHeight: 0, clientHeight: 0, offsetWidth: 0, offsetHeight: 0,
+    append(...items) {
+      for (const item of items) el.children.push(item);
+      el.childElementCount = el.children.length;
+    },
+    appendChild(item) { el.append(item); return item; },
+    replaceChildren(...items) { el.children = [...items]; el.childElementCount = items.length; },
+    querySelector() { return null; }, querySelectorAll() { return []; },
+    addEventListener() {}, removeEventListener() {}, setAttribute() {}, removeAttribute() {},
+    hasAttribute() { return false; }, focus() {}, select() {}, blur() {}, click() {},
+    contains() { return false; }, closest() { return null; }, getAttribute() { return ""; },
+    remove() {}, scrollIntoView() {},
+  };
+  return el;
+}
+const element = id => {
+  if (!elements.has(id)) elements.set(id, makeElement());
+  return elements.get(id);
+};
+const Studio = {
+  store: {
+    get(key, fallback) { return key in stored ? stored[key] : fallback; },
+    set(key, value) { stored[key] = value; },
+    remove(key) { delete stored[key]; },
+    removePrefix() {},
+  },
+  ui: {
+    render(target, ...items) {
+      if (target && target.replaceChildren) target.replaceChildren(...items);
+      return target || makeElement();
+    },
+    selectOptions() {}, fillModels() {},
+    empty() { const el = makeElement(); el.classList.add("empty"); return el; },
+    loading() { const el = makeElement(); el.classList.add("loading"); return el; },
+    button() { return makeElement(); },
+    badge() { return makeElement(); },
+  },
+  views: { register(name, object) { Studio.__view = object; } },
+  h() { return makeElement(); },
+  $: element,
+  api(...args) { return apiHandler(...args); },
+  format: {
+    ago() { return "now"; }, bytes() { return "0 B"; },
+    compact(value) { return String(value); }, number(value) { return String(value); },
+  },
+  icon() { return makeElement(); },
+  toast() {}, subscribe() { return { close() {} }; },
+  query(params) {
+    const pairs = Object.entries(params || {}).map(([key, value]) =>
+      `${encodeURIComponent(key)}=${encodeURIComponent(String(value ?? ""))}`);
+    return pairs.length ? `?${pairs.join("&")}` : "";
+  },
+  markdown: {}, models: { ensure() { return Promise.resolve(); } },
+};
+const window = {
+  Studio, addEventListener() {}, innerWidth: 1200, innerHeight: 800,
+  requestAnimationFrame(fn) { fn(); return 1; },
+};
+const document = {
+  body: { classList: { add() {}, remove() {}, toggle() {} }, append() {} },
+  querySelectorAll() { return []; }, querySelector() { return null; },
+  getElementById() { return null; }, addEventListener() {}, hidden: true,
+  contains() { return false; }, activeElement: null,
+  createTextNode(text) { return { nodeType: 3, textContent: String(text) }; },
+};
+const sandbox = {
+  window, document, console, Studio, Map, Set, Proxy, Promise,
+  setTimeout, clearTimeout, clearInterval,
+  requestAnimationFrame: window.requestAnimationFrame,
+  cancelAnimationFrame() {}, navigator: {},
+};
+vm.createContext(sandbox);
+const injected = source.replace(/\}\)\(\);\s*$/, `
+  window.__ide = { state, ensureWorkspace, addAgentTab, activeWorkspaceView,
+    appendTerminal, loadSessions, refreshTree, updateDiagnosticsBadge,
+    activePermissionDialog };
+})();`);
+vm.runInContext(injected, sandbox);
+const api = window.__ide;
+
+(async () => {
+  api.state.info = { shell_enabled: true, workspaces: [
+    { id: "ws-a", name: "A" }, { id: "ws-b", name: "B" },
+  ] };
+  api.state.projects = ["ws-a", "ws-b"];
+  const baseA = api.ensureWorkspace("ws-a");
+  api.ensureWorkspace("ws-b");
+  const first = api.addAgentTab("ws-a");
+  const second = api.addAgentTab("ws-a");
+  const other = api.addAgentTab("ws-b");
+  api.state.active = second.viewId;
+  const identity = {
+    background: api.activeWorkspaceView(first) === second,
+    active: api.activeWorkspaceView(second) === second,
+    otherWorkspace: api.activeWorkspaceView(other) === null,
+  };
+
+  // A background tab's terminal output still updates the visible sibling tab.
+  api.appendTerminal(first, "hello\n");
+  const output = element("ide-terminal-output");
+  const shown = () => output.children.map(item => item.textContent || "").join("");
+  const terminalVisible = shown().includes("hello");
+  api.state.active = other.viewId;
+  api.appendTerminal(first, "background\n");
+  const terminalHidden = !shown().includes("background")
+    && String(baseA.terminalOutput).includes("background");
+  api.state.active = second.viewId;
+
+  // The shared session list and diagnostics badge refresh on the active sibling.
+  apiHandler = url => Promise.resolve(url.endsWith("/sessions") ? { sessions: [
+    { id: "s1", title: "Shared", updated: 10, turns: 2, active: false, pinned: false },
+  ] } : {});
+  await api.loadSessions(first);
+  const sidebar = element("ide-sessions");
+  const sessionsVisible = sidebar.childElementCount === 1;
+  baseA.open = [{
+    path: "a.py", kind: "text", diagnosticsStale: false,
+    diagnostics: { issues: [{ severity: "error", message: "boom" }], errors: 1, warnings: 0 },
+  }];
+  baseA.activePath = "a.py";
+  api.updateDiagnosticsBadge(first);
+  const problems = element("ide-status-problems");
+  const diagnosticsVisible = String(problems.textContent).includes("error")
+    && !problems.classList.contains("hidden");
+
+  // A tree refresh from the background tab paints the visible sibling's tree.
+  apiHandler = url => Promise.resolve(url.includes("/tree") ? { children: [] } : {});
+  const tree = element("ide-tree");
+  tree.replaceChildren({ textContent: "old" });
+  await api.refreshTree(first);
+  const treeVisible = tree.childElementCount === 1
+    && Boolean(tree.children[0] && tree.children[0].classList.contains("empty"));
+
+  // A permission dialog opened by a background tab is still the active one.
+  api.state.active = second.viewId;
+  const request = { resolved: false, kind: "permission", view: { dialog: { open: true } } };
+  other.agentDialogs.set("req-1", request);
+  const permissionVisible = api.activePermissionDialog() === request;
+  other.agentDialogs.delete("req-1");
+
+  console.log(JSON.stringify({
+    identity,
+    terminalVisible,
+    terminalHidden,
+    sessionsVisible,
+    diagnosticsVisible,
+    treeVisible,
+    permissionVisible,
+  }));
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+    result = node_script(script, WEB / "js/views/ide.js")
+    assert result == {
+        "identity": {"background": True, "active": True, "otherWorkspace": True},
+        "terminalVisible": True,
+        "terminalHidden": True,
+        "sessionsVisible": True,
+        "diagnosticsVisible": True,
+        "treeVisible": True,
+        "permissionVisible": True,
+    }
+
+
+def test_ide_tree_index_syntax_cache_and_live_output_updates():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const source = fs.readFileSync(process.argv[1], "utf8");
+const Studio = {
+  store: {
+    get(key, fallback) { return fallback; }, set() {}, remove() {}, removePrefix() {},
+  },
+  ui: { render() {} },
+  views: { register(name, object) { Studio.__view = object; } },
+  h() { return {}; }, $() { return null; }, api() { return Promise.resolve({}); },
+  format: {}, icon() { return {}; },
+  highlight: {
+    calls: [],
+    scanLine(line, state, grammar) {
+      Studio.highlight.calls.push(grammar);
+      return { state: null, tokens: [{ start: 0, end: line.length, type: grammar }] };
+    },
+  },
+  markdown: { into() {}, stream() {}, reset() {}, enhance() {} },
+};
+const window = {
+  Studio, addEventListener() {}, requestAnimationFrame(fn) { fn(); return 1; },
+};
+const document = {
+  body: { classList: { add() {}, remove() {}, toggle() {} } },
+  querySelectorAll() { return []; }, querySelector() { return null; },
+  getElementById() { return null; }, addEventListener() {},
+};
+const sandbox = {
+  window, document, console, Studio, Map, Set, Proxy, Promise, WeakMap,
+  setTimeout, clearTimeout, requestAnimationFrame: window.requestAnimationFrame,
+  performance: { now() { return 0; } },
+};
+vm.createContext(sandbox);
+const injected = source.replace(/\}\)\(\);\s*$/, `
+  window.__ide = { ensureWorkspace, findNode, inheritChildren, replaceChildren, clearChildren,
+    reindexTree, treeIndex, syntaxLines,
+    syntaxStats: () => ({ entries: syntaxCacheEntries, chars: syntaxCacheChars,
+      sources: syntaxCache.size }),
+    paintToolLiveOutput };
+})();`);
+vm.runInContext(injected, sandbox);
+const api = window.__ide;
+const base = api.ensureWorkspace("ws");
+base.loaded = true;
+base.treeRoot = [
+  { path: "src", name: "src", type: "dir", children: [], loaded: false },
+  { path: "main.py", name: "main.py", type: "file" },
+];
+base.treeIndex = null;
+const src = api.findNode(base, "src");
+const found = api.findNode(base, "main.py") === base.treeRoot[1];
+api.inheritChildren(base, src, [
+  { path: "src/a.py", name: "a.py", type: "file" },
+  { path: "src/sub", name: "sub", type: "dir", children: [], loaded: false },
+]);
+const child = api.findNode(base, "src/a.py");
+const firstChild = src.children[0];
+api.replaceChildren(base, src, [{ path: "src/b.py", name: "b.py", type: "file" }]);
+const replaced = api.findNode(base, "src/a.py") === null
+  && Boolean(api.findNode(base, "src/b.py"));
+api.clearChildren(base, src);
+const cleared = api.findNode(base, "src/b.py") === null
+  && Boolean(api.findNode(base, "src"));
+base.treeRoot = [{ path: "fresh.py", name: "fresh.py", type: "file" }];
+base.treeIndex = null;
+const reindexed = Boolean(api.findNode(base, "fresh.py"))
+  && api.findNode(base, "src") === null;
+
+const first = api.syntaxLines("x = 1", "python");
+const second = api.syntaxLines("x = 1", "python");
+const pythonCalls = Studio.highlight.calls.length;
+const other = api.syntaxLines("x = 1", "javascript");
+const otherCalls = Studio.highlight.calls.length;
+const cached = first === second && first[0].tokens[0].type === "python"
+  && other[0].tokens[0].type === "javascript" && pythonCalls === 1
+  && otherCalls === 2;
+for (let index = 0; index < 80; index += 1) {
+  api.syntaxLines("const value = " + index + ";", "javascript");
+}
+const stats = api.syntaxStats();
+const bounded = stats.entries <= 24 && stats.chars <= 320000 && stats.entries > 0;
+
+let firstNode = null;
+const pre = {
+  _text: "", sets: 0,
+  get textContent() { return this._text; },
+  set textContent(value) {
+    this.sets += 1;
+    this._text = String(value);
+    firstNode = { nodeType: 3, appendData(text) { pre._text += text; } };
+  },
+  get firstChild() { return firstNode; },
+  classList: { toggle() {} },
+  scrollTop: 0, scrollHeight: 10,
+};
+const card = {
+  open: false,
+  querySelector(selector) { return selector === ".ide-tool-live-pre" ? pre : null; },
+};
+const entry = { liveOutput: "line 1\n" };
+api.paintToolLiveOutput(card, entry);
+const firstPaint = pre.textContent === "line 1\n" && pre.sets === 1;
+entry.liveOutput = "line 1\nline 2\n";
+api.paintToolLiveOutput(card, entry);
+const appended = pre.textContent === "line 1\nline 2\n" && pre.sets === 1;
+entry.liveOutput = "restart\n";
+api.paintToolLiveOutput(card, entry);
+const replacedText = pre.textContent === "restart\n" && pre.sets === 2;
+
+console.log(JSON.stringify({
+  found, childOk: child === firstChild, replaced, cleared, reindexed,
+  cached, bounded, firstPaint, appended, replacedText,
+}));
+"""
+    result = node_script(script, WEB / "js/views/ide.js")
+    assert result == {
+        "found": True,
+        "childOk": True,
+        "replaced": True,
+        "cleared": True,
+        "reindexed": True,
+        "cached": True,
+        "bounded": True,
+        "firstPaint": True,
+        "appended": True,
+        "replacedText": True,
     }

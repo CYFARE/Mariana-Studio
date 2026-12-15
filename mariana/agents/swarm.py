@@ -142,6 +142,7 @@ READ_TOOL_HINTS = {
     "sqlite.query": "One read-only SQLite statement inside the sandbox.",
     "csv.read": "Read a CSV or TSV file as records.",
     "news.headlines": "Read a public RSS/Atom news feed; returns dated headlines with sources and links.",
+    "web.search": "Search the public web and news; returns merged, deduplicated results with links and snippets.",
     "browser.fetch": "Render a page in a headless browser and return its visible text.",
     "skill.search": "Search the installed skill graph for relevant skills.",
     "skill.read": "Load a SKILL.md instruction pack.",
@@ -155,10 +156,10 @@ READ_TOOL_HINTS = {
 CACHEABLE_TOOLS = frozenset({
     "file.read", "file.search", "file.tree", "file.list", "file.inspect",
     "image.inspect", "env.inspect", "code.outline", "code.diagnostics",
-    "git.inspect", "csv.read", "skill.search", "skill.read", "http.fetch",
-    "news.headlines", "browser.fetch",
+    "git.inspect", "csv.read", "skill.search", "skill.read", "web.search",
+    "http.fetch", "news.headlines", "browser.fetch",
 })
-NETWORK_TOOLS = frozenset({"http.fetch", "news.headlines", "browser.fetch"})
+NETWORK_TOOLS = frozenset({"web.search", "http.fetch", "news.headlines", "browser.fetch"})
 TOOL_CACHE_TTL = 120.0
 TOOL_CACHE_NETWORK_TTL = 30.0
 TOOL_CACHE_MAX_ENTRIES = 512
@@ -763,6 +764,11 @@ class SwarmContextBank:
         # A lowercase search haystack costs one join at store time; scanning and
         # re-joining every item on each search was the expensive part.
         self._haystacks: dict[str, str] = {}
+        self._lowered: dict[str, str] = {}
+        # Two members resolving a cached long read used to store the same text
+        # twice; content identity keeps one copy and returns the shared handle.
+        self._by_content: dict[str, str] = {}
+        self._content_keys: dict[str, str] = {}
         self._chars = 0
 
     def put(self, author: str, kind: str, label: str, text, max_chars: int | None = None,
@@ -796,24 +802,38 @@ class SwarmContextBank:
         }
         haystack = " ".join((item["label"], item["kind"], summary,
                              " ".join(anchors), body)).lower()
+        content_key = hashlib.sha1(
+            body.encode("utf-8", "surrogatepass")).hexdigest()
         with self._lock:
+            existing = self._by_content.get(content_key)
+            if existing is not None and existing in self._items:
+                return existing
             while self._order and (self._chars + len(body) > self.max_chars
                                    or len(self._items) >= self.max_items):
                 oldest = self._order.popleft()
                 dropped = self._items.pop(oldest, None)
                 self._haystacks.pop(oldest, None)
+                self._lowered.pop(oldest, None)
+                dropped_key = self._content_keys.pop(oldest, "")
+                if dropped_key and self._by_content.get(dropped_key) == oldest:
+                    self._by_content.pop(dropped_key, None)
                 if dropped:
                     self._chars -= dropped["chars"]
             self._items[handle] = item
             self._order.append(handle)
             self._haystacks[handle] = haystack
+            self._lowered[handle] = body.lower()
+            self._by_content[content_key] = handle
+            self._content_keys[handle] = content_key
             self._chars += len(body)
         return handle
 
     def get(self, handle) -> dict | None:
         with self._lock:
             item = self._items.get(str(handle or ""))
-            return dict(item) if item else None
+            if not item:
+                return None
+            return {**item, "anchors": list(item.get("anchors") or [])}
 
     def handles(self, limit: int = 8) -> list[dict]:
         """Recent handles with metadata only; safe to place in a prompt."""
@@ -838,15 +858,15 @@ class SwarmContextBank:
         if not words:
             return []
         with self._lock:
-            snapshot = [(item, self._haystacks.get(handle, ""))
+            snapshot = [(item, self._haystacks.get(handle, ""),
+                         self._lowered.get(handle, ""))
                         for handle in reversed(self._order)
                         if (item := self._items.get(handle)) is not None]
         rows = []
-        for item, haystack in snapshot:
+        for item, haystack, body in snapshot:
             score = sum(haystack.count(word) for word in words)
             if not score:
                 continue
-            body = item["text"].lower()
             index = min((body.find(word) for word in words if word in body), default=0)
             start = max(0, index - snippet // 3)
             rows.append({**{key: item[key] for key in ("handle", "kind", "label", "chars")},
@@ -1284,6 +1304,7 @@ class SwarmMember:
     result_node_id: str = ""
     trace_count: int = 0
     read_hashes: dict[str, str] = field(default_factory=dict)
+    peer_seen: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self, include_text: bool = False, output_limit: int = 8_000) -> dict:
         item = {
@@ -1841,20 +1862,26 @@ class SwarmCoordinator:
 
         def fetch(item: dict):
             self._check_cancel()
+            arguments = _normalise_tool_arguments("file.read", dict(item["args"]))
+            before_hot = (self._hot_signature("file.read", "file.read", arguments)
+                          if self._hot_scope else "")
+            started = time.monotonic()
             try:
-                observation, ok = self.executor(leader, "file.read", dict(item["args"]))
+                observation, ok = self.executor(leader, "file.read", arguments)
             except (SwarmCancelled, SwarmTimeout):
                 raise
             except Exception as failure:  # noqa: BLE001 - one failed read is not fatal
-                return item["path"], None, False, str(failure)
-            return item["path"], observation, bool(ok), ""
+                return item["path"], None, False, str(failure), arguments, 0.0, ""
+            return (item["path"], observation, bool(ok), "", arguments,
+                    time.monotonic() - started, before_hot)
 
+        revision = self._workspace_revision
         try:
             results = list(self._read_pool.map(fetch, self.planned_reads))
         except (SwarmCancelled, SwarmTimeout):
             raise
         blocks: list[str] = []
-        for path, observation, ok, error in results:
+        for path, observation, ok, error, arguments, elapsed, before_hot in results:
             if not ok or not isinstance(observation, dict):
                 if error:
                     self.warnings.append(f"Parallel read of {path} failed: {error}")
@@ -1863,6 +1890,31 @@ class SwarmCoordinator:
             if not isinstance(content, str) or not content:
                 continue
             blocks.append(f"### {path}\n{content[:4_000]}")
+            # Seed the same run cache the members use, so a member that still
+            # asks for a planned file gets a cache hit instead of a second read.
+            try:
+                encoded = json.dumps(observation, ensure_ascii=False, default=str,
+                                     separators=(",", ":"))
+            except (TypeError, ValueError):
+                encoded = json.dumps(str(observation), ensure_ascii=False)
+            if (revision == self._workspace_revision
+                    and len(encoded) <= TOOL_CACHE_MAX_RESULT):
+                arguments_json = json.dumps(
+                    arguments, sort_keys=True, default=str, ensure_ascii=False,
+                    separators=(",", ":"))
+                signature = self._tool_signature("file.read", arguments_json)
+                digest = hashlib.sha256(signature.encode("utf-8")).hexdigest()
+                cache_key = self._tool_cache_key(
+                    "file.read", "file.read", digest, revision)
+                self._store_tool_cache(cache_key, encoded, elapsed, TOOL_CACHE_TTL)
+                if (before_hot and self._hot_scope
+                        and self._hot_signature("file.read", "file.read",
+                                                arguments) == before_hot):
+                    hot_key = TOOL_HOT_CACHE.key(
+                        self._hot_scope, "file.read", before_hot, arguments,
+                        digest=digest)
+                    TOOL_HOT_CACHE.put(hot_key, encoded, elapsed=elapsed,
+                                       ttl=TOOL_CACHE_TTL)
             if self.shared_memory:
                 key = "read." + re.sub(r"[^A-Za-z0-9._-]+", "_", path)[:60]
                 try:
@@ -2286,11 +2338,11 @@ class SwarmCoordinator:
             else:
                 chosen = [tool["id"] for tool in self.tools]
             # A web researcher gets the whole retrieval family, not one feed.  A
-            # leader that names only news.headlines must not leave the member with
-            # no fallback when that feed is empty or blocked.
-            web_family = {"news.headlines", "http.fetch", "browser.fetch"}
+            # leader that names only web.search or news.headlines must not leave
+            # the member with no fallback when that source is empty or blocked.
+            web_family = {"web.search", "news.headlines", "http.fetch", "browser.fetch"}
             if set(chosen) & web_family:
-                for extra in ("news.headlines", "http.fetch", "browser.fetch"):
+                for extra in ("web.search", "news.headlines", "http.fetch", "browser.fetch"):
                     if extra in available and extra not in chosen:
                         chosen.append(extra)
             # A member told to leave a note on the blackboard needs the write tool.
@@ -3688,22 +3740,33 @@ class SwarmCoordinator:
             edge_kind = "proves" if kind == "finding" else edge_kind
         if parent and self._graph.get(parent) is None:
             parent = member.intent_id if kind in {"fact", "finding", "hint"} else ""
-        existing = self._graph.find_claim(kind, label, body, author=member.id)
-        if existing is not None:
+        # Two members can add the same fact at the same instant.  Keep the
+        # find-or-add atomic under the mission lock so only one node is created;
+        # timeline/event delivery happens after the lock is released.
+        with self._mission_lock:
+            existing = (self._graph.find_claim(kind, label, body, author=member.id)
+                        or self._graph.find_similar_claim(kind, label, body))
             changed = False
-            for ref in refs:
-                changed = self._graph.anchor(existing["id"], ref) or changed
-            if parent:
-                changed = self._graph.add_edge(parent, existing["id"], edge_kind) or changed
+            node = existing
+            if existing is not None:
+                changed = self._graph.corroborate(
+                    existing["id"], member.id, parent=parent,
+                    edge_kind=edge_kind, anchors=refs)
+            else:
+                node = self._graph.add_node(
+                    kind, label, body, author=member.id, round_no=self.round,
+                    status=status, anchors=refs, parent=parent, edge_kind=edge_kind)
+        if existing is not None:
             if changed:
                 self._timeline.record(
                     "node", f"{member.label} reconfirmed {existing['id']}: {label}",
                     actor=member.id, ref=existing["id"], round_no=self.round)
                 self._emit_mission(f"{member.label} reconfirmed a {kind}", debounce=True)
+            if existing["author"] and existing["author"] != member.id:
+                return (f"Mission {kind} {existing['id']} is already recorded by "
+                        f"{existing['author']}: {label}. Your anchors and lineage edge "
+                        "were attached as corroboration instead of duplicating the claim.")
             return f"Mission {kind} {existing['id']} is already recorded: {label}."
-        node = self._graph.add_node(
-            kind, label, body, author=member.id, round_no=self.round,
-            status=status, anchors=refs, parent=parent, edge_kind=edge_kind)
         self._timeline.record(
             "node", f"{member.label} added {kind} {node['id']}: {label}",
             actor=member.id, ref=node["id"], round_no=self.round)
@@ -4187,6 +4250,36 @@ class SwarmCoordinator:
             return ""
         return file_signature(candidate)
 
+    @staticmethod
+    def _tool_signature(tool_id: str, arguments_json: str) -> str:
+        return ('{"input":' + arguments_json + ',"tool":'
+                + json.dumps(tool_id, ensure_ascii=False) + '}')
+
+    @staticmethod
+    def _is_network_tool(tool_id: str, tool_type: str) -> bool:
+        return tool_id in NETWORK_TOOLS or tool_type in NETWORK_TOOLS
+
+    def _tool_cache_key(self, tool_id: str, tool_type: str, digest: str,
+                        revision: int | None = None) -> str:
+        if self._is_network_tool(tool_id, tool_type):
+            return f"net:{digest}"
+        current = self._workspace_revision if revision is None else revision
+        return f"ws{current}:{digest}"
+
+    def _store_tool_cache(self, key: str, encoded: str, elapsed: float,
+                          ttl: float) -> None:
+        entry = (time.monotonic() + ttl, True, encoded, float(elapsed))
+        with self._tool_cache_lock:
+            old = self._tool_cache.pop(key, None)
+            if old is not None:
+                self._tool_cache_chars -= len(old[2])
+            self._tool_cache[key] = entry
+            self._tool_cache_chars += len(encoded)
+            while (len(self._tool_cache) > TOOL_CACHE_MAX_ENTRIES
+                   or self._tool_cache_chars > TOOL_CACHE_MAX_CHARS):
+                _, dropped = self._tool_cache.popitem(last=False)
+                self._tool_cache_chars -= len(dropped[2])
+
     def _tool_cache_begin(self, key: str):
         """Return ``(entry, event, leader)``; the first caller runs the tool."""
         now = time.monotonic()
@@ -4195,8 +4288,9 @@ class SwarmCoordinator:
             if entry is not None:
                 if entry[0] > now:
                     self._tool_cache.move_to_end(key)
-                    self._tool_stats["hits"] += 1
-                    self._tool_stats["saved_seconds"] += entry[3]
+                    with self._tool_stats_lock:
+                        self._tool_stats["hits"] += 1
+                        self._tool_stats["saved_seconds"] += entry[3]
                     return entry, None, False
                 self._tool_cache.pop(key, None)
                 self._tool_cache_chars -= len(entry[2])
@@ -4205,7 +4299,8 @@ class SwarmCoordinator:
                 return None, event, False
             event = threading.Event()
             self._tool_inflight[key] = event
-            self._tool_stats["misses"] += 1
+            with self._tool_stats_lock:
+                self._tool_stats["misses"] += 1
             return None, event, True
 
     def _tool_cache_wait(self, key: str, event: threading.Event):
@@ -4218,30 +4313,23 @@ class SwarmCoordinator:
             entry = self._tool_cache.get(key)
             if entry is not None and entry[0] > time.monotonic():
                 self._tool_cache.move_to_end(key)
-                self._tool_stats["hits"] += 1
-                self._tool_stats["saved_seconds"] += entry[3]
+                with self._tool_stats_lock:
+                    self._tool_stats["hits"] += 1
+                    self._tool_stats["saved_seconds"] += entry[3]
                 return entry
         return None
 
     def _tool_cache_finish(self, key: str, event: threading.Event, *, encoded: str | None,
-                           elapsed: float, ok: bool, tool_id: str, revision: int) -> None:
+                           elapsed: float, ok: bool, tool_id: str, revision: int,
+                           tool_type: str = "") -> None:
+        network = self._is_network_tool(tool_id, tool_type or self._tool_type(tool_id))
         store = bool(ok and encoded is not None and len(encoded) <= TOOL_CACHE_MAX_RESULT)
-        if store and tool_id not in NETWORK_TOOLS and revision != self._workspace_revision:
+        if store and not network and revision != self._workspace_revision:
             store = False  # a write landed while this read was in flight
         try:
             if store:
-                ttl = TOOL_CACHE_NETWORK_TTL if tool_id in NETWORK_TOOLS else TOOL_CACHE_TTL
-                entry = (time.monotonic() + ttl, True, encoded, float(elapsed))
-                with self._tool_cache_lock:
-                    old = self._tool_cache.pop(key, None)
-                    if old is not None:
-                        self._tool_cache_chars -= len(old[2])
-                    self._tool_cache[key] = entry
-                    self._tool_cache_chars += len(encoded)
-                    while (len(self._tool_cache) > TOOL_CACHE_MAX_ENTRIES
-                           or self._tool_cache_chars > TOOL_CACHE_MAX_CHARS):
-                        _, dropped = self._tool_cache.popitem(last=False)
-                        self._tool_cache_chars -= len(dropped[2])
+                ttl = TOOL_CACHE_NETWORK_TTL if network else TOOL_CACHE_TTL
+                self._store_tool_cache(key, encoded, elapsed, ttl)
         finally:
             with self._tool_cache_lock:
                 self._tool_inflight.pop(key, None)
@@ -4409,8 +4497,7 @@ class SwarmCoordinator:
             arguments, sort_keys=True, default=str, ensure_ascii=False,
             separators=(",", ":"),
         )
-        signature = ('{"input":' + arguments_json + ',"tool":'
-                     + json.dumps(tool_id, ensure_ascii=False) + '}')
+        signature = self._tool_signature(tool_id, arguments_json)
         with self._tool_stats_lock:
             duplicate_counts[signature] = duplicate_counts.get(signature, 0) + 1
             duplicate_count = duplicate_counts[signature]
@@ -4419,7 +4506,6 @@ class SwarmCoordinator:
                    input=json_safe(arguments, 1_500), iteration=iteration,
                    phase=member.phase, round=self.round,
                    message=f"{member.label} is using {tool_id}")
-        tool_type = self._tool_type(tool_id)
         retryable = (tool_id not in WRITE_TOOLS and tool_type not in WRITE_TOOLS
                      and tool_id not in WRITE_ABILITY_TYPES
                      and tool_type not in WRITE_ABILITY_TYPES)
@@ -4429,7 +4515,7 @@ class SwarmCoordinator:
                          if self._hot_scope else "")
         digest = (hashlib.sha256(signature.encode("utf-8")).hexdigest()
                   if (cacheable or hot_signature) else "")
-        cache_key = (f"{'net' if tool_id in NETWORK_TOOLS else f'ws{self._workspace_revision}'}:{digest}"
+        cache_key = (self._tool_cache_key(tool_id, tool_type, digest)
                      if cacheable else "")
         hot_key = (TOOL_HOT_CACHE.key(self._hot_scope, tool_type or tool_id,
                                       hot_signature, arguments, digest=digest)
@@ -4544,7 +4630,7 @@ class SwarmCoordinator:
                     self._tool_cache_finish(
                         cache_key, cache_event, encoded=encoded,
                         elapsed=time.monotonic() - started, ok=ok,
-                        tool_id=tool_id, revision=cache_revision,
+                        tool_id=tool_id, revision=cache_revision, tool_type=tool_type,
                     )
             if (ok and hot_key and encoded is not None
                     and self._hot_signature(tool_id, tool_type, arguments) == hot_signature):
@@ -5935,15 +6021,17 @@ class SwarmCoordinator:
                    "as the goal needs (up to the limit), and give each one the tools its task "
                    "needs. ")
                 + ("For a broad researcher, set tools to [\"*\"] so it can choose among every "
-                   "granted tool, including http.fetch, browser.fetch, shell.exec and alternate "
-                   "news sources. Do not give a researcher only one retrieval tool. ")
-                + ("For live news or any web-research goal, plan two independent collectors "
-                   "using different retrieval paths (news.headlines plus http.fetch, "
-                   "browser.fetch or shell.exec) and one verifier that cross-checks them. Tell "
-                   "the collectors to batch independent calls in one round, try alternate feeds "
-                   "when one is empty, and state a date mismatch instead of repeating the same "
-                   "call. A stage that leaves a blackboard hand-off needs file.write and a "
-                   "writes scope for that folder. ")
+                   "granted tool, including web.search, http.fetch, browser.fetch, shell.exec "
+                   "and alternate news sources. Do not give a researcher only one retrieval "
+                   "tool. ")
+                + ("For live news or any web-research goal, prefer web.search first (it "
+                   "merges web and news providers and falls back automatically), or plan two "
+                   "independent collectors using different retrieval paths (web.search plus "
+                   "http.fetch, news.headlines, browser.fetch or shell.exec) and one verifier "
+                   "that cross-checks them. Tell the collectors to batch independent calls in "
+                   "one round, try alternate feeds when one is empty, and state a date "
+                   "mismatch instead of repeating the same call. A stage that leaves a "
+                   "blackboard hand-off needs file.write and a writes scope for that folder. ")
                 + (("For a large public file (model weights, archives or a dataset), give "
                     "download.fetch to one member and tell it to pass a folder path, up to "
                     "16 connections and the expected sha256; it resumes a partial transfer. "
@@ -5986,9 +6074,12 @@ class SwarmCoordinator:
                          feedback: list[dict]) -> list[dict]:
         inbox = self._channel.digest(member.id, limit=6) if self.allow_ipc else "(messaging disabled)"
         epoch = self._blackboard.epoch if self.shared_memory else 0
+        has_survey = bool(self.read_survey and any(
+            tool in member.tools for tool in ("file.read", "file.inspect")))
+        skip_prefixes = (RESULT_KEY_PREFIXES + (("read.",) if has_survey else ()))
         memory = (self._blackboard.recall(
             f"{self.goal} {member.task} {member.instruction}", limit=10, value_chars=220,
-            skip=RESULT_KEY_PREFIXES) if self.shared_memory
+            skip=skip_prefixes) if self.shared_memory
             else "(the shared blackboard is disabled)")
         member.memory_epoch = epoch
         pipeline_prior = []
@@ -6068,8 +6159,7 @@ class SwarmCoordinator:
             if self.check_commands:
                 system.append("Checks that run after edits: " + "; ".join(
                     item["command"] for item in self.check_commands))
-        if self.read_survey and any(tool in member.tools
-                                    for tool in ("file.read", "file.inspect")):
+        if has_survey:
             system.extend([
                 "",
                 "Leader file survey. These files were already read in parallel for the "
@@ -6137,6 +6227,7 @@ class SwarmCoordinator:
             task += (f"\n\nYour team lead {lead_member.label} has posted these findings; "
                      "build on them instead of repeating the work:\n"
                      + lead_member.output[:4_000])
+            member.peer_seen[lead_member.id] = lead_member.version
         if self.strategy == "debate":
             task += ("\n\nChallenge assumptions, compare evidence with the other members, "
                      "and make your final answer robust to counter-arguments. Name the "
@@ -6163,14 +6254,22 @@ class SwarmCoordinator:
         if self._graph:
             task += ("\n\nShared mission graph (claims are peers' raw output until verified):\n"
                      + self._graph.digest(limit=8, text_chars=160))
+        peer_entries = self._peer_digest_entries(
+            member, limit=4, chars=400,
+            exclude={other.id for other in pipeline_prior})
+        # Peers already shown in full or summarised here are not repeated as
+        # "new" in the first tool observation of this phase.
+        member.peer_seen = {other.id: other.version for other, _line in peer_entries}
+        for other in pipeline_prior:
+            member.peer_seen[other.id] = other.version
         # Mutable run state goes last.  The stable prefix above is reused by the
         # model's prompt cache on every turn.
         task += "\n\n" + "\n".join([
             self._context_lines(member),
             "",
             "Peer results so far (compare and build on them; do not repeat their work):",
-            self._peer_digest(member, limit=4, chars=400,
-                              exclude={other.id for other in pipeline_prior}),
+            "\n".join(line for _other, line in peer_entries)
+            or "(no peer results yet)",
             "",
             "Shared evidence anchors (paths and lines already found by any member; reuse them):",
             self._evidence_lines() or "(none yet)",
@@ -6243,15 +6342,11 @@ class SwarmCoordinator:
                 "or the trace tools instead of repeating their work.")
         return rows
 
-    def _peer_digest(self, member: SwarmMember, limit: int = 4, chars: int = 400,
-                     exclude: set[str] | None = None) -> str:
-        """The peer results most likely to change this member's work.
-
-        Only a few results fit in the prompt, so they are ranked by keyword
-        overlap with the member's own task instead of by planning order.  An
-        identical result is sent once; the full text stays behind its handle.
-        ``exclude`` drops results already shown in full elsewhere in the prompt.
-        """
+    def _peer_digest_entries(self, member: SwarmMember, limit: int = 4,
+                             chars: int = 400,
+                             exclude: set[str] | None = None
+                             ) -> list[tuple[SwarmMember, str]]:
+        """Ranked peer-result rows: the member and its formatted digest line."""
         limit = max(1, int(limit))
         excluded = {str(item) for item in exclude or ()}
         task = f"{member.task} {member.role}".lower()
@@ -6270,14 +6365,63 @@ class SwarmCoordinator:
             score = sum(lowered.count(word) for word in words)
             rows.append((score, index, other, other.output))
         rows.sort(key=lambda row: (-row[0], row[1]))
-        digest = []
+        entries: list[tuple[SwarmMember, str]] = []
         for _score, _index, other, body in rows[:limit]:
             full = f" (full text: {other.result_handle})" if other.result_handle else ""
-            digest.append(
+            line = (
                 f"- {other.label} ({other.id}, {other.role}, v{other.version}, "
                 f"score {other.score if other.score is not None else 'n/a'}): "
                 f"{compress_text(body, chars, member.task)}{full}")
-        return "\n".join(digest) or "(no peer results yet)"
+            entries.append((other, line))
+        return entries
+
+    def _peer_digest(self, member: SwarmMember, limit: int = 4, chars: int = 400,
+                     exclude: set[str] | None = None) -> str:
+        """The peer results most likely to change this member's work.
+
+        Only a few results fit in the prompt, so they are ranked by keyword
+        overlap with the member's own task instead of by planning order.  An
+        identical result is sent once; the full text stays behind its handle.
+        ``exclude`` drops results already shown in full elsewhere in the prompt.
+        """
+        entries = self._peer_digest_entries(
+            member, limit=limit, chars=chars, exclude=exclude)
+        return "\n".join(line for _other, line in entries) or "(no peer results yet)"
+
+    def _peer_updates(self, member: SwarmMember, limit: int = 2,
+                      chars: int = 320) -> str:
+        """New peer results published since this member's last turn.
+
+        Concurrent members finish out of order; surfacing a fresh peer result in
+        the next observation lets them build on it or stop repeating the same
+        investigation without waiting for a whole new phase.
+        """
+        candidates: list[tuple[SwarmMember, int]] = []
+        for index, other in enumerate(self._members):
+            if other.id == member.id or not other.output:
+                continue
+            if member.peer_seen.get(other.id) == other.version:
+                continue
+            candidates.append((other, index))
+        if not candidates:
+            return ""
+        task = f"{member.task} {member.role}".lower()
+        words = sorted({word for word in re.split(r"\W+", task) if len(word) >= 3},
+                       key=len, reverse=True)[:16]
+        rows = []
+        for other, index in candidates:
+            lowered = other.output.lower()
+            score = sum(lowered.count(word) for word in words)
+            rows.append((score, index, other))
+        rows.sort(key=lambda row: (-row[0], row[1]))
+        lines = []
+        for _score, _index, other in rows[:max(1, int(limit))]:
+            member.peer_seen[other.id] = other.version
+            full = f" (full text: {other.result_handle})" if other.result_handle else ""
+            lines.append(
+                f"- {other.label} ({other.id}, v{other.version}): "
+                f"{compress_text(other.output, chars, member.task)}{full}")
+        return "\n".join(lines)
 
     def _context_lines(self, member: SwarmMember) -> str:
         """The dynamic context protocol and what the pool can grant right now."""
@@ -6416,11 +6560,20 @@ class SwarmCoordinator:
             digest = self._channel.digest(member.id, limit=6)
             if digest != "(no unread messages)":
                 blocks.append("New messages:\n" + digest)
+        if len(self._members) > 1:
+            updates = self._peer_updates(member)
+            if updates:
+                blocks.append(
+                    "New peer results (build on them instead of redoing the work):\n"
+                    + updates)
         if self.shared_memory:
             epoch = self._blackboard.epoch
             if epoch != member.memory_epoch:
-                blocks.append("Blackboard now:\n"
-                              + self._blackboard.digest(limit=12, value_chars=240))
+                digest = self._blackboard.digest(
+                    limit=12, value_chars=240, skip=RESULT_KEY_PREFIXES)
+                if digest not in {"(the shared blackboard is empty)",
+                                  "(no other shared notes)"}:
+                    blocks.append("Blackboard now:\n" + digest)
                 member.memory_epoch = epoch
         blocks.append("Continue with a tool call, a message, a memory update, a context "
                       "request, or the final answer.")
