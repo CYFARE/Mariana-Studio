@@ -8,7 +8,7 @@
   const { $, h, api, format, icon } = Studio;
 
   const ROW_HEIGHT = 24;
-  const COMPOSER_MIN = 52;
+  const COMPOSER_MIN = 44;
   const COMPOSER_MAX = 180;
   const SCROLL_LINE = 48;
   const PREVIEW_LINES = 4000;
@@ -38,8 +38,44 @@
     "agent.delegate": "agents", "ask_user": "chat", "math.eval": "code",
     "memory": "book",
   };
+  /* Tool cards read in the past tense after they finish, matching Zed's
+     Agent Panel. Pending calls keep the schema label. */
+  const TOOL_CARD_LABELS = {
+    "file.read": "Read file", "file.write": "Wrote file", "file.edit": "Edited file",
+    "file.delete": "Deleted file", "file.search": "Searched files",
+    "file.tree": "Listed files", "file.list": "Listed files",
+    "file.inspect": "Inspected file", "code.outline": "Outlined code",
+    "code.diagnostics": "Checked diagnostics", "code.verify": "Verified project",
+    "shell.exec": "Ran command", "env.run": "Ran command",
+    "env.create": "Created environment", "go_to_definition": "Found definition",
+    "find_references": "Found references", "get_code_actions": "Listed code actions",
+    "apply_code_action": "Applied code action", "agent.delegate": "Delegated task",
+    "agent.swarm": "Ran swarm", "ask_user": "Asked user",
+    "skill.search": "Searched skills", "skill.read": "Read skill",
+    "git.inspect": "Inspected Git", "web.search": "Searched web",
+    "http.fetch": "Fetched URL", "browser.fetch": "Fetched page",
+    "browser.act": "Acted in browser", "browser.screenshot": "Took screenshot",
+    "image.inspect": "Inspected image", "vision.analyze": "Analyzed image",
+    "sqlite.query": "Queried database", "csv.read": "Read CSV",
+    "math.eval": "Evaluated expression", "memory": "Used memory",
+    "acp.prompt": "Called agent", "download.fetch": "Downloaded file",
+  };
   const STREAMING_TOOLS = new Set(["shell.exec", "env.run", "env.create", "code.verify"]);
   const EDIT_TOOLS = new Set(["file.write", "file.edit", "file.delete", "apply_code_action"]);
+  /* Zed draws edit, terminal and subagent calls as rounded cards; read/search
+     calls stay flat rows with an indented output rail. */
+  const TERMINAL_CARD_TOOLS = new Set([
+    "shell.exec", "env.run", "env.create", "code.verify", "script.run",
+  ]);
+  function toolUsesCard(tool) {
+    const id = String(tool || "");
+    return EDIT_TOOLS.has(id) || TERMINAL_CARD_TOOLS.has(id)
+      || id === "agent.delegate" || id === "ask_user" || id.startsWith("shell.");
+  }
+  function toolIsTerminal(tool) {
+    const id = String(tool || "");
+    return TERMINAL_CARD_TOOLS.has(id) || id.startsWith("shell.");
+  }
   const TOOL_ELAPSED_MIN_SECONDS = 1;
   const SYNTAX_CACHE_ENTRIES = 24;
   const SYNTAX_CACHE_CHARS = 320_000;
@@ -66,20 +102,21 @@
   /* Agent-tab state lives on the view while files, explorer and terminal state
      stay shared by every tab assigned to the same workspace. */
   const AGENT_FIELDS = new Set([
-    "session", "sessionId", "sessionToken", "sessionSearch", "plan", "planCollapsed",
+    "session", "sessionId", "sessionToken", "sessionSearch", "plan", "planOpen", "planPopup",
     "running", "runId", "sending", "lastSeq", "feed", "pendingTools", "agentDialogs",
     "swarmTimers", "live", "liveText", "liveReasoning", "followOutput", "lastPrompt",
     "draft", "messageCursor", "mention", "searchOpen", "searchQuery", "searchIndex",
     "searchMatches", "searchSavedFollow", "searchOpenPrevFocus", "queue", "queueCollapsed",
     "immediate", "composerExpanded", "attachments", "effort", "fast", "titleAttempted",
     "review", "reviewData", "slashItems", "slashIndex", "slashQuery", "slashKey",
-    "compactDismissed", "compactBannerKey", "reviewExpanded", "reviewCollapsed",
+    "compactDismissed", "compactBannerKey", "reviewExpanded", "reviewCollapsed", "reviewAutoKey",
     "reviewLoading", "reviewToken", "reviewTimer", "changePaths", "changedDirs",
     "changeViewFrame", "changeViewOptions", "wakeLock", "statusText", "model", "profile",
     "mode",
     "context", "preview", "previewToken", "previewTimer", "contextTimer", "voice",
     "voiceState", "voiceToken", "budgetLocked", "usage", "spokenText", "renderLimit",
     "runBudget", "runTool", "runElapsed", "runElapsedAt", "runTimer",
+    "scrollInputAt",
   ]);
   const PROMPTS = [
     ["Explain the open file", "Explain what this file does, its main entry points and any risks. Do not change anything.", "ask"],
@@ -110,6 +147,10 @@
   let outlineKey = "";
   let outlineTimer = null;
   let visibilityWired = false;
+  let transcriptObserver = null;
+  let transcriptResizeObserver = null;
+  let transcriptLayoutFrame = 0;
+  const transcriptObservedEntries = new Set();
   let graphView = null;
   let graphProjectId = "";
   let inlineEditorClose = null;
@@ -225,7 +266,8 @@
       sessionToken: 0,
       sessionSearch: "",
       plan: [],
-      planCollapsed: true,
+      planOpen: false,
+      planPopup: null,
       running: false,
       runId: "",
       sending: false,
@@ -238,6 +280,7 @@
       liveText: "",
       liveReasoning: "",
       followOutput: true,
+      scrollInputAt: 0,
       lastPrompt: "",
       draft: "",
       messageCursor: 0,
@@ -267,6 +310,7 @@
       compactBannerKey: "",
       reviewExpanded: new Set(),
       reviewCollapsed: false,
+      reviewAutoKey: "",
       reviewLoading: false,
       reviewToken: 0,
       reviewTimer: null,
@@ -697,7 +741,7 @@
     /* Keep the keyboard hint in the empty composer. The mode explanation is
        still one hover away and the status bar names the current mode. */
     const input = $("ide-message");
-    input.placeholder = "Describe a task. Enter sends; Shift+Enter adds a line.";
+    input.placeholder = "Message the agent...";
     input.title = hint;
   }
 
@@ -728,13 +772,14 @@
     const sending = Boolean(project && project.sending);
     const running = Boolean(project && project.running);
     send.disabled = !project || !project.id || sending || !draft;
-    send.textContent = sending ? "Sending…" : running ? "Queue" : "Send";
+    const label = sending ? "Sending task" : running ? "Queue message" : "Send message";
+    send.dataset.label = sending ? "Sending…" : running ? "Queue" : "Send";
     send.title = !project ? "Open a project to start a task."
       : sending ? "Sending the task…"
         : !draft ? "Type a task first (Enter)"
           : running ? "Queue this message for after the current run (Enter)"
             : "Send the task (Enter). Ctrl+Enter also follows the agent's reads and edits; Ctrl+Shift+Enter interrupts and sends now.";
-    send.setAttribute("aria-label", send.textContent);
+    send.setAttribute("aria-label", label);
   }
 
   function runClock(seconds) {
@@ -781,6 +826,9 @@
     $("ide-run-context").textContent = Number.isFinite(percent)
       ? `Context ${Math.round(percent)}%` : "";
     $("ide-run-elapsed").textContent = runClock(runElapsedSeconds(project));
+    const planDuration = typeof document.getElementById === "function"
+      ? document.getElementById("ide-plan-duration-text") : null;
+    if (planDuration) planDuration.textContent = planDurationText(runElapsedSeconds(project));
     const stopButton = $("ide-run-stop-step");
     if (stopButton) {
       const stopped = Boolean(budget.stopRequested);
@@ -819,11 +867,11 @@
     $("ide-run-badge").classList.toggle("hidden", !project || !project.running);
     const status = project && project.statusText
       ? project.statusText
-      : project && project.running
-        ? "The agent is working. You can switch projects; this run keeps going."
-        : "Ask for a change; the agent reads, edits and verifies.";
+      : project && project.running ? "Working…" : "";
     $("ide-agent-status").textContent = status;
     $("ide-agent-status").title = status;
+    const heading = $("ide-session-title");
+    if (heading) heading.title = heading.textContent || "";
     renderRunStrip(project);
   }
 
@@ -832,9 +880,17 @@
     const tab = project ? project.open.find(item => item.path === project.activePath) : null;
     const hasProject = Boolean(project && project.id);
     updateSendButton(project);
+    const activeFile = $("ide-active-file");
+    const activeFileName = $("ide-active-file-name");
+    const activePath = project && project.activePath ? project.activePath : "";
+    if (activeFileName) activeFileName.textContent = activePath || (hasProject ? "No active file" : "No file open");
+    if (activeFile) {
+      activeFile.classList.toggle("muted", !activePath);
+      activeFile.title = activePath ? `Active file: ${activePath}` : "No active file";
+    }
     $("ide-message").disabled = !hasProject;
     $("ide-message").placeholder = hasProject
-      ? "Describe a task. Enter sends; Shift+Enter adds a line."
+      ? "Message the agent..."
       : "Open a project to start a task.";
     $("ide-compose-expand").disabled = !hasProject;
     $("ide-model").disabled = !hasProject;
@@ -844,6 +900,7 @@
     $("ide-autonomous").disabled = !hasProject;
     $("ide-session-menu").disabled = !hasProject;
     $("ide-3d-toggle").disabled = !hasProject;
+    if ($("ide-agent-threads")) $("ide-agent-threads").disabled = !hasProject;
     for (const id of ["ide-image", "ide-use-selection", "ide-context-add", "ide-prompt-menu"]) {
       $(id).disabled = !hasProject;
     }
@@ -857,6 +914,8 @@
       ? `Ln ${position.index + 1}, Col ${position.column}` : "";
     $("ide-voice").disabled = !hasProject;
     $("ide-budget-open").disabled = !hasProject;
+    if ($("ide-agent-options-toggle")) $("ide-agent-options-toggle").disabled = !hasProject;
+    updateModelPickerTitle();
     updateProblemsBadge(project, tab);
     updateUsageBadge(project);
     updateBudgetMeter(project);
@@ -1507,18 +1566,31 @@
     };
   }
 
+  function updateModelPickerTitle() {
+    const select = $("ide-model");
+    const picker = $("ide-model-picker");
+    if (!select) return;
+    const option = select.options ? select.options[select.selectedIndex] : null;
+    const name = option && option.value ? option.textContent : "Default model";
+    const title = `Coding model: ${name}`;
+    if (picker) picker.title = title;
+    select.title = title;
+  }
+
   function updateBudgetMeter(project, draft) {
     if (project && !isActive(project)) return;
     const track = $("ide-budget-track");
     const fill = $("ide-budget-fill");
     const button = $("ide-budget-open");
     const text = $("ide-budget-text");
+    const percentText = $("ide-budget-percent");
     const row = track ? track.closest(".ide-budget") : null;
     const live = project ? liveBudget(project, draft) : null;
     if (fill) fill.setAttribute("stroke-dasharray", String(BUDGET_RING));
     if (!live) {
       if (row) row.classList.remove("warning", "danger");
       if (fill) fill.setAttribute("stroke-dashoffset", String(BUDGET_RING));
+      if (percentText) percentText.textContent = "—";
       if (text) text.textContent = project ? "Context estimate unavailable." : "No project open.";
       if (button) {
         button.setAttribute("aria-label", "Open context and token analysis");
@@ -1534,18 +1606,27 @@
       row.classList.toggle("danger", percent > 100);
     }
     if (fill) fill.setAttribute("stroke-dashoffset", String(BUDGET_RING * (1 - capped / 100)));
+    const shownPercent = format.percent(percent);
+    if (percentText) percentText.textContent = shownPercent;
     const modelName = live.budget.model && (live.budget.model.name || live.budget.model.id);
     const warning = (live.budget.warnings || []).find(item => item.tone === "danger")
       || (live.budget.warnings || []).find(item => item.tone === "warning");
+    const pinned = live.budget.pinned || null;
+    const pinnedSelected = pinned ? Number(pinned.selected) || 0
+      : Number(project && project.preview && project.preview.selected) || 0;
+    const pinnedTotal = pinned ? Number(pinned.file_count) || 0 : pinnedSelected;
+    const pinnedLabel = pinnedTotal
+      ? `${pinnedSelected} of ${pinnedTotal} pinned file(s) included` : "No pinned files";
     if (text) {
       text.textContent = `${format.number(Math.round(live.used))} of ${format.number(live.window)}`
-        + ` ${live.unit} used (${format.percent(percent)})${modelName ? ` for ${modelName}` : ""}.`
+        + ` ${live.unit} used (${shownPercent})${modelName ? ` for ${modelName}` : ""} · ${pinnedLabel}.`
         + (warning ? ` ${warning.text}` : "");
     }
     if (button) {
       button.setAttribute("aria-label", "Open context and token analysis");
-      button.title = warning ? warning.text
-        : `Context for ${modelName || "the selected model"} · ${format.number(live.window)} ${live.unit} window`;
+      button.title = `${pinnedLabel} · ${format.number(Math.round(live.used))} / `
+        + `${format.number(live.window)} ${live.unit} used (${shownPercent})`
+        + `${modelName ? ` · ${modelName}` : ""}${warning ? ` · ${warning.text}` : ""}`;
     }
     if (project) renderCompactBanner(project, draft, live);
   }
@@ -1853,12 +1934,13 @@
     if (!select) return;
     Studio.models.ensure().then(() => {
       Studio.ui.fillModels(select, {
-        placeholder: "Default chat model",
+        placeholder: "Default model",
         filter: entry => entry.capabilities && entry.capabilities.chat
           && entry.kind !== "mariana-ncm-tokenizer",
         value: state.model,
       });
       state.model = select.value;
+      updateModelPickerTitle();
       const project = activeProject();
       if (project) {
         project.model = select.value;
@@ -5400,6 +5482,38 @@
     }
   }
 
+  /* Zed-style thread history: the header button opens recent conversations for
+     this project and mirrors the Chats tab inside the explorer. */
+  function openAgentThreads(anchor, project) {
+    if (!project) return;
+    const sessions = (project.sessions || []).slice().sort((left, right) =>
+      (Number(Boolean(right.pinned)) - Number(Boolean(left.pinned)))
+      || ((right.updated || 0) - (left.updated || 0)));
+    const items = [{ heading: projectName(project.id) || "Threads" }];
+    if (!sessions.length) {
+      items.push({ label: "No conversations yet", icon: "chat", disabled: true });
+    }
+    for (const session of sessions.slice(0, 12)) {
+      const active = Boolean(project.session && project.session.id === session.id);
+      items.push({
+        label: session.title || "Untitled conversation",
+        icon: active ? "check" : (session.pinned ? "pin" : "chat"),
+        hint: session.active ? "running" : format.ago(session.updated),
+        disabled: active || (Boolean(project.running) && !active),
+        onSelect: () => { void loadSession(project, session.id); },
+      });
+    }
+    items.push("separator",
+      { label: "New thread", icon: "plus", onSelect: () => newSession(project) },
+      { label: "Search threads…", icon: "search", onSelect: () => {
+        showExplorer("sessions");
+        const input = $("ide-session-search");
+        if (input) input.focus();
+      } },
+      { label: "All conversations", icon: "menu", onSelect: () => showExplorer("sessions") });
+    Studio.overlay.menu(anchor, items, { label: "Thread history", align: "end" });
+  }
+
   function sessionMenu(event, project, session, anchor) {
     event.preventDefault();
     event.stopPropagation();
@@ -5836,6 +5950,7 @@
       project.changePaths = new Map();
       project.changedDirs = new Set();
       clearTimeout(project.reviewTimer);
+      project.reviewAutoKey = "";
       project.statusText = project.runId ? "Resuming the live run…" : "";
       rememberProject(project);
       closeFeed(project);
@@ -5921,6 +6036,7 @@
     project.changePaths = new Map();
     project.changedDirs = new Set();
     clearTimeout(project.reviewTimer);
+    project.reviewAutoKey = "";
     cancelScheduledChangeViews(project);
     project.plan = [];
     project.runId = "";
@@ -6274,6 +6390,8 @@
     button.classList.toggle("hidden", !show);
     const top = $("ide-scroll-top");
     if (top) top.classList.toggle("hidden", root.scrollTop <= SCROLL_SLACK);
+    const wrap = root.closest ? root.closest(".ide-transcript-wrap") : null;
+    if (wrap) wrap.classList.toggle("show-top-control", root.scrollTop > SCROLL_SLACK);
     const user = $("ide-scroll-user");
     if (user) {
       const hasUser = Boolean(root.querySelector(".ide-entry.user"));
@@ -6301,6 +6419,108 @@
     project.followOutput = false;
     root.scrollTop = Math.max(0, root.scrollTop + delta);
     updateJumpButton(project);
+  }
+
+  function transcriptNow() {
+    return typeof performance !== "undefined" && performance && typeof performance.now === "function"
+      ? performance.now() : Date.now();
+  }
+
+  function noteTranscriptScrollInput(project) {
+    if (project) project.scrollInputAt = transcriptNow();
+  }
+
+  /* Content growth (streaming output, images, content-visibility sizing, a
+     panel resize) can move the bottom while the reader never touched the
+     scrollbar.  Only a recent reader scroll gesture may leave follow mode;
+     otherwise keep the transcript pinned to the newest output. */
+  function handleTranscriptScroll(project) {
+    if (!project || !isActive(project)) return;
+    const root = $("ide-transcript");
+    const distance = root.scrollHeight - root.scrollTop - root.clientHeight;
+    const atBottom = distance < SCROLL_SLACK;
+    const readerScrolled = transcriptNow() - (Number(project.scrollInputAt) || 0) < 600;
+    if (atBottom) {
+      project.followOutput = true;
+    } else if (readerScrolled) {
+      project.followOutput = false;
+      project.scrollInputAt = 0;
+    } else if (project.followOutput) {
+      scrollTranscript(project);
+    }
+    updateJumpButton(project);
+    if (root.scrollTop <= SCROLL_TOP_LOAD) {
+      const total = ((project.session && project.session.transcript) || []).length;
+      const shown = root.querySelectorAll(":scope > .ide-entry:not(.live)").length;
+      if (shown < total) revealOlderEntries(project);
+    }
+  }
+
+  /* Coalesce layout observations into one pin request per frame. */
+  function scheduleTranscriptFollow() {
+    const project = activeProject();
+    if (!project || !project.followOutput || !isActive(project) || transcriptLayoutFrame) return;
+    const schedule = typeof requestAnimationFrame === "function"
+      ? requestAnimationFrame : callback => setTimeout(callback, 16);
+    transcriptLayoutFrame = schedule(() => {
+      transcriptLayoutFrame = 0;
+      const current = activeProject();
+      if (!current || !current.followOutput || !isActive(current)) return;
+      scrollTranscript(current);
+    });
+  }
+
+  function observeTranscriptEntry(node) {
+    if (!transcriptResizeObserver || !node || node.nodeType !== 1) return;
+    if (!node.classList || !node.classList.contains("ide-entry")) return;
+    if (transcriptObservedEntries.has(node)) return;
+    transcriptObservedEntries.add(node);
+    transcriptResizeObserver.observe(node);
+  }
+
+  /* The transcript is a scrolling flex column: entries can change height after
+     they were appended (tool cards replace live cards, Markdown and images
+     settle, content-visibility measures offscreen rows, the panel resizes).
+     Watch content mutations and observed entry sizes so follow mode re-pins
+     instead of stopping at an old position. */
+  function watchTranscriptLayout() {
+    const root = $("ide-transcript");
+    if (!root || transcriptObserver) return;
+    if (typeof ResizeObserver === "function") {
+      transcriptResizeObserver = new ResizeObserver(() => scheduleTranscriptFollow());
+      transcriptResizeObserver.observe(root);
+      for (const entry of root.querySelectorAll(".ide-entry")) observeTranscriptEntry(entry);
+    }
+    if (typeof MutationObserver === "function") {
+      transcriptObserver = new MutationObserver(records => {
+        let changed = false;
+        for (const record of records) {
+          if (record.type === "characterData") {
+            changed = true;
+            continue;
+          }
+          if (record.type !== "childList") continue;
+          if ((record.addedNodes && record.addedNodes.length)
+            || (record.removedNodes && record.removedNodes.length)) changed = true;
+          for (const node of record.addedNodes || []) {
+            if (!node || node.nodeType !== 1) continue;
+            observeTranscriptEntry(node);
+            if (node.querySelectorAll) {
+              for (const entry of node.querySelectorAll(".ide-entry")) observeTranscriptEntry(entry);
+            }
+          }
+          for (const node of record.removedNodes || []) {
+            if (!node || node.nodeType !== 1) continue;
+            if (transcriptResizeObserver && transcriptObservedEntries.has(node)) {
+              transcriptResizeObserver.unobserve(node);
+              transcriptObservedEntries.delete(node);
+            }
+          }
+        }
+        if (changed) scheduleTranscriptFollow();
+      });
+      transcriptObserver.observe(root, { childList: true, subtree: true, characterData: true });
+    }
   }
 
   function scrollTranscriptTo(project, position) {
@@ -6760,7 +6980,7 @@
     let scrollFrame = 0;
     let label = live ? "Thinking" : "Thought";
     if (!live && Number.isFinite(options.seconds) && options.seconds >= 0.5) {
-      label = `Thought for ${options.seconds < 10 ? options.seconds.toFixed(1) : Math.round(options.seconds)} s`;
+      label = `Thought for ${options.seconds < 10 ? options.seconds.toFixed(1) : Math.round(options.seconds)}s`;
     }
 
     const body = h("div", { class: "ide-thinking-body markdown" });
@@ -6870,7 +7090,7 @@
       live = false;
       element.classList.add("done");
       if (Number.isFinite(seconds) && seconds >= 0.5) {
-        label = `Thought for ${seconds < 10 ? seconds.toFixed(1) : Math.round(seconds)} s`;
+        label = `Thought for ${seconds < 10 ? seconds.toFixed(1) : Math.round(seconds)}s`;
       } else {
         label = "Thought";
       }
@@ -6961,6 +7181,7 @@
     if (!project || !project.session || !project.session.id) return null;
     if (project.reviewData && !force) return project.reviewData;
     project.reviewData = await api(reviewUrl(project));
+    if (isActive(project)) renderChangeReview(project);
     return project.reviewData;
   }
 
@@ -7035,11 +7256,11 @@
     }
   }
 
-  function reviewHunkBlock(hunk) {
+  function reviewHunkBlock(hunk, path = "") {
     // ``hunk.lines`` holds body lines only; a removed line whose text starts
     // with "--" appears as "--- ..." here and is still a removed line.
     const lines = (hunk.lines || []).slice(0, 200);
-    return diffLines(`${hunk.header || ""}\n${lines.join("")}`, lines.length + 1);
+    return diffLines(`${hunk.header || ""}\n${lines.join("")}`, lines.length + 1, { path });
   }
 
   function changeReviewAction(project, name, label, onclick, options = {}) {
@@ -7052,6 +7273,69 @@
     }, icon(name, "small"));
   }
 
+  function changeToolEntry(project, path) {
+    const transcript = (project && project.session && project.session.transcript) || [];
+    for (let index = transcript.length - 1; index >= 0; index -= 1) {
+      const entry = transcript[index];
+      if (!entry || entry.role !== "tool") continue;
+      const target = (entry.change && entry.change.path)
+        || (entry.input && typeof entry.input === "object" ? entry.input.path : "")
+        || (entry.output && typeof entry.output === "object" ? entry.output.path : "");
+      if (target === path && EDIT_TOOLS.has(entry.tool)) return entry;
+    }
+    return null;
+  }
+
+  function copyDiffText(change, file) {
+    if (change && typeof change.diff === "string" && change.diff) return change.diff;
+    const hunks = (file && file.hunks) || [];
+    return hunks.map(hunk => `${hunk.header || ""}\n${(hunk.lines || []).join("")}`).join("\n");
+  }
+
+  function openIoPopover(anchor, kind, entry) {
+    const isInput = kind === "input";
+    const value = isInput ? entry.input : entry.output;
+    const text = typeof value === "string" ? value : pretty(value, 30000);
+    const language = isInput ? "json" : (typeof value === "string" && Studio.agentOutput
+      && typeof Studio.agentOutput.guessLanguage === "function"
+      ? Studio.agentOutput.guessLanguage(text) : "json");
+    const panel = h("div", { class: "popover ide-io-popover", role: "dialog",
+      "aria-label": isInput ? "Tool input" : "Tool result" },
+    h("div", { class: "ide-io-popover-head" },
+      h("strong", { text: isInput ? "Input" : "Result" }),
+      h("button", {
+        class: "icon-button small", type: "button",
+        "aria-label": `Copy ${isInput ? "input" : "result"}`,
+        title: `Copy ${isInput ? "input" : "result"}`,
+        onclick: () => { void Studio.copy(text, isInput ? "Tool input copied" : "Tool result copied"); },
+      }, icon("copy", "small"))),
+    syntaxPre(text, language));
+    document.body.append(panel);
+    if (Studio.overlay && typeof Studio.overlay.float === "function") {
+      Studio.overlay.float(panel, anchor, { align: "start", remove: true, toggle: anchor });
+    } else panel.classList.remove("hidden");
+  }
+
+  function toolIoButtons(entry) {
+    if (!entry) return null;
+    const input = entry.input && typeof entry.input === "object" ? entry.input : null;
+    const hasOutput = entry.output !== undefined && entry.output !== null;
+    if (!input && !hasOutput) return null;
+    const button = (kind, iconName, label) => h("button", {
+      class: "ide-io-button", type: "button",
+      title: `Show ${label}`, "aria-label": `Show tool ${label}`,
+      "aria-haspopup": "dialog",
+      onclick: event => {
+        event.preventDefault();
+        event.stopPropagation();
+        openIoPopover(event.currentTarget, kind, entry);
+      },
+    }, icon(iconName, "small"), icon("chevron-down", "small"));
+    return h("div", { class: "ide-diff-foot" },
+      input ? button("input", "arrow-down", "input") : null,
+      hasOutput ? button("output", "arrow-up", "result") : null);
+  }
+
   function changeReviewHunk(project, path, file, hunk, index) {
     const accepted = (file.accepted_hunks || []).includes(hunk.index);
     const blocked = Boolean(project.running || file.truncated || file.tracked === false);
@@ -7059,71 +7343,67 @@
     const total = (file.hunks || []).length;
     return h("div", { class: "ide-change-hunk",
       dataset: { path, hunk: String(hunk.index) } },
-      h("div", { class: "ide-change-hunk-head" },
-        h("button", {
-          class: "ide-change-hunk-label", type: "button",
-          title: deleted ? "Deleted by this conversation" : `Open ${path} at line ${hunk.new_start}`,
-          disabled: deleted,
-          onclick: () => openFile(path, Number(hunk.new_start) || 0),
-        },
-        h("span", { class: "ide-change-hunk-index", text: `${index + 1}/${total}` }),
-        h("span", { class: "truncate", text: hunk.header || `Hunk ${index + 1}` })),
-        accepted ? h("span", { class: "tiny muted", text: "kept" }) : null,
-        h("span", { class: "diff-stat add", text: `+${Number(hunk.added) || 0}` }),
-        h("span", { class: "diff-stat del", text: `−${Number(hunk.removed) || 0}` }),
-        changeReviewAction(project, "check", `Keep hunk ${index + 1} of ${path}`, async () => {
-          if (await reviewRequest(project, path, "keep-hunk", [hunk.index])) renderChangeReview(project);
-        }, { disabled: accepted || blocked, title: accepted ? "Hunk already kept" : "Keep hunk" }),
-        changeReviewAction(project, "undo", `Revert hunk ${index + 1} of ${path}`, async () => {
-          if (await reviewRequest(project, path, "revert-hunk", [hunk.index])) renderChangeReview(project);
-        }, { disabled: blocked, title: "Revert hunk" })),
-      reviewHunkBlock(hunk));
+    h("div", { class: "ide-change-hunk-head" },
+      h("button", {
+        class: "icon-button small ide-change-hunk-label", type: "button",
+        title: deleted ? "Deleted by this conversation" : `Open ${path} at line ${hunk.new_start}`,
+        "aria-label": `Open hunk ${index + 1} of ${total} at line ${hunk.new_start}`,
+        disabled: deleted,
+        onclick: () => openFile(path, Number(hunk.new_start) || 0),
+      }, icon("external", "small")),
+      accepted ? h("span", { class: "sr-only", text: "kept" }) : null,
+      changeReviewAction(project, "check", `Keep hunk ${index + 1} of ${path}`, async () => {
+        if (await reviewRequest(project, path, "keep-hunk", [hunk.index])) renderChangeReview(project);
+      }, { disabled: accepted || blocked, title: accepted ? "Hunk already kept" : "Keep hunk" }),
+      changeReviewAction(project, "undo", `Revert hunk ${index + 1} of ${path}`, async () => {
+        if (await reviewRequest(project, path, "revert-hunk", [hunk.index])) renderChangeReview(project);
+      }, { disabled: blocked, title: "Revert hunk" })),
+    reviewHunkBlock(hunk, path));
   }
 
-  function changeReviewRow(project, entry, files, expanded) {
+  function changeReviewRow(project, entry, files) {
     const { path, change, status } = entry;
-    const open = expanded.has(path);
     const file = files.get(path);
     const hunks = (file && file.hunks) || [];
     const deleted = status === "deleted";
-    const row = h("div", { class: `ide-change-row${open ? " open" : ""}`,
+    const diffText = copyDiffText(change, file);
+    const toolEntry = changeToolEntry(project, path) || { input: { path }, output: change };
+    const row = h("div", { class: "ide-change-row ide-change-card",
       dataset: { path } },
-      h("div", { class: "ide-change-row-head" },
-        h("button", {
-          class: "ide-change-file", type: "button",
-          title: deleted ? `${path} — deleted by this conversation` : path,
-          "aria-label": `${CHANGE_LABELS[status] || "Changed"} file ${path}${deleted ? "" : "; open"}`,
-          disabled: deleted,
-          onclick: () => openFile(path),
-        },
-        h("span", { class: `ide-change-kind ${status}`, title: CHANGE_LABELS[status],
-          text: (CHANGE_LABELS[status] || "Changed").charAt(0) }),
-        h("span", { class: "truncate", text: path })),
+    h("div", { class: "ide-change-row-head" },
+      h("button", {
+        class: "ide-change-file", type: "button",
+        title: deleted ? `${path} — deleted by this conversation` : `Open ${path}`,
+        "aria-label": `${CHANGE_LABELS[status] || "Changed"} file ${path}${deleted ? "" : "; open"}`,
+        disabled: deleted,
+        onclick: () => openFile(path),
+      }, icon("file", "small"), h("span", { class: "truncate", text: path })),
+      h("span", { class: "ide-change-pill", title: "Lines added and removed" },
         h("span", { class: "diff-stat add", text: `+${Number(change.added) || 0}` }),
-        h("span", { class: "diff-stat del", text: `−${Number(change.removed) || 0}` }),
-        h("div", { class: "ide-change-actions" },
-          h("button", {
-            class: "icon-button small ide-change-action", type: "button",
-            title: open ? "Hide diff" : "Show diff",
-            "aria-label": open ? `Hide diff for ${path}` : `Show diff for ${path}`,
-            "aria-expanded": String(open),
-            onclick: () => {
-              if (open) expanded.delete(path);
-              else {
-                expanded.add(path);
-                if (!project.reviewData) void loadChangeReview(project);
-              }
-              renderChangeReview(project);
-            },
-          }, icon(open ? "chevron-down" : "chevron-right", "small")),
-          changeReviewAction(project, "check", `Keep file ${path}`, async () => {
-            if (await reviewRequest(project, path, "keep")) renderChangeReview(project);
-          }, { title: "Keep this file's edits" }),
-          changeReviewAction(project, "undo", `Revert file ${path}`, async () => {
-            if (await reviewRequest(project, path, "revert")) renderChangeReview(project);
-          }, { title: "Restore this file to its pre-agent content" }))));
-    if (!open) return row;
-    const body = h("div", { class: "ide-change-hunks" });
+        h("span", { class: "diff-stat del", text: `−${Number(change.removed) || 0}` })),
+      h("span", { class: "grow" }),
+      h("div", { class: "ide-diff-actions" },
+        h("button", {
+          class: "icon-button small", type: "button",
+          title: `Open ${path}`, "aria-label": `Open ${path}`, disabled: deleted,
+          onclick: event => { event.stopPropagation(); openFile(path); },
+        }, icon("external", "small")),
+        h("button", {
+          class: "icon-button small", type: "button",
+          title: `Copy diff for ${path}`, "aria-label": `Copy diff for ${path}`,
+          onclick: event => {
+            event.stopPropagation();
+            if (!diffText) {
+              Studio.toast("This change has no textual diff to copy.", "info");
+              return;
+            }
+            void Studio.copy(diffText, "Diff copied");
+          },
+        }, icon("copy", "small")),
+        changeReviewAction(project, "undo", `Revert file ${path}`, async () => {
+          if (await reviewRequest(project, path, "revert")) renderChangeReview(project);
+        }, { title: "Restore this file to its pre-agent content" }))));
+    const body = h("div", { class: "ide-change-body" });
     if (!file) {
       body.append(Studio.ui.loading(project.reviewLoading ? "Loading diff…" : "Diff not loaded."));
       if (!project.reviewLoading) {
@@ -7144,6 +7424,8 @@
     if (file && file.tracked === false) {
       body.append(h("p", { class: "help", text: "Binary, large or ignored file; review it as a whole." }));
     }
+    const io = toolIoButtons(toolEntry);
+    if (io) body.append(io);
     row.append(body);
     return row;
   }
@@ -7159,45 +7441,50 @@
     root.classList.toggle("hidden", !entries.length);
     if (!entries.length) {
       project.reviewExpanded = new Set();
+      project.reviewAutoKey = "";
       Studio.ui.render(root);
       return;
     }
     const files = new Map(((project.reviewData && project.reviewData.files) || [])
       .map(file => [file.path, file]));
-    const expanded = project.reviewExpanded || (project.reviewExpanded = new Set());
     const added = entries.reduce((sum, entry) => sum + (Number(entry.change.added) || 0), 0);
     const removed = entries.reduce((sum, entry) => sum + (Number(entry.change.removed) || 0), 0);
-    const collapsed = Boolean(project.reviewCollapsed);
     const head = h("div", { class: "ide-change-head" },
-      icon("file", "small"),
-      h("span", { class: "grow truncate",
-        text: `${entries.length} file${entries.length === 1 ? "" : "s"} changed` }),
-      h("span", { class: "diff-stat add", text: `+${added}` }),
-      h("span", { class: "diff-stat del", text: `−${removed}` }),
-      Studio.ui.button("Undo reject", {
-        small: true,
-        disabled: Boolean(project.running)
-          || !(project.reviewData && project.reviewData.undo_available),
-        title: "Undo the last rejected file or hunk change (Shift+Alt+U)",
-        onclick: () => { void undoLastReject(project); },
-      }),
-      Studio.ui.button("Revert all", {
-        small: true, danger: true, disabled: Boolean(project.running),
-        title: project.running ? "Stop the run before reverting" : "Restore every file to its pre-agent content",
-        onclick: revertSession,
-      }),
-      h("button", {
-        class: "icon-button small", type: "button",
-        title: collapsed ? "Show changed files" : "Hide changed files",
-        "aria-label": collapsed ? "Show changed files" : "Hide changed files",
-        "aria-expanded": String(!collapsed),
-        onclick: () => { project.reviewCollapsed = !collapsed; renderChangeReview(project); },
-      }, icon(collapsed ? "chevron-right" : "chevron-down", "small")));
-    const list = collapsed ? null : h("div", { class: "ide-change-list" });
-    if (list) {
-      for (const entry of entries) list.append(changeReviewRow(project, entry, files, expanded));
-    }
+      h("span", { class: "ide-change-total" },
+        h("span", { class: "ide-change-count",
+          text: `${entries.length} file${entries.length === 1 ? "" : "s"} changed` }),
+        h("span", { class: "ide-change-dot", "aria-hidden": "true", text: "•" }),
+        h("span", { class: "diff-stat add", text: `+${added}` }),
+        h("span", { class: "diff-stat del", text: `−${removed}` })),
+      h("span", { class: "grow" }),
+      h("div", { class: "ide-change-head-actions" },
+        h("button", {
+          class: "icon-button small ide-change-action", type: "button",
+          "aria-label": "Undo reject",
+          disabled: Boolean(project.running)
+            || !(project.reviewData && project.reviewData.undo_available),
+          title: "Undo reject: undo the last rejected file or hunk change (Shift+Alt+U)",
+          onclick: () => { void undoLastReject(project); },
+        }, icon("redo", "small")),
+        h("button", {
+          class: "icon-button small ide-change-action", type: "button",
+          "aria-label": "Revert all",
+          disabled: Boolean(project.running),
+          title: project.running ? "Stop the run before reverting"
+            : "Revert all: restore every file to its pre-agent content (Alt+Shift+Z)",
+          onclick: () => { void rejectAllChanges(project); },
+        }, icon("undo", "small"))));
+    const list = h("div", { class: "ide-change-list" });
+    for (const entry of entries) list.append(changeReviewRow(project, entry, files));
     Studio.ui.render(root, head, list);
+    if (!project.reviewData && !project.reviewLoading) {
+      const key = `${project.session ? project.session.id : ""}:${entries.map(entry => entry.path).join("|")}`;
+      if (project.reviewAutoKey !== key) {
+        project.reviewAutoKey = key;
+        scheduleChangeReview(project);
+      }
+    }
+    if (project.followOutput) scrollTranscript(project);
   }
 
   function focusChangeReview(project) {
@@ -7751,6 +8038,7 @@
     renderQueue(project);
     renderAttachments(project);
     $("ide-effort").value = project.effort || "";
+    updateModelPickerTitle();
     const fast = $("ide-fast");
     fast.setAttribute("aria-pressed", String(Boolean(project.fast)));
     fast.classList.toggle("active", Boolean(project.fast));
@@ -7954,6 +8242,11 @@
       : "Tool";
   }
 
+  function toolCardLabel(tool, pending = false) {
+    if (pending) return toolLabel(tool);
+    return TOOL_CARD_LABELS[tool] || toolLabel(tool);
+  }
+
   function toolGlyph(tool) {
     return TOOL_GLYPHS[tool] || "bolt";
   }
@@ -7968,14 +8261,151 @@
     return Studio.agentOutput.diffRows(text, limit);
   }
 
-  function diffLines(text, limit = 500) {
+  function diffTokens(line) {
+    return String(line || "").match(/[A-Za-z0-9_$]+|\s+|[^\sA-Za-z0-9_$]+/g) || [];
+  }
+
+  function diffTokenRanges(tokens, keep) {
+    const ranges = [];
+    let offset = 0;
+    let start = -1;
+    for (let index = 0; index < tokens.length; index += 1) {
+      const token = tokens[index];
+      const changed = !keep[index] && !/^\s+$/.test(token);
+      if (changed) {
+        if (start < 0) start = offset;
+      } else if (start >= 0) {
+        ranges.push([start, offset]);
+        start = -1;
+      }
+      offset += token.length;
+    }
+    if (start >= 0) ranges.push([start, offset]);
+    return ranges;
+  }
+
+  /* Pair adjacent -/+ lines and mark differing tokens.  Zed paints those
+     ranges with version_control.word_added / word_deleted. */
+  function diffWordMarks(rows) {
+    let index = 0;
+    while (index < rows.length) {
+      if (rows[index].kind !== "del") { index += 1; continue; }
+      const removed = [];
+      while (index < rows.length && rows[index].kind === "del") removed.push(rows[index++]);
+      const added = [];
+      while (index < rows.length && rows[index].kind === "add") added.push(rows[index++]);
+      const pairs = Math.min(removed.length, added.length);
+      for (let pair = 0; pair < pairs; pair += 1) {
+        const left = diffTokens(removed[pair].text);
+        const right = diffTokens(added[pair].text);
+        const leftWidth = right.length + 1;
+        if (!left.length || !right.length || left.length * right.length > 50000) continue;
+        const dp = new Uint16Array((left.length + 1) * leftWidth);
+        for (let a = left.length - 1; a >= 0; a -= 1) {
+          for (let b = right.length - 1; b >= 0; b -= 1) {
+            dp[a * leftWidth + b] = left[a] === right[b]
+              ? dp[(a + 1) * leftWidth + b + 1] + 1
+              : Math.max(dp[(a + 1) * leftWidth + b], dp[a * leftWidth + b + 1]);
+          }
+        }
+        const keepLeft = new Uint8Array(left.length);
+        const keepRight = new Uint8Array(right.length);
+        let a = 0;
+        let b = 0;
+        while (a < left.length && b < right.length) {
+          if (left[a] === right[b]) {
+            keepLeft[a] = 1;
+            keepRight[b] = 1;
+            a += 1;
+            b += 1;
+          } else if (dp[(a + 1) * leftWidth + b] >= dp[a * leftWidth + b + 1]) a += 1;
+          else b += 1;
+        }
+        removed[pair].wordRanges = diffTokenRanges(left, keepLeft);
+        added[pair].wordRanges = diffTokenRanges(right, keepRight);
+      }
+    }
+    return rows;
+  }
+
+  function diffSpanSegments(cell, value, tokens, ranges, kind) {
+    const boundaries = new Set([0, value.length]);
+    for (const token of tokens || []) {
+      boundaries.add(Math.max(0, Math.min(value.length, token.start)));
+      boundaries.add(Math.max(0, Math.min(value.length, token.end)));
+    }
+    for (const range of ranges || []) {
+      boundaries.add(Math.max(0, Math.min(value.length, range[0])));
+      boundaries.add(Math.max(0, Math.min(value.length, range[1])));
+    }
+    const points = Array.from(boundaries).sort((left, right) => left - right);
+    for (let index = 0; index < points.length - 1; index += 1) {
+      const start = points[index];
+      const end = points[index + 1];
+      if (end <= start) continue;
+      const token = (tokens || []).find(item => item.start <= start && item.end >= end);
+      const word = (ranges || []).some(range => start >= range[0] && end <= range[1]);
+      const classes = [];
+      if (token && token.type) classes.push(`tok-${token.type}`);
+      if (word) classes.push(`diff-word ${kind}`);
+      if (classes.length) cell.append(h("span", { class: classes.join(" "), text: value.slice(start, end) }));
+      else if (typeof document.createTextNode === "function") {
+        cell.append(document.createTextNode(value.slice(start, end)));
+      } else cell.append(h("span", { text: value.slice(start, end) }));
+    }
+  }
+
+  function diffCodeCell(row, highlighter, grammar) {
+    const cell = h("span", { class: "diff-code" });
+    const value = row.text || "";
+    const ranges = Array.isArray(row.wordRanges) ? row.wordRanges : [];
+    let tokens = null;
+    if (highlighter && grammar && value && value.length <= 4000
+        && typeof highlighter.hasGrammar === "function" && highlighter.hasGrammar(grammar)) {
+      try {
+        const result = highlighter.scanLine(value, null, grammar);
+        if (result && Array.isArray(result.tokens) && result.tokens.length) tokens = result.tokens;
+      } catch (error) {
+        tokens = null;
+      }
+    }
+    if (!tokens && !ranges.length) {
+      cell.textContent = value || " ";
+      return cell;
+    }
+    if (tokens) {
+      diffSpanSegments(cell, value, tokens, ranges, row.kind);
+      return cell;
+    }
+    if (typeof document.createTextNode !== "function") {
+      cell.textContent = value || " ";
+      return cell;
+    }
+    let cursor = 0;
+    for (const [start, end] of ranges) {
+      if (start > cursor) cell.append(document.createTextNode(value.slice(cursor, start)));
+      cell.append(h("span", { class: `diff-word ${row.kind}`, text: value.slice(start, end) }));
+      cursor = end;
+    }
+    if (cursor < value.length) cell.append(document.createTextNode(value.slice(cursor)));
+    return cell;
+  }
+
+  function diffLines(text, limit = 500, options = {}) {
     const pre = h("pre", { class: "ide-diff", role: "group", "aria-label": "Code changes" });
     const fragment = document.createDocumentFragment();
-    for (const row of diffRows(text, limit)) {
-      fragment.append(h("span", { class: `diff-line ${row.kind || "context"}` },
-        h("span", { class: "diff-num", text: row.old === undefined ? "" : String(row.old) }),
-        h("span", { class: "diff-num", text: row.new === undefined ? "" : String(row.new) }),
-        h("span", { class: "diff-code", text: row.text || " " })));
+    const rows = diffWordMarks(diffRows(text, limit));
+    const highlighter = Studio.highlight;
+    let grammar = "";
+    if (highlighter && typeof highlighter.resolve === "function") {
+      const resolved = highlighter.resolve(options.language || "", options.path || "");
+      if (resolved && resolved !== "text" && typeof highlighter.hasGrammar === "function"
+          && highlighter.hasGrammar(resolved)) grammar = resolved;
+    }
+    for (const row of rows) {
+      if (row.kind !== "add" && row.kind !== "del" && row.kind !== "context") continue;
+      fragment.append(h("span", { class: `diff-line ${row.kind}` },
+        diffCodeCell(row, highlighter, grammar)));
     }
     pre.append(fragment);
     return pre;
@@ -7999,18 +8429,33 @@
       return change.tracked === false
         ? h("p", { class: "muted tiny", text: "This file was too large to snapshot." }) : null;
     }
+    const lines = diffLines(change.diff, options.limit || 500, {
+      path: change.path || options.path || "",
+    });
+    if (options.bare) return h("div", { class: "ide-diff-block" }, lines);
     const summary = h("summary", { class: "row between" },
       h("span", { class: "grow", text: change.path ? `Changes in ${change.path}` : "Code changes" }),
       h("span", { class: "diff-stat add", text: `+${change.added || 0}` }),
       h("span", { class: "diff-stat del", text: `−${change.removed || 0}` }),
       change.truncated ? h("span", { class: "muted tiny", text: "truncated" }) : null);
     return h("details", { class: "ide-diff-block", open: options.open !== false },
-      summary, diffLines(change.diff, options.limit || 500));
+      summary, lines);
   }
 
   function oneLine(value, limit = 90) {
     const text = String(value === undefined || value === null ? "" : value).replace(/\s+/g, " ").trim();
     return text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
+  }
+
+  function fileReadRange(output) {
+    const start = Number(output.start_line) || 0;
+    const end = Number(output.end_line) || 0;
+    if (!start) return "";
+    if (Number(output.total_lines) === 0) return "empty file";
+    if (end < start) {
+      return Number(output.total_lines) ? `past line ${output.total_lines}` : `from line ${start}`;
+    }
+    return `lines ${start}–${end}`;
   }
 
   function toolSummary(entry) {
@@ -8019,7 +8464,7 @@
     const change = { ...output,
       ...(entry.change && typeof entry.change === "object" ? entry.change : {}) };
     switch (entry.tool) {
-      case "file.read": return [input.path || output.path, output.start_line ? `lines ${output.start_line}–${output.end_line}` : ""].filter(Boolean).join(" · ");
+      case "file.read": return [input.path || output.path, fileReadRange(output)].filter(Boolean).join(" · ");
       case "file.write":
       case "file.edit": return [input.path, change.added !== undefined ? `+${change.added || 0} −${change.removed || 0}` : ""].filter(Boolean).join(" · ");
       case "file.delete": return input.path || "";
@@ -8079,11 +8524,7 @@
       case "shell.exec":
       case "env.run":
       case "env.create": {
-        const cwd = output.cwd ? `cwd ${output.cwd}` : "";
-        const exit = output.returncode !== undefined && output.returncode !== null
-          ? `exit ${output.returncode}` : "";
-        return [oneLine(output.command || input.command, 100), cwd, exit]
-          .filter(Boolean).join(" · ");
+        return oneLine(output.command || input.command, 100);
       }
       case "http.fetch": return [
         input.method && String(input.method).toUpperCase() !== "GET" ? String(input.method).toUpperCase() : "",
@@ -8134,7 +8575,55 @@
   function toolElapsedText(entry) {
     const elapsed = Number(entry && entry.elapsed);
     if (!Number.isFinite(elapsed) || elapsed < TOOL_ELAPSED_MIN_SECONDS) return "";
-    return format.seconds(elapsed);
+    return format.seconds(elapsed).replace(/\s+/g, "");
+  }
+
+  /* Zed-style inline summary: paths/commands sit in mono next to the verb and
+     edit counts keep their add/remove colours. File paths open the editor. */
+  function toolSummaryView(entry, summary = "") {
+    const input = entry.input && typeof entry.input === "object" ? entry.input : {};
+    const output = entry.output && typeof entry.output === "object" ? entry.output : {};
+    const change = { ...output,
+      ...(entry.change && typeof entry.change === "object" ? entry.change : {}) };
+    const fileTarget = (path, line = 0) => path ? h("button", {
+      class: "ide-tool-target file ide-tool-link", type: "button",
+      title: `Open ${path}${line ? ` at line ${line}` : ""}`,
+      "aria-label": `Open ${path}${line ? ` at line ${line}` : ""}`,
+      onclick: event => {
+        event.preventDefault();
+        event.stopPropagation();
+        openFile(path, line);
+      },
+    }, h("span", { text: path })) : null;
+    if (entry.tool === "file.edit" || entry.tool === "file.write") {
+      const path = input.path || change.path || output.path || "";
+      const hasStats = change.added !== undefined || change.removed !== undefined;
+      if (path || hasStats) {
+        return h("span", { class: "ide-tool-summary truncate" },
+          fileTarget(path),
+          hasStats ? h("span", { class: "ide-tool-stats" },
+            h("span", { class: "diff-stat add", text: `+${Number(change.added) || 0}` }),
+            h("span", { class: "diff-stat del", text: `−${Number(change.removed) || 0}` })) : null);
+      }
+    }
+    if (entry.tool === "file.delete") {
+      const path = input.path || output.path || "";
+      if (path) return h("span", { class: "ide-tool-summary truncate" },
+        h("span", { class: "ide-tool-target file", text: path }));
+    }
+    if (entry.tool === "file.read") {
+      const path = input.path || output.path || "";
+      const line = Number(output.start_line) || 0;
+      if (path) return h("span", { class: "ide-tool-summary truncate" },
+        fileTarget(path, line),
+        fileReadRange(output) ? h("span", { class: "ide-tool-range", text: fileReadRange(output) }) : null);
+    }
+    if (entry.tool === "shell.exec" || entry.tool === "env.run" || entry.tool === "env.create") {
+      const command = output.command || input.command || "";
+      if (command) return h("span", { class: "ide-tool-summary truncate" },
+        h("span", { class: "ide-tool-target", text: oneLine(command, 100) }));
+    }
+    return summary ? h("span", { class: "ide-tool-summary truncate", text: summary }) : null;
   }
 
   function toolTruncationText(entry) {
@@ -8301,7 +8790,7 @@
           h("span", { class: "grow", text: `${label} · diff` }),
           h("span", { class: "diff-stat add", text: `+${classified.stats.added}` }),
           h("span", { class: "diff-stat del", text: `−${classified.stats.removed}` })),
-        diffLines(classified.text, options.limit || 500));
+        diffLines(classified.text, options.limit || 500, { path: options.path || "" }));
     }
     return rawDetails(label, classified.text,
       classified.language === "json" ? "json" : language, options);
@@ -8364,7 +8853,8 @@
       structured = true;
       const language = entry.tool === "skill.read" ? "markdown"
         : Studio.agentOutput.languageFor(path, output.language, output.content);
-      const summary = `Contents${output.start_line ? ` · lines ${output.start_line}–${output.end_line}` : ""}`
+      const range = fileReadRange(output);
+      const summary = `Contents${range ? ` · ${range}` : ""}`
         + `${output.next_start_line ? ` · more from line ${output.next_start_line}` : ""}`;
       parts.append(h("details", { class: "ide-tool-io", open: output.content.length < 2000 },
         h("summary", { text: summary }),
@@ -8986,7 +9476,7 @@
     const failed = run.agentFailed;
     const active = pending && !run.finished;
     const role = meta.strategy ? String(meta.strategy).replace(/_/g, " ") : "leader-planned";
-    const body = h("div", { class: "stack tight" });
+    const body = h("div", { class: "stack tight ide-entry-body" });
 
     body.append(h("div", { class: "ide-swarm-meta" },
       Studio.ui.badge(role, "accent"),
@@ -9204,20 +9694,20 @@
     }
 
     return rememberDetails(entry, h("details", {
-      class: `ide-entry tool swarm${failed || run.failed ? " failed" : ""}`,
+      class: `ide-entry tool card swarm${failed || run.failed ? " failed" : ""}`,
       open: expandedEntries.has(entry) ? expandedEntries.get(entry)
         : Boolean(active || failed || run.failed),
     },
       h("summary", { class: "ide-entry-head" },
         h("span", { class: "ide-entry-glyph" }, icon("agents", "small")),
-        h("strong", { class: "grow", text: "Agent swarm" }),
+        h("strong", { class: "ide-tool-label grow", text: "Agent swarm" }),
         h("span", { class: "muted tiny", text: `${finished}/${agents.length} finished` }),
         active ? Studio.ui.badge("Running", "running")
           : run.cancelled ? Studio.ui.badge("Stopped", "muted")
             : run.failed ? Studio.ui.badge(failed ? "Finished with failures" : "Failed", "failed")
               : failed ? Studio.ui.badge("Finished with failures", "failed")
                 : Studio.ui.badge("Done", "completed"),
-        h("span", { class: "ide-chevron" }, icon("chevron-right", "small"))),
+        h("span", { class: "ide-chevron" }, icon("chevron-down", "small"))),
       body));
   }
 
@@ -9260,9 +9750,22 @@
     if (card.open) pre.scrollTop = pre.scrollHeight;
   }
 
+  function toolActionButton(iconName, label, onclick, options = {}) {
+    return h("button", {
+      class: `icon-button small ide-tool-action${options.className ? ` ${options.className}` : ""}`,
+      type: "button", "aria-label": label, title: options.title || label,
+      disabled: Boolean(options.disabled),
+      onclick: event => {
+        if (options.stop) { event.preventDefault(); event.stopPropagation(); }
+        onclick(event);
+      },
+    }, icon(iconName, "small"));
+  }
+
   function renderToolEntry(entry, pending, options = {}) {
     if (entry.tool === "agent.swarm") return renderSwarmEntry(entry, pending);
     const detailOptions = options.lazy === undefined ? { ...options, lazy: true } : options;
+    const project = options.project || activeProject();
     const ok = entry.ok;
     const stopped = !pending && Boolean(entry.stopped
       || (entry.output && typeof entry.output === "object" && entry.output.stopped));
@@ -9276,6 +9779,7 @@
     const input = entry.input && typeof entry.input === "object" ? entry.input : {};
     const output = entry.output && typeof entry.output === "object" ? entry.output : {};
     const summary = toolSummary(entry);
+    const summaryView = toolSummaryView(entry, summary);
     const path = (entry.change && entry.change.path) || input.path || (entry.output && entry.output.path) || "";
     const startLine = entry.output && typeof entry.output === "object" ? entry.output.start_line : 0;
     const failure = !pending && !stopped && ok === false && entry.output && typeof entry.output === "object"
@@ -9284,41 +9788,39 @@
     const notes = toolOutputNotes(entry, ok !== false);
     const elapsedText = toolElapsedText(entry);
     const actions = [];
-    if (path) actions.push(Studio.ui.button("Open file", { small: true, onclick: () => openFile(path, startLine) }));
+    if (path) {
+      actions.push(toolActionButton("external", "Open file", () => openFile(path, startLine),
+        { title: `Open ${path}` }));
+    }
     if (!pending && entry.output !== undefined) {
-      actions.push(Studio.ui.button("Copy result", {
-        small: true,
-        onclick: () => {
-          Studio.copy(pretty(entry.output, 30000), "Tool result copied")
-            .catch(error => Studio.toast(error.message, "error"));
-        },
+      actions.push(toolActionButton("copy", "Copy result", () => {
+        Studio.copy(pretty(entry.output, 30000), "Tool result copied")
+          .catch(error => Studio.toast(error.message, "error"));
       }));
     }
     if (Object.keys(input).length) {
-      actions.push(Studio.ui.button("Copy input", {
-        small: true,
-        onclick: () => {
-          Studio.copy(JSON.stringify(input, null, 2), "Tool input copied")
-            .catch(error => Studio.toast(error.message, "error"));
-        },
+      actions.push(toolActionButton("download", "Copy input", () => {
+        Studio.copy(JSON.stringify(input, null, 2), "Tool input copied")
+          .catch(error => Studio.toast(error.message, "error"));
       }));
     }
     if (typeof input.command === "string" && input.command) {
-      actions.push(Studio.ui.button("Copy command", {
-        small: true,
-        onclick: () => { void Studio.copy(input.command, "Command copied"); },
-      }));
+      actions.push(toolActionButton("copy", "Copy command",
+        () => { void Studio.copy(input.command, "Command copied"); }));
     }
     const subagent = entry.tool === "agent.delegate"
       && output.subagent && typeof output.subagent === "object" ? output.subagent : null;
     if (subagent && subagent.session_id) {
-      actions.push(Studio.ui.button("Open subagent", {
-        small: true, title: subagent.title || `Open ${subagent.session_id}`,
-        onclick: () => { void openSubagentSession(subagent); },
-      }));
+      actions.push(toolActionButton("agents", "Open subagent", () => { void openSubagentSession(subagent); },
+        { title: subagent.title || `Open ${subagent.session_id}` }));
     }
     const change = changeDiff(entry) || entry.change;
     const hasDiff = Boolean(change && change.diff);
+    const card = toolUsesCard(entry.tool);
+    const terminalCard = toolIsTerminal(entry.tool);
+    const diffCard = Boolean(card && hasDiff && EDIT_TOOLS.has(entry.tool));
+    const commandPill = terminalCard && !diffCard;
+    const diffNode = diffBlock(change, { ...detailOptions, open: true, bare: Boolean(card && hasDiff) });
     const preview = entry.preview && entry.preview.data_url && !pending ? entry.preview : null;
     const previewPath = preview ? (preview.path || path) : "";
     const previewNode = preview ? h("button", {
@@ -9345,64 +9847,152 @@
         openFile(path, startLine);
       },
     }, icon("file", "small")) : null;
-    return rememberDetails(entry, h("details", {
-      class: `ide-entry tool${ok === false && !stopped ? " failed" : ""}${hasDiff ? " has-change" : ""}${interrupted ? " interrupted" : ""}${stopped ? " stopped" : ""}`,
-      open: expandedEntries.has(entry) ? expandedEntries.get(entry)
-        : Boolean(pending || ok === false || hasDiff),
-    },
-      h("summary", { class: "ide-entry-head",
-        title: pending ? (entry.stopping ? "Stopping" : "Running")
-          : stopped ? "Stopped" : interrupted ? "Interrupted edit"
-            : ok === false ? "Failed" : "Completed" },
-        h("span", { class: "ide-entry-glyph" },
-          icon(ok === false ? "alert" : toolGlyph(entry.tool), "small")),
-        h("strong", { class: "grow", text: toolLabel(entry.tool) }),
-        summary ? h("span", { class: "muted tiny truncate ide-tool-summary", text: summary }) : null,
-        truncation ? h("span", { class: "ide-tool-warning-icon", title: truncation,
-          "aria-label": "Output shortened" }, icon("info", "small")) : null,
+    const added = Number(change && change.added !== undefined ? change.added : output.added) || 0;
+    const removed = Number(change && change.removed !== undefined ? change.removed : output.removed) || 0;
+    const statsPill = h("span", { class: "ide-change-pill", title: "Lines added and removed" },
+      h("span", { class: "diff-stat add", text: `+${added}` }),
+      h("span", { class: "diff-stat del", text: `−${removed}` }));
+    const statusTitle = pending ? (entry.stopping ? "Stopping" : "Running")
+      : stopped ? "Stopped" : interrupted ? "Interrupted edit"
+        : ok === false ? "Failed" : "Completed";
+    let summaryNode;
+    if (diffCard) {
+      const pendingChange = Boolean(path)
+        && pendingChanges(project).some(item => item.path === path);
+      const copyText = change && change.diff ? change.diff : pretty(entry.output, 30000);
+      const revertDiff = async () => {
+        if (!project || !path) return;
+        const result = await reviewRequest(project, path, "revert");
+        if (result && isActive(project)) {
+          renderChangeReview(project);
+          renderTranscript(project);
+        }
+      };
+      summaryNode = h("summary", { class: "ide-entry-head ide-diff-card-head", title: statusTitle },
+        h("span", { class: "ide-entry-glyph ide-diff-file-icon" }, icon("file", "small")),
+        h("button", {
+          class: "ide-diff-file-path", type: "button",
+          title: path ? `Open ${path}` : toolCardLabel(entry.tool, pending),
+          "aria-label": path ? `Open ${path}` : toolCardLabel(entry.tool, pending),
+          disabled: !path,
+          onclick: event => {
+            event.preventDefault();
+            event.stopPropagation();
+            if (path) openFile(path, startLine);
+          },
+        }, h("span", { class: "truncate", text: path || toolCardLabel(entry.tool, pending) })),
+        statsPill,
+        h("span", { class: "grow" }),
         pending && entry.started ? Studio.ui.liveClock(entry.started) : null,
         elapsedText ? h("span", { class: "muted tiny", text: elapsedText }) : null,
         badge,
-        location,
-        h("span", { class: "ide-chevron" }, icon("chevron-right", "small"))),
-      h("div", { class: "ide-entry-body" },
-        h("div", { class: "ide-tool-path mono tiny muted", text: entry.tool }),
-        failure ? Studio.ui.callout("danger", h("div", { class: "stack tight" },
-          h("span", { text: String(failure.error || "The tool failed.") }),
-          failure.hint ? h("span", { class: "muted tiny", text: String(failure.hint) }) : null)) : null,
-        stopped ? h("p", { class: "ide-tool-note warning",
-          text: "Stopped by the user; the command and its children were stopped." }) : null,
-        ...notes.map(note => note.tone === "warning"
-          ? Studio.ui.callout("warning", h("span", { text: note.text }))
-          : h("p", { class: "muted tiny ide-tool-note-line", text: note.text })),
-        Number(entry.attempts) > 1
-          ? h("p", { class: "ide-tool-note warning",
-            text: `Retried after a temporary failure (${entry.attempts} attempts).` }) : null,
-        truncation ? h("p", { class: "ide-tool-note warning", text: truncation }) : null,
-        previewNode,
-        pending ? (streaming
-          ? h("div", { class: "ide-tool-live" },
-            h("div", { class: "ide-tool-live-head" }, h("span", { class: "spinner" }),
-              h("span", { class: "grow", text: "Live output" }),
-              entry.stopping ? h("span", { class: "muted tiny", text: "Stopping…" })
-                : h("button", {
-                  class: "button small ghost ide-tool-stop", type: "button",
-                  title: "Stop this command and keep its output",
-                  "aria-label": "Stop this command",
-                  onclick: event => {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    void stopTool(activeProject(), entry);
-                  },
-                }, icon("stop", "small"), h("span", { text: "Stop" }))),
-            h("pre", { class: `ide-tool-live-pre${entry.liveOutput ? "" : " empty"}`,
-              text: entry.liveOutput || "Waiting for output…" }))
-          : h("div", { class: "ide-tool-pending" }, h("span", { class: "spinner" }),
-            h("span", { text: pendingLabel }))) : null,
-        Object.keys(input).length ? rawDetails("Input", pretty(input), "json", detailOptions) : null,
-        pending ? null : renderToolResult(entry, detailOptions),
-        diffBlock(change, { ...detailOptions, open: true }),
-        actions.length ? h("div", { class: "row wrap" }, ...actions) : null)));
+        h("div", { class: "ide-diff-actions" },
+          toolActionButton("external", "Open file", () => openFile(path, startLine), {
+            title: path ? `Open ${path}` : "Open file", disabled: !path, stop: true,
+          }),
+          toolActionButton("copy", "Copy diff", () => { void Studio.copy(copyText, "Diff copied"); }, {
+            title: "Copy diff", stop: true,
+          }),
+          toolActionButton("undo", "Revert file", () => { void revertDiff(); }, {
+            title: path ? `Revert ${path}` : "Revert file",
+            disabled: !path || Boolean(project && project.running) || !pendingChange,
+            stop: true,
+          })));
+    } else if (commandPill) {
+      const commandSource = output.command || input.command || summary || toolCardLabel(entry.tool, pending);
+      const pillElapsed = elapsedText || (Number(entry.elapsed) > 0
+        ? format.seconds(Number(entry.elapsed)).replace(/\s+/g, "") : "");
+      summaryNode = h("summary", {
+        class: "ide-entry-head ide-command-pill-head",
+        title: pending ? statusTitle : `${toolCardLabel(entry.tool, false)}: ${oneLine(commandSource, 120)}`,
+      },
+      h("span", { class: "ide-entry-glyph" },
+        pending ? h("span", { class: "spinner" }) : icon(ok === false ? "alert" : "check", "small")),
+      h("span", { class: "ide-command-pill-command truncate", text: oneLine(commandSource, 100) }),
+      pillElapsed ? h("span", { class: "ide-command-pill-time", text: `(${pillElapsed})` }) : null,
+      badge);
+    } else {
+      summaryNode = h("summary", { class: "ide-entry-head", title: statusTitle },
+        h("span", { class: "ide-chevron" }, icon("chevron-down", "small")),
+        h("span", { class: "ide-entry-glyph" },
+          icon(ok === false ? "alert" : toolGlyph(entry.tool), "small")),
+        h("strong", { class: "ide-tool-label", text: toolCardLabel(entry.tool, pending) }),
+        summaryView,
+        h("span", { class: "grow" }),
+        h("span", { class: "ide-tool-meta" },
+          truncation ? h("span", { class: "ide-tool-warning-icon", title: truncation,
+            "aria-label": "Output shortened" }, icon("info", "small")) : null,
+          pending && entry.started ? Studio.ui.liveClock(entry.started) : null,
+          elapsedText ? h("span", { class: "muted tiny", text: elapsedText }) : null,
+          badge,
+          location));
+    }
+    const body = h("div", { class: "ide-entry-body" },
+      h("div", { class: "ide-tool-path mono tiny muted", text: entry.tool }));
+    if (failure) {
+      body.append(Studio.ui.callout("danger", h("div", { class: "stack tight" },
+        h("span", { text: String(failure.error || "The tool failed.") }),
+        failure.hint ? h("span", { class: "muted tiny", text: String(failure.hint) }) : null)));
+    }
+    if (stopped) {
+      body.append(h("p", { class: "ide-tool-note warning",
+        text: "Stopped by the user; the command and its children were stopped." }));
+    }
+    for (const note of notes) {
+      body.append(note.tone === "warning"
+        ? Studio.ui.callout("warning", h("span", { text: note.text }))
+        : h("p", { class: "muted tiny ide-tool-note-line", text: note.text }));
+    }
+    if (Number(entry.attempts) > 1) {
+      body.append(h("p", { class: "ide-tool-note warning",
+        text: `Retried after a temporary failure (${entry.attempts} attempts).` }));
+    }
+    if (truncation) body.append(h("p", { class: "ide-tool-note warning", text: truncation }));
+    if (previewNode) body.append(previewNode);
+    if (pending) {
+      body.append(streaming
+        ? h("div", { class: "ide-tool-live" },
+          h("div", { class: "ide-tool-live-head" }, h("span", { class: "spinner" }),
+            h("span", { class: "grow", text: "Live output" }),
+            entry.stopping ? h("span", { class: "muted tiny", text: "Stopping…" })
+              : h("button", {
+                class: "button small ghost ide-tool-stop", type: "button",
+                title: "Stop this command and keep its output",
+                "aria-label": "Stop this command",
+                onclick: event => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  void stopTool(activeProject(), entry);
+                },
+              }, icon("stop", "small"), h("span", { text: "Stop" }))),
+          h("pre", { class: `ide-tool-live-pre${entry.liveOutput ? "" : " empty"}`,
+            text: entry.liveOutput || "Waiting for output…" }))
+        : h("div", { class: "ide-tool-pending" }, h("span", { class: "spinner" }),
+          h("span", { text: pendingLabel })));
+    }
+    if (diffCard) {
+      body.append(diffNode);
+      const io = toolIoButtons(entry);
+      if (io) body.append(io);
+    } else {
+      if (card && hasDiff) body.append(diffNode);
+      if (Object.keys(input).length) {
+        body.append(rawDetails("Input", pretty(input), "json", detailOptions));
+      }
+      if (!pending) {
+        const result = renderToolResult(entry,
+          commandPill ? { ...detailOptions, open: true } : detailOptions);
+        if (result) body.append(result);
+      }
+      if (!card && diffNode) body.append(diffNode);
+      if (actions.length) body.append(h("div", { class: "row wrap ide-tool-actions" }, ...actions));
+    }
+    const openByDefault = Boolean(pending || ok === false);
+    return rememberDetails(entry, h("details", {
+      class: `ide-entry tool${card ? " card" : ""}${terminalCard ? " terminal" : ""}${commandPill ? " command-pill" : ""}${diffCard ? " diff-card" : ""}${pending ? " pending" : ""}${ok === false && !stopped ? " failed" : ""}${hasDiff ? " has-change" : ""}${interrupted ? " interrupted" : ""}${stopped ? " stopped" : ""}`,
+      open: expandedEntries.has(entry) ? expandedEntries.get(entry)
+        : openByDefault,
+    }, summaryNode, body));
   }
 
   function userEntryBefore(project, entry) {
@@ -9468,7 +10058,8 @@
   function renderEntry(project, entry, options = {}) {
     if (!entry || !entry.role) return h("div");
     if (entry.role === "user") {
-      const bubble = h("div", { class: "ide-bubble user", text: entry.text || "" });
+      const bubble = h("div", { class: "ide-bubble user" });
+      if (entry.text) bubble.append(h("div", { class: "ide-message-text", text: entry.text }));
       if (Array.isArray(entry.attachments) && entry.attachments.length) {
         const files = h("div", { class: "ide-attachments" });
         for (const attachment of entry.attachments) {
@@ -9485,23 +10076,21 @@
         bubble.append(files);
       }
       const article = h("article", {
-        class: "ide-entry user",
+        class: `ide-entry user${entry.steering ? " steering" : ""}`,
         oncontextmenu: event => messageMenu(event, project, entry, article, "user"),
       },
-      h("div", { class: "ide-entry-head" },
-        h("span", { class: "ide-entry-glyph" }, icon("chat", "small")),
-        h("strong", { text: "You" }),
-        entry.steering ? Studio.ui.badge("Steered", "accent") : null,
-        h("button", { class: "icon-button small ide-entry-action", type: "button",
+      entry.steering ? h("div", { class: "ide-entry-meta" }, Studio.ui.badge("Steered", "accent")) : null,
+      bubble,
+      h("div", { class: "ide-turn-controls" },
+        h("button", { class: "icon-button small", type: "button",
           "aria-label": "Edit and resend this message",
           title: project.running ? "Stop the run before editing a message" : "Edit and resend",
           disabled: Boolean(project.running),
           onclick: () => editMessage(project, entry, article) }, icon("edit", "small")),
-        h("button", { class: "icon-button small ide-entry-action", type: "button",
+        h("button", { class: "icon-button small", type: "button",
           "aria-label": "Copy message as Markdown", title: "Copy as Markdown",
           onclick: () => Studio.copy(entry.text || "", "Message copied as Markdown") },
-        icon("copy", "small"))),
-      bubble);
+        icon("copy", "small"))));
       return article;
     }
     if (entry.role === "assistant") {
@@ -9513,46 +10102,40 @@
         class: "ide-entry assistant",
         oncontextmenu: event => messageMenu(event, project, entry, article, "assistant"),
       },
-      h("div", { class: "ide-entry-head" },
-        h("span", { class: "ide-entry-glyph" }, icon("sparkle", "small")),
-        h("strong", { class: "grow", text: "Mariana" }),
-        h("button", { class: "icon-button small ide-entry-action", type: "button",
-          "aria-label": "Read this reply aloud",
-          title: "Read this reply aloud; click any read button again to stop",
-          onclick: () => {
-            if (!Studio.voice || !Studio.voice.synthesisSupported()) {
-              Studio.toast("This browser cannot read replies aloud.", "info");
-              return;
-            }
-            if (Studio.voice.speaking()) {
-              Studio.voice.stopSpeaking();
-              return;
-            }
-            Studio.voice.speak(entry.text || "");
-          } }, icon("volume", "small")),
-        h("button", { class: "icon-button small ide-entry-action", type: "button",
-          "aria-label": "Copy reply as Markdown", title: "Copy as Markdown",
-          onclick: () => Studio.copy(entry.text || "", "Reply copied as Markdown") },
-        icon("copy", "small"))),
       bubble,
       h("div", { class: "ide-turn-controls" },
-        h("button", { class: "icon-button small", type: "button",
-          "aria-label": "Copy This Agent Response", title: "Copy This Agent Response",
-          onclick: () => Studio.copy(entry.text || "", "Reply copied as Markdown") },
-        icon("copy", "small")),
-        h("button", { class: "icon-button small", type: "button",
-          "aria-label": "Regenerate Response", title: "Regenerate Response",
-          disabled: Boolean(project.running),
-          onclick: () => { void retryEntry(project, entry); } },
-        icon("refresh", "small")),
-        h("button", { class: "icon-button small", type: "button",
+        h("button", { class: "icon-button small ide-turn-scroll", type: "button",
           "aria-label": "Scroll to User Message", title: "Scroll to User Message",
           disabled: !hasPreviousUser,
           onclick: () => scrollToUserMessageBefore(project, article) },
-        icon("arrow-up", "small"))));
+        icon("arrow-up", "small")),
+        h("div", { class: "ide-turn-actions" },
+          h("button", { class: "icon-button small", type: "button",
+            "aria-label": "Read this reply aloud",
+            title: "Read this reply aloud; click any read button again to stop",
+            onclick: () => {
+              if (!Studio.voice || !Studio.voice.synthesisSupported()) {
+                Studio.toast("This browser cannot read replies aloud.", "info");
+                return;
+              }
+              if (Studio.voice.speaking()) {
+                Studio.voice.stopSpeaking();
+                return;
+              }
+              Studio.voice.speak(entry.text || "");
+            } }, icon("volume", "small")),
+          h("button", { class: "icon-button small", type: "button",
+            "aria-label": "Copy This Agent Response", title: "Copy reply as Markdown",
+            onclick: () => Studio.copy(entry.text || "", "Reply copied as Markdown") },
+          icon("copy", "small")),
+          h("button", { class: "icon-button small", type: "button",
+            "aria-label": "Regenerate Response", title: "Regenerate Response",
+            disabled: Boolean(project.running),
+            onclick: () => { void retryEntry(project, entry); } },
+          icon("refresh", "small")))));
       return article;
     }
-    if (entry.role === "tool") return renderToolEntry(entry, Boolean(entry.pending), options);
+    if (entry.role === "tool") return renderToolEntry(entry, Boolean(entry.pending), { ...options, project });
     if (entry.role === "thinking") {
       const block = thinkingBlock(entry.text || "", { seconds: entry.seconds });
       return h("article", { class: "ide-entry thinking" }, block.element);
@@ -9653,30 +10236,130 @@
     return h("article", { class: "ide-entry notice muted small", text: entry.text || "" });
   }
 
+  function planDurationText(seconds) {
+    if (!Number.isFinite(seconds) || seconds <= 0) return "";
+    return format.seconds(seconds).replace(/\s+/g, "");
+  }
+
+  function planDurationSeconds(project) {
+    if (!project) return 0;
+    if (project.running) return runElapsedSeconds(project);
+    if (Number(project.runElapsed) > 0) return Number(project.runElapsed);
+    const transcript = (project.session && project.session.transcript) || [];
+    let total = 0;
+    for (const entry of transcript) {
+      if (!entry) continue;
+      const elapsed = Number(entry.elapsed);
+      const seconds = Number(entry.seconds);
+      if (Number.isFinite(elapsed) && elapsed > 0) total += elapsed;
+      else if (Number.isFinite(seconds) && seconds > 0) total += seconds;
+    }
+    if (total > 0) return total;
+    let first = 0;
+    let last = 0;
+    for (const entry of transcript) {
+      const stamp = Date.parse(entry && entry.at);
+      if (!Number.isFinite(stamp)) continue;
+      if (!first || stamp < first) first = stamp;
+      if (!last || stamp > last) last = stamp;
+    }
+    return first && last && last > first ? (last - first) / 1000 : 0;
+  }
+
+  function planStepList(todos) {
+    return h("div", { class: "ide-plan-list" },
+      ...todos.slice(0, 50).map(todo => h("div", { class: `plan-step ${todo.status || "pending"}` },
+        h("span", { class: "plan-marker",
+          text: todo.status === "done" ? "✓" : todo.status === "active" ? "▸" : "○" }),
+        h("span", { class: "grow", text: todo.text }))));
+  }
+
+  function planPopoverContent(todos) {
+    const done = todos.filter(todo => todo.status === "done").length;
+    return [
+      h("div", { class: "ide-plan-popover-head" },
+        h("strong", { text: "Plan" }),
+        h("span", { class: "ide-plan-pill ide-plan-steps", title: `${done} of ${todos.length} steps complete` },
+          icon("check", "small"), h("span", { text: `${done}/${todos.length}` }))),
+      planStepList(todos),
+    ];
+  }
+
+  function closePlanPopover(project) {
+    if (!project || !project.planPopup) return;
+    const handle = project.planPopup;
+    project.planPopup = null;
+    project.planOpen = false;
+    try { handle.close(false); } catch (error) { /* already closed */ }
+  }
+
+  function togglePlanPopover(project, anchor, todos) {
+    if (!project) return;
+    if (project.planOpen) {
+      closePlanPopover(project);
+      return;
+    }
+    if (!Studio.overlay || typeof Studio.overlay.float !== "function") return;
+    const panel = h("div", { class: "popover ide-plan-popover", role: "dialog", "aria-label": "Plan" },
+      ...planPopoverContent(todos));
+    document.body.append(panel);
+    project.planOpen = true;
+    anchor.setAttribute("aria-expanded", "true");
+    anchor.title = "Hide full plan";
+    project.planPopup = Studio.overlay.float(panel, anchor, {
+      align: "start", remove: true, toggle: anchor,
+      onClose: () => {
+        project.planOpen = false;
+        project.planPopup = null;
+        const button = typeof document.getElementById === "function"
+          ? document.getElementById("ide-plan-toggle") : null;
+        if (button) {
+          button.setAttribute("aria-expanded", "false");
+          button.title = "Show full plan";
+        }
+      },
+    });
+  }
+
   function renderPlan(project) {
     if (!isActive(project)) return;
     const root = $("ide-plan");
+    if (!root) return;
+    closePlanPopover(project);
     const todos = project.plan || [];
-    if (!todos.length) {
+    const seconds = planDurationSeconds(project);
+    if (!todos.length && !(seconds > 0)) {
       root.classList.add("hidden");
       Studio.clear(root);
       return;
     }
-    const collapsed = Boolean(project.planCollapsed);
+    const done = todos.filter(todo => todo.status === "done").length;
     root.classList.remove("hidden");
-    root.classList.toggle("collapsed", collapsed);
-    Studio.ui.render(root,
-      h("div", { class: "row between" },
-        h("button", {
-          class: "ide-plan-toggle", type: "button", "aria-expanded": String(!collapsed),
-          title: collapsed ? "Expand plan" : "Collapse plan",
-          onclick: () => { project.planCollapsed = !collapsed; renderPlan(project); },
-        }, icon(collapsed ? "chevron-right" : "chevron-down", "small"), h("strong", { text: "Plan" })),
-        Studio.ui.badge(`${todos.filter(todo => todo.status === "done").length}/${todos.length}`, "completed")),
-      collapsed ? null : h("div", { class: "ide-plan-list" },
-        ...todos.slice(0, 20).map(todo => h("div", { class: `plan-step ${todo.status || "pending"}` },
-          h("span", { class: "plan-marker", text: todo.status === "done" ? "✓" : todo.status === "active" ? "▸" : "○" }),
-          h("span", { class: "grow", text: todo.text })))));
+    const children = [];
+    if (todos.length) {
+      children.push(h("span", {
+        class: "ide-plan-pill ide-plan-steps",
+        title: `${done} of ${todos.length} plan steps complete`,
+      }, icon("check", "small"), h("span", { text: `${done}/${todos.length}` })));
+    }
+    if (seconds > 0) {
+      children.push(h("span", { class: "ide-plan-pill ide-plan-duration", title: "Run duration" },
+        icon("clock", "small"), h("span", { id: "ide-plan-duration-text", text: planDurationText(seconds) })));
+    }
+    if (todos.length) {
+      children.push(h("button", {
+        id: "ide-plan-toggle", class: "icon-button small ide-plan-clipboard", type: "button",
+        "aria-label": project.planOpen ? "Hide full plan" : "Show full plan",
+        "aria-haspopup": "dialog", "aria-expanded": String(Boolean(project.planOpen)),
+        title: project.planOpen ? "Hide full plan" : "Show full plan",
+        onclick: event => {
+          event.preventDefault();
+          event.stopPropagation();
+          togglePlanPopover(project, event.currentTarget, todos);
+        },
+      }, icon("copy", "small")));
+    }
+    Studio.ui.render(root, ...children);
   }
 
   /* -- live run feed -------------------------------------------------------- */
@@ -10120,6 +10803,7 @@
           entry.liveOutput = `${entry.liveOutput || ""}${event.text || ""}`.slice(-24000);
           if (pending && pending.card) paintToolLiveOutput(pending.card, entry);
         }
+        if (isActive(project)) scrollTranscript(project);
         break;
       }
       case "tool_preview": {
@@ -10155,6 +10839,7 @@
           const next = renderToolEntry(entry, true);
           pending.card.replaceWith(next);
           pending.card = next;
+          scrollTranscript(project);
         }
         break;
       }
@@ -10819,6 +11504,7 @@
     if (!last || !last.classList.contains("assistant")) return;
     const bubble = last.querySelector(".ide-bubble");
     if (bubble) Studio.markdown.into(bubble, after.text || "");
+    if (isActive(project)) scrollTranscript(project);
   }
 
   async function finishRun(project, event) {
@@ -10921,6 +11607,7 @@
               for (const entry of incomingEntries.slice(previousEntries.length)) {
                 appendEntryDom(project, entry);
               }
+              if (isActive(project)) scrollTranscript(project);
             }
             transcriptNote(project);
           }
@@ -11181,10 +11868,6 @@
           onclick: () => removeContextItem(project, item),
         }, icon("x", "small"))));
     }
-    if (project.activePath) {
-      chipRoot.append(h("span", { class: "ide-context-chip muted" },
-        icon("file", "small"), h("span", { class: "truncate", text: `active: ${project.activePath}` })));
-    }
     refreshContextPreview(project);
   }
 
@@ -11223,6 +11906,7 @@
     if (hidden) pieces.push(`${hidden} path(s) hidden`);
     if (project.activePath) pieces.push("active file included");
     $("ide-context").textContent = pieces.join(" · ");
+    $("ide-context").title = $("ide-context").textContent;
   }
 
   async function loadContextPreview(project, draft, options = {}) {
@@ -14584,6 +15268,7 @@
       cancelTitleEdit();
       if (project.session) $("ide-session-title").textContent = project.session.title || "Conversation";
       else $("ide-session-title").textContent = project.id ? "New conversation" : "No project";
+      $("ide-session-title").title = $("ide-session-title").textContent;
     } else {
       stopWorkspaceWatch();
       clearAgentPanel();
@@ -14647,6 +15332,7 @@
         "ide-focus-toggle": "fit",
         "ide-agent-collapse": "chevron-right", "ide-voice": "mic", "ide-voice-auto": "volume",
         "ide-agent-new-tab": "plus", "ide-agent-assign": "folder",
+        "ide-agent-threads": "clock",
         "ide-follow-agent": "crosshair", "ide-new-file": "plus", "ide-more": "more",
         "ide-new-workspace": "plus", "ide-open-folder": "folder",
         "ide-new-folder": "folder", "ide-tree-refresh": "refresh", "ide-quick-open": "search",
@@ -14808,6 +15494,11 @@
         if (project && project.session) deleteSession(project, project.session.id);
         else Studio.toast("Open a conversation first.", "info");
       });
+      $("ide-agent-threads").addEventListener("click", event => {
+        const project = activeProject();
+        if (!project) return;
+        openAgentThreads(event.currentTarget, project);
+      });
       $("ide-session-menu").addEventListener("click", event => {
         const project = activeProject();
         if (!project) return;
@@ -14936,6 +15627,21 @@
           { label: "Coding skills…", icon: "sparkle", onSelect: () => openSkills(activeProject()) },
         ], { label: "Prompt presets", align: "end" });
       });
+      const optionsToggle = $("ide-agent-options-toggle");
+      if (optionsToggle) {
+        optionsToggle.addEventListener("click", event => {
+          const panel = $("ide-agent-options");
+          if (!panel) return;
+          if (!panel.classList.contains("hidden")) {
+            Studio.overlay.closeFloating();
+            return;
+          }
+          if (panel.parentElement !== document.body) document.body.append(panel);
+          Studio.overlay.float(panel, event.currentTarget, {
+            align: "end", toggle: event.currentTarget,
+          });
+        });
+      }
       $("ide-save").addEventListener("click", saveActive);
       $("ide-status-problems").addEventListener("click", () => openFileProblems(activeProject()));
       $("ide-send").addEventListener("click", sendMessage);
@@ -15424,18 +16130,29 @@
           }
         });
       }
-      $("ide-transcript").addEventListener("scroll", () => {
+      const transcriptRoot = $("ide-transcript");
+      transcriptRoot.addEventListener("scroll", () => {
+        handleTranscriptScroll(activeProject());
+      }, { passive: true });
+      transcriptRoot.addEventListener("wheel", event => {
         const project = activeProject();
-        if (!project) return;
-        const root = $("ide-transcript");
-        project.followOutput = root.scrollHeight - root.scrollTop - root.clientHeight < SCROLL_SLACK;
-        updateJumpButton(project);
-        if (root.scrollTop <= SCROLL_TOP_LOAD) {
-          const total = ((project.session && project.session.transcript) || []).length;
-          const shown = root.querySelectorAll(":scope > .ide-entry:not(.live)").length;
-          if (shown < total) revealOlderEntries(project);
+        if (!project || event.deltaY >= 0) return;
+        noteTranscriptScrollInput(project);
+        if (project.followOutput) {
+          project.followOutput = false;
+          updateJumpButton(project);
         }
       }, { passive: true });
+      transcriptRoot.addEventListener("touchmove", () => {
+        noteTranscriptScrollInput(activeProject());
+      }, { passive: true });
+      transcriptRoot.addEventListener("pointerdown", event => {
+        if (event.target === transcriptRoot) noteTranscriptScrollInput(activeProject());
+      });
+      transcriptRoot.addEventListener("pointermove", event => {
+        if (event.buttons && event.target === transcriptRoot) noteTranscriptScrollInput(activeProject());
+      });
+      watchTranscriptLayout();
       $("ide-scroll-latest").addEventListener("click", () => {
         const project = activeProject();
         if (project) scrollTranscript(project, true);

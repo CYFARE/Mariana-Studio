@@ -157,10 +157,9 @@
               h("strong", { text: format.number(value) }), h("span", { text: label }))))),
         setup,
         h("nav", { class: "home-actions", "aria-label": "Quick actions" },
-          quick.map(([href, glyph, title, text]) => h("a", { class: "home-action", href },
+          quick.map(([href, glyph, title, text]) => h("a", { class: "home-action", href, title: text },
             h("span", { class: "home-action-icon" }, icon(glyph, "small")),
-            h("span", { class: "home-action-copy" },
-              h("strong", { text: title }), h("span", { text }))))),
+            h("span", { class: "home-action-copy" }, h("strong", { text: title }))))),
         h("div", { class: "home-grid" },
           h("div", { class: "home-stack" },
             card({

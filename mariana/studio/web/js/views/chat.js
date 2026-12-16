@@ -358,9 +358,12 @@
     const messages = $("chat-messages");
     const button = $("chat-scroll");
     const hidden = state.pinned || !messages.children.length;
+    const streaming = !hidden && state.streaming;
     button.classList.toggle("hidden", hidden);
-    button.classList.toggle("streaming", !hidden && state.streaming);
-    button.textContent = !hidden && state.streaming ? "New output ↓" : "Jump to latest";
+    button.classList.toggle("streaming", streaming);
+    const label = streaming ? "New output ↓" : "Jump to latest";
+    button.setAttribute("aria-label", label);
+    button.title = label;
   }
 
   let scrollFrame = 0;

@@ -2439,6 +2439,10 @@ def test_failure_hints_name_configuration_regex_and_schema_causes():
     assert "App\\(" in regex and "regex=false" in regex
     schema = tool_failure_hint("file.read", "file.read is missing path")
     assert "directly inside input" in schema and "shell.exec" in schema
+    managed = tool_failure_hint("http.fetch", "The Content-Length header is managed by the HTTP client")
+    assert "Content-Length" in managed and "transport headers" in managed
+    dns = tool_failure_hint("http.fetch", "Cannot resolve host: auth.example.invalid")
+    assert "DNS" in dns and "hostname" in dns
 
 
 def test_vision_configuration_and_visual_environment_stay_secret_free(tmp_path, monkeypatch):

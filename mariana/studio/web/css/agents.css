@@ -1,10 +1,11 @@
 /* Interactive agent flow designer. */
-.agent-toolbar { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
-.agent-toolbar select { width: auto; min-width: 220px; max-width: 360px; }
+.agent-toolbar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.agent-toolbar.card { padding: 6px 8px; }
+.agent-toolbar select { width: auto; min-width: 180px; max-width: 320px; min-height: 30px; }
 
 /* Workspace panes resize, fold and persist like the IDE workspace.  The shared
    split helper only computes sizes; the grid below owns the placement. */
-.agent-designer { --ide-split: 6px; --ide-sidebar-size: 220px; --ide-agent-size: 300px;
+.agent-designer { --ide-split: 5px; --ide-sidebar-size: 208px; --ide-agent-size: 280px;
   display: grid;
   grid-template-columns: var(--ide-sidebar-size) var(--ide-split) minmax(0, 1fr) var(--ide-split) var(--ide-agent-size);
   grid-template-rows: minmax(0, 1fr);
@@ -21,7 +22,7 @@
 #agents-split-inspector { grid-area: agent-split; }
 .agent-inspector { grid-area: inspector; }
 
-.agent-palette, .agent-inspector { min-width: 0; min-height: 0; overflow: auto; padding: var(--space-3); background: var(--panel-soft); }
+.agent-palette, .agent-inspector { min-width: 0; min-height: 0; overflow: auto; padding: 8px 10px; background: var(--panel-soft); }
 .agent-palette { border-right: 1px solid var(--border); }
 .agent-inspector { border-left: 1px solid var(--border); }
 
@@ -50,17 +51,17 @@
 .agent-splitter[aria-orientation="horizontal"]::after { width: 18px; height: 2px;
   background: repeating-linear-gradient(to right, var(--subtle) 0 2px, transparent 2px 5px); }
 
-.agent-node-palette { display: flex; flex-direction: column; gap: var(--space-1); margin: var(--space-3) 0; }
-.agent-palette-group { padding: var(--space-2) 0 0; font-size: var(--text-xs); font-weight: 700; text-transform: uppercase; letter-spacing: .8px; color: var(--subtle); }
-.agent-palette-item { display: flex; align-items: center; gap: var(--space-2); width: 100%; padding: var(--space-2); text-align: left; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: grab; }
+.agent-node-palette { display: flex; flex-direction: column; gap: 2px; margin: var(--space-2) 0; }
+.agent-palette-group { padding: var(--space-2) 0 2px; font-size: var(--text-xs); font-weight: 700; text-transform: uppercase; letter-spacing: .08em; color: var(--subtle); }
+.agent-palette-item { display: flex; align-items: center; gap: 6px; width: 100%; padding: 5px 6px; text-align: left; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: grab; }
 .agent-palette-item:hover { border-color: var(--accent); }
-.agent-palette-item .node-glyph { width: 24px; text-align: center; color: var(--accent); }
+.agent-palette-item .node-glyph { width: 20px; text-align: center; color: var(--accent); }
 .agent-canvas-column { --ide-split: 6px; --agents-dock-height: 200px;
   display: grid; grid-template-rows: auto minmax(0, 1fr) auto var(--ide-split) var(--agents-dock-height);
   min-width: 0; min-height: 0; }
 .agent-canvas-column.no-agent { grid-template-rows: auto minmax(0, 1fr) auto var(--ide-split) 0; }
 .agent-canvas-column.no-agent > .agent-bottom { display: none; }
-.agent-canvas-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1); min-width: 0; padding: var(--space-2); border-bottom: 1px solid var(--border); }
+.agent-canvas-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; min-width: 0; padding: 4px var(--space-2); border-bottom: 1px solid var(--border); }
 .agent-canvas { position: relative; min-height: 0; overflow: hidden; background-color: var(--bg); background-image: radial-gradient(var(--border-bright) .7px, transparent .7px); background-size: 20px 20px; outline: none; cursor: default; touch-action: none; contain: layout paint; }
 .agent-canvas.connecting { cursor: crosshair; }
 .agent-canvas:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
@@ -84,7 +85,7 @@
 .agent-arrow-selected { fill: var(--accent); }
 .agent-arrow-drop { fill: var(--accent); }
 .agent-edge-label { fill: var(--muted); font: var(--text-xs) var(--font-sans); paint-order: stroke; stroke: var(--bg); stroke-width: 4px; pointer-events: none; }
-.agent-node { position: absolute; width: 190px; min-height: 78px; color: var(--text); background: var(--panel); border: 1px solid var(--border-bright); border-radius: var(--radius); box-shadow: var(--shadow-sm); cursor: grab; user-select: none; touch-action: none; transition: border-color .12s; }
+.agent-node { position: absolute; width: 190px; min-height: 78px; color: var(--text); background: var(--panel); border: 1px solid var(--border-bright); border-radius: var(--radius-sm); cursor: grab; user-select: none; touch-action: none; transition: border-color .12s; }
 .agent-node.dragging { z-index: 3; cursor: grabbing; will-change: transform; }
 .agent-node-intelligence { border-left: 3px solid var(--violet); }
 .agent-node-action { border-left: 3px solid var(--success); }
@@ -104,12 +105,12 @@
 .agent-node.paused { border-color: var(--warning); }
 .agent-node.has-issue::after { content: "!"; position: absolute; right: -7px; top: -7px; display: grid; place-items: center; width: 19px; height: 19px; color: var(--accent-ink); background: var(--danger); border-radius: var(--radius-pill); font-size: var(--text-xs); font-weight: 800; }
 .agent-node.breakpoint::before { content: ""; position: absolute; left: -7px; top: -7px; width: 13px; height: 13px; background: var(--danger); border: 2px solid var(--panel); border-radius: var(--radius-pill); }
-.agent-node-head { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); border-bottom: 1px solid var(--border); }
+.agent-node-head { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-bottom: 1px solid var(--border); }
 .agent-node-head .node-glyph { color: var(--accent); }
 .agent-node-title { flex: 1; min-width: 0; font-size: var(--text-sm); font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .agent-node-rename { flex: 1; min-width: 0; height: 24px; padding: 0 var(--space-1); font: inherit; font-size: var(--text-sm); font-weight: 650; color: var(--text); background: var(--panel); border: 1px solid var(--accent); border-radius: var(--radius-sm); outline: none; }
-.agent-node-type { padding: var(--space-2) var(--space-3); font-size: var(--text-xs); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.agent-node-live { position: absolute; right: 8px; bottom: 5px; left: 8px; overflow: hidden;
+.agent-node-type { padding: 6px 8px; font-size: var(--text-xs); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-node-live { position: absolute; right: 8px; bottom: 4px; left: 8px; overflow: hidden;
   padding: 1px 2px; color: var(--muted); background: var(--panel); font-size: var(--text-xs);
   line-height: 1.3; text-overflow: ellipsis; white-space: nowrap; pointer-events: none; }
 .agent-node-live::before { content: ""; display: inline-block; width: 5px; height: 5px;
@@ -128,9 +129,9 @@
 .agent-minimap:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .agent-canvas-hint { position: absolute; left: 50%; bottom: var(--space-3); transform: translateX(-50%); max-width: calc(100% - 360px); padding: var(--space-2) var(--space-3); color: var(--muted); background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: var(--text-xs); pointer-events: none; }
 .agent-bottom { display: grid; grid-template-rows: auto minmax(0, 1fr); min-height: 0; overflow: hidden; }
-.agent-bottom-tabs { padding: 0 var(--space-3); background: var(--panel); }
-.agent-bottom-panel { min-height: 0; overflow: auto; padding: var(--space-3); background: var(--panel-soft); }
-.problem-row, .run-event { display: flex; align-items: flex-start; gap: var(--space-2); padding: var(--space-2); font-size: var(--text-xs); border-bottom: 1px solid var(--border); }
+.agent-bottom-tabs { padding: 0 var(--space-2); background: var(--panel); }
+.agent-bottom-panel { min-height: 0; overflow: auto; padding: var(--space-2) var(--space-3); background: var(--panel-soft); }
+.problem-row, .run-event { display: flex; align-items: flex-start; gap: 6px; padding: 6px; font-size: var(--text-xs); border-bottom: 1px solid var(--border); }
 .problem-row button { text-align: left; }
 .run-event .event-time { flex: none; color: var(--subtle); font-variant-numeric: tabular-nums; }
 .run-event pre { max-width: 100%; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -187,8 +188,8 @@
 .agent-find:not(.hidden) + .agent-selection-toolbar { top: calc(var(--space-2) + 40px); }
 .agent-selection-toolbar .button.small { padding-inline: var(--space-2); }
 
-.agent-statusbar { display: flex; align-items: center; gap: var(--space-3); min-height: 30px;
-  padding: 2px var(--space-3); font-size: var(--text-xs); color: var(--subtle);
+.agent-statusbar { display: flex; align-items: center; gap: var(--space-2); min-height: 26px;
+  padding: 1px var(--space-2); font-size: var(--text-xs); color: var(--subtle);
   background: var(--panel-soft); border-top: 1px solid var(--border); overflow: hidden; }
 .agent-statusbar > span { white-space: nowrap; }
 .agent-statusbar .agent-status-dirty { color: var(--warning); }

@@ -125,10 +125,13 @@
     try {
       const state = await Studio.api("/api/state");
       Studio.state = { ...Studio.state, ...state };
-      $("shell-device").textContent = state.device || "CPU";
+      const device = state.device || "CPU";
+      $("shell-device").textContent = device;
+      $("shell-device").title = device;
       Studio.emit("state", state);
     } catch (error) {
       $("shell-device").textContent = "Studio unavailable";
+      $("shell-device").title = "Studio unavailable";
       Studio.toast(error.message, "error");
     }
   }

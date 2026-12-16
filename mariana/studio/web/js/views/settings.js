@@ -411,7 +411,6 @@
       : "Owner mode";
     badge.className = `badge ${auth.enabled && !admin ? "warning" : "success"}`;
     $("settings-save").disabled = !admin;
-    $("settings-save-foot").disabled = !admin;
     $("settings-user-form").classList.toggle("hidden", !admin);
     const accountPanel = $("settings-users") && $("settings-users").closest(".settings-callout");
     if (accountPanel) accountPanel.classList.toggle("hidden", !admin);
@@ -662,7 +661,6 @@
     $("settings-refresh").addEventListener("click", () => void load());
     $("settings-revert").addEventListener("click", () => void load());
     $("settings-save").addEventListener("click", () => void save());
-    $("settings-save-foot").addEventListener("click", () => void save());
     $("settings-mcp-add").addEventListener("click", () => addCommand("mcp"));
     $("settings-acp-add").addEventListener("click", () => addCommand("acp"));
     $("settings-update-check").addEventListener("click", () => Studio.updates.open());

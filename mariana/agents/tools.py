@@ -222,6 +222,12 @@ def tool_failure_hint(tool_id: str, error) -> str:
     if "tool_permissions" in text or "permission policy" in text:
         return ("The tool permission policy blocked this call. Do not retry it; "
                 "explain the limitation or ask the user to approve or widen the rule.")
+    if "managed by the http client" in text:
+        return ("Remove Host, Content-Length and other transport headers from the tool "
+                "input; the HTTP client sets them. Retry with only application headers.")
+    if "cannot resolve host" in text or "name or service not known" in text:
+        return ("DNS lookup failed. Check the hostname or URL, use another source, "
+                "or report the unresolved host instead of retrying the same call.")
     if "command timed out" in text or "timed out after" in text:
         return ("The command exceeded its time budget. Narrow the target or use "
                 "file.search/git.inspect for a repository-wide lookup, then retry once.")

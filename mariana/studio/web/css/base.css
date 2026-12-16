@@ -27,10 +27,10 @@ kbd {
   color: var(--muted); background: var(--panel-soft);
   border: 1px solid var(--border-bright); border-bottom-width: 2px; border-radius: var(--radius-sm);
 }
-svg.icon { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor;
+svg.icon { width: 17px; height: 17px; flex: none; fill: none; stroke: currentColor;
   stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-svg.icon.small { width: 15px; height: 15px; }
-svg.icon.large { width: 24px; height: 24px; }
+svg.icon.small { width: 14px; height: 14px; }
+svg.icon.large { width: 22px; height: 22px; }
 [hidden], .hidden { display: none !important; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
@@ -38,7 +38,8 @@ button, input, select, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; }
 button:disabled, input:disabled, select:disabled, textarea:disabled { cursor: not-allowed; opacity: .55; }
 input, select, textarea {
-  width: 100%; min-height: 36px; padding: 7px 10px;
+  width: 100%; min-height: 32px; padding: 5px 8px;
+  font-size: var(--text-sm);
   color: var(--text); background: var(--input);
   border: 1px solid var(--border); border-radius: var(--radius-sm);
   outline: none; transition: border-color .12s;
@@ -53,7 +54,7 @@ input[type="checkbox"], input[type="radio"] {
 }
 input[type="range"] { padding: 0; min-height: 24px; border: 0; background: transparent; accent-color: var(--accent-strong); }
 input[type="search"] { appearance: none; }
-textarea { resize: vertical; line-height: 1.5; }
+textarea { resize: vertical; line-height: 1.45; }
 select { appearance: auto; }
 :focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: var(--radius-sm); }
 ::selection { background: var(--accent-soft); }

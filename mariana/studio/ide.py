@@ -6906,6 +6906,7 @@ class IdeService:
             time_extensions = 0
             empty_retries = 0
             repeated: Counter = Counter()
+            repeated_failures: set[str] = set()
             recent_calls: deque[tuple[str, bool, str]] = deque(maxlen=8)
             recent_progress: deque[int] = deque(maxlen=8)
             format_repairs = 0
@@ -7011,6 +7012,8 @@ class IdeService:
             def extend_if_needed() -> None:
                 nonlocal limit, extensions, auto_continues
                 if iteration < limit:
+                    return
+                if self._stalled_loop(recent_calls):
                     return
                 if autonomous:
                     if limit >= AUTONOMOUS_MAX_STEPS:
@@ -7443,6 +7446,7 @@ class IdeService:
                 messages.append(assistant_turn(reply, round_reasoning))
                 observations = self._run_tool_batch(
                     run, workspace_id, session, tools, calls, iteration, repeated, excluded,
+                    repeated_failures,
                 )
                 for result in observations:
                     recent_calls.append((str(result.get("signature") or ""),
@@ -8300,10 +8304,23 @@ class IdeService:
             "height": preview.get("height") or dimensions.get("height"),
         }
 
+    @staticmethod
+    def _skipped_repeat_observation(tool_type: str, failures: int) -> dict:
+        """Return a bounded failure instead of replaying one identical failing call."""
+        return {
+            "error": (
+                f"Skipped an identical {tool_type} call after it failed {failures} "
+                "times. Change the input, use another tool, or finish with the "
+                "final answer."
+            ),
+            "repeated": True, "skipped": True,
+        }
+
     def _note_repeated_error(self, run: IdeRun, tool_type: str, observation,
                              repeated: Counter, iteration: int):
         """Nudge the model when the same tool fails with the same error twice."""
-        if not isinstance(observation, dict) or observation.get("stopped"):
+        if not isinstance(observation, dict) or observation.get("stopped") \
+                or observation.get("skipped"):
             return observation
         error = str(observation.get("error") or "").strip()
         if not error:
@@ -8386,7 +8403,8 @@ class IdeService:
 
     def _run_tool(self, run: IdeRun, workspace_id: str, session: dict, tools: list[dict],
                   call: dict, iteration: int, index: int,
-                  repeated: Counter, excluded: list[str] | None = None) -> dict:
+                  repeated: Counter, excluded: list[str] | None = None,
+                  failed: set[str] | None = None) -> dict:
         tool_type = call["tool"]
         arguments = call["input"] if isinstance(call["input"], dict) else {"input": call["input"]}
         definitions = {tool["id"]: tool for tool in tools}
@@ -8401,12 +8419,18 @@ class IdeService:
         run.event("tool_call", call=call_id, iteration=iteration, tool=tool_type,
                   input=self._tool_input_preview(arguments, 4000), message=f"Using {tool_type}")
         started = time.monotonic()
-        observation, ok, change, arguments, attempts = self._invoke_with_retry(
-            run, workspace_id, session, tools, tool_type, arguments, definition,
-            call_id, excluded, iteration)
-        if not ok:
-            observation = self._note_repeated_error(
-                run, tool_type, observation, repeated, iteration)
+        if repeated[signature] > 3 and failed is not None and signature in failed:
+            observation = self._skipped_repeat_observation(tool_type, repeated[signature] - 1)
+            ok, change, attempts = False, None, 1
+        else:
+            observation, ok, change, arguments, attempts = self._invoke_with_retry(
+                run, workspace_id, session, tools, tool_type, arguments, definition,
+                call_id, excluded, iteration)
+            if not ok:
+                if failed is not None:
+                    failed.add(signature)
+                observation = self._note_repeated_error(
+                    run, tool_type, observation, repeated, iteration)
         return self._complete_tool(run, session, tool_type, arguments, call_id, iteration,
                                    observation, ok, change, noted, signature, attempts,
                                    time.monotonic() - started, workspace_id=workspace_id)
@@ -8444,7 +8468,8 @@ class IdeService:
 
     def _run_tool_batch(self, run: IdeRun, workspace_id: str, session: dict,
                         tools: list[dict], calls: list[dict], iteration: int,
-                        repeated: Counter, excluded: list[str] | None = None) -> list[dict]:
+                        repeated: Counter, excluded: list[str] | None = None,
+                        failed: set[str] | None = None) -> list[dict]:
         """Run independent read-only calls together; everything else in order."""
         definitions = {tool["id"]: tool for tool in tools}
         normalised_calls = []
@@ -8488,7 +8513,8 @@ class IdeService:
                 if run.cancelled.is_set():
                     raise _Cancelled()
                 results.append(self._run_tool(
-                    run, workspace_id, session, tools, call, iteration, index, repeated, excluded))
+                    run, workspace_id, session, tools, call, iteration, index, repeated, excluded,
+                    failed))
             return results
 
         prepared = []
@@ -8502,18 +8528,24 @@ class IdeService:
             signature = self._tool_signature(tool_type, arguments)
             repeated[signature] += 1
             noted = repeated[signature] >= 3
+            skip = repeated[signature] > 3 and failed is not None and signature in failed
             run.event("tool_call", call=call_id, iteration=iteration, tool=tool_type,
                       input=self._tool_input_preview(arguments, 4000), message=f"Using {tool_type}")
-            prepared.append((tool_type, arguments, call_id, signature, noted))
+            prepared.append((tool_type, arguments, call_id, signature, noted, skip))
 
         workers = min(MAX_PARALLEL_TOOLS, len(prepared))
         slots = threading.BoundedSemaphore(workers)
         outcomes: list[tuple | None] = [None] * len(prepared)
 
         def work(position: int, tool_type: str, arguments: dict, call_id: str,
-                 noted: bool) -> None:
+                 noted: bool, skip: bool) -> None:
             with slots:
                 started = time.monotonic()
+                if skip:
+                    outcomes[position] = (
+                        self._skipped_repeat_observation(tool_type, 3), False, None,
+                        arguments, 1, 0.0)
+                    return
                 try:
                     observation, ok, change, arguments, attempts = self._invoke_with_retry(
                         run, workspace_id, session, tools, tool_type, arguments,
@@ -8526,9 +8558,9 @@ class IdeService:
                         arguments, 1, time.monotonic() - started)
 
         threads = []
-        for position, (tool_type, arguments, call_id, _signature, noted) in enumerate(prepared):
+        for position, (tool_type, arguments, call_id, _signature, noted, skip) in enumerate(prepared):
             thread = threading.Thread(
-                target=work, args=(position, tool_type, arguments, call_id, noted),
+                target=work, args=(position, tool_type, arguments, call_id, noted, skip),
                 name=f"ide-tool-{position}", daemon=True,
             )
             threads.append(thread)
@@ -8543,13 +8575,16 @@ class IdeService:
         if run.cancelled.is_set():
             raise _Cancelled()
         results = []
-        for (tool_type, original_arguments, call_id, signature, noted), outcome in zip(prepared, outcomes):
+        for (tool_type, original_arguments, call_id, signature, noted, skip), outcome in zip(prepared, outcomes):
             observation, ok, change, arguments, attempts, elapsed = outcome or (
                 {"error": "The tool did not return a result"}, False, None,
                 original_arguments, 1, 0.0)
             if not ok:
-                observation = self._note_repeated_error(
-                    run, tool_type, observation, repeated, iteration)
+                if failed is not None:
+                    failed.add(signature)
+                if not skip:
+                    observation = self._note_repeated_error(
+                        run, tool_type, observation, repeated, iteration)
             results.append(self._complete_tool(
                 run, session, tool_type, arguments, call_id, iteration,
                 observation, ok, change, noted, signature, attempts, elapsed,
@@ -10064,6 +10099,21 @@ class IdeService:
             pass
 
     @staticmethod
+    def _stalled_loop(recent) -> bool:
+        """Whether the recent window repeats one call too often to be progress.
+
+        Success and failure both count: replaying one call, or one call plus a
+        changing side lookup while the same request keeps failing, is a loop.
+        """
+        signatures = [str(signature) for signature, _ok, _tool in recent or []
+                      if signature]
+        if len(signatures) < 3:
+            return False
+        counts = Counter(signatures)
+        top = max(counts.values())
+        return len(counts) == 1 or (top >= 3 and top * 2 >= len(signatures))
+
+    @staticmethod
     def _should_extend(recent, progress, iteration: int = 0) -> bool:
         """Extend only after a recent write or an advancing plan update.
 
@@ -10088,10 +10138,10 @@ class IdeService:
         arbitrary segment boundary.  Replaying one identical call does not
         qualify: that is a stalled loop, not progress.
         """
+        if cls._stalled_loop(recent):
+            return False
         successes = [str(signature) for signature, ok, _tool in recent or []
                      if ok and signature]
-        if len(successes) >= 3 and len(set(successes)) == 1:
-            return False
         if progress and (iteration is None
                          or cls._should_extend(recent, progress, iteration)):
             return True
@@ -10108,12 +10158,10 @@ class IdeService:
         a run with no calls at all still stops at its segment boundary instead of
         burning wall-clock time on a stalled plan.
         """
+        if cls._stalled_loop(recent):
+            return False
         if cls._auto_continue_ready(plan, recent, progress, iteration):
             return True
-        successes = [str(signature) for signature, ok, _tool in recent or []
-                     if ok and signature]
-        if len(successes) >= 3 and len(set(successes)) == 1:
-            return False
         return any(bool(ok) for _signature, ok, _tool in recent or [])
 
     @staticmethod

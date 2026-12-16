@@ -45,11 +45,18 @@ hides it and the agent cannot read or write it.
 
 The toolbar keeps only the everyday project and editor controls: the project
 picker, **New project**, **Open folder**, quick open, the two panel toggles,
-**Save** and **More**. The coding model and the **Ask/Edit/Auto** mode live in
-the agent panel header, next to the conversation they configure. Refresh,
-layout, providers, **Check project**, **Revert session edits**, **Close
-project**, focus mode and the shortcut reference live under the **More** menu;
-every one of them is also in the command palette.
+**Save** and **More**. The agent panel follows an editor agent-panel layout: a
+compact header holds the conversation title and thread/panel actions; under the
+title sit a green plan-step pill, a run-duration pill and a clipboard button that
+opens the full plan popover on demand. The composer is a single rounded input
+card with one slim header row (active file and icon-only **Ask/Edit/Auto** switch
+on the left; the icon model picker, agent-options popover and compact context
+meter on the right), a clean task textarea and one bottom toolbar of icon
+actions with mic, stop and Send. Reasoning effort, fast mode and autonomous mode
+live in the agent-options popover next to the model picker. Refresh, layout, providers,
+**Check project**, **Revert session edits**, **Close project**, focus mode and
+the shortcut reference live under the **More** menu; every one of them is also
+in the command palette.
 
 Workspace paths are always resolved and checked against the workspace root.
 Absolute paths are accepted only when they resolve inside it; symlinks and
@@ -85,7 +92,7 @@ several parts of one project can be worked on at once; tabs assigned to differen
 projects run independently. The **+** button opens a new agent tab for the active
 project, and a running dot appears on every tab whose run is active.
 
-Assign a project to an agent tab with the folder button in the agent header, the
+Assign a project to an agent tab with the folder button in the agent tab bar, the
 agent tab's context menu, or by dragging a project tab onto an agent tab. A
 project tab's context menu also offers **New agent tab for this project** and
 **Assign active agent tab to this project**. Moving an agent tab that holds a
@@ -340,9 +347,10 @@ described in `docs/frontend-performance.md`.
 The explorer, editor and agent are three resizable panes. Drag a divider to set
 a width, double-click it (or press `Enter` on it) to fold the pane, and use the
 arrow keys for 8-pixel steps. `Home` folds and `End` maximises; `Shift` makes the
-arrow steps larger. In a narrow agent pane the model selector takes its own row
-and the mode/3D controls wrap beneath it, so the header does not squeeze the
-conversation title or overflow. The layout menu pins the panes side by side,
+arrow steps larger. In the agent composer the model, mode, effort, fast and
+autonomous controls wrap inside the footer without squeezing the conversation
+title; the 3D graph toggle, narration toggle and tab assignment sit in the
+agent tab bar. The layout menu pins the panes side by side,
 stacks the agent below the editor, returns to automatic stacking, swaps the side
 panes (explorer right, agent left), hides either pane, docks the terminal at the
 bottom or the right of the editor, or toggles focus mode. Focus mode hides the
@@ -698,8 +706,9 @@ put the tool's own keys directly inside `input`. A tool that fails twice with
 the same error signature (paths and numbers normalised) receives a corrective
 hint naming the failure count and emits a warning `log` event. An unknown tool
 id is matched to the closest enabled id, and a third identical call receives an
-explicit anti-loop hint. The retry count is visible as `attempts` on the
-`tool_result` event and in the transcript step.
+explicit anti-loop hint. A fourth identical call that previously failed is
+skipped with an explanatory error instead of running again. The retry count is
+visible as `attempts` on the `tool_result` event and in the transcript step.
 
 When tools are granted, Studio also sends native function definitions to
 OpenAI-compatible endpoints and to the Anthropic Messages API. Kimi, Grok,
@@ -805,9 +814,10 @@ Several calls run in order for writes, deletes, shell commands and swarms.
 Independent read-only calls in one round (`file.read`, `file.search`, `file.tree`,
 `file.inspect`, diagnostics, data and web reads) run in parallel, up to four at a
 time, and their results are returned in the order the model asked for them. A
-plan updates the sticky checklist and emits a `plan` run event; it does not end
-the loop. The checklist starts collapsed so it costs one header row, and a
-manual expand or collapse is preserved across plan updates. Repeated identical
+plan updates the compact header pills (green step count and run duration) and
+emits a `plan` run event; it does not end the loop. The clipboard button beside
+the pills opens the full plan step list in a popover on demand, so the transcript
+keeps its vertical space. Repeated identical
 calls produce a hint in the observation so the model
 changes approach. After a Python or JSON edit the service runs diagnostics on
 that file and appends an `ok`/`issues` block to the observation, so a broken
@@ -816,11 +826,27 @@ never reported as a pass: for another language the agent must run the project's
 own checker (for example `php -l` or `node --check`) through `shell.exec` when
 it is enabled, and say so when no checker is available. The transcript renders
 tool results as summaries, clickable paths, issues and syntax-coloured content
-instead of one large JSON blob. A completed
-tool or swarm card collapses to its header, except a file-changing call with a
-diff, which stays expanded so its additions, removals and adjacent context stay
-inline; expanding any card shows the input,
-result, a colour-coded diff and file actions. Tool cards follow the compact
+instead of one large JSON blob. The transcript uses a Zed-style agent panel:
+user prompts sit in a flat bordered block, replies are plain Markdown without a
+role heading, and completed cards collapse to one-line rows with a chevron,
+icon, past-tense verb, monospace path or command, coloured `+added`/`−removed`
+counts and right-aligned elapsed time. Clicking a file path opens it at the
+relevant line; clicking the rest of the row expands the input, result, a
+colour-coded diff and file actions. A file-changing card also starts collapsed;
+a pending or failed call opens automatically so live output and errors stay
+visible. Edit, delete, subagent and `ask_user` calls use rounded Zed cards;
+shell commands render as a compact clickable status pill (`✓ pytest -q (1.8s)`)
+that expands the terminal output in place. The changed-files section above the
+transcript is one plain line (`1 file changed • +9 -3`) with icon-only Undo
+reject and Revert all actions; each edited file is a rounded card whose header
+shows the file icon, path, compact `+9 -3` pill and Open, Copy and Revert icon
+buttons, followed by a color-only syntax-highlighted diff and compact Input and
+Result icon dropdowns at the bottom-left. Cards use Zed's editor background
+with a subtle 1px border, a blended card header and dashed borders for failed,
+interrupted or stopped calls; read, search and Git rows stay flat with an
+indented output rail. Card and diff colours are copied from Zed's One
+Light (default) and One Dark themes into the `--zed-*` tokens in
+`css/tokens.css`. Tool cards follow the compact
 agent-panel presentation: a running card shows a compact status line unless the tool streams
 output (`shell.exec`, `env.run`, `env.create` and `code.verify` keep a live
 output console); completed cards show elapsed time from one second upward,
@@ -841,7 +867,10 @@ output, changed files and an **Open subagent** action. Tool output is classified
 rendering: source and logs get syntax colour (an unlabelled code fence and raw
 JSON are detected too), unified diffs keep distinct added/removed colours and
 `+`/`−` totals, and offscreen history defers highlighting to idle time so a
-long transcript still paints immediately. An opened conversation renders the
+long transcript still paints immediately. Response code blocks wrap inside a
+right-padded gutter so the top-right copy icon never covers code, and the
+utility row under a reply places a minimal centered ↑ scroll-to-top icon with
+audio/TTS, copy and regenerate icons right-aligned on the same row. An opened conversation renders the
 newest 160 entries first; scrolling to the top or pressing **Load older** prepends
 the next page while keeping the reader anchored on the same entry instead of
 jumping to the bottom, so the complete saved thread stays reachable and
@@ -852,7 +881,7 @@ entries that changed instead of rebuilding the whole log. Reasoning tokens strea
 thinking, its expanded body scrolls inside a bounded frame, and the transcript
 follows the newest output instead of letting the thought take over the panel or
 push the conversation away. Completed thoughts recorded in the transcript render
-collapsed to their `Thought for X s` header (a click expands the full reasoning),
+collapsed to their `Thought for Xs` header (a click expands the full reasoning),
 so reopening a long conversation shows answers and tool work first.
 When several swarm members think at once, the running
 swarm card takes over the panel: a sticky status row, one full-width row per
@@ -862,7 +891,9 @@ check, and older entries scroll above the live board out of view. Native
 tool-call markup is stripped from the reasoning even inside backticks or fences,
 and the thought is rendered as Markdown incrementally while it streams and once
 more when it ends. The transcript follows new output while the reader is at the
-bottom; scrolling up pauses that and shows **Jump to latest** and **Recent
+bottom, including when tool cards, images, content-visibility sizing or a panel
+resize change the transcript height; scrolling up pauses that and shows **Jump
+to latest** and **Recent
 prompt** (jumping to the newest user message). **Scroll to top** appears once
 the transcript is scrolled away from the start. Right-click a message for
 selected-text **Copy** / **Copy as Markdown**, **Copy Link** on a link, **Copy
@@ -1442,21 +1473,21 @@ file and reports it, so newer work is never silently discarded.
 ### Reviewing changes
 
 Changed files live in the agent panel itself, as in an editor's agent sidebar.
-As soon as the agent writes anything, a compact card appears above the
-transcript with the file count and total `+added / −removed` lines. Each row is
-marked **Added**, **Modified** or **Deleted**, opens the file when clicked, and
-carries **Keep** and **Revert** actions. The chevron expands the file in place
-and fetches its hunks: every hunk header is a button that jumps to that line,
-and each hunk has its own **Keep** and **Revert** action. **Undo reject**,
-**Revert all** and the collapse control sit in the card header; actions are
-disabled while a run is active because the backend refuses to review a moving
-snapshot. The command palette's **Show this conversation's changes** focuses the
-card. Keyboard review shortcuts follow the agent panel: `Alt+Y` or
-`Ctrl+Alt+Y` keeps the focused hunk or file, `Ctrl+Alt+X` rejects it,
-`Alt+Shift+Y` keeps every file, `Alt+Shift+Z` rejects every file (after the
-usual confirmation) and `Alt+Shift+U` undoes the last reject. `Ctrl+Alt+Z`
-rejects while the review panel has focus and otherwise keeps its existing
-focus-mode role, so the reject key cannot shadow focus mode.
+As soon as the agent writes anything, a compact section appears above the
+transcript with one plain summary line: the file count and total `+added /
+−removed` lines plus icon-only **Undo reject** and **Revert all** actions.
+Each edited file is a rounded card whose header shows the file icon, path and a
+compact `+added −removed` pill, with right-aligned icon buttons for **Open**,
+**Copy diff** and **Revert**. Expanding a card shows its hunks as a color-only
+diff; each hunk has hover actions to open it at that line, **Keep** it or
+**Revert** it. Actions are disabled while a run is active because the backend
+refuses to review a moving snapshot. The command palette's **Show this
+conversation's changes** focuses the card. Keyboard review shortcuts follow the
+agent panel: `Alt+Y` or `Ctrl+Alt+Y` keeps the focused hunk or file,
+`Ctrl+Alt+X` rejects it, `Alt+Shift+Y` keeps every file, `Alt+Shift+Z` rejects
+every file (after the usual confirmation) and `Alt+Shift+U` undoes the last
+reject. `Ctrl+Alt+Z` rejects while the review panel has focus and otherwise
+keeps its existing focus-mode role, so the reject key cannot shadow focus mode.
 
 Keeping a file or hunk marks it reviewed and leaves the bytes alone, so it
 drops out of the card while the explorer keeps its changed colour. Reverting
@@ -1480,14 +1511,25 @@ keeping every hunk marks the file accepted. A diff larger than the review limit
 is marked **truncated**; keep or revert the whole file then, because the stored
 hunk indices cannot cover the omitted tail.
 
-Agent-panel diffs use the same editor-style change view: a hunk header, old and
-new line-number gutters, numbered context rows adjacent to every addition and
-deletion, full-row green backgrounds for additions and full-row red backgrounds
-for deletions, without a textual `+`/`-` marker column. A completed
-file-changing call stays expanded so its diff remains visible inline in the
-transcript; the surrounding context rows are kept so a reader can see where the
-edit landed without opening the file. The same diff view is used when a review
-row or hunk is expanded.
+Agent-panel diffs are color-only: no line numbers, no `+`/`-` gutter markers and
+no visible hunk or file headers. Additions and deletions are communicated by
+subtle full-row background tints behind syntax-highlighted code, with paired
+removed/added lines also marking differing tokens. The exact colours come from
+Zed's One Light (default) and One Dark themes: added rows tint `#2e9e48` at 16%
+(light) or 12% (dark) and deleted rows tint `#78081a` at 16% or 12%; paired
+removed/added lines highlight differing tokens with
+`version_control_word_deleted` (`#f85149cc` light, `#78081bcc` dark) and
+`version_control_word_added` (`#2ea04859`), and the compact diff card header
+uses the `+added`/`−removed` stats colours `#27a657` and `#e06c76`. Tool cards use
+the matching Zed surfaces: editor background `#fafafa` (light) or `#282c33`
+(dark), card border `#c9c9cacc` or `#464b57cc`, terminal border `#c9c9ca99` or
+`#464b5799` and header background `#e6e6e7` or `#313741`. A completed
+file-changing call starts collapsed inside its card; expanding the card shows
+the bare color-only diff directly under the card header, a bottom-left Input and
+Result icon dropdown pair (with exact JSON on demand) and the surrounding
+context rows so a reader can see where the edit landed without opening the file.
+The same diff view is used in the changed-files card and when a review hunk is
+shown.
 
 ---
 
@@ -1515,7 +1557,9 @@ Rename and pin use `PATCH /api/ide/sessions/{id}`; duplicate uses
 
 ### Queue, steer and edit a turn
 
-While a run is active the **Send** button becomes **Queue**. Queued messages and
+While a run is active the message editor's send button switches to queueing
+(icon-only, with **Queue** as its tooltip and accessible name) and a **Stop**
+button appears beside it. Queued messages and
 their images wait above the composer in a collapsible **N Queued Messages**
 block with **Clear All**; the next message is marked and each row has a **Steer**
 toggle, **Edit**, **Remove** and **Send Now**. **Steer** sends a queued message to
@@ -1575,7 +1619,10 @@ icon on hover or keyboard focus.
 ### Threads, titles and history
 
 **Threads** (`Ctrl+Alt+J`) is the global switcher: it groups conversations by
-project, searches titles and previews, and can show archived threads. The
+project, searches titles and previews, and can show archived threads. The clock
+button in the agent header opens recent threads for the current project, with a
+search entry, **New thread** and **All conversations**; the composer's task box
+shows **Message the agent...** until a draft is typed. The
 conversation menu can rename, pin, duplicate, archive or restore a thread, and
 `Ctrl+Alt+[` / `Ctrl+Alt+]` switch to the previous or next recent conversation
 in the current project. The panel title edits inline: hover or focus the pencil next to it, or double-click

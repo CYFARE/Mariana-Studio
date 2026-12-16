@@ -8,7 +8,9 @@ abstract: >-
   training, generation, and lossless AR export, plus a local Studio for
   training, chat, fine-tuning (LoRA, QLoRA and DoRA), agents, and deployment.
   The zero-build Studio frontend keeps live streaming, token estimation, chart
-  painting and syntax highlighting off the full-document path. The Studio also
+  painting and syntax highlighting off the full-document path, and uses one
+  compact, flat, token-driven layout across every workspace with Zed-style One
+  Light/One Dark agent cards and diffs. The Studio also
   provides an IDE coding agent with reviewable snapshots, multi-project agent
   tabs, inline live edit review, an authenticated browser panel, a workbench
   dock, team rooms, and MCP/ACP integrations. Agents can run unattended long
@@ -25,7 +27,7 @@ authors:
   - name: "Mariana contributors"
 repository-code: "https://github.com/CYFARE/Mariana"
 license: AGPL-3.0-only
-version: "2.3.8"
+version: "2.3.9"
 date-released: "2026-12-16"
 keywords:
   - language-model
@@ -50,6 +52,7 @@ keywords:
   - agent-tabs
   - collaboration
   - frontend
+  - studio-ui
   - performance
   - incremental-rendering
   - autonomous-agents

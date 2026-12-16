@@ -265,7 +265,8 @@ def test_ide_agent_panel_has_clean_composer_and_empty_state_affordances():
     assert 'id="ide-run-badge" class="badge running hidden"' in page
     assert 'class="dot" aria-hidden="true"' in page
     assert 'id="ide-send" class="button primary" type="button" disabled' in page
-    assert 'placeholder="Describe a task. Enter sends; Shift+Enter adds a line." disabled' in page
+    assert 'placeholder="Message the agent..." disabled' in page
+    assert 'class="ide-composer-box"' in page
     assert 'id="ide-agent-toggle"' in page and 'aria-controls="ide-agent"' in page
     css = (WEB / "css/ide.css").read_text(encoding="utf-8")
     assert "@container ide-agent (max-width: 360px)" in css
@@ -1595,6 +1596,37 @@ def test_home_leads_with_one_primary_action_and_recent_work():
         assert marker in css, marker
 
 
+def test_studio_kiss_layout_uses_compact_surfaces_and_icon_controls():
+    tokens = (WEB / "css/tokens.css").read_text(encoding="utf-8")
+    for marker in ("--radius-sm: 4px;", "--radius: 6px;", "--topbar-height: 52px;"):
+        assert marker in tokens, marker
+    components = (WEB / "css/components.css").read_text(encoding="utf-8")
+    for selector in (".card", ".result-card"):
+        match = re.search(re.escape(selector) + r"\s*\{([^}]*)\}", components, re.S)
+        assert match, selector
+        assert "box-shadow" not in match.group(1), selector
+    assert ".skills-grid > .empty { grid-column: 1 / -1; }" in (WEB / "css/views.css").read_text(encoding="utf-8")
+    page = render_index()
+    controls = {
+        "chat-send": "Send message", "chat-stop": "Stop generating",
+        "chat-scroll": "Jump to latest", "chat-prompts": "Prompt presets",
+        "models-refresh": "Refresh models", "settings-refresh": "Refresh settings",
+        "skills-refresh": "Refresh skills", "deploy-refresh": "Refresh exported artifacts",
+    }
+    for dom_id, label in controls.items():
+        match = re.search(rf'<button id="{dom_id}"[^>]*>', page)
+        assert match, dom_id
+        tag = match.group(0)
+        assert f'aria-label="{label}"' in tag, dom_id
+        assert f'title="{label}' in tag, dom_id
+    chat = (WEB / "views/chat.html").read_text(encoding="utf-8")
+    for label in (">Prompts<", ">Jump to latest<", ">Stop<", ">Send<"):
+        assert label not in chat, label
+    skills = (WEB / "views/skills.html").read_text(encoding="utf-8")
+    for dom_id in ("skills-browser", "skills-download-page", "skills-from-browser", "skills-refresh"):
+        assert f'<button id="{dom_id}" class="icon-button"' in skills, dom_id
+
+
 def test_mobile_navigation_is_a_disclosure_with_escape_and_focus_return():
     page = render_index()
     assert 'id="shell-menu"' in page
@@ -2000,8 +2032,12 @@ def test_ide_compact_chrome_keeps_project_and_agent_controls_apart():
         assert f'id="{dom_id}"' not in toolbar, dom_id
     agent = re.search(r'<header class="ide-agent-head">(.*?)</header>', page, re.S)
     assert agent, "agent header missing"
-    for dom_id in ("ide-model", "ide-mode", "ide-session-menu"):
+    for dom_id in ("ide-session-menu", "ide-agent-threads"):
         assert f'id="{dom_id}"' in agent.group(1), dom_id
+    composer = re.search(r'<div class="ide-compose">(.*?)</aside>', page, re.S)
+    assert composer, "agent composer missing"
+    for dom_id in ("ide-model", "ide-mode", "ide-message", "ide-send"):
+        assert f'id="{dom_id}"' in composer.group(1), dom_id
     assert 'id="ide-file-bar"' in page
     assert page.index('id="ide-breadcrumbs"') < page.index('id="ide-view-bar"')
     assert page.count('class="ide-compose-actions"') == 1
@@ -3797,34 +3833,47 @@ def test_ide_collapses_reasoning_and_follows_new_output():
         "Studio.markdown.stream(body", "Studio.markdown.into(body",
         "followOutput", "ide-scroll-latest", "expandedEntries", "last_event_seq",
         "ide-thinking-more", "function finishThinking", "paintSyntax", "diffLines",
-        "diffRows", "diff-num", "diff-code",
+        "diffRows", "diffSpanSegments", "diffCodeCell",
         "requestIdleCallback", "agentOutput",
     ):
         assert marker in source, marker
+    assert "diff-num" not in source
     assert "/js/agent-output.js" in page
     css = (WEB / "css/ide.css").read_text(encoding="utf-8")
     for marker in (".ide-thinking-toggle", ".ide-thinking-tail", ".ide-thinking-body",
                    ".ide-thinking-more", ".diff-stat.add", ".diff-line.add",
-                   ".diff-line.del", ".diff-num", ".diff-code",
+                   ".diff-line.del", ".diff-code",
                    ".ide-entry.tool > summary", ".ide-scroll-latest"):
         assert marker in css, marker
+    assert "diff-num" not in css
     components = (WEB / "css/components.css").read_text(encoding="utf-8")
     assert ".code-block.code-diff .tok-added" in components
     assert ".code-block.code-diff .tok-removed" in components
 
 
-def test_ide_plan_defaults_collapsed_and_changes_stay_inline():
+def test_ide_plan_pills_live_in_header_and_changes_stay_inline():
+    page = render_index()
+    header = re.search(r'<header class="ide-agent-head">(.*?)</header>', page, re.S)
+    assert header, "agent header missing"
+    assert 'id="ide-plan"' in header.group(1)
+    assert page.index('id="ide-plan"') < page.index('id="ide-change-review"')
     source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
-    assert re.search(r"planCollapsed:\s*true", source)
+    assert "planCollapsed" not in source
     for marker in (
+        "function planDurationSeconds", "function planDurationText", "planPopoverContent",
+        "function closePlanPopover", "function togglePlanPopover",
+        "ide-plan-pill", "ide-plan-steps", "ide-plan-duration", "ide-plan-duration-text",
+        "ide-plan-clipboard", "ide-plan-popover",
         "THINKING_LIVE_CHARS", "thinking-live", "syncLayout",
         'paintTail(lastSource || "")', "Studio.markdown.enhance(body",
         "diagrams: false", "const hasDiff", "has-change",
-        "Boolean(pending || ok === false || hasDiff)", 'row.kind || "context"',
+        "openByDefault", "Boolean(pending || ok === false)", "ide-tool-label", "ide-tool-meta",
+        'row.kind !== "add"',
     ):
         assert marker in source, marker
     css = (WEB / "css/ide.css").read_text(encoding="utf-8")
     for marker in (
+        ".ide-plan-pill", ".ide-plan-steps", ".ide-plan-popover",
         ".ide-entry.live.thinking-live .ide-thinking-body", ".diff-line.add",
         ".diff-line.del", ".diff-line.context",
     ):
@@ -3897,7 +3946,9 @@ def test_ide_agent_panel_matches_zed_queue_composer_and_transcript_flow():
     assert 'id="ide-compose-expand" class="icon-button small"' in page
     assert 'aria-label="Expand Message Editor" aria-pressed="false"' in page
     assert 'title="Scroll to the top of the conversation"' in page
-    assert 'placeholder="Describe a task. Enter sends; Shift+Enter adds a line." disabled' in page
+    assert 'placeholder="Message the agent..." disabled' in page
+    assert 'class="ide-composer-box"' in page
+    assert 'class="ide-compose-config"' in page
     source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
     for marker in (
         "Queued Message", "Clear All", "Send Now", "function clearQueue",
@@ -3939,6 +3990,245 @@ def test_ide_agent_panel_matches_zed_queue_composer_and_transcript_flow():
         ".ide-title-input", ".ide-notice-summary", ".ide-thread-markdown",
     ):
         assert marker in css, marker
+
+
+def test_ide_agent_panel_uses_zed_header_composer_and_compact_tool_rows():
+    page = render_index()
+    header = re.search(r'<header class="ide-agent-head">(.*?)</header>', page, re.S)
+    assert header, "agent header missing"
+    for dom_id in ("ide-agent-threads", "ide-follow-agent", "ide-agent-layout",
+                   "ide-agent-collapse", "ide-session-menu"):
+        assert f'id="{dom_id}"' in header.group(1), dom_id
+    for dom_id in ("ide-model", "ide-mode", "ide-effort", "ide-fast", "ide-autonomous"):
+        assert f'id="{dom_id}"' not in header.group(1), dom_id
+    tabs = re.search(r'<div class="ide-agent-tabs-bar">(.*?)</div>\s*<header', page, re.S)
+    assert tabs, "agent tab bar missing"
+    for dom_id in ("ide-agent-assign", "ide-voice-auto", "ide-3d-toggle",
+                   "ide-agent-new-tab"):
+        assert f'id="{dom_id}"' in tabs.group(1), dom_id
+    composer = re.search(r'<div class="ide-compose">(.*?)</aside>', page, re.S)
+    assert composer, "agent composer missing"
+    for dom_id in ("ide-composer-box", "ide-message", "ide-model", "ide-mode",
+                   "ide-effort", "ide-fast", "ide-autonomous", "ide-send", "ide-stop"):
+        assert dom_id in composer.group(1), dom_id
+    assert '<use href="#i-arrow-up"></use>' in composer.group(1)
+    assert '<use href="#i-stop"></use>' in composer.group(1)
+    assert 'placeholder="Message the agent..."' in page
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in (
+        "const TOOL_CARD_LABELS", '"Edited file"', '"Ran command"', "function toolCardLabel",
+        "function toolSummaryView", "ide-tool-target file ide-tool-link", "openFile(path, line)",
+        "function openAgentThreads", 'showExplorer("sessions")', "openAgentThreads(event.currentTarget, project)",
+        "Message the agent...", "Boolean(pending || ok === false)", "ide-tool-link",
+        "heading.title = heading.textContent",
+    ):
+        assert marker in source, marker
+    css = (WEB / "css/ide.css").read_text(encoding="utf-8")
+    for marker in (
+        ".ide-agent .ide-agent-tabs-actions", ".ide-agent .ide-composer-box",
+        ".ide-agent .ide-compose-config .ide-model", ".ide-agent .ide-tool-target.file",
+        ".ide-agent .ide-tool-stats", ".ide-agent .ide-entry.user, .ide-agent .ide-entry.assistant",
+        ".ide-agent .ide-bubble .code-lang { display: none; }",
+    ):
+        assert marker in css, marker
+
+
+def test_ide_agent_cards_and_diffs_copy_zed_one_theme_colors():
+    tokens = (WEB / "css/tokens.css").read_text(encoding="utf-8")
+    for marker in (
+        "--zed-editor-bg: #fafafa;", "--zed-editor-bg: #282c33;",
+        "--zed-editor-fg: #acb2be;", "--zed-editor-line-number: #4e5a5f;",
+        "--zed-editor-active-line-number: #d0d4da;",
+        "--zed-card-header-bg: #313741;", "--zed-card-border: #464b57cc;",
+        "--zed-terminal-card-border: #464b5799;",
+        "--zed-version-control-added: #27a657;",
+        "--zed-version-control-deleted: #e06c76;",
+        "--zed-version-control-modified: #d3b020;",
+        "--zed-diff-added-bg: #2e9e481f;", "--zed-diff-deleted-bg: #78081a1f;",
+        "--zed-diff-added-bg: #2e9e4829;", "--zed-diff-deleted-bg: #78081a29;",
+        "--zed-word-added-bg: #2ea04859;", "--zed-word-deleted-bg: #78081bcc;",
+        "--zed-word-deleted-bg: #f85149cc;",
+        "--zed-card-header-bg: #e6e6e7;", "--zed-card-border: #c9c9cacc;",
+        "--zed-terminal-card-border: #c9c9ca99;",
+    ):
+        assert marker in tokens, marker
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in (
+        "const TERMINAL_CARD_TOOLS", "function toolUsesCard", "function toolIsTerminal",
+        'card ? " card"', 'terminalCard ? " terminal"', "function diffWordMarks",
+        "function diffTokenRanges", "function diffCodeCell", "function diffSpanSegments",
+        "diff-word ${row.kind}", "wordRanges", "options.bare",
+        'h("div", { class: "ide-diff-block" }, lines)',
+        'icon("chevron-down", "small")',
+        "command-pill", "function toolIoButtons", "function changeToolEntry",
+        "ide-change-total", "ide-change-card", "ide-diff-actions", "ide-io-button",
+    ):
+        assert marker in source, marker
+    css = (WEB / "css/ide.css").read_text(encoding="utf-8")
+    for marker in (
+        ".ide-agent .ide-entry.tool.card {",
+        ".ide-agent .ide-entry.tool.card > summary {",
+        ".ide-agent .ide-entry.tool.card > .ide-entry-body {",
+        ".ide-agent .ide-entry.tool.card > .ide-entry-body > .ide-diff-block {",
+        ".ide-agent .ide-entry.tool:not(.card) .ide-entry-body {",
+        ".ide-agent .ide-change-head {", ".ide-agent .ide-change-row + .ide-change-row {",
+        ".ide-agent .ide-diff .diff-line.add {", ".ide-agent .ide-diff .diff-line.del {",
+        ".ide-agent .ide-diff .diff-line.hunk {",
+        ".ide-agent .ide-diff .diff-word.add {", ".ide-agent .ide-diff .diff-word.del {",
+        "background: var(--zed-diff-added-bg);",
+        "background: var(--zed-diff-deleted-bg);",
+        "background: var(--zed-word-deleted-bg);",
+        ".ide-agent .ide-change-card {", ".ide-agent .ide-diff-actions {",
+        ".ide-agent .ide-diff-foot {", ".ide-agent .ide-io-button {",
+        ".ide-io-popover {",
+    ):
+        assert marker in css, marker
+    assert "box-shadow: inset 4px 0 0" not in css
+    assert "diff-num" not in css
+
+
+def test_ide_kiss_agent_panel_cards_command_pill_and_utility_row():
+    page = render_index()
+    scroll_top = re.search(r'<button id="ide-scroll-top"[^>]*>(.*?)</button>', page, re.S)
+    assert scroll_top, "scroll-to-top button missing"
+    assert '<use href="#i-arrow-up"></use>' in scroll_top.group(1)
+    assert ">Scroll to top<" not in page
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in (
+        "const openByDefault", "function toolActionButton", "function toolIoButtons",
+        "function openIoPopover", "function changeToolEntry", "function copyDiffText",
+        "ide-command-pill-head", "ide-command-pill-command", "ide-command-pill-time",
+        "ide-diff-card-head", "ide-diff-file-path", "ide-diff-actions",
+        "ide-diff-foot", "ide-io-button", "ide-turn-scroll", "ide-turn-actions",
+        "function updateModelPickerTitle", "ide-agent-options-toggle",
+        "highlighter.scanLine(value, null, grammar)",
+        'row.kind !== "add"',
+    ):
+        assert marker in source, marker
+    assert "Expand plan" not in source and "Collapse plan" not in source
+    css = (WEB / "css/ide.css").read_text(encoding="utf-8")
+    for marker in (
+        ".ide-agent .ide-entry.tool.card.diff-card > summary.ide-diff-card-head {",
+        ".ide-agent .ide-diff-file-path {",
+        ".ide-agent .ide-diff-foot {",
+        ".ide-agent .ide-io-button {",
+        ".ide-io-popover {",
+        ".ide-agent .ide-entry.tool.card.command-pill > summary.ide-command-pill-head {",
+        ".ide-agent .ide-entry.tool.card.command-pill.failed > summary.ide-command-pill-head {",
+        ".ide-agent .ide-entry.assistant .ide-turn-controls {",
+        ".ide-agent .ide-bubble .code-block pre { padding: 9px 38px 9px 10px;",
+        ".ide-agent .ide-scroll-controls .button {",
+        "grid-template-columns: 1fr auto 1fr;",
+    ):
+        assert marker in css, marker
+
+
+def test_ide_condensed_composer_header_modes_model_options_and_context():
+    page = render_index()
+    head_match = re.search(r'<div class="ide-composer-box">(.*?)<textarea id="ide-message"', page, re.S)
+    assert head_match, "condensed composer header missing"
+    head = head_match.group(1)
+    for marker in (
+        'id="ide-active-file"', 'id="ide-active-file-name"', 'id="ide-mode"',
+        'data-value="ask"', 'data-value="edit"', 'data-value="auto"',
+        'aria-label="Ask"', 'aria-label="Edit"', 'aria-label="Auto"',
+        'id="ide-model-picker"', 'class="ide-model"',
+        'id="ide-agent-options-toggle"', 'id="ide-agent-options"',
+        'id="ide-effort"', 'id="ide-fast"', 'id="ide-autonomous"',
+        'id="ide-budget-open"', 'id="ide-budget-percent"', 'id="ide-budget-track"',
+        'id="ide-budget-text"', 'class="ide-budget"',
+    ):
+        assert marker in head, marker
+    assert head.index('id="ide-active-file"') < head.index('id="ide-mode"')
+    assert head.index('id="ide-model"') < head.index('id="ide-budget-open"')
+    assert '<use href="#i-chat"></use>' in head
+    assert '<use href="#i-edit"></use>' in head
+    assert '<use href="#i-bolt"></use>' in head
+    toolbar_start = page.index('class="ide-compose-actions"')
+    toolbar = page[toolbar_start:page.index("</aside>", toolbar_start)]
+    for dom_id in ("ide-image", "ide-use-selection", "ide-context-add", "ide-prompt-menu",
+                   "ide-compose-expand", "ide-voice", "ide-stop", "ide-send"):
+        assert f'id="{dom_id}"' in toolbar, dom_id
+    assert toolbar.index('id="ide-image"') < toolbar.index('id="ide-voice"')
+    assert toolbar.index('id="ide-compose-expand"') < toolbar.index('id="ide-send"')
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in (
+        "function updateModelPickerTitle", "ide-active-file-name", "ide-budget-percent",
+        "pinnedLabel", "optionsToggle.addEventListener", "ide-agent-options",
+    ):
+        assert marker in source, marker
+    css = (WEB / "css/ide.css").read_text(encoding="utf-8")
+    for marker in (
+        ".ide-agent .ide-compose-head-left {", ".ide-agent .ide-compose-head-right {",
+        ".ide-agent .ide-active-file {", ".ide-agent .ide-model-picker {",
+        ".ide-agent-options {", ".ide-agent .ide-budget-percent {",
+    ):
+        assert marker in css, marker
+
+
+def test_ide_agent_tool_cards_and_word_diff_ranges():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const source = fs.readFileSync(process.argv[1], "utf8");
+const stored = {};
+function fakeElement() {
+  return { classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+    dataset: {}, style: {}, children: [], childElementCount: 0,
+    append() {}, replaceChildren() {}, prepend() {}, remove() {},
+    querySelector() { return null; }, querySelectorAll() { return []; },
+    addEventListener() {}, removeEventListener() {}, setAttribute() {}, hasAttribute() { return false; },
+    focus() {}, blur() {}, click() {}, contains() { return false; }, closest() { return null; },
+    getAttribute() { return ""; }, scrollIntoView() {}, value: "", textContent: "", title: "",
+    hidden: false, disabled: false, scrollTop: 0, scrollHeight: 0, clientHeight: 0 };
+}
+const Studio = {
+  store: { get(key, fallback) { return key in stored ? stored[key] : fallback; },
+    set(key, value) { stored[key] = value; }, remove(key) { delete stored[key]; }, removePrefix() {} },
+  ui: { render() {}, selectOptions() {}, fillModels() {}, empty() { return fakeElement(); },
+    loading() { return fakeElement(); }, button() { return fakeElement(); }, badge() { return fakeElement(); } },
+  views: { register(name, object) { Studio.__view = object; } },
+  h() { return fakeElement(); }, $(id) { return fakeElement(); },
+  api() { return Promise.resolve({}); }, format: {}, icon() { return fakeElement(); }, toast() {},
+  confirm() { return Promise.resolve(true); }, subscribe() { return { close() {} }; },
+  markdown: {}, models: { ensure() { return Promise.resolve(); } },
+};
+const window = { Studio, addEventListener() {}, innerWidth: 1200, innerHeight: 800,
+  requestAnimationFrame(fn) { fn(); return 1; } };
+const document = { body: { classList: { add() {}, remove() {}, toggle() {} }, append() {} },
+  querySelectorAll() { return []; }, querySelector() { return null; },
+  getElementById() { return null; }, addEventListener() {}, hidden: true,
+  contains() { return false; }, activeElement: null };
+const sandbox = { window, document, console, Studio, performance: { now: () => 0 }, Map, Set, Proxy,
+  Promise, setTimeout, clearTimeout, clearInterval, requestAnimationFrame: window.requestAnimationFrame,
+  cancelAnimationFrame() {}, navigator: {} };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
+const injected = source.replace(/\}\)\(\);\s*$/, `
+  window.__ide = { diffRows, diffWordMarks, toolUsesCard, toolIsTerminal };
+})();`);
+vm.runInContext(injected, sandbox);
+const api = window.__ide;
+const rows = api.diffWordMarks(api.diffRows("@@ -1,2 +1,2 @@\n let value = 0;\n-let value = 1;\n+let value = 2;\n"));
+console.log(JSON.stringify({
+  cards: {
+    edit: api.toolUsesCard("file.edit"), shell: api.toolUsesCard("shell.exec"),
+    delegate: api.toolUsesCard("agent.delegate"), read: api.toolUsesCard("file.read"),
+    session: api.toolUsesCard("shell.read"), terminal: api.toolIsTerminal("shell.exec"),
+    nonTerminal: api.toolIsTerminal("file.edit"),
+  },
+  del: rows.find(row => row.kind === "del").wordRanges,
+  add: rows.find(row => row.kind === "add").wordRanges,
+  context: rows.find(row => row.kind === "context").wordRanges || null,
+}));
+"""
+    result = node_script(script, WEB / "js/views/ide.js", WEB / "js/agent-output.js")
+    assert result == {
+        "cards": {"edit": True, "shell": True, "delegate": True, "read": False,
+                  "session": True, "terminal": True, "nonTerminal": False},
+        "del": [[12, 13]],
+        "add": [[12, 13]],
+        "context": None,
+    }
 
 
 def test_ide_agent_panel_render_paths_are_cached_and_avoid_quadratic_scans():
@@ -4217,25 +4507,31 @@ def test_stylesheets_avoid_paint_heavy_effects_and_contain_scroll_surfaces():
     assert ".install-panel.completed .install-progress-fill::after" in styles["views.css"]
 
 
-def test_ide_context_ring_sits_in_the_composer_footer_and_session_can_be_cleaned():
+def test_ide_context_ring_sits_in_the_composer_header_and_session_can_be_cleaned():
     page = render_index()
     assert "Ctrl+Enter sends · Ctrl+P quick open" not in page
     assert page.count('class="ide-budget"') == 1
     assert page.count('id="ide-budget-track"') == 1
     assert page.count('id="ide-open-folder"') == 1
     assert 'id="ide-import-workspace"' not in page
-    # The ring replaces the old shortcut text below the composer.
-    assert page.index('<textarea id="ide-message"') < page.index('id="ide-budget-track"')
+    # The compact context meter now leads the composer header row.
+    assert page.index('id="ide-budget-track"') < page.index('<textarea id="ide-message"')
+    assert 'class="ide-context-line"' not in page
+    assert 'id="ide-active-file"' in page
+    assert 'id="ide-budget-percent"' in page
     source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
     for marker in ("cleanSession", "Clean session…", "Clean IDE session…",
                    "ide-hidden-workspaces", "removePrefix", "Open in this session",
                    "All projects on disk", "openFolder", "removeWorkspace",
-                   "/api/ide/workspaces/open", "Import a copy…", "Delete copy"):
+                   "/api/ide/workspaces/open", "Import a copy…", "Delete copy",
+                   "function updateModelPickerTitle", "ide-active-file-name",
+                   "ide-budget-percent", "pinnedLabel"):
         assert marker in source, marker
     storage = (WEB / "js/storage.js").read_text(encoding="utf-8")
     assert "remove(key)" in storage and "removePrefix(prefix)" in storage
     css = (WEB / "css/ide.css").read_text(encoding="utf-8")
     assert ".ide-context-heading" in css and ".ide-context-details" in css
+    assert ".ide-model-picker" in css and ".ide-budget-percent" in css
 
 
 def test_chat_exposes_attachments_voice_meter_and_artifact_panel():
@@ -5036,6 +5332,121 @@ def test_ide_transcript_loads_older_history_without_jumping_to_the_bottom():
         "root.scrollTop = Math.max(0, preserve.top + delta);",
         "if (root.scrollTop <= SCROLL_TOP_LOAD)",
         "Load ${more} older",
+    ):
+        assert marker in source, marker
+
+
+def test_ide_transcript_stays_pinned_when_layout_grows_but_pauses_on_reader_scroll():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const source = fs.readFileSync(process.argv[1], "utf8");
+const stored = {};
+function fakeElement() {
+  const classes = new Set();
+  return {
+    classList: { add(name) { classes.add(name); }, remove(name) { classes.delete(name); },
+      toggle(name, on) { if (on === undefined ? !classes.has(name) : on) classes.add(name); else classes.delete(name); },
+      contains(name) { return classes.has(name); } },
+    dataset: {}, style: {}, children: [], childElementCount: 0,
+    append(...items) { this.children.push(...items); }, appendChild(item) { this.children.push(item); },
+    replaceChildren(...items) { this.children = [...items]; }, prepend() {}, remove() {},
+    querySelector() { return null; }, querySelectorAll() { return []; },
+    addEventListener() {}, removeEventListener() {}, setAttribute() {}, removeAttribute() {},
+    hasAttribute() { return false; }, focus() {}, select() {}, blur() {}, click() {},
+    contains() { return false; }, closest() { return null; }, getAttribute() { return ""; },
+    scrollIntoView() {}, scrollTo() {}, value: "", textContent: "", title: "",
+    hidden: false, disabled: false, scrollTop: 0, scrollHeight: 0, clientHeight: 0,
+    offsetWidth: 0, offsetHeight: 0, open: false,
+  };
+}
+const root = fakeElement();
+const latest = fakeElement();
+const top = fakeElement();
+const user = fakeElement();
+const elements = { "ide-transcript": root, "ide-scroll-latest": latest,
+  "ide-scroll-top": top, "ide-scroll-user": user };
+const Studio = {
+  store: { get(key, fallback) { return key in stored ? stored[key] : fallback; },
+    set(key, value) { stored[key] = value; }, remove(key) { delete stored[key]; }, removePrefix() {} },
+  ui: { render() {}, selectOptions() {}, fillModels() {},
+    empty() { return fakeElement(); }, loading() { return fakeElement(); },
+    button() { return fakeElement(); }, badge() { return fakeElement(); } },
+  views: { register(name, object) { Studio.__view = object; } },
+  h() { return fakeElement(); },
+  $(id) { return elements[id] || fakeElement(); },
+  api() { return Promise.resolve({}); },
+  format: {}, icon() { return fakeElement(); }, toast() {},
+  confirm() { return Promise.resolve(true); }, subscribe() { return { close() {} }; },
+  markdown: {}, models: { ensure() { return Promise.resolve(); } },
+};
+const clock = { now: 1000 };
+const performance = { now: () => clock.now };
+const window = { Studio, addEventListener() {}, innerWidth: 1200, innerHeight: 800,
+  requestAnimationFrame(fn) { fn(); return 1; } };
+const document = { body: { classList: { add() {}, remove() {}, toggle() {} }, append() {} },
+  querySelectorAll() { return []; }, querySelector() { return null; },
+  getElementById() { return null; }, addEventListener() {}, hidden: true,
+  contains() { return false; }, activeElement: null };
+const sandbox = { window, document, console, Studio, performance, Map, Set, Proxy, Promise,
+  setTimeout, clearTimeout, clearInterval,
+  requestAnimationFrame: window.requestAnimationFrame, cancelAnimationFrame() {}, navigator: {} };
+vm.createContext(sandbox);
+const injected = source.replace(/\}\)\(\);\s*$/, `
+  window.__ide = { state, ensureWorkspace, addAgentTab, handleTranscriptScroll,
+    noteTranscriptScrollInput, toolSummary };
+})();`);
+vm.runInContext(injected, sandbox);
+const api = window.__ide;
+api.state.info = { workspaces: [{ id: "ws-a", name: "A" }] };
+const base = api.ensureWorkspace("ws-a");
+base.loaded = true;
+const view = api.addAgentTab("ws-a");
+api.state.projects = ["ws-a"];
+api.state.active = view.viewId;
+view.session = { id: "s", transcript: [], changes: {} };
+
+clock.now = 5000;
+view.followOutput = true;
+root.scrollHeight = 1000; root.scrollTop = 400; root.clientHeight = 400;
+api.handleTranscriptScroll(view);
+const layoutGrowth = { follows: view.followOutput === true, pinned: root.scrollTop === 1000 };
+
+clock.now = 7000;
+root.scrollHeight = 1000; root.scrollTop = 300; root.clientHeight = 400;
+api.noteTranscriptScrollInput(view);
+api.handleTranscriptScroll(view);
+const readerPaused = { paused: view.followOutput === false, stayed: root.scrollTop === 300 };
+
+clock.now = 8000;
+root.scrollHeight = 1000; root.scrollTop = 600; root.clientHeight = 400;
+api.handleTranscriptScroll(view);
+const backAtBottom = { follows: view.followOutput === true };
+const past = api.toolSummary({ tool: "file.read", input: { path: "notes.md" },
+  output: { path: "notes.md", start_line: 620, end_line: 448, total_lines: 448, content: "" } });
+const empty = api.toolSummary({ tool: "file.read", input: { path: "notes.md" },
+  output: { path: "notes.md", start_line: 1, end_line: 0, total_lines: 0, content: "" } });
+const normal = api.toolSummary({ tool: "file.read", input: { path: "notes.md" },
+  output: { path: "notes.md", start_line: 1, end_line: 20, total_lines: 200, content: "x" } });
+
+console.log(JSON.stringify({ layoutGrowth, readerPaused, backAtBottom,
+  summaries: { past, empty, normal } }));
+"""
+    result = node_script(script, WEB / "js/views/ide.js")
+    assert result == {
+        "layoutGrowth": {"follows": True, "pinned": True},
+        "readerPaused": {"paused": True, "stayed": True},
+        "backAtBottom": {"follows": True},
+        "summaries": {
+            "past": "notes.md · past line 448",
+            "empty": "notes.md · empty file",
+            "normal": "notes.md · lines 1–20",
+        },
+    }
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in (
+        "function handleTranscriptScroll", "function watchTranscriptLayout",
+        "new ResizeObserver", "new MutationObserver", "watchTranscriptLayout();",
+        'transcriptRoot.addEventListener("wheel"', "scrollInputAt",
     ):
         assert marker in source, marker
 

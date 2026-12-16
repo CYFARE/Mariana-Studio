@@ -2,6 +2,36 @@
 
 All notable changes to Mariana Studio are recorded here, newest first.
 
+## v2.3.9 — 2026-12-16
+
+### Studio
+
+- Whole-Studio KISS pass: one compact, flat, token-driven visual language across
+  Home, Models, Train, Fine-tune, Chat, Agents, Skills, Deploy, Settings and the
+  workbench dock. The shared scale uses 4/6/8px radii, a 52px top bar, a 216px
+  sidebar and 32px controls; cards and result cards are flat with 1px borders,
+  and tabs, badges, fields, lists, dialogs, popovers, empty states and agent
+  surfaces are denser.
+- Home quick actions are compact icon + title rows with descriptions as
+  tooltips, and workspace stats are inline chips. Chat composer utilities
+  (attach, prompts, jump-to-latest, stop and send) are icon controls with
+  accessible labels and tooltips; Models, Settings, Skills and Deploy
+  refresh/utility actions are icon-only. Skills empty states span the card grid,
+  and Settings no longer repeats the footer Save button.
+- Dependency installer and update panels use flat progress bars without animated
+  gradient borders or pulse/shimmer effects. The sidebar device chip truncates
+  to one line and exposes the full device description as its tooltip.
+
+### IDE
+
+- The agent panel follows the editor layout: a compact header with plan and run
+  pills, a plan popover, color-only diff cards, command pills, a condensed
+  composer with one action row and icon-only actions, with reasoning effort,
+  fast mode and autonomous mode in the model-options popover.
+- Agent cards, inline word-level diff ranges and code diffs follow the One
+  Light/One Dark `--zed-*` palette, and change review stays inline in the
+  transcript.
+
 ## v2.3.8 — 2026-12-16
 
 ### Security

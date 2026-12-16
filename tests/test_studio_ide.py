@@ -6961,6 +6961,53 @@ def test_repeated_identical_failures_add_a_correction_hint(service):
     assert logs
 
 
+def test_an_identical_failing_call_is_skipped_after_three_attempts(service, monkeypatch):
+    workspace = make_workspace(service)
+    calls = []
+    real = ide_module.execute_ability
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ide_module, "execute_ability", counting)
+    call = '{"tool": "file.read", "input": {"path": "missing.py"}}'
+    service.gateway = ScriptedGateway([call, call, call, call, '{"final": "Gave up."}'])
+    started = service.start_run(workspace["id"], {"message": "Read missing", "mode": "ask"})
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    assert final["output"] == "Gave up."
+    results = [event for event in final["events"] if event["type"] == "tool_result"]
+    assert len(results) == 4 and all(not result["ok"] for result in results)
+    assert "Skipped an identical file.read call" in results[-1]["output"]["error"]
+    assert results[-1]["output"].get("skipped") is True
+    assert len(calls) == 3
+
+
+def test_a_repeated_failing_loop_does_not_extend_the_step_budget(service):
+    workspace = make_workspace(service)
+    call = '{"tool": "file.read", "input": {"path": "missing.py"}}'
+    service.gateway = ScriptedGateway([
+        '{"plan": [{"text": "Probe", "status": "done"}, '
+        '{"text": "Finish", "status": "active"}]}',
+        call, call, call,
+        '{"final": "never reached"}',
+    ])
+    started = service.start_run(workspace["id"], {
+        "message": "Probe the service", "mode": "ask", "max_steps": 4,
+        "max_seconds": 30, "autonomous": True,
+    })
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    assert final["exhausted"] is True
+    assert "without a final answer" in final["output"]
+    logs = [event["message"] for event in final["events"] if event["type"] == "log"]
+    assert not any("Auto-continued" in message or "Extended the step budget" in message
+                   for message in logs)
+
+
 def test_consolidation_recap_keeps_the_working_set(service):
     messages = [
         {"role": "user", "content": "Restyle the window"},
