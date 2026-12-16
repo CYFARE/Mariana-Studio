@@ -30,7 +30,11 @@ from .backends import mariana as mariana_backend
 from .catalog import ModelError, checkpoint_entry, gguf_detail, scan_folder
 from .context import entry_context, positive_int
 from .discovery import Discovery, find_llama_server, gguf_runtime
-from .endpoints import EndpointStore, endpoint_entry, normalize_base_url, providers, resolve_key
+from .endpoints import (
+    MAX_ENDPOINT_OUTPUT_TOKENS, EndpointStore, endpoint_entry, normalize_base_url,
+    normalize_reasoning_effort, providers, resolve_key, suggest_model_settings,
+)
+from .failover import FailoverRegistry, classify_failure, error_message
 from .runtimes import LlamaServer, OllamaServer
 
 MAX_CONTEXT_MESSAGES = 40
@@ -59,6 +63,32 @@ DEFAULT_MAX_TOKENS = {"mariana": 80, "anthropic": claude.DEFAULT_MAX_TOKENS,
 FALLBACK_MAX_TOKENS = 1024
 
 
+class _AttemptCancel:
+    """Per-attempt cancellation proxy so a finished attempt cannot cancel the user."""
+
+    def __init__(self, outer: threading.Event):
+        self._outer = outer
+        self._own = threading.Event()
+
+    def is_set(self) -> bool:
+        return self._own.is_set() or self._outer.is_set()
+
+    def set(self) -> None:
+        self._own.set()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if timeout is None:
+            while not self.is_set():
+                time.sleep(0.01)
+            return True
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while not self.is_set():
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
+        return True
+
+
 class ModelGateway:
     """Catalog + chat execution for every supported backend."""
 
@@ -68,6 +98,8 @@ class ModelGateway:
         self._settings = settings or (lambda: {})
         self.endpoints = EndpointStore(self.root)
         self.auth = ProviderAuth(self.root)
+        self.failover = FailoverRegistry(self.root, self._settings)
+        self.telemetry = None  # attached by Studio when LLM telemetry is enabled
         self.discovery = Discovery(self.root, self._settings, own_port)
         self.llama = LlamaServer(self.root, self._settings)
         self.ollama = OllamaServer(self.root, self._settings)
@@ -185,8 +217,19 @@ class ModelGateway:
 
     def _default_max_tokens(self, entry: dict) -> int:
         default = DEFAULT_MAX_TOKENS.get(entry.get("runtime"), FALLBACK_MAX_TOKENS)
-        limit = (entry.get("detail") or {}).get("max_output_tokens")
-        return min(default, int(limit)) if limit else default
+        detail = entry.get("detail") or {}
+        limit = positive_int(detail.get("max_output_tokens"))
+        capabilities = entry.get("capabilities") if isinstance(
+            entry.get("capabilities"), dict) else {}
+        reasoning = bool(capabilities.get("reasoning") or capabilities.get("effort"))
+        if limit:
+            if entry.get("source") == "endpoint" and reasoning:
+                # A reasoning endpoint's declared limit is the useful default; a
+                # smaller generic cap would make the model spend the whole turn on
+                # hidden thinking instead of answering.
+                return min(MAX_ENDPOINT_OUTPUT_TOKENS, max(default, int(limit)))
+            return min(default, int(limit))
+        return default
 
     def output_limit(self, model_id: str | None = None) -> int:
         """The provider's recommended output cap for one request."""
@@ -386,6 +429,7 @@ class ModelGateway:
     def provider_models(self, config: dict, refresh: bool = False) -> list[dict]:
         """List the models a server offers, before or after it is saved as an endpoint."""
         kind = config.get("kind", "openai")
+        provider = str(config.get("provider") or "").strip().lower()
         endpoint = {
             "kind": kind, "base_url": normalize_base_url(kind, config.get("base_url")),
             "api_key": str(config.get("api_key") or "").strip(),
@@ -410,7 +454,7 @@ class ModelGateway:
         header_fingerprint = hashlib.sha256(
             json.dumps(endpoint["headers"], sort_keys=True).encode("utf-8")).hexdigest()[:16]
         cache_key = (kind, endpoint["base_url"], endpoint["auth"],
-                     endpoint["auth_provider"], fingerprint, header_fingerprint)
+                     endpoint["auth_provider"], provider, fingerprint, header_fingerprint)
         now = time.time()
         if not refresh:
             with self._model_lock:
@@ -431,7 +475,28 @@ class ModelGateway:
             elif key:
                 headers.setdefault("Authorization", f"Bearer {key}")
             models = openai.list_models(endpoint["base_url"], headers)
-        models = [dict(item) for item in models if isinstance(item, dict)]
+        enriched = []
+        for raw in models:
+            if not isinstance(raw, dict):
+                continue
+            item = dict(raw)
+            suggestion = suggest_model_settings(
+                str(item.get("id") or item.get("name") or ""), kind=kind,
+                provider=provider, metadata=item)
+            for key, value in suggestion.items():
+                if key == "capabilities" and isinstance(value, dict):
+                    existing = item.get("capabilities") if isinstance(
+                        item.get("capabilities"), dict) else {}
+                    item["capabilities"] = {**value, **existing}
+                elif key in ("context_length", "max_output_tokens", "max_tokens",
+                             "max_completion_tokens"):
+                    if positive_int(value) and not positive_int(item.get(key)):
+                        item[key] = value
+                elif key == "reasoning_effort":
+                    if value and not item.get(key):
+                        item[key] = value
+            enriched.append(item)
+        models = enriched
         with self._model_lock:
             self._model_cache[cache_key] = (time.time(), models)
         return [dict(item) for item in models]
@@ -456,7 +521,14 @@ class ModelGateway:
             fetched = []
         merged: list[dict] = []
         seen: set[str] = set()
-        for item in list(fetched) + [{"id": value} for value in spec.get("models") or []]:
+        kind = spec.get("endpoint_kind", spec["kind"])
+        fallback = []
+        for value in spec.get("models") or []:
+            item = {"id": value}
+            item.update({key: val for key, val in suggest_model_settings(
+                value, kind=kind, provider=provider_id).items() if key != "context_length"})
+            fallback.append(item)
+        for item in list(fetched) + fallback:
             model_id = str(item.get("id") or "").strip()
             if not model_id or model_id in seen:
                 continue
@@ -473,6 +545,7 @@ class ModelGateway:
             "messages": [{"role": "user", "content": "Reply with the single word: ready"}],
             "temperature": 0,
             "max_tokens": 512 if entry["kind"] in {"anthropic", "gemini"} else 16,
+            "disable_failover": True,
         })
         return {"ok": True, "reply": result["reply"], "kind": result["kind"],
                 "elapsed": result["elapsed"]}
@@ -494,6 +567,12 @@ class ModelGateway:
     def _messages(self, config: dict) -> list[dict]:
         raw = config.get("messages")
         messages: list[dict] = []
+
+        def add_reasoning(message: dict, item: dict) -> None:
+            reasoning_text = item.get("reasoning_content")
+            if isinstance(reasoning_text, str) and reasoning_text:
+                message["reasoning_content"] = reasoning_text[:MAX_MESSAGE_CHARS]
+
         if isinstance(raw, list):
             for item in raw[-MAX_CONTEXT_MESSAGES:]:
                 if not isinstance(item, dict):
@@ -510,19 +589,27 @@ class ModelGateway:
                     content = _bounded_content(item.get("content"))
                     calls = _bounded_tool_calls(item["tool_calls"])
                     if content or calls:
-                        messages.append({"role": "assistant", "content": content,
-                                         "tool_calls": calls})
+                        message = {"role": "assistant", "content": content,
+                                   "tool_calls": calls}
+                        add_reasoning(message, item)
+                        messages.append(message)
                     continue
                 if role in {"user", "assistant", "system"}:
                     content = _bounded_content(item.get("content"))
                     if content:
-                        messages.append({"role": role, "content": content})
+                        message = {"role": role, "content": content}
+                        if role == "assistant":
+                            add_reasoning(message, item)
+                        messages.append(message)
         else:
             for item in (config.get("history") or [])[-MAX_CONTEXT_MESSAGES:]:
                 if isinstance(item, dict) and item.get("role") in {"user", "assistant"}:
                     content = _bounded_content(item.get("content"))
                     if content:
-                        messages.append({"role": item["role"], "content": content})
+                        message = {"role": item["role"], "content": content}
+                        if item["role"] == "assistant":
+                            add_reasoning(message, item)
+                        messages.append(message)
             message = str(config.get("message", "")).strip()
             if message:
                 messages.append({"role": "user", "content": message[:MAX_MESSAGE_CHARS]})
@@ -538,10 +625,13 @@ class ModelGateway:
         messages = self._messages(config)
         entry = self.get(config.get("model"), config.get("checkpoint"))
         runtime = entry.get("runtime") or entry["kind"]
-        if runtime in {"mariana", "transformers"}:
-            # In-process tokenizers take text only; keep the user's task and
-            # note an attachment rather than sending a content-part list to a
-            # template that expects a string.
+        detail = entry.get("detail") or {}
+        endpoint_caps = detail.get("capabilities") if isinstance(
+            detail.get("capabilities"), dict) else {}
+        if runtime in {"mariana", "transformers"} or endpoint_caps.get("images") is False:
+            # In-process tokenizers (and text-only endpoints) take text only; keep the
+            # user's task and note an attachment rather than sending image parts they
+            # cannot view.
             messages = [{"role": item["role"],
                          "content": _flatten_content(item.get("content"))}
                         for item in messages]
@@ -557,73 +647,49 @@ class ModelGateway:
                 "before chatting with a local model; remote models stay available."
             )
         options = dict(config)
-        provider = str((entry.get("detail") or {}).get("provider") or "")
+        provider = str(detail.get("provider") or "")
         if provider:
             options["provider"] = provider
+        if endpoint_caps:
+            options["endpoint_capabilities"] = dict(endpoint_caps)
+        requested_effort = normalize_reasoning_effort(
+            options.get("reasoning_effort") or options.get("effort"))
+        endpoint_effort = normalize_reasoning_effort(detail.get("reasoning_effort"))
+        effort = requested_effort or endpoint_effort
+        if effort:
+            # Keep both spellings in sync: OpenAI-compatible backends read
+            # reasoning_effort while the Anthropic backend reads effort.
+            options["reasoning_effort"] = effort
+            options["effort"] = effort
         request = ChatRequest(
             messages=messages,
             temperature=number(config, "temperature", 0.8, 0.0, 5.0, float, ModelError),
             top_p=number(config, "top_p", 0.95, 0.01, 1.0, float, ModelError),
             top_k=number(config, "top_k", 0, 0, 65536, int, ModelError),
-            max_tokens=number(config, "max_tokens", self._default_max_tokens(entry), 1, 131072,
-                              int, ModelError),
+            max_tokens=number(config, "max_tokens", self._default_max_tokens(entry), 1,
+                              MAX_ENDPOINT_OUTPUT_TOKENS, int, ModelError),
             device=str(config.get("device") or "auto"),
             options=options,
             cancelled=cancelled or threading.Event(),
         )
         return entry, request
 
-    def stream(self, config: dict, cancelled: threading.Event | None = None):
-        """Yield chat events; the last one is ``{"type": "done", ...}`` with the full reply."""
-        entry, request = self.prepare(config, cancelled)
-        runtime = entry.get("runtime") or entry["kind"]
-        started = time.time()
-        first_token = None  # the first output of any kind, reasoning included
-        produced = 0
-        parts: list[str] = []
-        thoughts: list[str] = []
-        final: dict = {}
-        yield {"type": "start", "model_id": entry["id"], "model": entry["path"] or entry["name"],
-               "name": entry["name"], "kind": entry["kind_label"]}
-        events = BACKENDS[runtime](self, entry, request)
-        try:
-            try:
-                for event in events:
-                    kind = event.get("type")
-                    if kind in {"delta", "reasoning"}:
-                        if first_token is None:
-                            first_token = time.time()
-                        produced += 1
-                        (parts if kind == "delta" else thoughts).append(event["text"])
-                        yield event
-                    elif kind == "status":
-                        yield event
-                    elif kind == "done":
-                        final = event
-            except Exception as error:
-                if is_oom_error(error):
-                    self._empty_device_cache()
-                    raise ModelError(oom_hint(error, f"The model {entry['name']}")) from error
-                raise
-        finally:
-            request.cancelled.set()  # stop any worker thread a backend still runs
-            close = getattr(events, "close", None)
-            if close:
-                close()
+    @staticmethod
+    def _result_for(entry: dict, request, runtime: str, started: float,
+                    first_token, produced: int, parts: list[str], thoughts: list[str],
+                    final: dict) -> dict:
         ended = time.time()
         reply = "".join(parts).strip()
         usage = dict(final.get("usage") or {})
         completion = int(usage.get("completion_tokens") or 0)
         if not completion and reply:
-            completion = max(1, round(len(reply) / 4))  # providers that report no usage
+            completion = max(1, round(len(reply) / 4))
             usage["completion_tokens"] = completion
             usage["estimated"] = True
         usage.setdefault("prompt_tokens", 0)
         elapsed = float(final.get("elapsed") or max(ended - started, 1e-6))
         generation = float(final.get("elapsed") or 0.0)
         if not generation:
-            # Reasoning tokens count toward the completion, so time from the first output of
-            # either kind; a reply that arrived in one piece is timed from the request.
             generation = ended - first_token if first_token and produced > 1 else ended - started
         device = pick_device(request.device) if runtime in {"mariana", "transformers"} else None
         result = {
@@ -642,13 +708,118 @@ class ModelGateway:
             "model_name": entry["name"],
             "runtime": runtime,
             "device": describe_device(device) if device is not None else runtime,
+            "served_by": str(final.get("served_by") or entry.get("id") or ""),
         }
         if thoughts:
             result["reasoning"] = "".join(thoughts)
-        for key in ("ncm", "notice", "served_by", "context"):
+        for key in ("ncm", "notice", "context"):
             if final.get(key) is not None:
                 result[key] = final[key]
-        yield result
+        return result
+
+    def stream(self, config: dict, cancelled: threading.Event | None = None):
+        """Yield chat events, failing over before any visible output is produced."""
+        config = dict(config or {})
+        cancelled = cancelled or threading.Event()
+        requested = str(config.get("model") or config.get("checkpoint") or "")
+        if config.get("disable_failover"):
+            chain = [requested]
+        else:
+            chain = self.failover.chain(requested, config.get("fallback_models"))
+        if not chain or not chain[0]:
+            # Let prepare raise the actionable validation error.
+            entry, request = self.prepare(config, cancelled)
+            chain = [str(entry.get("id") or requested)]
+        available = [name for name in chain if self.failover.available(name)]
+        attempts = available or [chain[0]]
+        failover_enabled = self.failover.config()["enabled"] and not config.get("disable_failover")
+        for index, model_id in enumerate(attempts):
+            attempt_config = {key: value for key, value in config.items()
+                              if key not in {"fallback_models", "disable_failover",
+                                             "telemetry_lane"}}
+            if model_id:
+                attempt_config["model"] = model_id
+                # A legacy checkpoint pins one local file; fallback models must
+                # not resolve back to it through checkpoint precedence in get().
+                checkpoint = str(config.get("checkpoint") or "")
+                if checkpoint and checkpoint != str(model_id):
+                    attempt_config.pop("checkpoint", None)
+            started = time.time()
+            first_token = None
+            produced = 0
+            parts: list[str] = []
+            thoughts: list[str] = []
+            final: dict = {}
+            entry = None
+            request = None
+            attempt_cancel = _AttemptCancel(cancelled)
+            try:
+                entry, request = self.prepare(attempt_config, attempt_cancel)
+                runtime = entry.get("runtime") or entry["kind"]
+                yield {"type": "start", "model_id": entry["id"],
+                       "model": entry["path"] or entry["name"],
+                       "name": entry["name"], "kind": entry["kind_label"]}
+                events = BACKENDS[runtime](self, entry, request)
+                try:
+                    for event in events:
+                        kind = event.get("type")
+                        if kind in {"delta", "reasoning"}:
+                            if first_token is None:
+                                first_token = time.time()
+                            produced += 1
+                            (parts if kind == "delta" else thoughts).append(event["text"])
+                            yield event
+                        elif kind == "status":
+                            yield event
+                        elif kind == "done":
+                            final = event
+                finally:
+                    request.cancelled.set()
+                    close = getattr(events, "close", None)
+                    if close:
+                        close()
+            except Exception as error:
+                if is_oom_error(error):
+                    self._empty_device_cache()
+                    converted = ModelError(
+                        oom_hint(error, f"The model {entry['name'] if entry else model_id}"))
+                    raise converted from error
+                actual_id = str((entry or {}).get("id") or model_id)
+                rotatable = failover_enabled and classify_failure(error) != "invalid"
+                if rotatable and actual_id and not cancelled.is_set():
+                    self.failover.mark_failure(actual_id, error)
+                if produced > 0 or cancelled.is_set() or not rotatable \
+                        or index >= len(attempts) - 1:
+                    if self.telemetry is not None:
+                        try:
+                            self.telemetry.record_failure(
+                                actual_id, config, error, elapsed=time.time() - started)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    raise
+                if self.telemetry is not None:
+                    try:
+                        self.telemetry.record_failure(
+                            actual_id, config, error, elapsed=time.time() - started)
+                    except Exception:  # noqa: BLE001
+                        pass
+                next_id = attempts[index + 1]
+                label = (entry or {}).get("name") or actual_id or "The model"
+                yield {"type": "status", "message": (
+                    f"{label} failed ({error_message(error)}); trying fallback {next_id}")}
+                continue
+            result = self._result_for(entry, request, runtime, started, first_token,
+                                      produced, parts, thoughts, final)
+            actual_id = str(entry.get("id") or model_id)
+            if actual_id:
+                self.failover.mark_success(actual_id)
+            if self.telemetry is not None:
+                try:
+                    self.telemetry.record_success(actual_id, config, request, result)
+                except Exception:  # noqa: BLE001
+                    pass
+            yield result
+            return
 
     def chat(self, config: dict) -> dict:
         """Run a chat to completion and return the final result."""

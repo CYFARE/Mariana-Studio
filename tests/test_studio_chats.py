@@ -58,18 +58,50 @@ def test_deleting_a_conversation_removes_its_tool_workspace(tmp_path):
     kept = store.save({"messages": [{"role": "user", "content": "Keep this"}]})
     removed = store.save({"messages": [{"role": "user", "content": "Delete this"}]})
     folders = {}
+    spill = {}
+    side_questions = {}
     for chat in (kept, removed):
         folder = tmp_path / "agent-workspace" / "files" / "chats" / chat["id"]
         folder.mkdir(parents=True)
         (folder / "note.txt").write_text("x", encoding="utf-8")
         folders[chat["id"]] = folder
+        spill_dir = tmp_path / "agent-workspace" / "spill" / "chat" / chat["id"]
+        spill_dir.mkdir(parents=True)
+        (spill_dir / "spill-0123456789abcdef.txt").write_text("full output", encoding="utf-8")
+        spill[chat["id"]] = spill_dir
+        side = tmp_path / "agent-workspace" / "side-questions" / f"{chat['id']}.json"
+        side.parent.mkdir(parents=True, exist_ok=True)
+        side.write_text("{}", encoding="utf-8")
+        side_questions[chat["id"]] = side
 
     store.delete(removed["id"])
     assert not folders[removed["id"]].exists()
+    assert not spill[removed["id"]].exists()
+    assert not side_questions[removed["id"]].exists()
     assert folders[kept["id"]].exists()
+    assert spill[kept["id"]].exists() and side_questions[kept["id"]].exists()
 
     assert store.clear() == 1
     assert not folders[kept["id"]].exists()
+    assert not spill[kept["id"]].exists() and not side_questions[kept["id"]].exists()
+
+
+def test_malformed_swarm_agent_cards_are_dropped_without_a_key_error(tmp_path):
+    store = ChatStore(tmp_path)
+    saved = store.save({"messages": [{
+        "role": "assistant", "content": "x",
+        "swarm": {"agents": [
+            {"output": "finding"},
+            {"status": "done"},
+            {"text": "text only"},
+        ]},
+    }]})
+    agents = saved["messages"][0]["swarm"]["agents"]
+    assert len(agents) == 1
+    assert agents[0]["output"] == "finding"
+    # A legacy file read back must also stay safe.
+    reloaded = store.get(saved["id"])
+    assert reloaded["messages"][0]["swarm"]["agents"][0]["output"] == "finding"
 
 
 def test_attachments_are_bounded_typed_and_safe(tmp_path):

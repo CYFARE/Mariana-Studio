@@ -516,8 +516,13 @@ class AuthService:
 
     # -- request policy ---------------------------------------------------
     def is_public(self, path: str, method: str) -> bool:
-        """Routes the sign-in, lock screen and health probe need."""
-        return path in PUBLIC_PATHS
+        """Routes the sign-in, lock screen, health probe and remote approval links need."""
+        if path in PUBLIC_PATHS:
+            return True
+        # A remote approval link carries its own random, single-use token; the
+        # link is useless without it and must work from a phone with no session.
+        return (path.startswith("/api/approvals/remote/")
+                and method in {"GET", "POST"})
 
     def inspect(self, token: str | None, path: str, method: str) -> tuple[dict | None, str]:
         """Classify a request as ``(user, denial)``.

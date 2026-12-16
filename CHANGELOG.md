@@ -2,6 +2,260 @@
 
 All notable changes to Mariana Studio are recorded here, newest first.
 
+## v2.3.8 — 2026-12-16
+
+### Security
+
+- Agent observations and derived content (tool results, files, web/MCP/ACP
+  replies, skills, memory, lessons, peer messages) are framed with a per-message
+  code-owned nonce, marker stems inside data are neutralised, and the untrusted
+  boundary rules are appended once to IDE, Chat, Swarm and AML system prompts.
+- Child processes (shells, MCP servers, browser launch, custom tools) inherit a
+  sanitized environment with provider/Studio/agent secrets removed; settings
+  credentials, provider auth/endpoints and custom-tool headers are encrypted at
+  rest with a stdlib ChaCha20-Poly1305 vault and can be rotated.
+- Network allow/deny policy and optional POSIX CPU/memory limits apply to IDE
+  and Chat abilities and custom tools; approval audit rows redact argument
+  previews and remote approval tokens are stored only as SHA-256 digests.
+
+### Studio
+
+- Autonomous unattended mode for the IDE, Chat Solo and Chat Swarm: the IDE
+  composer toggle (`ide-autonomous`), request `autonomous` flag and profile key
+  run with rolling step/time segments, auto-approved confirm-gated tools audited
+  as `decided_by="autonomous"`, non-blocking `ask_user`, bounded exponential
+  endpoint retries, empty/truncated reasoning retries at the same effort, and
+  crash resume (`IdeService.resume_interrupted`, session resume API).
+- Endpoint configuration accepts `max_tokens`, `max_output_tokens`,
+  `max_completion_tokens`, `reasoning_effort` and capability flags (`tools`,
+  `images`, `parallel_tool_calls`, `prompt_cache_key`, `chat_completions`,
+  `interleaved_reasoning`, `max_tokens_parameter`). Choosing a model fills its
+  best-known context, output, effort and capability profile automatically, and
+  the OpenAI-compatible backend honours those flags, including using
+  `max_completion_tokens` when `max_tokens` is unsupported.
+- Captured HTTP/browser traffic (`TrafficService`) with WAL SQLite, FTS5
+  search, route surface summaries, request replay, HAR import/export, background
+  capture queue and `/api/traffic` routes; `traffic.*` tools are available to
+  IDE and Chat and `traffic.get` redacts credential headers/bodies.
+- Persistent interactive shell sessions (`ShellSessionService`) with ownership,
+  bounded ring buffers/cursors, process-group shutdown, sanitized environments,
+  `/api/shells` routes and `shell.*` IDE/Chat tools.
+- Frozen-snapshot side questions (`SideQuestionService`) with SSE streaming,
+  concurrency/timeout/cancel controls, history and `/api/side-questions` routes;
+  IDE, Chat Solo and Chat Swarm capture snapshots before model turns.
+- Unified approval registry (`ApprovalRegistry`) with persisted audit history,
+  batch decisions, single-use remote links (public only for `/api/approvals/remote/*`),
+  turbo and optional model-judge modes, IDE/Chat waiting integration, and
+  `/api/approvals` routes.
+- LLM telemetry (`ModelTelemetry`) recording latency, tokens, cache usage and
+  context byte composition in WAL SQLite with optional redacted bodies; model
+  failover chains with a persisted circuit breaker walk before visible output
+  and expose `/api/models/health` and `/api/llm/telemetry`.
+- Durable lessons (`off`/`shadow`/`inject`) with deterministic extraction,
+  redaction, usage tracking and framed prompt injection; outbound notification
+  channels (webhook, Slack, Telegram, Teams, email, DingTalk, Feishu, WeCom)
+  with filters, test delivery and the allow-listed Telegram bridge commands;
+  custom command/HTTP/script tools with `custom:<id>` catalog entries and
+  `/api/custom-tools`; mission archives with `mission.list/expand/restore` and
+  `/api/missions`; bundle `references/` and `scripts/` support in `skill.read`.
+- `scripts/mcp_server.py` exposes a running loopback Studio as a read-only
+  stdio MCP server with an opt-in bounded approval action.
+- Remote servers and remote folders (`RemoteService`): encrypted connections
+  for SSH, SFTP, SCP, FTP and FTPS, batched OpenSSH/SFTP transfers, optional
+  paramiko password auth, direct browse/read/write/move/delete/search/exec
+  routes under `/api/remote`, mirrored IDE workspaces with job-backed pull,
+  push and two-way sync, conflict detection, prune and dry-run planning, and
+  debounced auto-push on IDE saves. A remote panel lives in the IDE More menu and
+  the `remote` settings section bounds timeouts, transfers and tree scans.
+- Mariana Studio opens in its own chromeless app window when Chrome, Chromium or
+  Edge is installed (`--app=URL`), falling back to the default browser tab;
+  `/manifest.webmanifest`, PNG app icons, theme-color metadata and a pass-through
+  service worker make it installable as a standalone PWA with no stale caching.
+- DeepSeek Chat Completions support now uses the native API surface: thinking
+  mode and effort mapping (`low`/`high`/`max`, `none` disables), model profiles
+  for `deepseek-flash` and `deepseek-v4-pro` (1M context, 384K output, Flash
+  vision), native function definitions with prior `reasoning_content` replayed
+  on every assistant turn when tools are present, `max_tokens`, automatic
+  context-cache usage, refusal notices and `/models` metadata defaults. DeepSeek
+  no longer relies on the prompted DSML workaround; JSON/DSML parsing remains a
+  fallback for local and legacy chat templates.
+- Dependencies are checked on every Studio start (`DependencyManager.startup_check`)
+  and missing optional requirement groups start one background pip job;
+  requirement markers are evaluated for real (`platform_machine`, `python_version`,
+  `and`/`or`/`not`, parentheses, version comparisons), an externally managed
+  system Python or missing pip is reported with exact `.venv`/`setup` guidance
+  instead of looping, and packages pip proves unavailable for this platform are
+  remembered in `agent-workspace/dependencies-state.json` so later starts do not
+  retry them. The dependency panel opens automatically, shows the guidance and
+  platform-unavailable groups, and never auto-retries a failed signature.
+- Host inventory (`mariana/system_inventory.py`, `GET /api/system/inventory`)
+  scans and caches OS/distro, kernel, architecture, Python, CPU, memory, GPUs,
+  display session, every executable on PATH plus Flatpak export directories
+  (with all discovered paths and search) and installed Flatpak applications at
+  `agent-workspace/system-inventory.json`; the IDE system prompt includes a
+  compact host/tool summary.
+- IDE and Chat Solo default run budgets are dynamic (`mariana/studio/run_budget.py`):
+  step and time budgets scale with the resolved model context window and output
+  setting (byte-denominated DRV-LM windows converted at four bytes per token),
+  explicit request values and new profile `max_steps`/`max_seconds` overrides
+  win, the frontend no longer hardcodes `max_steps: 40`/`max_seconds: 3600`, and
+  `run_started`/`context_budget` include the applied `budget_basis`.
+- Cross-platform screen capture: X11 (import, scrot, maim, gnome-screenshot,
+  spectacle, xwd+convert), Wayland (grim/wayshot/gnome-screenshot/spectacle,
+  compositor window geometry via hyprctl/swaymsg/i3-msg/kdotool and an
+  xdg-desktop-portal fallback), macOS (`screencapture` with Quartz window
+  lookup) and Windows (DPI-aware Pillow ImageGrab with a PowerShell
+  System.Drawing fallback), plus `screen.capture` `region='x,y,width,height'`
+  and actionable platform/display-server permission hints; `visual_environment`
+  reports per-session capture methods.
+
+### Agents
+
+- AML/AMP 1.25 adds `system.inspect` (bounded host inventory: OS, kernel, CPU,
+  memory, GPUs, display session, PATH and Flatpak executable search with paths,
+  and Flatpak apps) and `script.run` (write and run scripts in Python or any
+  installed language, reuse or create a virtual environment, install a
+  requirements file or validated package specs, direct argv execution without a
+  shell; OS access required). `env.inspect` adds a `system` block and its
+  `visual` block reports display session, capture methods and a hint. Existing
+  calls and documents are unchanged.
+- AML/AMP 1.24 extends `file.read` with optional `max_chars` (up to 20,000),
+  `symbol` (one outlined function or class) and `ranges` (up to 12 disjoint
+  line spans); `file.search` reports the exact `regex_error` and a hint when an
+  invalid pattern falls back to literal search; `env.inspect` includes a
+  secret-free `visual` block (display, capture tools, Pillow/OCR, vision
+  configuration). Existing calls and documents are unchanged.
+- AML/AMP 1.23 adds `settings.autonomous` for unattended long runs: AI agent
+  nodes extend their iteration budget while progress continues, confirm-gated
+  and `ask_user` abilities auto-resolve (hard policy denials still apply),
+  `human` nodes use their defaults immediately, snapshots report `autonomous`,
+  and the step/time/iteration ceilings allow multi-day runs. Chat Solo/Swarm
+  accept `autonomous` with extended budgets and the same auto-approval path.
+- A swarm retry after an empty or truncated reasoning reply keeps the
+  configured reasoning effort instead of lowering it, and `xhigh`/`max` are
+  accepted as coordinator and member effort levels.
+- Oversized IDE/Chat observations spill their full payload under
+  `agent-workspace/spill/` and return a `spill_id` readable with `spill.read`;
+  Tool RAG narrows large external (MCP/custom) catalogues while keeping every
+  built-in tool.
+- Swarm missions export/import their graph (including the cold archive),
+  todolist and timeline, and each done/failed swarm archives its state.
+- Failover-aware model streaming uses private per-attempt cancellation,
+  telemetry lanes and the configured fallback chain; flow runtimes wrap system
+  prompts and observations with the untrusted-data boundary.
+- Tool-call parsing recovers nested `calls`/`input` envelopes, `list` plan
+  payloads, flattened arguments beside the tool name, escaped-quote DSML
+  attributes and leaked attribute fragments in tool ids
+  (`calls" string="false`), so those replies execute instead of being rejected
+  as unknown tools.
+- Tool arguments nested under an extra `input`/`arguments`/`args` object are
+  unwrapped before validation, so a native or prompted call such as
+  `{"input": {"path": "massextract/gui.py"}}` reaches `file.read` instead of
+  failing as a missing `path`; real free-form `params` and declared external
+  `input` parameters are preserved. Every agent prompt now marks required input
+  keys as `(required)` and explicitly says to place keys directly inside
+  `input` without another wrapper.
+
+### Chat
+
+- Solo and Swarm share the new traffic, persistent shell, spill, approvals,
+  custom-tool and MCP catalogues/executors, capture frozen side-question
+  snapshots before model turns, inject opted-in lessons, and run confirm-gated
+  tools through the unified approval registry.
+- When OS access is enabled, Chat exposes `remote.list`, `remote.read`,
+  `remote.search`, `remote.write` and `remote.exec` for configured SSH, SFTP,
+  SCP, FTP and FTPS connections.
+
+### IDE
+
+- Long IDE runs are legible: a sticky run strip shows step `n / limit`,
+  auto-continue count, elapsed time, current tool with a live timer and context
+  usage with a **Stop after step** button; `step_budget` events drive it, and
+  budget/auto-continue notices offer **Continue**, **Stop after this step** and
+  **Switch to autonomous**. `POST /api/ide/runs/{run_id}/stop-after-step` stops
+  at the next boundary and `POST /api/ide/runs/{run_id}/autonomous` flips a live
+  run to autonomous mode. A run that closes plan steps without successful
+  write/command/verification tool evidence marks them `unverified` instead of
+  silently claiming completion, and the system prompt asks for evidence.
+- IDE reading and verification are cheaper: `file.read` accepts `max_chars`
+  (up to 20,000), `ranges` and `symbol`, shortened reads keep the full content
+  behind a `spill_id` for `spill.read`, observations are capped at 16,000
+  characters per call / 36,000 per round, transport keys are stripped, and a
+  consolidation recap now keeps a working set (files read with line ranges,
+  files changed, re-read-only-needed guidance). `file.read`
+  keys are published in the prompt and ability schema; a repeated identical
+  failure gets a corrective hint and warning. `screen.capture` captures the
+  host screen or a window to the workspace (including rootless Xwayland active
+  windows), `env.inspect` and `/api/ide` report a secret-free `visual` block,
+  `vision.analyze` is hidden until configured, visual tool results render an
+  inline thumbnail preview, and an attachment notice warns when the selected
+  model has no image capability. Successful capture methods are recorded as
+  workspace lessons.
+- Shell commands that look able to modify sources (redirection, in-place
+  edits, `rm`/`mv`/`cp`, mutating git/dependency commands) ask for confirmation
+  outside autonomous mode, and every shell command is compared against a
+  before/after workspace snapshot so files changed by a script are reported in
+  `changed_files` with a review hint and transcript notice. A `file.write`
+  overwrite of an existing 150+ line file adds a review hint.
+- The IDE transcript and Markdown export are readable: historical Thinking
+  blocks collapse to their `Thought for X s` header (live thinking still expands
+  inline), the **Open Thread as Markdown** dialog defaults to a concise export
+  (one line per tool, grouped **Exploration**, diff fences, check summaries,
+  image links, no raw JSON) with a **Full log** toggle, tool cards render inline
+  image previews, context-compaction notices show the working-set recap, and
+  notices expose the budget controls.
+- The IDE composer has an **Autonomous mode** toggle; autonomous runs never
+  wait on `ask_user`, auto-approve confirm-gated tools with an audit entry,
+  roll step and time segments on distinct progress, retry transient endpoint
+  failures and empty reasoning output without lowering effort, and resume
+  interrupted autonomous sessions after a Studio restart or through
+  `POST /api/ide/sessions/{session_id}/resume`.
+- When a reasoning model spends its whole output budget on hidden thinking, the
+  IDE retries once with a larger output budget and the same configured effort;
+  the failure guidance no longer asks the user to lower reasoning effort.
+- The IDE adds `remote.*` tools (list/read/search/write/sync and SSH exec in
+  Auto), remote workspace metadata on workspace descriptions, remote save/delete
+  push notifications, the Remote servers and folders panel in the More menu,
+  `spill.read`, `traffic.*`, `shell.*`, `mission.list/expand/restore`,
+  `custom:<id>` and `mcp:<server>:<tool>` tools, side-question snapshots,
+  approvals audit/turbo/judge integration, scoped lesson injection, skill
+  bundle references/scripts in `skill.read`, traffic capture from `http.fetch`
+  and the shared browser, and browser takeover/profile routes
+  (`/api/ide/browser/takeover`, `/handback`, `/profiles`, `/profile`).
+- Agent panel modes are per conversation tab again: the toolbar selection, the
+  mode sent with each run, the context preview and the exported transcript now
+  agree, and a run's mode label comes from the tool set it actually executes.
+  Unknown tool ids get one focused correction request instead of a failed tool
+  round, and "not enabled" errors name the actual mode with a single
+  nearest-tool hint instead of listing every tool id.
+- IDE focus mode expands the IDE to the full browser viewport by hiding only the
+  global Studio sidebar and top bar; the explorer, editor and agent panes stay
+  visible, continue live updates, and keep their pane shortcuts working.
+
+### Fixes
+
+- IDE: accept the `none` reasoning effort; parse resume flags and clamp or
+  roll back interrupted-session budgets and profile copies; skip orphaned
+  subagents on restart; filter excluded search paths before applying the result
+  cap; return tool errors for malformed numeric arguments; expose skill tool
+  schemas to native calling; apply turbo/judge overrides to confirm-gated
+  abilities; reload the skills modal and apply profile defaults from the picker.
+- Chat: redact HAR query strings; keep skills, lessons and the tool protocol
+  intact before the untrusted-data rules; preserve the newest swarm briefing
+  turns and long swarm replies; do not retry non-idempotent tool calls; remember
+  `allow_thread` approvals; keep tool activity on provider errors; validate
+  sampling options before opening SSE; include prior turns in swarm side
+  question snapshots; delete conversation spill and side-question files with the
+  conversation.
+- Agents: cover shell keywords, grouping, `exec`, `!` and combined `sh -lc`
+  forms in permission checks; treat `code.verify` as a write tool in read-only
+  and review swarms; filter denied paths from Git search and inspection; scrub
+  subprocess environments in transfers, browser probes and version checks;
+  validate malformed AML sections, persisted memory entries and swarm archive
+  imports without crashes or partial mutation; preserve first todo evidence and
+  explicit blockers; invalidate cold-archive digest caches; parse dotless DSML
+  tool ids in swarm members.
+
 ## v2.3.7 — 2026-12-15
 
 ### Performance

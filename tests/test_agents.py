@@ -168,7 +168,7 @@ def test_templates_and_validation():
     assert "missing ability" in " ".join(validate_agent(bad_ability)["errors"])
     legacy = minimal_agent()
     legacy["aml"] = "1.0"
-    assert validate_agent(legacy)["ok"] and validate_agent(legacy)["agent"]["aml"] == "1.22"
+    assert validate_agent(legacy)["ok"] and validate_agent(legacy)["agent"]["aml"] == "1.25"
 
 
 def test_validation_issues_name_the_node_and_field():
@@ -415,6 +415,64 @@ def test_aml_swarm_abilities_report_a_denied_tool_as_failure(tmp_path):
     assert "denied" in observation["error"].lower()
 
 
+def test_autonomous_agent_node_extends_iterations_and_auto_approves(tmp_path):
+    gateway = ScriptedGateway([
+        '{"tool": "calc", "input": {"expression": "6 * 7"}}',
+        '{"tool": "calc", "input": {"expression": "2 + 2"}}',
+        '{"final": "Calculated autonomously."}',
+    ])
+    manager = AgentManager(tmp_path, gateway, settings={
+        "tool_permissions": {"default": "confirm", "tools": {}},
+    })
+    try:
+        nodes, edges = chain({"id": "solve", "type": "agent", "data": {
+            "goal": "Compute", "abilities": ["calc"], "max_iterations": 1,
+        }}, output="{{ nodes.solve.text }}")
+        document = minimal_agent("auto-solver", nodes=nodes, edges=edges, abilities=[
+            {"id": "calc", "type": "math.eval"},
+        ])
+        document["settings"].update({"autonomous": True, "timeout": 120,
+                                     "max_steps": 30})
+        manager.save_agent(document)
+        final = finished(manager, manager.create_run("auto-solver", {"input": {}})["id"])
+    finally:
+        manager.close()
+    assert final["status"] == "completed", final["error"]
+    assert final["output"] == "Calculated autonomously."
+    assert final["autonomous"] is True
+    result = next(event for event in final["events"]
+                  if event["type"] == "node_finished" and event["node"] == "solve")["output"]
+    assert result["iterations"] == 3
+    assert [step["output"].get("value") for step in result["steps"]] == [42, 4]
+    assert "Autonomous mode is ON" in gateway.calls[0]["messages"][0]["content"]
+    assert any(event["type"] == "log" and "Extended autonomous agent limit"
+               in event.get("message", "") for event in final["events"])
+
+
+def test_autonomous_human_node_uses_its_default_and_lifts_limits(tmp_path):
+    gateway = ScriptedGateway([])
+    manager = AgentManager(tmp_path, gateway)
+    try:
+        nodes, edges = chain(
+            {"id": "gate", "type": "human", "data": {
+                "kind": "approve", "default": "false", "prompt": "Ship?"}},
+            output="{{ nodes.gate }}",
+        )
+        document = minimal_agent("auto-gate", nodes=nodes, edges=edges)
+        document["settings"].update({"autonomous": True, "timeout": 100_000,
+                                     "max_steps": 50_000})
+        validation = validate_agent(document)
+        assert validation["ok"], validation["errors"]
+        manager.save_agent(document)
+        final = finished(manager, manager.create_run("auto-gate", {"input": {}})["id"])
+    finally:
+        manager.close()
+    assert final["status"] == "completed", final["error"]
+    assert final["output"]["approved"] is False
+    assert final["output"]["autonomous"] is True
+    assert not any(event["type"] == "input_requested" for event in final["events"])
+
+
 def test_ai_agent_node_accepts_deepseek_dsml_tool_calls(tmp_path):
     gateway = ScriptedGateway([
         '<｜｜DSML｜｜ calls>\n'
@@ -444,6 +502,47 @@ def test_ai_agent_node_accepts_deepseek_dsml_tool_calls(tmp_path):
     assert [step["ability"] for step in result["steps"]] == ["calc"]
     assert result["steps"][0]["output"]["value"] == 42
     assert any(tool["id"] == "calc" for tool in gateway.calls[0]["tools"])
+
+
+def test_tool_instructions_mark_required_keys_and_forbid_extra_wrappers():
+    text = runtime._tool_instructions("", [{"id": "read", "type": "file.read"}])
+    assert "path (required)" in text
+    assert "never wrap them in another input or arguments object" in text
+    assert '{"tool": "file.read", "input": {"path": "src/main.py"}}' in text
+
+
+def test_ai_agent_node_unwraps_nested_input_arguments(tmp_path, monkeypatch):
+    gateway = ScriptedGateway([
+        '{"tool": "read", "input": {"input": {"path": "massextract/gui.py"}}}',
+        '{"final": "Read it."}',
+    ])
+    seen = []
+
+    def read(*args, **kwargs):
+        seen.append(args)
+        return {"path": "massextract/gui.py", "content": "value = 1"}
+
+    monkeypatch.setattr(runtime, "execute_ability", read)
+    manager = AgentManager(tmp_path, gateway)
+    try:
+        nodes, edges = chain({"id": "solve", "type": "agent", "data": {
+            "abilities": ["read"], "max_iterations": 4,
+        }}, output="{{ nodes.solve.text }}")
+        manager.save_agent(minimal_agent("nested", nodes=nodes, edges=edges, abilities=[
+            {"id": "read", "type": "file.read"},
+        ]))
+        final = finished(manager, manager.create_run("nested", {"input": {"message": "go"}})["id"])
+    finally:
+        manager.close()
+
+    assert final["status"] == "completed", final.get("error")
+    assert final["output"] == "Read it."
+    call = next(event for event in final["events"] if event["type"] == "tool_call")
+    assert call["input"]["path"] == "massextract/gui.py"
+    result = next(event for event in final["events"] if event["type"] == "tool_result")
+    assert result["ok"] is True
+    assert len(seen) == 1
+    assert seen[0][1]["path"] == "massextract/gui.py"
 
 
 def test_ai_agent_node_plans_and_batches_tool_calls(tmp_path):
@@ -1668,8 +1767,8 @@ def test_a_one_member_swarm_dry_run_reports_delegation():
 
 def test_protocol_metadata_is_complete_for_the_designer(manager):
     protocol = manager.protocol_metadata()
-    assert protocol["protocol"] == "AMP" and protocol["version"] == "1.22"
-    assert protocol["aml_version"] == "1.22"
+    assert protocol["protocol"] == "AMP" and protocol["version"] == "1.25"
+    assert protocol["aml_version"] == "1.25"
     assert protocol["tool_calling"]["formats"] == ["json", "dsml", "native"]
     assert "openai-compatible" in protocol["tool_calling"]["native_backends"]
     assert "validation" in protocol["event_types"]
@@ -1737,6 +1836,17 @@ def test_aml_validation_reports_malformed_structures_and_boolean_coercion():
     assert result["agent"]["schedule"]["enabled"] is False
 
 
+def test_aml_validation_reports_non_list_sections_without_raising():
+    for section in ("abilities", "nodes", "edges"):
+        document = minimal_agent(f"bad-{section}")
+        document[section] = 5
+        result = validate_agent(document)
+        assert result["ok"] is False
+        assert any(f"{section} must be an array" in message
+                   for message in result["errors"])
+        assert isinstance(result["agent"][section], list)
+
+
 def test_aml_rejects_unhashable_ability_entries_without_crashing():
     document = minimal_agent("bad-ability", nodes=[
         {"id": "start", "type": "start"},
@@ -1769,7 +1879,7 @@ def test_amp_discovery_publishes_current_tool_and_template_metadata(tmp_path):
         protocol = manager.protocol_metadata()
     finally:
         manager.close()
-    assert protocol["version"] == "1.22" and protocol["aml_version"] == "1.22"
+    assert protocol["version"] == "1.25" and protocol["aml_version"] == "1.25"
     assert "foreach" in protocol["input_schema"]["applies_to"]
     assert "trace" in protocol["swarm"]["member_protocol"]
     assert protocol["swarm"]["node_type"] == "swarm"

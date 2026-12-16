@@ -19,6 +19,7 @@ import time
 from collections import deque
 from pathlib import Path
 
+from ..agents.envguard import sanitize_environment
 from .errors import BadRequestError, ConflictError, NotFoundError, UnavailableError
 from .settings import SettingsStore
 
@@ -88,7 +89,9 @@ class StdioPeer:
             raise UnavailableError(
                 f"MCP server {name!r} cannot find the command {command!r}. Install it or "
                 "correct the command in Settings → Integrations → MCP servers.")
-        environment = {**os.environ, **(env or {})}
+        # Inherited Studio/provider secrets are removed; the operator-configured
+        # env map is merged after the scrub because it was explicitly chosen.
+        environment = sanitize_environment(os.environ, extra=env or {})
         try:
             self.process = subprocess.Popen(
                 [executable, *[str(item) for item in (args or [])]],

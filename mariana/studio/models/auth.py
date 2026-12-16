@@ -35,6 +35,7 @@ from pathlib import Path
 from ... import __version__ as MARIANA_VERSION
 from ...workspace import provider_auth_path, read_json, write_json
 from ..errors import BadRequestError, NotFoundError, UnavailableError, UpstreamError
+from ..vault import SecretVault
 
 REFRESH_MARGIN = 120.0       # refresh this long before the access token expires
 SESSION_TTL = 15 * 60.0      # a login attempt older than this is abandoned
@@ -174,6 +175,7 @@ class ProviderAuth:
     def __init__(self, root: Path, providers: dict | None = None):
         self.root = Path(root).resolve()
         self.path = provider_auth_path(self.root)
+        self.vault = SecretVault(self.root)
         self.providers = dict(providers or AUTH_PROVIDERS)
         self._lock = threading.Lock()
         self._session_lock = threading.Lock()
@@ -183,6 +185,8 @@ class ProviderAuth:
     # -- storage ---------------------------------------------------------
     def _document(self) -> dict:
         value = read_json(self.path, {})
+        if isinstance(value, dict) and value:
+            value = self.vault.unprotect(value)
         if not isinstance(value, dict):
             value = {}
         saved = value.get("providers")
@@ -191,7 +195,7 @@ class ProviderAuth:
         return {"device_id": str(value.get("device_id") or ""), "providers": providers}
 
     def _write(self, document: dict) -> None:
-        write_json(self.path, document)
+        write_json(self.path, self.vault.protect(document))
         try:
             os.chmod(self.path, 0o600)
         except OSError:

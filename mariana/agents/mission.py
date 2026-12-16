@@ -54,6 +54,8 @@ MAX_ANCHORS_PER_NODE = 16
 MAX_GRAPH_NODES = 600
 MAX_GRAPH_EDGES = 1_200
 MAX_GRAPH_ANCHORS = 600
+MAX_COLD_NODES = 2_000
+COLD_DIGEST_SIZE = 8
 MAX_TRACE_ENTRIES = 600
 MAX_TRACE_CHARS = 2_000
 MAX_TRACE_TERMS = 24_000
@@ -163,6 +165,11 @@ class SwarmGraph:
         self._frontier_cache: tuple[int, list[dict], list[dict]] | None = None
         self._contributors_cache: tuple[int, list[dict]] | None = None
         self._digest_cache: tuple[int, int, int, str] | None = None
+        # Cold archive: nodes evicted by the hard cap stay searchable and
+        # restorable instead of disappearing from a long run's memory.
+        self._cold: OrderedDict[str, dict] = OrderedDict()
+        self._cold_generation = 0
+        self._cold_digest_cache: tuple[int, int, int, list[dict]] | None = None
 
     # -- nodes -----------------------------------------------------------
     def add_node(self, kind: str, label, text="", *, author="", round_no=0,
@@ -207,6 +214,10 @@ class SwarmGraph:
                 "status": status, "author": _clean(author, 48), "round": int(round_no or 0),
                 "at": _now(), "anchors": [],
             }
+            # An active node always wins over a stale archived copy of the id.
+            if self._cold.pop(identifier, None) is not None:
+                self._cold_generation += 1
+                self._cold_digest_cache = None
             self._nodes[identifier] = node
             self._evict_nodes_locked()
             self._index_node_locked(node)
@@ -274,7 +285,106 @@ class SwarmGraph:
     def get(self, node_id: str) -> dict | None:
         with self._lock:
             node = self._nodes.get(node_id)
-            return self._view_locked(node) if node else None
+            return self._view_locked(node) if node is not None else None
+
+    # -- cold archive ----------------------------------------------------
+    def cold_count(self) -> int:
+        with self._lock:
+            return len(self._cold)
+
+    def cold_snapshot(self, limit: int = 24) -> list[dict]:
+        """Newest archived nodes, bounded; each carries its old edges."""
+        take = max(1, min(100, int(limit or 24)))
+        with self._lock:
+            entries = list(self._cold.values())[-take:]
+            return [{**self._view_locked(entry["node"]), "cold": True,
+                     "edges": [dict(edge) for edge in entry.get("edges") or []]}
+                    for entry in reversed(entries)]
+
+    def cold_digests(self, limit: int = 8, chars: int = 280) -> list[dict]:
+        """Compact deterministic digests of archived nodes, newest first."""
+        take = max(1, min(32, int(limit or 8)))
+        size = max(80, min(2_000, int(chars or 280)))
+        with self._lock:
+            cached = self._cold_digest_cache
+            if cached is not None and cached[:3] == (
+                    self._cold_generation, take, size):
+                return [dict(row) for row in cached[3]]
+            entries = list(self._cold.values())
+            digests = []
+            per_item = max(32, size // max(1, COLD_DIGEST_SIZE))
+            for index in range(0, len(entries), COLD_DIGEST_SIZE):
+                chunk = entries[index:index + COLD_DIGEST_SIZE]
+                parts = []
+                members = []
+                for entry in chunk:
+                    node = entry["node"]
+                    text = _clean(node.get("text"), per_item)
+                    parts.append(
+                        f"[{node['kind']}/{node['status']}] {_clean(node['label'], 80)}"
+                        + (f": {text}" if text else ""))
+                    members.append(node["id"])
+                digests.append({
+                    "id": f"cold-{index // COLD_DIGEST_SIZE + 1}",
+                    "body": _clean("; ".join(parts), size),
+                    "member_count": len(chunk),
+                    "members": members,
+                })
+            result = list(reversed(digests[-take:]))
+            self._cold_digest_cache = (self._cold_generation, take, size, result)
+            return [dict(row) for row in result]
+
+    def expand_cold(self, target: str):
+        """Expand a cold digest id or restore one archived node with its edges."""
+        key = str(target or "").strip()
+        if not key:
+            return None
+        with self._lock:
+            if key.startswith("cold-"):
+                try:
+                    number = int(key.split("-", 1)[1])
+                except (TypeError, ValueError):
+                    return None
+                entries = list(self._cold.values())
+                start = (number - 1) * COLD_DIGEST_SIZE
+                if number < 1 or start >= len(entries):
+                    return None
+                chunk = entries[start:start + COLD_DIGEST_SIZE]
+                return {"id": key, "nodes": [
+                    {**self._view_locked(entry["node"]), "cold": True,
+                     "edges": [dict(edge) for edge in entry.get("edges") or []]}
+                    for entry in chunk], "member_count": len(chunk)}
+            entry = self._cold.get(key)
+            if entry is None:
+                return None
+            return {**self._view_locked(entry["node"]), "cold": True,
+                    "edges": [dict(edge) for edge in entry.get("edges") or []]}
+
+    def restore_node(self, node_id: str) -> dict | None:
+        """Bring an archived node back into the active graph."""
+        node_id = str(node_id or "").strip()
+        with self._lock:
+            if node_id in self._nodes:
+                return self._view_locked(self._nodes[node_id])
+            entry = self._cold.pop(node_id, None)
+            if entry is None:
+                return None
+            node = entry["node"]
+            self._nodes[node["id"]] = node
+            self._index_node_locked(node)
+            for ref in list(node.get("anchors") or []):
+                self._anchor_locked(node["id"], ref)
+            for edge in entry.get("edges") or []:
+                self._add_edge_locked(edge.get("source"), edge.get("target"),
+                                      edge.get("kind"), edge.get("label") or "",
+                                      edge.get("support_author") or "")
+            # Make room from the active graph without immediately re-evicting
+            # the node the caller explicitly restored.
+            self._evict_nodes_locked(protect={node["id"]})
+            self._revision += 1
+            self._cold_generation += 1
+            self._cold_digest_cache = None
+            return self._view_locked(self._nodes.get(node["id"], node))
 
     def find(self, kind: str) -> list[dict]:
         with self._lock:
@@ -320,7 +430,8 @@ class SwarmGraph:
                     return self._view_locked(candidate)
         return None
 
-    def search(self, query, *, kinds=None, limit: int = 8) -> list[dict]:
+    def search(self, query, *, kinds=None, limit: int = 8,
+               include_cold: bool = True) -> list[dict]:
         """Rank nodes whose label, text or anchors share query terms."""
         terms = _terms(str(query or ""))[:12]
         if not terms:
@@ -334,8 +445,9 @@ class SwarmGraph:
                 return []
         allowed = ({str(kind).lower() for kind in kinds} & NODE_KINDS
                    if kinds else None)
+        cap = max(1, min(20, int(limit or 8)))
         with self._lock:
-            rows = []
+            active = []
             for node in self._nodes.values():
                 if allowed is not None and node["kind"] not in allowed:
                     continue
@@ -343,11 +455,34 @@ class SwarmGraph:
                             + " ".join(node["anchors"])).lower()
                 matched = sum(1 for term in terms if term in haystack)
                 if matched:
-                    rows.append((matched, node["at"], node["id"]))
-            rows.sort(reverse=True)
-            return [self._view_locked(self._nodes[identifier])
-                    for _, _, identifier in
-                    rows[:max(1, min(20, int(limit or 8)))]]
+                    active.append((matched, node["at"], node["id"], False))
+            cold_rows = []
+            if include_cold:
+                for entry in self._cold.values():
+                    node = entry["node"]
+                    if allowed is not None and node["kind"] not in allowed:
+                        continue
+                    haystack = (f"{node['label']} {node['text']} "
+                                + " ".join(node["anchors"])).lower()
+                    matched = sum(1 for term in terms if term in haystack)
+                    if matched:
+                        cold_rows.append((matched, node["at"], node["id"], True))
+            # Active hits always rank before archived hits at the same score.
+            active.sort(reverse=True)
+            cold_rows.sort(reverse=True)
+            result = []
+            for matched, at, identifier, cold in active + cold_rows:
+                if len(result) >= cap:
+                    break
+                if cold:
+                    entry = self._cold.get(identifier)
+                    if entry is not None:
+                        result.append({**self._view_locked(entry["node"]), "cold": True})
+                else:
+                    node = self._nodes.get(identifier)
+                    if node is not None:
+                        result.append(self._view_locked(node))
+            return result
 
     def neighborhood(self, node_id: str, depth: int = 1, limit: int = 24) -> dict:
         """One node and the lineage around it, for a UI detail view."""
@@ -827,6 +962,145 @@ class SwarmGraph:
             "anchors": list(node["anchors"]),
         }
 
+    def export_state(self) -> dict:
+        """A complete, bounded serialisable state for durable mission storage."""
+        with self._lock:
+            return {
+                "version": 1,
+                "counter": self._counter,
+                "nodes": [self._view_locked(node) for node in self._nodes.values()],
+                "edges": [dict(edge) for edge in self._edges.values()],
+                "cold": [
+                    {"node": self._view_locked(entry["node"]),
+                     "edges": [dict(edge) for edge in entry.get("edges") or []],
+                     "cold_at": entry.get("cold_at", _now())}
+                    for entry in self._cold.values()
+                ],
+                "round_signatures": list(self._round_signatures),
+            }
+
+    def import_state(self, state) -> "SwarmGraph":
+        """Replace this graph with a previously exported state, bounded.
+
+        Every field is parsed and validated before live collections are
+        cleared, so a malformed archive raises ``ValueError`` and leaves the
+        current mission intact.
+        """
+        source = state if isinstance(state, dict) else {}
+        nodes = source.get("nodes") if isinstance(source.get("nodes"), list) else []
+        edges = source.get("edges") if isinstance(source.get("edges"), list) else []
+        cold = source.get("cold") if isinstance(source.get("cold"), list) else []
+        counter = max(0, min(10**9, int(source.get("counter") or 0)))
+        prepared_nodes = []
+        seen: set[str] = set()
+        for raw in nodes[:self.max_nodes]:
+            if not isinstance(raw, dict):
+                continue
+            identifier = _clean(raw.get("id"), 24)
+            if not identifier or identifier in seen:
+                continue
+            kind_raw = raw.get("kind")
+            kind = kind_raw if isinstance(kind_raw, str) and kind_raw in NODE_KINDS else "fact"
+            status_raw = raw.get("status")
+            status = (status_raw if isinstance(status_raw, str)
+                      and status_raw in NODE_STATUSES else "open")
+            anchors = raw.get("anchors") if isinstance(raw.get("anchors"), list) else []
+            node = {
+                "id": identifier, "kind": kind,
+                "label": _clean(raw.get("label"), MAX_LABEL) or kind,
+                "text": _clean(raw.get("text"), MAX_NODE_TEXT),
+                "status": status, "author": _clean(raw.get("author"), 48),
+                "round": int(raw.get("round") or 0),
+                "at": float(raw.get("at") or _now()), "anchors": [],
+            }
+            refs = [str(item) for item in anchors][:MAX_ANCHORS_PER_NODE]
+            prepared_nodes.append((node, refs))
+            seen.add(identifier)
+        prepared_edges = []
+        for raw in edges[:self.max_edges]:
+            if not isinstance(raw, dict):
+                continue
+            kind_raw = raw.get("kind")
+            prepared_edges.append((
+                str(raw.get("source") or ""), str(raw.get("target") or ""),
+                kind_raw if isinstance(kind_raw, str) and kind_raw in EDGE_KINDS
+                else "related",
+                str(raw.get("label") or ""), str(raw.get("support_author") or "")))
+        prepared_cold: OrderedDict[str, dict] = OrderedDict()
+        for raw in cold[-MAX_COLD_NODES:]:
+            if not isinstance(raw, dict) or not isinstance(raw.get("node"), dict):
+                continue
+            node_raw = raw["node"]
+            identifier = _clean(node_raw.get("id"), 24)
+            if not identifier or identifier in seen:
+                continue
+            kind_raw = node_raw.get("kind")
+            kind = (kind_raw if isinstance(kind_raw, str) and kind_raw in NODE_KINDS
+                    else "fact")
+            status_raw = node_raw.get("status")
+            status = (status_raw if isinstance(status_raw, str)
+                      and status_raw in NODE_STATUSES else "open")
+            anchors = node_raw.get("anchors")
+            anchors = ([str(item) for item in anchors][:MAX_ANCHORS_PER_NODE]
+                       if isinstance(anchors, list) else [])
+            node = {
+                "id": identifier, "kind": kind,
+                "label": _clean(node_raw.get("label"), MAX_LABEL) or kind,
+                "text": _clean(node_raw.get("text"), MAX_NODE_TEXT),
+                "status": status, "author": _clean(node_raw.get("author"), 48),
+                "round": int(node_raw.get("round") or 0),
+                "at": float(node_raw.get("at") or _now()), "anchors": anchors,
+            }
+            raw_edges = raw.get("edges") if isinstance(raw.get("edges"), list) else []
+            prepared_cold[identifier] = {
+                "node": node,
+                "edges": [dict(edge) for edge in raw_edges[:64]
+                          if isinstance(edge, dict)],
+                "cold_at": float(raw.get("cold_at") or _now()),
+            }
+        while len(prepared_cold) > MAX_COLD_NODES:
+            prepared_cold.popitem(last=False)
+        signatures = source.get("round_signatures")
+        prepared_signatures = deque(
+            [str(item)[:400] for item in signatures[-CONVERGENCE_WINDOW - 1:]]
+            if isinstance(signatures, list) else [],
+            maxlen=CONVERGENCE_WINDOW + 1)
+        with self._lock:
+            self._nodes.clear()
+            self._edges.clear()
+            self._by_anchor.clear()
+            self._claims.clear()
+            self._similar.clear()
+            self._cold.clear()
+            self._round_signatures = prepared_signatures
+            self._cold_generation += 1
+            self._cold_digest_cache = None
+            self._counter = counter
+            for node, refs in prepared_nodes:
+                self._nodes[node["id"]] = node
+                self._index_node_locked(node)
+                for ref in refs:
+                    if ref.strip():
+                        self._anchor_locked(node["id"], ref)
+            for source_id, target_id, kind, label, support_author in prepared_edges:
+                self._add_edge_locked(source_id, target_id, kind, label, support_author)
+            for identifier, entry in prepared_cold.items():
+                if identifier in self._nodes:
+                    continue
+                self._cold[identifier] = entry
+            self._revision += 1
+            self._coverage_cache = None
+            self._frontier_cache = None
+            self._contributors_cache = None
+            self._digest_cache = None
+            return self
+
+    @classmethod
+    def from_state(cls, state, **kwargs) -> "SwarmGraph":
+        graph = cls(**kwargs)
+        graph.import_state(state)
+        return graph
+
     def _add_edge_locked(self, source: str, target: str, kind: str,
                          label: str = "", support_author: str = "") -> bool:
         if source not in self._nodes or target not in self._nodes or source == target:
@@ -880,7 +1154,7 @@ class SwarmGraph:
         if not holders:
             self._by_anchor.pop(ref, None)
 
-    def _evict_nodes_locked(self) -> None:
+    def _evict_nodes_locked(self, protect=()) -> None:
         # Protect exactly one goal (the run's anchor) and the criteria that
         # define success.  Protecting every goal would let a caller that adds
         # several goal nodes push out every intent and fact while the graph
@@ -889,6 +1163,7 @@ class SwarmGraph:
         if len(self._nodes) <= self.max_nodes:
             return
         protected = {key for key, node in self._nodes.items() if node["kind"] == "criterion"}
+        protected.update(key for key in protect if key in self._nodes)
         anchor = next((key for key, node in self._nodes.items()
                        if node["kind"] == "goal"), None)
         if anchor is not None:
@@ -908,10 +1183,17 @@ class SwarmGraph:
             if key not in victims:
                 victims.append(key)
         victim_set = set(victims)
+        edges_by_victim: dict[str, list[dict]] = {victim: [] for victim in victims}
+        for edge in self._edges.values():
+            if edge["source"] in victim_set:
+                edges_by_victim.setdefault(edge["source"], []).append(dict(edge))
+            if edge["target"] in victim_set:
+                edges_by_victim.setdefault(edge["target"], []).append(dict(edge))
         for victim in victims:
             node = self._nodes.pop(victim, None)
             if node is None:
                 continue
+            self._archive_cold_locked(node, edges_by_victim.get(victim, []))
             protected.discard(victim)
             self._unindex_node_locked(node)
             for ref in node["anchors"]:
@@ -920,6 +1202,34 @@ class SwarmGraph:
         self._edges = OrderedDict(
             (key, edge) for key, edge in self._edges.items()
             if key[0] not in victim_set and key[1] not in victim_set)
+
+    def _archive_cold_locked(self, node: dict, edges: list[dict]) -> None:
+        """Keep an evicted node searchable instead of discarding its knowledge."""
+        copy = {
+            "id": node["id"], "kind": node["kind"], "label": node["label"],
+            "text": node["text"], "status": node["status"],
+            "author": node["author"], "round": node["round"],
+            "at": node["at"], "anchors": list(node["anchors"]),
+        }
+        identifier = node["id"]
+        saved = [dict(edge) for edge in edges]
+        # Active edges disappear when their first endpoint is evicted.  Copy
+        # edges touching this node out of older cold entries as well so the
+        # link survives when the two endpoints are restored in either order.
+        for entry in self._cold.values():
+            for edge in entry.get("edges") or []:
+                if (edge.get("source") == identifier
+                        or edge.get("target") == identifier) and edge not in saved:
+                    saved.append(dict(edge))
+        self._cold[identifier] = {
+            "node": copy,
+            "edges": saved[:64],
+            "cold_at": _now(),
+        }
+        while len(self._cold) > MAX_COLD_NODES:
+            self._cold.popitem(last=False)
+        self._cold_generation += 1
+        self._cold_digest_cache = None
 
 
 class SwarmTrace:
@@ -1224,6 +1534,33 @@ class SwarmTodos:
         self._progress_cache: tuple[int, dict] | None = None
         self._frontier_cache: tuple[int, list[dict]] | None = None
 
+    def export_state(self) -> dict:
+        """Serialise the todolist (steps preserve owner, evidence and blockers)."""
+        with self._lock:
+            return {"version": 1, "counter": self._counter,
+                    "steps": [dict(step) for step in self._steps]}
+
+    def import_state(self, state) -> "SwarmTodos":
+        """Replace this todolist from an exported state, bounded by ``limit``."""
+        source = state if isinstance(state, dict) else {}
+        steps = source.get("steps") if isinstance(source.get("steps"), list) else []
+        # Validate the counter before replacing anything so a malformed archive
+        # leaves the current todolist untouched.
+        source_counter = max(0, int(source.get("counter") or 0))
+        with self._lock:
+            self._steps = []
+            self._counter = 0
+            self.replace(steps)
+            numeric = []
+            for step in self._steps:
+                match = re.fullmatch(r"t(\d+)", str(step.get("id") or ""))
+                if match:
+                    numeric.append(int(match.group(1)))
+            self._counter = max(self._counter, source_counter,
+                                max(numeric, default=0))
+            self._touch_locked()
+            return self
+
     def _touch_locked(self) -> None:
         self._revision += 1
         self._progress_cache = None
@@ -1281,7 +1618,10 @@ class SwarmTodos:
                                        MAX_TODO_EVIDENCE),
                     "priority": _priority(item.get("priority", (old or {}).get("priority", 5))),
                     "blocked_reason": reason if status == "blocked" else "",
-                    "created": (old or {}).get("created") or _now(),
+                    "created": (old or {}).get("created") or (
+                        item.get("created")
+                        if isinstance(item.get("created"), (int, float))
+                        and not isinstance(item.get("created"), bool) else _now()),
                     "updated": _now(),
                 })
             known = {step["id"] for step in steps}
@@ -1438,11 +1778,12 @@ class SwarmTodos:
                 if step["status"] != status:
                     if step["status"] == "done" and status != "done":
                         continue  # no later phase may reopen or block completed work
-                    if (step["status"] == "blocked" and status in {"active", "done"}
+                    if (step["status"] == "blocked" and status != "blocked"
                             and step.get("blocked_reason")):
                         # An explicit blocker (a reason recorded by the member or the
-                        # planner) survives a later phase.  A reasonless blocker is
-                        # phase-imposed, so a later successful phase clears it.
+                        # planner) survives every later phase transition.  Only the
+                        # member's own status action clears it.  A reasonless blocker
+                        # is phase-imposed, so a later phase can clear it.
                         continue
                     step["status"] = status
                     step_changed = True
@@ -1470,7 +1811,9 @@ class SwarmTodos:
                 if step["id"] != step_id:
                     continue
                 step["status"] = status
-                if evidence:
+                # First-wins evidence: reopening or re-completing a step must not
+                # overwrite the evidence that originally proved it done.
+                if evidence and not step.get("evidence"):
                     step["evidence"] = _clean(evidence, MAX_TODO_EVIDENCE)
                 step["blocked_reason"] = (
                     _clean(reason, MAX_TODO_REASON) if status == "blocked" else "")
@@ -1757,6 +2100,44 @@ class SwarmTimeline:
     def snapshot(self, limit: int = 16) -> dict:
         return {"entries": self.list(limit=limit), "stats": self.stats()}
 
+    def export_state(self) -> dict:
+        with self._lock:
+            return {"version": 1, "counter": self._counter,
+                    "entries": [dict(entry) for entry in self._entries]}
+
+    def import_state(self, state) -> "SwarmTimeline":
+        source = state if isinstance(state, dict) else {}
+        entries = source.get("entries") if isinstance(source.get("entries"), list) else []
+        source_counter = max(0, int(source.get("counter") or 0))
+        prepared: list[dict] = []
+        counts: dict[str, int] = {}
+        counter = 0
+        for raw in entries[-self.limit:]:
+            if not isinstance(raw, dict):
+                continue
+            kind_raw = raw.get("kind")
+            kind = (kind_raw if isinstance(kind_raw, str) and kind_raw in TIMELINE_KINDS
+                    else "note")
+            text = _clean(raw.get("text"), MAX_TIMELINE_TEXT)
+            if not text:
+                continue
+            counter += 1
+            entry = {
+                "id": _clean(raw.get("id"), 40) or f"ev-{counter}",
+                "kind": kind, "text": text,
+                "actor": _clean(raw.get("actor"), 48),
+                "ref": _clean(raw.get("ref"), 80),
+                "round": int(raw.get("round") or 0),
+                "at": float(raw.get("at") or _now()),
+            }
+            prepared.append(entry)
+            counts[kind] = counts.get(kind, 0) + 1
+        with self._lock:
+            self._entries = prepared
+            self._counts = counts
+            self._counter = max(counter, source_counter)
+            return self
+
     def __len__(self) -> int:
         with self._lock:
             return len(self._entries)
@@ -1778,6 +2159,8 @@ def mission_snapshot(graph: SwarmGraph, todos: SwarmTodos, trace: SwarmTrace,
         "progress": todo_state["progress"],
         "criteria": [dict(node) for node in graph_state.get("criteria") or []],
         "convergence": round(graph.convergence(), 3),
+        "cold": {"count": graph.cold_count(),
+                 "digests": graph.cold_digests(limit=4)},
     }
     if include_traces:
         payload["traces"] = trace.snapshot(limit=trace_limit)
@@ -1842,6 +2225,13 @@ def mission_report(graph: SwarmGraph, todos: SwarmTodos, trace: SwarmTrace,
     activity = timeline.digest(limit=8)
     lines.append("\n## Recent activity")
     lines.append(activity)
+    cold_count = graph.cold_count()
+    if cold_count:
+        lines.append(f"\n## Archived history\n{cold_count} older node(s) were "
+                     "compacted into cold digests and can be expanded with "
+                     "mission.expand.")
+        for digest in graph.cold_digests(limit=4):
+            lines.append(f"- {digest['id']}: {_clean(digest['body'], 240)}")
     stats = trace.stats()
     lines.append(f"\n## Process\n{stats['entries']} tool step(s) from "
                  f"{stats['members']} member(s), {stats['failures']} failure(s).")

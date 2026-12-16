@@ -152,7 +152,11 @@ def tool_parameters(parameters, tool_type: str = "", config=None) -> dict:
     for param in parameters if isinstance(parameters, list) else []:
         if isinstance(param, dict) and str(param.get("key") or "").strip():
             properties[str(param["key"]).strip()] = _parameter_schema(param)
-    schema = {"type": "object", "properties": properties}
+    schema = {
+        "type": "object", "properties": properties,
+        "description": ("Pass the input keys directly as the arguments object; do not "
+                        "wrap them under input or arguments."),
+    }
     if tool_type in ABILITY_TYPES:
         # The ability table is the source of truth: an optional query on
         # news.headlines must not be marked required just because file.search

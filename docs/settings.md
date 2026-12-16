@@ -15,6 +15,8 @@ values are rejected at the boundary.
 | Team | `team.*` | enable rooms, display name, STUN/TURN, default and allowed connection methods, room limits, remote capabilities. |
 | Access | `access_control.*` | sign-in gate (`enabled`) and account management. Sessions do not expire; locking is a session action, not a setting. |
 | Models & agents | discovery, Ollama, GGUF runtime, idle unload, compaction, updates, dependency installation, global instructions, extra model folders. | Tool permissions and named agent profiles keep their dedicated editors in Models and the IDE. |
+| Agent operations | `tool_rag`, `approvals`, `model_failover`, `notifications`, `traffic`, `side_questions`, `lessons`, `llm_telemetry`, `sandbox`, `browser` | Notifications/channel secrets are write-only and reported as `has_*`; see `docs/agent-operations.md` for each section's behaviour and bounds. |
+| Remote | `remote.*` | Enable remote operations, host key verification, auto-sync, timeouts, transfer and tree limits; see `docs/remote.md`. |
 | About | read-only | version, project folder and device. |
 
 ## Validation rules
@@ -28,6 +30,21 @@ values are rejected at the boundary.
   arguments and environment values are bounded.
 - Team URLs must be `stun:`/`stuns:`/`turn:`/`turns:`; host limits are clamped.
 - `model_dirs` folders must exist.
+- `agent_profiles` accepts `description`, `tools`, `model`, `effort`, `fast`,
+  `permission_default`, `fallback_models`, `turbo`, `autonomous`, `max_steps`
+  (1–100000) and `max_seconds` (30–604800); unknown keys are rejected.
+  `autonomous: true` enables unattended long runs for runs that select that
+  profile, and `max_steps`/`max_seconds` override the dynamic default run
+  budget for such runs without overriding an explicit request value.
+- `auto_install_dependencies` (default `true`) checks the optional requirement
+  groups on every Studio start and installs what is missing in one background
+  job. Requirement markers are evaluated for this interpreter, an externally
+  managed system Python or missing pip is reported with exact `.venv`/
+  `mariana.py setup` guidance instead of retrying, and packages pip proves
+  unavailable for the platform are remembered in
+  `agent-workspace/dependencies-state.json` (the panel offers a manual
+  "Retry anyway"). Set `MARIANA_STUDIO_AUTO_INSTALL=0` to disable automatic
+  installation.
 - Secrets are write-only: `team.turn_credential` is returned as
   `has_turn_credential`, and a blank save keeps the stored value.
 

@@ -41,7 +41,7 @@
 
   const SWARM_DEFAULTS = {
     strategy: "auto", max_agents: 16, rounds: 0, ipc: true, memory: true,
-    depth: "deep", max_steps: 16, max_seconds: 900,
+    depth: "deep", max_steps: 16, max_seconds: 900, autonomous: false,
   };
   const TOOL_DEFAULTS = { files: true, write: false, web: true };
   const CHAT_SETTING_KEYS = new Set([
@@ -128,6 +128,7 @@
       max_seconds: budget.max_seconds,
       ipc: saved.ipc !== false,
       memory: saved.memory !== false,
+      autonomous: saved.autonomous === true,
     };
   }
 
@@ -151,7 +152,7 @@
     return {
       strategy: options.strategy, rounds: options.rounds, max_agents: options.max_agents,
       max_steps: options.max_steps, max_seconds: options.max_seconds,
-      ipc: options.ipc, memory: options.memory,
+      ipc: options.ipc, memory: options.memory, autonomous: options.autonomous,
       chat_id: target && target.id ? target.id : "",
       tools: { ...state.tools },
     };
@@ -161,6 +162,7 @@
     return {
       chat_id: target && target.id ? target.id : "",
       tools: { ...state.tools },
+      autonomous: state.swarmOptions.autonomous,
     };
   }
 
@@ -184,6 +186,7 @@
       + (options.rounds === 0
         ? "no peer-review rounds"
         : `${options.rounds} feedback round${options.rounds === 1 ? "" : "s"}`)
+      + (options.autonomous ? " · autonomous" : "")
       + (state.tools.files || state.tools.web ? " · tools on" : " · no tools")
       + " · set the strategy in conversation settings";
   }
@@ -845,7 +848,13 @@
     const messages = target ? target.messages : state.doc ? state.doc.messages : [];
     return messages
       .filter(message => !message.pending && message.role !== "system")
-      .map(message => ({ role: message.role, content: messagePrompt(message) }))
+      .map(message => {
+        const entry = { role: message.role, content: messagePrompt(message) };
+        if (message.role === "assistant" && message.reasoning) {
+          entry.reasoning_content = message.reasoning;
+        }
+        return entry;
+      })
       .filter(message => message.content);
   }
 
@@ -2715,7 +2724,7 @@
     settings.temperature = clamp(settings.temperature, 0, 5, 0.8);
     settings.top_p = clamp(settings.top_p, 0.01, 1, 0.95);
     settings.top_k = Math.round(clamp(settings.top_k, 0, 65536, 0));
-    settings.max_tokens = positive(settings.max_tokens, 131072, 512);
+    settings.max_tokens = positive(settings.max_tokens, 393216, 512);
     settings.n_ctx = Math.round(clamp(settings.n_ctx, 0, 1_048_576, 0));
     if ("guidance" in settings) settings.guidance = clamp(settings.guidance, 0, 5, 1);
     if ("refine_steps" in settings) settings.refine_steps = positive(settings.refine_steps, 20, 2);
@@ -2796,6 +2805,10 @@
     const swarmMemory = Studio.form.control({
       type: "checkbox", value: state.swarmOptions.memory, ariaLabel: "Agents share a blackboard",
     });
+    const swarmAutonomous = Studio.form.control({
+      type: "checkbox", value: state.swarmOptions.autonomous,
+      ariaLabel: "Autonomous uninterrupted run",
+    });
     body.append(Studio.components.sectionHeading({
       title: "Swarm mode",
       description: "Swarm is the default response mode: the leader plans a small team, members work in parallel and share findings, and only the leader's synthesis becomes the reply. Choose Solo in the chat header when one direct answer is enough.",
@@ -2811,7 +2824,9 @@
         "Longer budgets let slow web research finish. Tokens stay bounded by the rounds per agent.")));
     body.append(h("div", { class: "row wrap" },
       h("label", { class: "check" }, swarmIpc, "Agents can message each other"),
-      h("label", { class: "check" }, swarmMemory, "Agents share a blackboard")));
+      h("label", { class: "check" }, swarmMemory, "Agents share a blackboard"),
+      h("label", { class: "check" }, swarmAutonomous,
+        "Autonomous uninterrupted run (auto-approve confirm-gated tools, no human questions, longer budget)")));
     const toolFiles = Studio.form.control({
       type: "checkbox", value: state.tools.files, ariaLabel: "Read files in the conversation workspace",
     });
@@ -2839,7 +2854,7 @@
         small: true, onclick: () => Studio.copy(workspace, "Workspace path copied"),
       }) : null));
     if (entry && entry.capabilities.effort) body.append(h("div", { class: "form-grid" },
-      settingField("Reasoning effort", "effort", "select", { values: [["low", "Low"], ["medium", "Medium"], ["high", "High"], ["max", "Max"]] }),
+      settingField("Reasoning effort", "effort", "select", { values: [["none", "Off"], ["low", "Low"], ["medium", "Medium"], ["high", "High"], ["max", "Max"]] }),
       settingField("Show summarized reasoning", "show_reasoning", "checkbox")),
       Studio.ui.callout("info", "Claude does not accept temperature, top-p or top-k. Supported models use server-side refusal fallback by default; edit the endpoint to change it."));
     if (entry && entry.capabilities.ncm) body.append(h("div", { class: "form-grid three" },
@@ -2867,6 +2882,7 @@
         depth: swarmDepth.value,
         ipc: swarmIpc.checked,
         memory: swarmMemory.checked,
+        autonomous: swarmAutonomous.checked,
       });
       Studio.store.set("chat-swarm", state.swarmOptions);
       state.tools = normaliseTools({

@@ -7,16 +7,23 @@
 Mariana Studio's **Agents** workspace is a visual and programmatic automation suite.
 It has two public specifications:
 
-- [Agent Management Language (AML) v1.22](../mariana/agents/specs/AML.md) — the
+- [Agent Management Language (AML) v1.25](../mariana/agents/specs/AML.md) — the
   portable agent/flow document.
-- [Agent Management Protocol (AMP) v1.22](../mariana/agents/specs/AMP.md) — the
+- [Agent Management Protocol (AMP) v1.25](../mariana/agents/specs/AMP.md) — the
   HTTP/JSON protocol for creating, validating, running, testing, debugging and
   scheduling AML agents.
 
 Agent and swarm nodes accept canonical JSON tool calls, DeepSeek DSML markup and
-provider-native function calls. AMP discovery publishes the accepted formats
+provider-native function calls. DeepSeek endpoints use the native function-call
+and thinking-mode API (`reasoning_effort` plus replayed `reasoning_content` when
+tools are present); DSML parsing remains a fallback for local or legacy chat
+templates. AMP discovery publishes the accepted formats
 under `tool_calling`; every format shares the same allow-list, sandbox and event
-stream.
+stream. The model prompt lists each tool's required input keys as `(required)`,
+directs keys to the top level of `input` (native arguments use the same keys
+directly), and forbids an extra `input`/`arguments` wrapper. The runtime still
+unwraps one when a model or provider adds it, so a valid nested call runs rather
+than failing as a missing argument.
 
 Public web retrieval is available to Chat and the IDE: `web.search` merges 52
 built-in providers across general web search (Bing, DuckDuckGo, Mojeek,
@@ -64,13 +71,53 @@ both can be raised per request (`max_steps` up to 24, `max_seconds` up to 1800).
 File writes remain opt-in, public web retrieval is on by default, and OS access
 remains the server-wide setting described above.
 
+## Unattended long runs
+
+The IDE, Chat Solo, Chat Swarm and AML flows share an explicit `autonomous` mode
+for work that should continue without a person in the loop. The IDE toggles it
+in the composer or through a profile's `autonomous` flag; Chat exposes it in
+conversation settings for both Solo and Swarm; an AML agent sets
+`settings.autonomous: true` (AML/AMP 1.23 and later). In autonomous mode:
+
+- Confirm-gated tools are auto-approved and recorded with
+  `decided_by="autonomous"` (hard `deny` rules and the workspace sandbox still
+  apply), and questions do not block: `ask_user` returns an instruction to make
+  and document a safe assumption, while AML `human` nodes resolve from their
+  default.
+- Solo, Swarm and AML agent loops roll their step/time or iteration budgets
+  forward while they keep producing distinct successful work, up to multi-day
+  backstops (100,000 iterations/steps, 7 days). A repeated identical call is not
+  progress, so stalled loops still stop at their segment boundary.
+- The IDE retries transient endpoint failures with bounded exponential backoff,
+  retries an empty/truncated reasoning reply without lowering its reasoning
+  effort, and resumes interrupted autonomous conversations on Studio startup or
+  through `POST /api/ide/sessions/{id}/resume`. Context consolidation and
+  checkpointing continue throughout, so a long task does not exhaust the model
+  window.
+
+Normal (non-autonomous) requests keep their existing limits, permission dialogs
+and human waits.
+
 For the coding workspace and its dedicated `/api/ide` protocol, see
 [IDE: agentic coding in Studio](ide.md).
 
 ## Coding, browser and environment abilities
 
-AML 1.14–1.22 add the abilities a long coding task needs beyond reading
+AML 1.14–1.25 add the abilities a long coding task needs beyond reading
 and editing text:
+
+- `system.inspect` (AML 1.25) surveys the host without changing it: OS and kernel,
+  architecture, Python, CPU, memory, GPUs, the display session, every executable
+  on PATH and in Flatpak export folders (searchable by name or path) and
+  installed Flatpak applications. The inventory is cached at
+  `agent-workspace/system-inventory.json`; `env.inspect` and the IDE system
+  prompt include a compact host summary. `script.run` (AML 1.25) writes an
+  optional script and runs it in any installed language, Python by default
+  (inferred from `language`, extension or shebang). Python scripts reuse an
+  existing project virtual environment, can create one with `create_venv`,
+  install a requirements file or validated package specs, and report the
+  resolved interpreter and venv. The interpreter receives the script as argv,
+  never through a shell, and OS access is required.
 
 - `file.inspect` is type-aware metadata for any file. It reports the MIME type,
   kind, language, encoding and line count, a bounded text preview, JSON/CSV/TOML
@@ -80,6 +127,10 @@ and editing text:
   hit at it instead of dead-ending and decodes UTF-8 or BOM-marked UTF-16 text.
   `image.inspect` adds local pixel analysis
   (brightness, contrast, dominant colours) and optional Tesseract OCR.
+  `env.inspect` includes a secret-free `visual` block (platform, display
+  session, per-session capture methods and tools, Pillow/OCR, whether a vision
+  endpoint is configured) so an agent can check how it can see pixels before
+  trying.
 - `code.outline` lists classes, functions, methods, types and imports with line
   numbers (Python AST; bounded patterns elsewhere), so a large file can be read
   and edited by symbol rather than in one pass. `code.verify` runs up to five
@@ -87,10 +138,12 @@ and editing text:
   lane-named folders such as `.venv-gil`), returns each status, output tail,
   parsed failure lines and the resolved python, marks a missing linter or module
   as `unavailable` with an install clue, and refuses to call an empty run a pass.
-  `file.read` returns a whole-file `sha256`; `file.write` and
-  `file.edit` accept `expected_sha256` and refuse a stale write. A missed
-  `file.edit` block now returns the closest block with line numbers and a
-  similarity score, never an automatic fuzzy edit.
+  `file.read` returns a whole-file `sha256`, defaults to 200 lines or about
+  3,600 characters, and accepts `max_chars` (up to 20,000), `ranges` (up to 12
+  disjoint spans) and `symbol` (read one function or class from the outline);
+  `file.write` and `file.edit` accept `expected_sha256` and refuse a stale
+  write. A missed `file.edit` block now returns the closest block with line
+  numbers and a similarity score, never an automatic fuzzy edit.
 - `env.inspect` surveys the project without starting a process: languages,
   parsed manifests and dependencies, install/test/lint/build/run commands,
   test files and frameworks, entry points, monorepo packages, Python virtual
@@ -424,7 +477,9 @@ and suggests close paths and nearby entries when a path is missing. `file.list`
 takes a folder, nested pattern and recursion, and `file.tree` reports folders
 too, with a depth limit and up to 20,000 entries. `file.search` uses `git grep`
 in a Git work tree and falls back to the Python walker elsewhere; it scans up to
-50,000 files and treats an invalid regular expression as a literal search.
+50,000 files and treats an invalid regular expression as a literal search,
+returning the exact `regex_error` plus a hint with an escaped example or
+`regex=false`.
 
 Swarm tool arguments are normalised before dispatch (`file_path`, `filePath`,
 `startLine`, `from`/`to`, `q`, `glob`, `cmd`, numeric strings), so a model's
@@ -682,5 +737,6 @@ with an empty `{}` body — the server uses it to refuse cross-site requests.
   denylist and the configured tool permission policy; a `confirm` decision needs
   an interactive client, otherwise the call is denied.
 - `ask_user` never guesses: a non-interactive client receives an explanatory
-  error instead of an invented answer.
+  error instead of an invented answer. Autonomous mode does not invent an answer
+  either; it tells the model to decide and document the assumption itself.
 - Imported AML is executable. Review abilities and URLs before running.

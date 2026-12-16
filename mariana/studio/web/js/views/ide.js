@@ -61,6 +61,7 @@
   let treeDragPath = "";
   const BUDGET_RING = 2 * Math.PI * 9;
   const MODE_LABELS = { ask: "Ask", edit: "Edit", auto: "Auto" };
+  const MODES = ["ask", "edit", "auto"];
   const MAX_AGENT_TABS = 16;
   /* Agent-tab state lives on the view while files, explorer and terminal state
      stay shared by every tab assigned to the same workspace. */
@@ -75,8 +76,10 @@
     "compactDismissed", "compactBannerKey", "reviewExpanded", "reviewCollapsed",
     "reviewLoading", "reviewToken", "reviewTimer", "changePaths", "changedDirs",
     "changeViewFrame", "changeViewOptions", "wakeLock", "statusText", "model", "profile",
+    "mode",
     "context", "preview", "previewToken", "previewTimer", "contextTimer", "voice",
     "voiceState", "voiceToken", "budgetLocked", "usage", "spokenText", "renderLimit",
+    "runBudget", "runTool", "runElapsed", "runElapsedAt", "runTimer",
   ]);
   const PROMPTS = [
     ["Explain the open file", "Explain what this file does, its main entry points and any risks. Do not change anything.", "ask"],
@@ -171,7 +174,6 @@
       settings: { excluded: [], context: { include: [], exclude: [] } },
       loaded: false,
       loading: false,
-      hiddenDirty: false,
       treeTimer: null,
       treePaths: new Set(),
       watchRevision: 0,
@@ -253,6 +255,7 @@
       attachments: [],
       effort: Studio.store.get(`ide-effort-${base.id}`, "") || "",
       fast: Boolean(Studio.store.get(`ide-fast-${base.id}`, false)),
+      autonomous: Boolean(Studio.store.get(`ide-autonomous-${base.id}`, false)),
       titleAttempted: new Set(),
       review: null,
       reviewData: null,
@@ -274,6 +277,7 @@
       wakeLock: null,
       statusText: "",
       model: Studio.store.get(`ide-model-${base.id}`, "") || "",
+      mode: Studio.store.get(`ide-mode-${descriptor.id}`, "") || "",
       profile: "",
       context: {
         include: base.loaded && Array.isArray(storedContext) ? [...storedContext] : [],
@@ -291,6 +295,11 @@
       usage: null,
       spokenText: "",
       renderLimit: MAX_RENDERED_ENTRIES,
+      runBudget: null,
+      runTool: null,
+      runElapsed: 0,
+      runElapsedAt: 0,
+      runTimer: null,
     };
   }
 
@@ -554,7 +563,6 @@
   }
 
   function showExplorer(panel = "files") {
-    if (state.focusMode) setFocusMode(false, { silent: true });
     if (layout) {
       const view = layout.read();
       if (view && view.sidebar.collapsed) {
@@ -567,14 +575,6 @@
 
   function focusMode() {
     return Boolean(state.focusMode && state.viewActive);
-  }
-
-  /* A hidden pane is display:none in focus mode; skip rebuilding its DOM and
-     repaint it once when the person leaves focus mode. */
-  function deferHiddenRender(project) {
-    if (!focusMode()) return false;
-    if (project) project.hiddenDirty = true;
-    return true;
   }
 
   function applyFocusMode() {
@@ -590,19 +590,14 @@
   function setFocusMode(on, options = {}) {
     state.focusMode = Boolean(on);
     Studio.store.set("ide-focus-mode", state.focusMode);
-    const project = activeProject();
     withLayoutAnimation(() => {
       applyFocusMode();
       if (layout) layout.apply();
-      if (!state.focusMode && project && isActive(project)) {
-        renderHiddenPanes(project);
-        refreshContextPreview(project);
-      }
     });
     if (!options.silent) {
       Studio.toast(state.focusMode
-        ? "Focus mode: editor only. Ctrl+Alt+Z restores the panels."
-        : "Focus mode off: panels restored.", "info");
+        ? "Focus mode: IDE expanded to the full window. Panels stay visible."
+        : "Focus mode off: sidebar and top bar restored.", "info");
     }
   }
 
@@ -610,16 +605,10 @@
     setFocusMode(!state.focusMode);
   }
 
-  /* The pane buttons stay visible in focus mode; using one exits focus mode
-     and reveals that pane instead of appearing to do nothing. */
+  /* Focus mode only hides the global Studio chrome; the IDE's own pane buttons
+     keep toggling their panels normally. */
   function togglePane(name) {
     if (!layout) return;
-    if (state.focusMode) {
-      setFocusMode(false, { silent: true });
-      const view = layout.read();
-      if (view && view[name] && view[name].collapsed) layout.setCollapsed(name, false);
-      return;
-    }
     layout.toggle(name);
   }
 
@@ -695,15 +684,16 @@
 
   /* -- status and chrome ---------------------------------------------------- */
   function updateModeBadge() {
-    $("ide-status-mode").textContent = MODE_LABELS[state.mode] || "Edit";
-    $("ide-status-mode").className = `badge${state.mode === "auto" ? " running" : state.mode === "ask" ? " paused" : ""}`;
+    const current = modeFor(activeProject());
+    $("ide-status-mode").textContent = MODE_LABELS[current] || "Edit";
+    $("ide-status-mode").className = `badge${current === "auto" ? " running" : current === "ask" ? " paused" : ""}`;
     const hint = {
       ask: "Ask mode reads and diagnoses only. Switch to Edit to let the agent change files.",
       edit: "Edit mode snapshots every change; undo it from More → Revert session edits.",
       auto: state.info && state.info.shell_enabled
         ? "Auto mode can edit, delete and run shell commands. Every change is snapshotted."
         : "Auto mode can edit and delete. Shell stays off until MARIANA_AGENT_ALLOW_SHELL=1.",
-    }[state.mode];
+    }[current];
     /* Keep the keyboard hint in the empty composer. The mode explanation is
        still one hover away and the status bar names the current mode. */
     const input = $("ide-message");
@@ -747,6 +737,80 @@
     send.setAttribute("aria-label", send.textContent);
   }
 
+  function runClock(seconds) {
+    const total = Math.max(0, Math.floor(seconds || 0));
+    const minutes = Math.floor(total / 60);
+    const rest = total % 60;
+    if (minutes >= 60) {
+      return `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, "0")}:${String(rest).padStart(2, "0")}`;
+    }
+    return `${minutes}:${String(rest).padStart(2, "0")}`;
+  }
+
+  function runElapsedSeconds(project) {
+    const base = Number(project.runElapsed) || 0;
+    if (!project.running || !project.runElapsedAt) return base;
+    return base + Math.max(0, (performance.now() - project.runElapsedAt) / 1000);
+  }
+
+  function paintRunStrip(project) {
+    if (!project || !isActive(project)) return;
+    const strip = $("ide-run-strip");
+    if (!strip) return;
+    const visible = Boolean(project.running && project.runBudget);
+    strip.classList.toggle("hidden", !visible);
+    if (!visible) return;
+    const budget = project.runBudget;
+    const limit = Number(budget.limit) || 0;
+    const iteration = Number(budget.iteration) || 0;
+    $("ide-run-steps").textContent = limit ? `${iteration} / ${limit}` : String(iteration);
+    const parts = [];
+    if (Number(budget.autoContinues) > 0) parts.push(`${budget.autoContinues}× auto-continue`);
+    if (budget.autonomous) parts.push("autonomous");
+    $("ide-run-auto").textContent = parts.join(" · ");
+    const tool = project.runTool;
+    if (tool) {
+      $("ide-run-tool").textContent = `${tool.label} · ${runClock((Date.now() - tool.started) / 1000)}`;
+      $("ide-run-tool").title = tool.detail || tool.label;
+    } else {
+      $("ide-run-tool").textContent = "Thinking…";
+      $("ide-run-tool").title = "";
+    }
+    const percent = project.preview && project.preview.budget
+      ? Number(project.preview.budget.percent) : NaN;
+    $("ide-run-context").textContent = Number.isFinite(percent)
+      ? `Context ${Math.round(percent)}%` : "";
+    $("ide-run-elapsed").textContent = runClock(runElapsedSeconds(project));
+    const stopButton = $("ide-run-stop-step");
+    if (stopButton) {
+      const stopped = Boolean(budget.stopRequested);
+      stopButton.disabled = stopped;
+      stopButton.textContent = stopped ? "Stopping after step…" : "Stop after step";
+    }
+  }
+
+  function stopRunStripTimer(project) {
+    if (project.runTimer) {
+      clearInterval(project.runTimer);
+      project.runTimer = null;
+    }
+  }
+
+  function renderRunStrip(project) {
+    if (!project || !isActive(project)) return;
+    if (project.running && project.runBudget) {
+      if (!project.runTimer) {
+        project.runTimer = setInterval(() => {
+          if (!project.running) { stopRunStripTimer(project); renderRunStrip(project); return; }
+          paintRunStrip(project);
+        }, 500);
+      }
+    } else {
+      stopRunStripTimer(project);
+    }
+    paintRunStrip(project);
+  }
+
   function updateBusy(project) {
     renderAgentTabs();
     if (!isActive(project)) return;
@@ -760,6 +824,7 @@
         : "Ask for a change; the agent reads, edits and verifies.";
     $("ide-agent-status").textContent = status;
     $("ide-agent-status").title = status;
+    renderRunStrip(project);
   }
 
   function updateWorkspaceState() {
@@ -776,6 +841,7 @@
     for (const button of $("ide-mode").querySelectorAll("button")) button.disabled = !hasProject;
     $("ide-effort").disabled = !hasProject;
     $("ide-fast").disabled = !hasProject;
+    $("ide-autonomous").disabled = !hasProject;
     $("ide-session-menu").disabled = !hasProject;
     $("ide-3d-toggle").disabled = !hasProject;
     for (const id of ["ide-image", "ide-use-selection", "ide-context-add", "ide-prompt-menu"]) {
@@ -1443,10 +1509,6 @@
 
   function updateBudgetMeter(project, draft) {
     if (project && !isActive(project)) return;
-    if (focusMode()) {
-      if (project) project.hiddenDirty = true;
-      return;
-    }
     const track = $("ide-budget-track");
     const fill = $("ide-budget-fill");
     const button = $("ide-budget-open");
@@ -1706,22 +1768,33 @@
     Studio.toast(`${prefix}${message}`, kind);
   }
 
+  function modeFor(project) {
+    const value = project && project.mode;
+    return MODES.includes(value) ? value : "edit";
+  }
+
+  function rememberTabMode(project, mode) {
+    if (!project || !MODES.includes(mode)) return;
+    project.mode = mode;
+    Studio.store.set(`ide-mode-${project.viewId || project.id}`, mode);
+  }
+
   function setAgentMode(mode) {
-    if (!["ask", "edit", "auto"].includes(mode)) return;
+    if (!MODES.includes(mode)) return;
     state.mode = mode;
     Studio.store.set("ide-mode", mode);
+    const project = activeProject();
+    if (project) rememberTabMode(project, mode);
     if (modeControl) modeControl.select(mode, false);
     updateModeBadge();
-    const project = activeProject();
     if (project) refreshContextPreview(project);
   }
 
   function cycleAgentMode(direction = 1) {
     if (Studio.views.current !== "ide" || dialogOpen()) return false;
-    const modes = ["ask", "edit", "auto"];
-    const current = modes.includes(state.mode) ? state.mode : "edit";
-    const next = modes[((modes.indexOf(current) + (direction < 0 ? -1 : 1))
-      + modes.length) % modes.length];
+    const current = modeFor(activeProject());
+    const next = MODES[((MODES.indexOf(current) + (direction < 0 ? -1 : 1))
+      + MODES.length) % MODES.length];
     setAgentMode(next);
     Studio.toast(`Mode: ${MODE_LABELS[next] || next}`, "info");
     return true;
@@ -1790,6 +1863,7 @@
       if (project) {
         project.model = select.value;
         Studio.store.set(`ide-model-${project.id}`, select.value);
+        if (isActive(project)) renderAttachments(project);
       }
     }).catch(() => {
       Studio.ui.render(select, h("option", { value: "", text: "No model catalog available" }));
@@ -2140,7 +2214,7 @@
     state.hiddenProjects.delete(workspaceId);
     saveHiddenProjects();
     for (const key of ["ide-tabs-", "ide-active-tab-", "ide-session-",
-      "ide-expanded-", "ide-model-", "ide-recent-"]) {
+      "ide-expanded-", "ide-model-", "ide-mode-", "ide-recent-", "ide-autonomous-"]) {
       Studio.store.remove(`${key}${workspaceId}`);
     }
     rememberAgentTabs();
@@ -2182,7 +2256,7 @@
       Studio.store.remove(key);
     }
     for (const prefix of ["ide-tabs-", "ide-active-tab-", "ide-session-",
-      "ide-expanded-", "ide-model-", "ide-recent-"]) {
+      "ide-expanded-", "ide-model-", "ide-mode-", "ide-recent-", "ide-autonomous-"]) {
       Studio.store.removePrefix(prefix);
     }
     // Update the visible session before refreshing the list: a slow or failed
@@ -2513,6 +2587,9 @@
     base.activeViewId = viewId;
     setTerminalInput(view, view.terminalDraft || "");
     state.model = view.model || state.model;
+    state.mode = modeFor(view);
+    if (modeControl) modeControl.select(modeFor(view), false);
+    updateModeBadge();
     Studio.store.set("ide-workspace", workspaceId);
     rememberProjects();
     rememberAgentTabs();
@@ -3008,7 +3085,6 @@
 
   function renderTree(project) {
     const root = $("ide-tree");
-    if (project && deferHiddenRender(project)) return;
     if (!project) {
       const bar = $("ide-selection-bar");
       if (bar) {
@@ -3059,7 +3135,6 @@
   }
 
   function paintTreeWindow(project, force = false) {
-    if (focusMode()) return;
     if (!project || !isActive(project) || !project.treeDom) return;
     const root = $("ide-tree");
     const total = project.rows.length;
@@ -3232,7 +3307,6 @@
 
   function renderSelectionBar(project) {
     if (!isActive(project)) return;
-    if (deferHiddenRender(project)) return;
     const bar = $("ide-selection-bar");
     if (!bar) return;
     const nodes = selectionNodes(project);
@@ -5276,7 +5350,6 @@
 
   function renderSessions(project) {
     if (!isActive(project)) return;
-    if (deferHiddenRender(project)) return;
     const root = $("ide-sessions");
     if (!project) {
       Studio.ui.render(root);
@@ -5734,9 +5807,11 @@
       project.spokenText = "";
       project.usage = session.usage && typeof session.usage === "object" ? session.usage : null;
       if (session.model) project.model = session.model;
+      if (MODES.includes(session.mode)) rememberTabMode(project, session.mode);
       project.profile = session.profile || "";
       project.effort = session.effort || "";
       project.fast = Boolean(session.fast);
+      project.autonomous = Boolean(session.autonomous);
       const storedContext = session.context && typeof session.context === "object" ? session.context : {};
       project.context = {
         include: Array.isArray(storedContext.include)
@@ -5748,6 +5823,11 @@
       project.runId = session.active_run_id || "";
       project.running = Boolean(project.runId);
       project.lastSeq = Number(session.last_event_seq) || 0;
+      stopRunStripTimer(project);
+      project.runBudget = null;
+      project.runTool = null;
+      project.runElapsed = 0;
+      project.runElapsedAt = 0;
       project.pendingTools.clear();
       project.live = null;
       project.liveText = "";
@@ -5768,6 +5848,8 @@
             modelSelect.value = session.model;
           }
         }
+        if (modeControl) modeControl.select(modeFor(project), false);
+        updateModeBadge();
         renderTranscript(project);
         renderPlan(project);
         renderSessions(project);
@@ -6048,35 +6130,128 @@
     Studio.download(`${name}.md`, sessionMarkdown(project, session), "text/markdown");
   }
 
-  function sessionMarkdown(project, session) {
+  const EXPLORATION_TOOLS = new Set([
+    "file.read", "file.inspect", "file.list", "file.tree", "file.search",
+    "code.outline", "code.diagnostics", "git.inspect", "csv.read", "sqlite.query",
+    "env.inspect", "image.inspect", "skill.search", "skill.read", "spill.read",
+    "go_to_definition", "find_references", "get_code_actions", "web.search",
+    "http.fetch", "news.headlines", "traffic.search", "traffic.get", "traffic.surface",
+  ]);
+
+  function toolMarkdownLine(entry) {
+    const status = entry.pending ? "running" : entry.ok === false ? "FAILED" : "ok";
+    const summary = toolSummary(entry);
+    const elapsed = Number(entry.elapsed);
+    const timing = Number.isFinite(elapsed) && elapsed >= 0.05
+      ? ` · ${format.seconds(elapsed)}` : "";
+    return `- [${status}] \`${entry.tool}\`${summary ? ` ${summary}` : ""}${timing}`;
+  }
+
+  function appendToolMarkdownDetails(entry, lines) {
+    const output = entry.output && typeof entry.output === "object" ? entry.output : {};
+    if (entry.ok === false) {
+      const error = typeof entry.output === "string" ? entry.output
+        : String(output.error || output.hint || "");
+      if (error) lines.push(`  - Error: ${oneLine(error, 240)}`);
+    }
+    const change = changeDiff(entry) || entry.change;
+    if (change && change.diff) {
+      lines.push("", "```diff", String(change.diff).slice(0, 4000), "```", "");
+    }
+    if (Array.isArray(output.checks) && output.checks.length) {
+      for (const check of output.checks.slice(0, 10)) {
+        const state = check.unavailable ? "unavailable" : check.skipped ? "skipped"
+          : check.ok === true ? "passed" : "failed";
+        lines.push(`  - \`${oneLine(check.command || "check", 90)}\`: ${state}`);
+      }
+    }
+    if (output.diagnostics && output.diagnostics.ok === false) {
+      const count = (output.diagnostics.issues || []).length;
+      if (count) lines.push(`  - Diagnostics: ${count} issue(s)`);
+    }
+    const preview = entry.preview && entry.preview.data_url ? entry.preview : null;
+    const imagePath = (preview && preview.path) || output.path || "";
+    const isImage = Boolean(preview) || entry.tool === "screen.capture"
+      || String(output.mime || "").startsWith("image/");
+    if (imagePath && isImage) {
+      lines.push(`  - Image: ![${entry.tool} ${imagePath}](${imagePath})`);
+    }
+  }
+
+  function sessionMarkdown(project, session, options = {}) {
     const lines = [`# ${session.title || "Conversation"}`, "",
       `- Project: ${projectName(project.id)}`,
       `- Model: ${session.model || "default"}`,
-      `- Mode: ${session.mode || "edit"}`,
+      `- Mode: ${session.mode || modeFor(project)}`,
       ""];
+    if (options.full) {
+      for (const entry of session.transcript || []) {
+        if (entry.role === "user") lines.push("## You", "", entry.text || "", "");
+        else if (entry.role === "assistant") lines.push("## Mariana", "", entry.text || "", "");
+        else if (entry.role === "thinking") {
+          const thinking = cleanReasoning(entry.text || "");
+          if (thinking) {
+            lines.push("<details><summary>Thinking</summary>", "", thinking, "", "</details>", "");
+          }
+        } else if (entry.role === "plan") {
+          lines.push("## Plan", "");
+          for (const todo of entry.todos || []) {
+            lines.push(`- [${todo.status === "done" ? "x" : " "}] ${todo.text}${todo.unverified ? " _(unverified)_" : ""}`);
+          }
+          lines.push("");
+        } else if (entry.role === "tool") {
+          lines.push(`### ${entry.tool}`, "", "```json", JSON.stringify(entry.input || {}, null, 2), "```", "");
+          if (entry.output !== undefined) {
+            lines.push("```json", pretty(entry.output, 20000), "```", "");
+          }
+        } else if (entry.role === "error") {
+          lines.push("## Error", "", entry.text || "The run failed.", "");
+        } else if (entry.text) {
+          lines.push(entry.text, "");
+        }
+      }
+      return lines.join("\n");
+    }
+    let exploration = [];
+    const flushExploration = () => {
+      if (!exploration.length) return;
+      lines.push("### Exploration", "");
+      for (const entry of exploration) {
+        lines.push(toolMarkdownLine(entry));
+        appendToolMarkdownDetails(entry, lines);
+      }
+      lines.push("");
+      exploration = [];
+    };
     for (const entry of session.transcript || []) {
+      if (entry.role === "tool" && entry.ok !== false && entry.tool !== "agent.swarm"
+          && EXPLORATION_TOOLS.has(entry.tool)) {
+        exploration.push(entry);
+        continue;
+      }
+      flushExploration();
       if (entry.role === "user") lines.push("## You", "", entry.text || "", "");
       else if (entry.role === "assistant") lines.push("## Mariana", "", entry.text || "", "");
-      else if (entry.role === "thinking") {
-        const thinking = cleanReasoning(entry.text || "");
-        if (thinking) {
-          lines.push("<details><summary>Thinking</summary>", "", thinking, "", "</details>", "");
-        }
-      } else if (entry.role === "plan") {
+      else if (entry.role === "thinking") continue;
+      else if (entry.role === "plan") {
         lines.push("## Plan", "");
-        for (const todo of entry.todos || []) lines.push(`- [${todo.status === "done" ? "x" : " "}] ${todo.text}`);
+        for (const todo of entry.todos || []) {
+          lines.push(`- [${todo.status === "done" ? "x" : " "}] ${todo.text}${todo.unverified ? " _(unverified)_" : ""}`);
+        }
         lines.push("");
       } else if (entry.role === "tool") {
-        lines.push(`### ${entry.tool}`, "", "```json", JSON.stringify(entry.input || {}, null, 2), "```", "");
-        if (entry.output !== undefined) {
-          lines.push("```json", pretty(entry.output, 20000), "```", "");
-        }
+        lines.push(toolMarkdownLine(entry));
+        appendToolMarkdownDetails(entry, lines);
+        lines.push("");
       } else if (entry.role === "error") {
         lines.push("## Error", "", entry.text || "The run failed.", "");
+      } else if (entry.role === "notice" && ["consolidation", "budget"].includes(entry.kind)) {
+        lines.push(`> ${entry.text || ""}`, "");
       } else if (entry.text) {
         lines.push(entry.text, "");
       }
     }
+    flushExploration();
     return lines.join("\n");
   }
 
@@ -6092,7 +6267,7 @@
   }
 
   function updateJumpButton(project) {
-    if (!isActive(project) || focusMode()) return;
+    if (!isActive(project)) return;
     const root = $("ide-transcript");
     const button = $("ide-scroll-latest");
     const show = !project.followOutput && root.scrollHeight - root.clientHeight > 8;
@@ -6448,20 +6623,32 @@
     }
     const handle = Studio.overlay.modal({
       key: "ide-thread-markdown", title: "Open Thread as Markdown", wide: true,
-      subtitle: "The whole conversation, ready to copy or save.",
+      subtitle: "A concise transcript ready to copy or save; switch to the full log for raw tool JSON.",
     });
     if (handle.reused) return;
-    const text = sessionMarkdown(project, project.session);
-    handle.body.append(h("pre", { class: "ide-thread-markdown", text }));
+    let full = false;
+    const pre = h("pre", { class: "ide-thread-markdown",
+      text: sessionMarkdown(project, project.session) });
+    const toggle = Studio.ui.button("Full log", {
+      small: true, title: "Switch between the concise transcript and the full raw log",
+      onclick: () => {
+        full = !full;
+        pre.textContent = sessionMarkdown(project, project.session, { full });
+        toggle.textContent = full ? "Concise view" : "Full log";
+      },
+    });
+    handle.body.append(pre);
     handle.footer.append(
+      toggle,
       Studio.ui.button("Copy Markdown", {
-        icon: "copy", onclick: () => Studio.copy(text, "Thread copied as Markdown"),
+        icon: "copy",
+        onclick: () => Studio.copy(sessionMarkdown(project, project.session, { full }), "Thread copied as Markdown"),
       }),
       Studio.ui.button("Download .md", {
         icon: "download", onclick: () => {
           const name = (project.session.title || "mariana-session")
             .replace(/[^\w.-]+/g, "-").slice(0, 60);
-          Studio.download(`${name}.md`, text, "text/markdown");
+          Studio.download(`${name}.md`, sessionMarkdown(project, project.session, { full }), "text/markdown");
         },
       }),
       Studio.ui.button("Done", { kind: "primary", onclick: handle.close }));
@@ -6529,7 +6716,7 @@
      distance after a large tool card is inserted is too late, so the scroll
      listener records the intent before the transcript grows. */
   function scrollTranscript(project, force = false) {
-    if (!isActive(project) || focusMode()) return;
+    if (!isActive(project)) return;
     if (force) project.followOutput = true;
     if (!project.followOutput) {
       updateJumpButton(project);
@@ -6713,7 +6900,7 @@
   }
 
   function scheduleThinkingPreview(project) {
-    if (!isActive(project) || focusMode() || !project.live || !project.live.thinking) return;
+    if (!isActive(project) || !project.live || !project.live.thinking) return;
     clearTimeout(project.live.thinkingTimer);
     project.live.thinkingTimer = setTimeout(() => {
       if (!project.live || !isActive(project)) return;
@@ -6778,7 +6965,7 @@
   }
 
   async function loadChangeReview(project) {
-    if (!isActive(project) || focusMode() || !project.session || !project.session.id
+    if (!isActive(project) || !project.session || !project.session.id
         || project.reviewLoading) return;
     const sessionId = project.session.id;
     project.reviewLoading = true;
@@ -6794,7 +6981,7 @@
   }
 
   function scheduleChangeReview(project) {
-    if (!project || !isActive(project) || focusMode()) return;
+    if (!project || !isActive(project)) return;
     clearTimeout(project.reviewTimer);
     project.reviewTimer = setTimeout(() => {
       project.reviewTimer = null;
@@ -6965,7 +7152,6 @@
      of a separate review modal or editor bar. */
   function renderChangeReview(project) {
     if (!isActive(project)) return;
-    if (deferHiddenRender(project)) return;
     const root = $("ide-change-review");
     if (!root) return;
     syncChangePaths(project);
@@ -7249,7 +7435,6 @@
 
   function renderQueue(project) {
     if (!isActive(project)) return;
-    if (deferHiddenRender(project)) return;
     const root = $("ide-queue");
     const queue = project.queue || [];
     let key = `${project.id}\u0000${project.running ? 1 : 0}\u0000${project.queueCollapsed ? 1 : 0}\u0000`;
@@ -7428,17 +7613,33 @@
     }
   }
 
+  function visionNoticeText(project) {
+    const items = project.attachments || [];
+    if (!items.some(item => item && item.kind === "image")) return "";
+    const id = project.model || state.model || (isActive(project) ? $("ide-model").value : "");
+    if (!id || !Studio.models || typeof Studio.models.get !== "function") return "";
+    const entry = Studio.models.get(id);
+    const capabilities = entry && entry.capabilities ? entry.capabilities : null;
+    if (!capabilities || capabilities.images) return "";
+    const visual = state.info && state.info.visual && state.info.visual.vision;
+    if (visual && visual.configured) {
+      return "The selected model cannot view images directly. The agent can still inspect the image with image.inspect or vision.analyze.";
+    }
+    return "The selected model cannot view images. Configure a vision endpoint in Settings, or the agent can still inspect the file with image.inspect.";
+  }
+
   function renderAttachments(project) {
     if (!isActive(project)) return;
-    if (deferHiddenRender(project)) return;
     const root = $("ide-attachments");
     const items = project.attachments || [];
-    let key = `${project.id}\u0000`;
+    const visionNote = visionNoticeText(project);
+    let key = `${project.id}\u0000${visionNote}\u0000`;
     for (const item of items) {
       key += `\u0001${item.id || ""}:${item.name || ""}:${item.kind || ""}:${item.mime || ""}:${item.size || 0}`;
     }
+    const expected = items.length + (visionNote ? 1 : 0);
     if (attachmentsProject === project && attachmentsKey === key
-      && root.childElementCount === items.length
+      && root.childElementCount === expected
       && root.classList.contains("hidden") === !items.length) return;
     attachmentsProject = project;
     attachmentsKey = key;
@@ -7457,6 +7658,9 @@
         }, icon("x", "small")));
       root.append(chip);
     });
+    if (visionNote) {
+      root.append(h("p", { class: "ide-vision-note", role: "status", text: visionNote }));
+    }
   }
 
   function editQueued(project, index) {
@@ -7544,13 +7748,17 @@
 
   function renderCompose(project) {
     if (!isActive(project)) return;
-    if (deferHiddenRender(project)) return;
     renderQueue(project);
     renderAttachments(project);
     $("ide-effort").value = project.effort || "";
     const fast = $("ide-fast");
     fast.setAttribute("aria-pressed", String(Boolean(project.fast)));
     fast.classList.toggle("active", Boolean(project.fast));
+    const autonomous = $("ide-autonomous");
+    if (autonomous) {
+      autonomous.setAttribute("aria-pressed", String(Boolean(project.autonomous)));
+      autonomous.classList.toggle("active", Boolean(project.autonomous));
+    }
     updateComposerExpand(project, false);
     updateSendButton(project);
     renderCompactBanner(project);
@@ -7609,7 +7817,7 @@
   }
 
   function revealOlderEntries(project) {
-    if (!isActive(project) || focusMode()) return false;
+    if (!isActive(project)) return false;
     const root = $("ide-transcript");
     const total = ((project.session && project.session.transcript) || []).length;
     const shown = root.querySelectorAll(":scope > .ide-entry:not(.live)").length;
@@ -7627,7 +7835,7 @@
   }
 
   function trimTranscriptDom(project) {
-    if (!isActive(project) || focusMode()) return;
+    if (!isActive(project)) return;
     const root = $("ide-transcript");
     const limit = Math.max(MAX_TRANSCRIPT_DOM,
       Number(project.renderLimit) || MAX_RENDERED_ENTRIES);
@@ -7643,7 +7851,6 @@
 
   function renderTranscript(project, options = {}) {
     if (!isActive(project)) return;
-    if (deferHiddenRender(project)) return;
     const entries = (project.session && project.session.transcript) || [];
     const hadLive = Boolean(project.live);
     const preserve = options.preserveScroll || null;
@@ -7710,7 +7917,6 @@
 
   function appendEntryDom(project, entry) {
     if (!isActive(project)) return null;
-    if (deferHiddenRender(project)) return null;
     const root = $("ide-transcript");
     const empty = root.querySelector(".empty");
     if (empty) root.replaceChildren();
@@ -9113,6 +9319,19 @@
     }
     const change = changeDiff(entry) || entry.change;
     const hasDiff = Boolean(change && change.diff);
+    const preview = entry.preview && entry.preview.data_url && !pending ? entry.preview : null;
+    const previewPath = preview ? (preview.path || path) : "";
+    const previewNode = preview ? h("button", {
+      class: "ide-tool-image-button", type: "button",
+      title: previewPath ? `Open ${previewPath}` : "Open image",
+      "aria-label": previewPath ? `Open image ${previewPath}` : "Open image",
+      onclick: event => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (previewPath) openFile(previewPath);
+      },
+    }, h("img", { class: "ide-tool-image", src: preview.data_url,
+      alt: `Preview of ${previewPath || "image"}`, loading: "lazy" })) : null;
     const streaming = STREAMING_TOOLS.has(entry.tool) || Boolean(entry.liveOutput);
     const pendingLabel = ["file.write", "file.edit", "file.delete", "apply_code_action"].includes(entry.tool)
       ? "Preparing changes…" : "Running tool…";
@@ -9160,6 +9379,7 @@
           ? h("p", { class: "ide-tool-note warning",
             text: `Retried after a temporary failure (${entry.attempts} attempts).` }) : null,
         truncation ? h("p", { class: "ide-tool-note warning", text: truncation }) : null,
+        previewNode,
         pending ? (streaming
           ? h("div", { class: "ide-tool-live" },
             h("div", { class: "ide-tool-live-head" }, h("span", { class: "spinner" }),
@@ -9334,7 +9554,7 @@
     }
     if (entry.role === "tool") return renderToolEntry(entry, Boolean(entry.pending), options);
     if (entry.role === "thinking") {
-      const block = thinkingBlock(entry.text || "", { seconds: entry.seconds, open: true });
+      const block = thinkingBlock(entry.text || "", { seconds: entry.seconds });
       return h("article", { class: "ide-entry thinking" }, block.element);
     }
     if (entry.role === "plan") {
@@ -9379,14 +9599,62 @@
           h("span", { class: "ide-chevron" }, icon("chevron-right", "small")),
           h("strong", { text: "Context Compacted" }),
           entry.at ? h("span", { class: "muted tiny", text: format.ago(entry.at) }) : null),
-        h("p", { class: "ide-notice-body", text: entry.text || "Older turns were consolidated into a recap." }));
+        h("p", { class: "ide-notice-body", text: entry.text || "Older turns were consolidated into a recap." }),
+        entry.recap ? h("details", { class: "ide-recap" },
+          h("summary", { text: "Working-set recap" }),
+          h("pre", { class: "ide-recap-text", text: entry.recap })) : null);
+    }
+    if (entry.role === "notice" && entry.kind === "auto_continue") {
+      const running = Boolean(project.running && project.runId);
+      return h("article", { class: "ide-entry notice auto-continue" },
+        h("div", { class: "ide-notice-summary" },
+          h("strong", { text: "Run continued" }),
+          entry.at ? h("span", { class: "muted tiny", text: format.ago(entry.at) }) : null),
+        h("p", { class: "ide-notice-body", text: entry.text || "" }),
+        h("div", { class: "row wrap ide-notice-actions" },
+          running ? Studio.ui.button("Stop after this step", {
+            small: true, title: "Stop at the next step boundary",
+            onclick: event => {
+              event.currentTarget.disabled = true;
+              void stopAfterStep(project);
+            },
+          }) : null,
+          running && !project.autonomous ? Studio.ui.button("Switch to autonomous", {
+            small: true, title: "Approve confirm-gated tools and roll budgets on progress",
+            onclick: () => { void switchRunAutonomous(project); },
+          }) : null));
+    }
+    if (entry.role === "notice" && entry.kind === "budget") {
+      return h("article", { class: "ide-entry notice budget" },
+        h("div", { class: "ide-notice-summary" },
+          h("strong", { text: "Budget reached" }),
+          entry.at ? h("span", { class: "muted tiny", text: format.ago(entry.at) }) : null),
+        h("p", { class: "ide-notice-body", text: entry.text || "The run paused before finishing." }),
+        h("div", { class: "row wrap ide-notice-actions" },
+          Studio.ui.button("Continue", {
+            small: true, kind: "primary", disabled: Boolean(project.running),
+            title: "Continue the task from where it stopped",
+            onclick: () => { void continueAfterBudget(project); },
+          }),
+          Studio.ui.button("Stop after this step", {
+            small: true, disabled: !project.running || !project.runId,
+            title: project.running ? "Stop at the next step boundary" : "The run is already stopped",
+            onclick: event => {
+              event.currentTarget.disabled = true;
+              void stopAfterStep(project);
+            },
+          }),
+          Studio.ui.button("Switch to autonomous", {
+            small: true, disabled: Boolean(project.running),
+            title: "Continue without stopping on step or time segments",
+            onclick: () => { void continueAfterBudget(project, true); },
+          })));
     }
     return h("article", { class: "ide-entry notice muted small", text: entry.text || "" });
   }
 
   function renderPlan(project) {
     if (!isActive(project)) return;
-    if (deferHiddenRender(project)) return;
     const root = $("ide-plan");
     const todos = project.plan || [];
     if (!todos.length) {
@@ -9566,7 +9834,7 @@
   }
 
   function showLive(project) {
-    if (!isActive(project) || focusMode()) return;
+    if (!isActive(project)) return;
     const text = project.liveText || "";
     const reasoning = project.liveReasoning || "";
     detachLive(project);
@@ -9620,13 +9888,12 @@
   /* Streaming text arrives many times per second; render Markdown at most
      every 120 ms and keep the raw tail while the model is writing JSON. */
   function scrollLive(project) {
-    if (focusMode()) return;
     const box = project.live && project.live.preview && project.live.preview.parentElement;
     if (box) box.scrollTop = box.scrollHeight;
   }
 
   function scheduleLivePreview(project) {
-    if (!isActive(project) || focusMode() || !project.live) return;
+    if (!isActive(project) || !project.live) return;
     project.live.output.classList.remove("hidden");
     if (project.liveText.trim()) finishThinking(project);
     const trimmed = project.liveText.trimStart();
@@ -9731,6 +9998,16 @@
         for (const timer of project.swarmTimers.values()) clearTimeout(timer);
         project.swarmTimers.clear();
         project.usage = { prompt_tokens: 0, completion_tokens: 0 };
+        project.runBudget = {
+          iteration: 0, limit: Number(event.max_steps) || 0,
+          extensions: 0, autoContinues: 0,
+          autonomous: Boolean(event.autonomous),
+          autoContinue: Boolean(event.auto_continue),
+          stopRequested: false,
+        };
+        project.runTool = null;
+        project.runElapsed = 0;
+        project.runElapsedAt = performance.now();
         if (event.budget) {
           if (!project.preview) project.preview = {};
           project.preview.budget = event.budget;
@@ -9740,7 +10017,7 @@
         updateUsageBadge(project);
         updateBudgetMeter(project);
         renderProjects();
-        setStatus(project, `Working with ${event.model || "the selected model"} (${event.mode || state.mode}).`);
+        setStatus(project, `Working with ${event.model || "the selected model"} (${event.mode || modeFor(project)}).`);
         break;
       case "user_message": {
         const text = String(event.message || "");
@@ -9755,7 +10032,9 @@
       case "assistant_start":
         project.liveText = "";
         project.liveReasoning = "";
+        project.runTool = null;
         showLive(project);
+        renderRunStrip(project);
         break;
       case "assistant_delta":
         if (isActive(project)) {
@@ -9817,21 +10096,21 @@
         if (!project.session.transcript) project.session.transcript = [];
         project.session.transcript.push(entry);
         if (isActive(project)) {
-          let card = null;
-          if (!focusMode()) {
-            card = renderToolEntry(entry, true);
-            const root = $("ide-transcript");
-            const empty = root.querySelector(".empty");
-            if (empty) root.replaceChildren();
-            root.append(card);
-            scrollTranscript(project);
-          }
+          const card = renderToolEntry(entry, true);
+          const root = $("ide-transcript");
+          const empty = root.querySelector(".empty");
+          if (empty) root.replaceChildren();
+          root.append(card);
+          scrollTranscript(project);
           project.pendingTools.set(event.call, { card, entry });
         }
         if (event.tool === "agent.swarm") syncParallelThinking(project);
         const detail = event.input && typeof event.input === "object"
           ? event.input.path || event.input.command || event.input.query || event.input.name || "" : "";
+        project.runTool = { call: event.call, label: toolLabel(event.tool),
+          detail, started: Date.now() };
         setStatus(project, `${toolLabel(event.tool)}${detail ? ` · ${oneLine(detail, 60)}` : ""}…`);
+        renderRunStrip(project);
         break;
       }
       case "tool_output": {
@@ -9886,6 +10165,7 @@
         target.output = event.output;
         target.ok = event.ok;
         target.change = event.change;
+        if (event.preview) target.preview = event.preview;
         target.pending = false;
         target.stopped = Boolean(event.stopped
           || (event.output && typeof event.output === "object" && event.output.stopped));
@@ -9953,8 +10233,29 @@
           appendEntry(project, { ...target, at: new Date().toISOString() });
         }
         if (entry) void followAgentToolResult(project, target, event);
+        if (project.runTool && project.runTool.call === event.call) {
+          project.runTool = null;
+          renderRunStrip(project);
+        }
         break;
       }
+      case "step_budget":
+        project.runBudget = {
+          ...(project.runBudget || {}),
+          iteration: Number(event.iteration) || 0,
+          limit: Number(event.limit) || 0,
+          extensions: Number(event.extensions) || 0,
+          autoContinues: Number(event.auto_continues) || 0,
+          autonomous: Boolean(event.autonomous),
+          autoContinue: Boolean(event.auto_continue),
+          exhausted: Boolean(event.exhausted),
+        };
+        if (event.elapsed !== undefined) {
+          project.runElapsed = Number(event.elapsed) || 0;
+          project.runElapsedAt = performance.now();
+        }
+        renderRunStrip(project);
+        break;
       case "plan":
         project.plan = event.plan || [];
         if (project.session) project.session.plan = project.plan;
@@ -9975,7 +10276,8 @@
         }
         setStatus(project, event.message || "Consolidated older turns to free context.");
         appendEntry(project, { role: "notice", kind: "consolidation",
-          text: event.message || "Consolidated older turns to free context." });
+          text: event.message || "Consolidated older turns to free context.",
+          recap: typeof event.recap === "string" ? event.recap : "" });
         if (!project.running) refreshContextPreview(project);
         break;
       case "budget": {
@@ -9998,6 +10300,7 @@
         project.budgetLocked = true;
         updateBudgetMeter(project);
         updateContextSummary(project);
+        renderRunStrip(project);
         break;
       }
       case "swarm_start": {
@@ -10526,6 +10829,9 @@
     project.running = false;
     project.budgetLocked = false;
     project.runId = "";
+    stopRunStripTimer(project);
+    project.runBudget = null;
+    project.runTool = null;
     closeFeed(project);
     closeAgentDialogs(project);
     updateBusy(project);
@@ -10854,7 +11160,6 @@
 
   function renderContext(project) {
     if (!isActive(project)) return;
-    if (deferHiddenRender(project)) return;
     const chipRoot = Studio.ui.render($("ide-context-chips"));
     for (const path of project.context.include) {
       chipRoot.append(h("span", { class: "ide-context-chip" },
@@ -10892,7 +11197,7 @@
         .filter(path => path && path !== project.activePath)
         .slice(0, 4),
       model: project.model || state.model || $("ide-model").value || "",
-      mode: state.mode,
+      mode: modeFor(project),
       profile: project.profile || "",
       session_id: project.sessionId || "",
       message: draft === undefined ? (project.draft || $("ide-message").value || "") : draft,
@@ -10948,10 +11253,6 @@
 
   function refreshContextPreview(project, draft, options = {}) {
     if (!project) return Promise.resolve(null);
-    if (focusMode()) {
-      project.hiddenDirty = true;
-      return Promise.resolve(null);
-    }
     clearTimeout(project.previewTimer);
     return new Promise(resolve => {
       project.previewTimer = setTimeout(() => {
@@ -11420,7 +11721,10 @@
       subtitle: "All skills are available to the agent automatically; it loads the relevant ones when a task needs them.",
       wide: true,
     });
-    if (view.reused) return;
+    if (view.reused) {
+      if (typeof view.reload === "function") view.reload();
+      return;
+    }
     const body = h("div", { class: "stack tight" }, Studio.ui.loading("Loading skills…"));
     view.body.append(body);
 
@@ -11456,6 +11760,7 @@
         Studio.ui.render(body, Studio.ui.callout("danger", h("span", { text: error.message })));
       }
     }
+    view.reload = reload;
     view.footer.append(Studio.ui.button("Done", { kind: "primary", onclick: view.close }));
     reload();
   }
@@ -11499,7 +11804,7 @@
         ["Ctrl+`", "Toggle the terminal"],
         ["Ctrl+Shift+B", "Toggle the agent panel"],
         ["Ctrl+Alt+J", "Browse every thread across projects"],
-        ["Ctrl+Alt+Z", "Focus mode (editor only)"],
+        ["Ctrl+Alt+Z", "Focus mode (full-window IDE)"],
         ["Ctrl+= / Ctrl+- / Ctrl+0", "Editor font larger, smaller, reset"],
         ["Ctrl+Shift+?", "Show these shortcuts"],
       ]],
@@ -11611,7 +11916,7 @@
     add("Previous open tab", "Ctrl+PageUp", "chevron-left", project, () => stepTab(activeProject(), -1));
     add("Toggle the explorer", "Ctrl+B", "sidebar", ide, () => togglePane("sidebar"));
     add("Toggle the agent panel", "Ctrl+Shift+B", "chat", ide, () => togglePane("agent"));
-    add("Toggle focus mode", "Ctrl+Alt+Z · editor only", "fit", ide, toggleFocusMode, "zen panes");
+    add("Toggle focus mode", "Ctrl+Alt+Z · full window", "fit", ide, toggleFocusMode, "zen fullscreen");
     add("Toggle follow agent edits", "Action", "crosshair", ide, toggleFollowAgent, "follow changes");
     add("Increase the editor font", "Ctrl+=", "zoom-in", editor, () => setEditorFontSize(editorFontSize() + 1), "zoom text");
     add("Decrease the editor font", "Ctrl+-", "zoom-out", editor, () => setEditorFontSize(editorFontSize() - 1), "zoom text");
@@ -11831,7 +12136,7 @@
   }
 
   function scheduleOutline(project) {
-    if (!project || focusMode() || $("ide-outline-panel").classList.contains("hidden")) return;
+    if (!project || $("ide-outline-panel").classList.contains("hidden")) return;
     clearTimeout(outlineTimer);
     outlineTimer = setTimeout(() => {
       outlineTimer = null;
@@ -11841,7 +12146,7 @@
   }
 
   function markOutlineLine(line) {
-    if (focusMode() || !outlineElements.length) return;
+    if (!outlineElements.length) return;
     let low = 0;
     let high = outlineElements.length - 1;
     let found = -1;
@@ -11866,10 +12171,6 @@
   }
 
   function renderOutline(project) {
-    if (focusMode()) {
-      if (project) project.hiddenDirty = true;
-      return;
-    }
     if ($("ide-outline-panel").classList.contains("hidden")) return;
     const root = $("ide-outline");
     const filter = $("ide-outline-filter");
@@ -12519,11 +12820,8 @@
   function applyPrompt(text, promptMode) {
     const input = $("ide-message");
     input.value = text;
-    if (promptMode && promptMode !== state.mode && modeControl) {
-      state.mode = promptMode;
-      Studio.store.set("ide-mode", promptMode);
-      modeControl.select(promptMode, false);
-      updateModeBadge();
+    if (promptMode && promptMode !== modeFor(activeProject())) {
+      setAgentMode(promptMode);
     }
     onComposerInput();
     input.focus();
@@ -12865,16 +13163,16 @@
       }
       const body = {
         message: content,
-        mode: state.mode,
-        model: (isActive(project) ? $("ide-model").value : project.model) || state.model || "",
+        mode: modeFor(project),
+        model: project.model || state.model
+          || (isActive(project) ? $("ide-model").value : "") || "",
         profile: project.profile || "",
         active_file: project.activePath || "",
         context_files: project.open.map(tab => tab.path)
           .filter(path => path !== project.activePath).slice(0, 4),
         context: sessionContext(project),
-        max_steps: 40,
-        max_seconds: 3600,
         auto_continue: true,
+        autonomous: Boolean(project.autonomous),
         effort: project.effort || "",
         fast: Boolean(project.fast),
         attachments,
@@ -12889,11 +13187,14 @@
         const result = await api(`/api/ide/workspaces/${encodeURIComponent(project.id)}/runs`, { body });
         if (!viewAlive(project)) return;
         if (!project.session || !project.session.id) {
-          project.session = { id: result.session.id, title: result.session.title, transcript: [], changes: {} };
+          project.session = { id: result.session.id, title: result.session.title, transcript: [], changes: {},
+            mode: result.session.mode || body.mode };
           project.renderLimit = MAX_RENDERED_ENTRIES;
         }
         project.session.id = result.session.id;
         project.sessionId = result.session.id;
+        project.session.mode = result.session.mode || body.mode;
+        rememberTabMode(project, project.session.mode);
         updateSessionSummary(project, result.session);
         project.attachments = [];
         if (isActive(project)) {
@@ -12983,6 +13284,52 @@
     } finally {
       if (button) button.disabled = false;
     }
+  }
+
+  async function stopAfterStep(project) {
+    if (!project || !project.running || !project.runId) return false;
+    try {
+      await api(`/api/ide/runs/${encodeURIComponent(project.runId)}/stop-after-step`, { body: {} });
+      if (project.runBudget) project.runBudget.stopRequested = true;
+      setStatus(project, "Stopping after this step…");
+      renderRunStrip(project);
+      return true;
+    } catch (error) {
+      Studio.toast(error.message, "error");
+      return false;
+    }
+  }
+
+  async function switchRunAutonomous(project) {
+    if (!project) return false;
+    if (project.running && project.runId) {
+      try {
+        await api(`/api/ide/runs/${encodeURIComponent(project.runId)}/autonomous`, { body: {} });
+      } catch (error) {
+        Studio.toast(error.message, "error");
+        return false;
+      }
+    }
+    project.autonomous = true;
+    Studio.store.set(`ide-autonomous-${project.id}`, true);
+    if (project.runBudget) project.runBudget.autonomous = true;
+    renderCompose(project);
+    renderRunStrip(project);
+    setStatus(project, "Autonomous mode on.");
+    return true;
+  }
+
+  async function continueAfterBudget(project, autonomous = false) {
+    if (!project || project.running) return false;
+    if (autonomous) await switchRunAutonomous(project);
+    const sent = await sendMessage({
+      project,
+      message: "Continue the task from where you stopped. Resume from the current plan and do not restart the survey.",
+      attachments: [],
+      force: true,
+    });
+    if (!sent) Studio.toast("Could not start the continuation.", "error");
+    return sent;
   }
 
   async function editMessage(project, entry, article) {
@@ -13131,19 +13478,15 @@
     const sidebarOpen = !view.sidebar.collapsed;
     const agentOpen = !view.agent.collapsed;
     const focused = Boolean(state.focusMode);
-    $("ide-sidebar-toggle").setAttribute("aria-pressed", String(sidebarOpen && !focused));
-    $("ide-agent-toggle").setAttribute("aria-pressed", String(agentOpen && !focused));
-    $("ide-sidebar-toggle").title = focused
-      ? "Exit focus mode and show explorer (Ctrl+B)"
-      : view.sidebar.visible ? "Hide explorer (Ctrl+B)"
-        : sidebarOpen ? "Explorer folded for space (Ctrl+B)" : "Show explorer (Ctrl+B)";
+    $("ide-sidebar-toggle").setAttribute("aria-pressed", String(sidebarOpen));
+    $("ide-agent-toggle").setAttribute("aria-pressed", String(agentOpen));
+    $("ide-sidebar-toggle").title = view.sidebar.visible ? "Hide explorer (Ctrl+B)"
+      : sidebarOpen ? "Explorer folded for space (Ctrl+B)" : "Show explorer (Ctrl+B)";
     $("ide-sidebar-toggle").setAttribute("aria-label", $("ide-sidebar-toggle").title);
-    $("ide-agent-toggle").title = focused
-      ? "Exit focus mode and show agent panel (Ctrl+Shift+B)"
-      : view.agent.visible ? "Hide agent panel (Ctrl+Shift+B)"
-        : agentOpen ? "Agent panel folded for space (Ctrl+Shift+B)" : "Show agent panel (Ctrl+Shift+B)";
+    $("ide-agent-toggle").title = view.agent.visible ? "Hide agent panel (Ctrl+Shift+B)"
+      : agentOpen ? "Agent panel folded for space (Ctrl+Shift+B)" : "Show agent panel (Ctrl+Shift+B)";
     $("ide-agent-toggle").setAttribute("aria-label", $("ide-agent-toggle").title);
-    $("ide-agent-collapse").disabled = !agentOpen || focused;
+    $("ide-agent-collapse").disabled = !agentOpen;
     const focusButton = $("ide-editor-focus");
     if (focusButton) {
       focusButton.setAttribute("aria-pressed", String(focused));
@@ -13151,8 +13494,8 @@
         ? "Exit focus mode (Ctrl+Alt+Z)" : "Focus mode (Ctrl+Alt+Z)";
       focusButton.setAttribute("aria-label", focusButton.title);
     }
-    $("ide-sidebar-layout").disabled = focused;
-    $("ide-agent-layout").disabled = focused;
+    $("ide-sidebar-layout").disabled = false;
+    $("ide-agent-layout").disabled = false;
     const mode = view.mode === "auto"
       ? `Auto layout${view.stacked ? ", stacked" : ", side by side"}`
       : view.mode === "stacked" ? "Stacked layout" : "Side-by-side layout";
@@ -13628,6 +13971,31 @@
         hint: profile.description || (project.profile === profile.id ? "Current" : null),
         onSelect: () => {
           project.profile = profile.id;
+          if (profile.model) {
+            project.model = profile.model;
+            Studio.store.set(`ide-model-${project.id}`, profile.model);
+            if (isActive(project)) {
+              const select = $("ide-model");
+              if (select && Array.from(select.options || []).some(option => option.value === profile.model)) {
+                select.value = profile.model;
+                state.model = profile.model;
+              }
+            }
+          }
+          if (profile.effort !== undefined) {
+            project.effort = profile.effort || "";
+            Studio.store.set(`ide-effort-${project.id}`, project.effort);
+          }
+          if (profile.fast !== undefined) {
+            project.fast = Boolean(profile.fast);
+            Studio.store.set(`ide-fast-${project.id}`, project.fast);
+          }
+          if (profile.autonomous !== undefined) {
+            project.autonomous = Boolean(profile.autonomous);
+            Studio.store.set(`ide-autonomous-${project.id}`, project.autonomous);
+          }
+          renderCompose(project);
+          refreshContextPreview(project);
           Studio.toast(`Agent profile: ${profile.id}`, "success");
         },
       });
@@ -13636,6 +14004,452 @@
       items.push({ label: "Define profiles in Settings → agent_profiles", disabled: true });
     }
     Studio.overlay.menu(anchor, items, { label: "Agent profile", align: "end" });
+  }
+
+  /* -- remote servers and folders ------------------------------------------ */
+  async function waitForRemoteJob(jobId, onUpdate) {
+    for (let attempt = 0; attempt < 1440; attempt += 1) {
+      const data = await api(`/api/jobs/${encodeURIComponent(jobId)}`);
+      const job = data.job;
+      if (onUpdate) onUpdate(job);
+      if (["completed", "failed", "cancelled"].includes(job.status)) return job;
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
+    return null;
+  }
+
+  function remoteConnectionForm(remote, initial) {
+    const protocols = (remote.protocols || []).map(item => [item.id, item.label]);
+    const authOptions = [["agent", "SSH agent"], ["key", "Private key file"],
+      ["password", "Password"]];
+    const name = Studio.form.control({
+      type: "text", value: initial.name || "", placeholder: "Build server",
+      ariaLabel: "Connection name",
+    });
+    const protocol = Studio.form.control({
+      type: "select", value: initial.protocol || "ssh", options: protocols,
+      ariaLabel: "Protocol",
+    });
+    const host = Studio.form.control({
+      type: "text", value: initial.host || "", placeholder: "example.com or 192.0.2.5",
+      ariaLabel: "Host", spellcheck: false,
+    });
+    const port = Studio.form.control({
+      type: "number", value: initial.port || "", min: 1, max: 65535,
+      placeholder: "default", ariaLabel: "Port",
+    });
+    const username = Studio.form.control({
+      type: "text", value: initial.username || "", placeholder: "deploy",
+      ariaLabel: "Username", spellcheck: false,
+    });
+    const auth = Studio.form.control({
+      type: "select", value: initial.auth || "agent", options: authOptions,
+      ariaLabel: "SSH authentication",
+    });
+    const keyPath = Studio.form.control({
+      type: "text", value: initial.key_path || "",
+      placeholder: "~/.ssh/id_ed25519", spellcheck: false, ariaLabel: "Private key path",
+    });
+    const password = Studio.form.control({
+      type: "password", value: "", autocomplete: "new-password",
+      placeholder: initial.has_password ? "Stored; leave blank to keep" : "Password (write-only)",
+      ariaLabel: "Password",
+    });
+    const passphrase = Studio.form.control({
+      type: "password", value: "", autocomplete: "new-password",
+      placeholder: initial.has_passphrase ? "Stored; leave blank to keep" : "Passphrase (write-only)",
+      ariaLabel: "Key passphrase",
+    });
+    const basePath = Studio.form.control({
+      type: "text", value: initial.base_path || "",
+      placeholder: ". (login folder) or /srv/app", spellcheck: false,
+      ariaLabel: "Remote base folder",
+    });
+    const knownHosts = Studio.form.control({
+      type: "text", value: initial.known_hosts || "",
+      placeholder: "~/.ssh/known_hosts", spellcheck: false, ariaLabel: "Known hosts file",
+    });
+    const timeout = Studio.form.control({
+      type: "number", value: initial.timeout || "", min: 1, max: 300,
+      placeholder: "15", ariaLabel: "Connection timeout",
+    });
+    const strict = Studio.form.check({
+      label: "Verify host key", key: "strict_host_key",
+      value: initial.strict_host_key === undefined ? true : initial.strict_host_key,
+    });
+    const enabled = Studio.form.check({
+      label: "Enabled", key: "enabled",
+      value: initial.enabled === undefined ? true : initial.enabled,
+    });
+    const syncFtp = () => {
+      const ftp = ["ftp", "ftps"].includes(protocol.value);
+      if (ftp) auth.value = "password";
+      auth.disabled = ftp;
+    };
+    protocol.addEventListener("change", syncFtp);
+    syncFtp();
+    const hostGrid = h("div", { class: "form-grid three" },
+      Studio.ui.field("Protocol", protocol),
+      Studio.ui.field("Host", host),
+      Studio.ui.field("Port", port, "Defaults: 22 for SSH/SFTP/SCP, 21 for FTP/FTPS."));
+    const authGrid = h("div", { class: "form-grid" },
+      Studio.ui.field("Username", username),
+      Studio.ui.field("Authentication", auth,
+        "FTP always uses the password. Password/passphrase SSH needs paramiko; key and agent "
+        + "authentication use OpenSSH."));
+    const secretGrid = h("div", { class: "form-grid" },
+      Studio.ui.field("Password", password), Studio.ui.field("Key passphrase", passphrase));
+    const pathGrid = h("div", { class: "form-grid" },
+      Studio.ui.field("Private key", keyPath, "Required for key authentication."),
+      Studio.ui.field("Remote base folder", basePath,
+        "All paths are relative to this folder; it must exist on the server."),
+      Studio.ui.field("Known hosts file", knownHosts, "Optional; OpenSSH defaults apply when blank."),
+      Studio.ui.field("Timeout (seconds)", timeout));
+    const checks = h("div", { class: "row" }, strict, enabled);
+    return {
+      element: h("div", { class: "stack" },
+        hostGrid, authGrid, secretGrid, pathGrid, checks),
+      values() {
+        const payload = {
+          name: name.value.trim(), protocol: protocol.value, host: host.value.trim(),
+          username: username.value.trim(), auth: auth.value,
+          key_path: keyPath.value.trim(), base_path: basePath.value.trim(),
+          known_hosts: knownHosts.value.trim(),
+          strict_host_key: strict.querySelector("input").checked,
+          enabled: enabled.querySelector("input").checked,
+        };
+        if (port.value) payload.port = Number(port.value);
+        if (timeout.value) payload.timeout = Number(timeout.value);
+        if (password.value) payload.password = password.value;
+        if (passphrase.value) payload.passphrase = passphrase.value;
+        return payload;
+      },
+    };
+  }
+
+  function openRemotePanel() {
+    const view = Studio.overlay.modal({
+      key: "ide-remote",
+      title: "Remote servers and folders",
+      subtitle: "SSH, SFTP, SCP, FTP and FTPS. Remote folders open as local-speed mirrored workspaces.",
+      wide: true,
+    });
+    if (view.reused) return;
+    const statusLine = h("p", { class: "muted small", role: "status", text: "Loading remote state…" });
+    const notice = h("div", { class: "stack" });
+    const connectionsHost = h("div", { class: "ide-context-list" });
+    const formHost = h("div", { class: "stack" });
+    const workspacesHost = h("div", { class: "ide-context-list" });
+    const settingsHost = h("details", { class: "ide-context-details" },
+      h("summary", { class: "muted tiny", text: "Remote limits and behaviour" }));
+    view.body.append(
+      notice, statusLine,
+      h("h3", { class: "ide-context-heading", text: "Connections" }), connectionsHost,
+      formHost,
+      h("h3", { class: "ide-context-heading", text: "Remote workspaces" }), workspacesHost,
+      settingsHost);
+    let remote = null;
+    let editing = null;
+    let settingsBuilt = false;
+
+    async function refresh() {
+      remote = await api("/api/remote");
+      paintNotice();
+      paintConnections();
+      paintWorkspaces();
+    }
+
+    function paintNotice() {
+      Studio.ui.render(notice);
+      if (!remote.enabled) {
+        notice.append(h("p", { class: "help",
+          text: "Remote access is disabled in Settings (remote.enabled). Connections stay saved but cannot connect." }));
+      }
+      if (!remote.binaries || !remote.binaries.sftp || !remote.binaries.ssh) {
+        notice.append(h("p", { class: "help",
+          text: "OpenSSH client tools (ssh/sftp/scp) were not found on PATH. Install OpenSSH or use FTP/FTPS." }));
+      }
+      if (!remote.binaries || !remote.binaries.paramiko) {
+        notice.append(h("p", { class: "help",
+          text: "Password or passphrase SSH needs the optional paramiko package (pip install paramiko). Key and ssh-agent connections work with OpenSSH alone." }));
+      }
+      if (!remote.os_access) {
+        notice.append(h("p", { class: "help",
+          text: "Remote commands and the agent's remote tools require OS access in Settings (allow_os_access)." }));
+      }
+    }
+
+    function paintConnections() {
+      Studio.ui.render(connectionsHost);
+      const connections = remote.connections || [];
+      if (!connections.length) {
+        connectionsHost.append(h("p", { class: "help",
+          text: "No connections yet. Add a server below to browse its files or open a remote folder." }));
+      }
+      for (const connection of connections) {
+        const target = h("div", { class: "muted tiny truncate",
+          text: `${connection.protocol}://${connection.username ? `${connection.username}@` : ""}${connection.host}:${connection.port}` });
+        const base = h("div", { class: "muted tiny truncate",
+          text: `Base: ${connection.base_path || "."}${connection.has_password ? " · password stored" : ""}${connection.has_passphrase ? " · passphrase stored" : ""}` });
+        const openButton = Studio.ui.button("Open folder…", { small: true, kind: "primary",
+          disabled: connection.enabled === false,
+          onclick: event => Studio.run(async () => {
+            const path = await Studio.prompt({
+              title: `Open a folder on ${connection.name}`,
+              label: "Remote folder (relative to base; blank opens the base folder)",
+              value: "", placeholder: "project/app", confirmLabel: "Open",
+            });
+            if (path === null) return;
+            statusLine.textContent = `Opening ${path || connection.base_path || "."}…`;
+            const opened = await api("/api/remote/workspaces", {
+              body: { connection_id: connection.id, path: path.trim(), sync: true },
+            });
+            if (opened.sync && opened.sync.job) {
+              const job = await waitForRemoteJob(opened.sync.job.id, current => {
+                const percent = current.progress ? Math.round(current.progress.percent || 0) : 0;
+                statusLine.textContent = `${current.stage || "Syncing"} ${percent}%`;
+              });
+              if (!job) throw new Error("The initial sync did not finish in time.");
+              if (job.status !== "completed") throw new Error(job.error || "The initial sync failed.");
+            }
+            await refresh();
+            state.loaded = false;
+            await loadOverview({ restore: false });
+            await openProject(opened.workspace.id);
+            view.close();
+            Studio.toast(`Opened remote folder ${opened.workspace.name}.`, "success");
+          }, event.currentTarget) });
+        const testButton = Studio.ui.button("Test", { small: true,
+          onclick: event => Studio.run(async () => {
+            statusLine.textContent = `Testing ${connection.name}…`;
+            const result = await api(
+              `/api/remote/connections/${encodeURIComponent(connection.id)}/test`, { body: {} });
+            statusLine.textContent = `${connection.name}: connected in ${Math.round(result.latency_ms)} ms · base ${result.base_path} · ${result.entries} entries`;
+            Studio.toast(`${connection.name} is reachable.`, "success");
+          }, event.currentTarget) });
+        const editButton = Studio.ui.button("Edit", { small: true,
+          onclick: () => { editing = connection; buildForm(connection); } });
+        const deleteButton = Studio.ui.button("Delete", { small: true, kind: "danger",
+          onclick: event => Studio.run(async () => {
+            const url = `/api/remote/connections/${encodeURIComponent(connection.id)}`;
+            let remove = await Studio.confirm({
+              title: `Delete ${connection.name}?`, message: "The saved credentials are removed.",
+              confirmLabel: "Delete connection", danger: true,
+            });
+            if (!remove) return;
+            try {
+              await api(url, { method: "DELETE" });
+            } catch (error) {
+              if (error.status !== 409) throw error;
+              remove = await Studio.confirm({
+                title: "Connection is used by a remote workspace",
+                message: `${error.message} Delete it anyway? Mirrored workspaces stay local.`,
+                confirmLabel: "Delete anyway", danger: true,
+              });
+              if (!remove) return;
+              await api(url + "?force=1", { method: "DELETE" });
+            }
+            if (editing && editing.id === connection.id) { editing = null; buildForm(null); }
+            await refresh();
+            Studio.toast(`Deleted ${connection.name}.`, "success");
+          }, event.currentTarget) });
+        const badges = h("div", { class: "row" },
+          connection.enabled === false ? Studio.ui.badge("disabled", "warning") : null,
+          connection.protocol === "ftp" || connection.protocol === "ftps"
+            ? Studio.ui.badge(connection.protocol, "accent") : null);
+        connectionsHost.append(h("div", { class: "ide-context-row" },
+          h("div", { class: "grow" },
+            h("div", { class: "row between" }, h("strong", { text: connection.name }), badges),
+            target, base),
+          h("div", { class: "row" }, openButton, testButton, editButton, deleteButton)));
+      }
+    }
+
+    function buildForm(connection) {
+      editing = connection;
+      Studio.ui.render(formHost);
+      const form = remoteConnectionForm(remote || { protocols: [], auth_methods: [] }, connection || {});
+      const saveButton = Studio.ui.button(connection ? "Save changes" : "Add connection", {
+        small: true, kind: "primary",
+        onclick: event => Studio.run(async () => {
+          const payload = form.values();
+          const result = connection
+            ? await api(`/api/remote/connections/${encodeURIComponent(connection.id)}`, {
+              method: "PUT", body: payload })
+            : await api("/api/remote/connections", { body: payload });
+          Studio.toast(`Saved ${result.connection.name}.`, "success");
+          editing = null;
+          await refresh();
+          buildForm(null);
+        }, event.currentTarget),
+      });
+      const buttons = [saveButton];
+      if (connection) {
+        buttons.push(Studio.ui.button("Cancel", { small: true,
+          onclick: () => { editing = null; buildForm(null); } }));
+      }
+      formHost.append(h("div", { class: "card" },
+        h("h3", { class: "ide-context-heading",
+          text: connection ? `Edit ${connection.name}` : "Add a connection" }),
+        form.element, h("div", { class: "row" }, buttons)));
+    }
+
+    function buildSettings() {
+      const cfg = remote.settings || {};
+      const enabled = Studio.form.check({
+        label: "Enable remote connections", key: "enabled", value: cfg.enabled !== false });
+      const strict = Studio.form.check({
+        label: "Verify SSH host keys by default", key: "strict_host_key",
+        value: cfg.strict_host_key !== false });
+      const auto = Studio.form.check({
+        label: "Auto-sync new remote workspaces", key: "auto_sync",
+        value: cfg.auto_sync !== false });
+      const connect = Studio.form.control({
+        type: "number", value: cfg.connect_timeout || 15, min: 1, max: 300,
+        ariaLabel: "Connect timeout seconds" });
+      const command = Studio.form.control({
+        type: "number", value: cfg.command_timeout || 120, min: 1, max: 600,
+        ariaLabel: "Command timeout seconds" });
+      const transfer = Studio.form.control({
+        type: "number", value: cfg.max_transfer_bytes || 33554432, min: 1024,
+        max: 1073741824, ariaLabel: "Maximum transfer bytes" });
+      const entries = Studio.form.control({
+        type: "number", value: cfg.max_tree_entries || 10000, min: 100, max: 100000,
+        ariaLabel: "Maximum tree entries" });
+      const save = Studio.ui.button("Save remote settings", {
+        small: true, kind: "primary",
+        onclick: event => Studio.run(async () => {
+          const payload = {
+            enabled: enabled.querySelector("input").checked,
+            strict_host_key: strict.querySelector("input").checked,
+            auto_sync: auto.querySelector("input").checked,
+            connect_timeout: Number(connect.value),
+            command_timeout: Number(command.value),
+            max_transfer_bytes: Number(transfer.value),
+            max_tree_entries: Number(entries.value),
+          };
+          await api("/api/settings", { method: "PUT", body: { remote: payload } });
+          await refresh();
+          Studio.toast("Remote settings saved.", "success");
+        }, event.currentTarget),
+      });
+      settingsHost.append(h("div", { class: "stack" },
+        h("div", { class: "row" }, enabled, strict, auto),
+        h("div", { class: "form-grid" },
+          Studio.ui.field("Connect timeout (s)", connect),
+          Studio.ui.field("Command timeout (s)", command),
+          Studio.ui.field("Max transfer bytes", transfer),
+          Studio.ui.field("Max tree entries", entries)),
+        h("div", { class: "row" }, save)));
+      settingsBuilt = true;
+    }
+
+    function paintWorkspaces() {
+      Studio.ui.render(workspacesHost);
+      const workspaces = remote.workspaces || [];
+      if (!workspaces.length) {
+        workspacesHost.append(h("p", { class: "help",
+          text: "No remote workspaces yet. Use Open folder on a connection to mirror one into the IDE." }));
+      }
+      for (const workspace of workspaces) {
+        const info = workspace.remote || {};
+        const status = workspace.remote_status || {};
+        const conflicts = (status.pending_conflicts || []).length;
+        const syncButton = (label, direction) => Studio.ui.button(label, {
+          small: true,
+          disabled: Boolean(status.connection_missing),
+          onclick: event => Studio.run(async () => {
+            statusLine.textContent = `${workspace.name}: starting ${label.toLowerCase()}…`;
+            const accepted = await api(
+              `/api/remote/workspaces/${encodeURIComponent(workspace.id)}/sync`,
+              { body: { direction, conflict: "skip" } });
+            let summary = accepted.result;
+            if (accepted.job) {
+              const job = await waitForRemoteJob(accepted.job.id, current => {
+                const percent = current.progress ? Math.round(current.progress.percent || 0) : 0;
+                statusLine.textContent = `${workspace.name}: ${current.stage || "Syncing"} ${percent}%`;
+              });
+              if (!job) throw new Error("The sync did not finish in time.");
+              if (job.status !== "completed") throw new Error(job.error || "The sync failed.");
+              summary = job.result || {};
+            }
+            const notes = [];
+            if (summary.downloaded) notes.push(`${summary.downloaded} downloaded`);
+            if (summary.uploaded) notes.push(`${summary.uploaded} uploaded`);
+            if (summary.deleted_local || summary.deleted_remote) {
+              notes.push(`${summary.deleted_local + summary.deleted_remote} deleted`);
+            }
+            const conflictCount = (summary.conflicts || []).length;
+            const errorCount = (summary.errors || []).length;
+            if (conflictCount) notes.push(`${conflictCount} conflicts`);
+            if (errorCount) notes.push(`${errorCount} errors`);
+            statusLine.textContent = `${workspace.name}: ${notes.join(", ") || "already in sync"}`;
+            Studio.toast(statusLine.textContent,
+              conflictCount || errorCount ? "info" : "success");
+            const project = activeProject();
+            if (project && project.id === workspace.id) {
+              await refreshTree(project, { deep: true });
+            }
+            await refresh();
+          }, event.currentTarget),
+        });
+        const autoButton = Studio.ui.button(
+          info.auto_sync === false ? "Auto-sync off" : "Auto-sync on", {
+            small: true,
+            onclick: event => Studio.run(async () => {
+              await api(`/api/remote/workspaces/${encodeURIComponent(workspace.id)}`, {
+                method: "PUT", body: { auto_sync: info.auto_sync === false },
+              });
+              await refresh();
+            }, event.currentTarget),
+          });
+        const detachButton = Studio.ui.button("Detach", { small: true, kind: "danger",
+          onclick: event => Studio.run(async () => {
+            const ok = await Studio.confirm({
+              title: `Detach ${workspace.name}?`,
+              message: "The local mirror stays as a normal project; remote syncing stops.",
+              confirmLabel: "Detach", danger: true,
+            });
+            if (!ok) return;
+            await api(`/api/remote/workspaces/${encodeURIComponent(workspace.id)}/detach`,
+              { body: {} });
+            state.loaded = false;
+            await loadOverview({ restore: false });
+            await refresh();
+            Studio.toast(`${workspace.name} is now a local project.`, "success");
+          }, event.currentTarget) });
+        const details = [
+          `${status.connection_name || info.connection_id || "connection"}${info.path ? ` · ${info.path}` : " · base folder"}`,
+          `${status.files_tracked || 0} tracked`,
+          status.synced_at ? `synced ${format.ago(status.synced_at)}` : "not synced yet",
+        ];
+        workspacesHost.append(h("div", { class: "ide-context-row" },
+          h("div", { class: "grow" },
+            h("div", { class: "row between" },
+              h("strong", { text: workspace.name }),
+              h("div", { class: "row" },
+                conflicts ? Studio.ui.badge(`${conflicts} conflict${conflicts === 1 ? "" : "s"}`, "warning") : null,
+                status.connection_missing ? Studio.ui.badge("connection missing", "warning") : null)),
+            h("div", { class: "muted tiny truncate", text: details.filter(Boolean).join(" · ") }),
+            status.last_auto_error
+              ? h("div", { class: "muted tiny truncate", title: status.last_auto_error,
+                text: `Auto-sync: ${status.last_auto_error}` }) : null),
+          h("div", { class: "row" },
+            Studio.ui.button("Open", { small: true, kind: "primary",
+              onclick: () => { view.close(); openProject(workspace.id); } }),
+            syncButton("Pull", "pull"), syncButton("Push", "push"), syncButton("Sync", "both"),
+            autoButton, detachButton)));
+      }
+    }
+
+    void Studio.run(async () => {
+      await refresh();
+      buildForm(null);
+      if (!settingsBuilt) buildSettings();
+      statusLine.textContent = remote.enabled
+        ? `${(remote.connections || []).length} connection(s), ${(remote.workspaces || []).length} remote workspace(s).`
+        : "Remote access is disabled in Settings.";
+    });
   }
 
   function openIdeMenu(anchor) {
@@ -13660,6 +14474,8 @@
           const button = $("ide-agent-assign");
           if (button) openAssignProjectMenu(button, state.active);
         } },
+      { label: "Remote servers and folders…", icon: "server",
+        onSelect: openRemotePanel },
       { label: "Revert session edits…", icon: "undo", danger: true,
         disabled: !project || running || !hasRevertableChanges(project),
         onSelect: revertSession },
@@ -13711,29 +14527,6 @@
     ], { label: "More IDE actions", align: "end" });
   }
 
-  function renderHiddenPanes(project) {
-    if (!project || !isActive(project)) return;
-    project.hiddenDirty = false;
-    renderTree(project);
-    renderSessions(project);
-    renderTranscript(project);
-    renderPlan(project);
-    renderContext(project);
-    renderCompose(project);
-    renderChangeReview(project);
-    renderSelectionBar(project);
-    renderOutline(project);
-    updateBusy(project);
-    updateWorkspaceState();
-    updateJumpButton(project);
-    markOutlineCursor(activeTab(project));
-    if (!project.live && (project.liveText.trim() || project.liveReasoning.trim())) {
-      showLive(project);
-    }
-    if (project.reviewExpanded && project.reviewExpanded.size && !project.reviewData) {
-      scheduleChangeReview(project);
-    }
-  }
 
   function clearAgentPanel() {
     const status = "Open a project to give the agent a workspace.";
@@ -13741,6 +14534,7 @@
     $("ide-agent-status").title = status;
     $("ide-run-badge").classList.add("hidden");
     $("ide-stop").classList.add("hidden");
+    $("ide-run-strip").classList.add("hidden");
     for (const id of ["ide-queue", "ide-attachments", "ide-plan", "ide-compact-banner",
       "ide-slash-menu"]) {
       const node = $(id);
@@ -13860,6 +14654,7 @@
         "ide-context-add": "pin",
         "ide-prompt-menu": "sparkle", "ide-delete-session": "trash", "ide-search-run": "search",
         "ide-use-selection": "edit", "ide-image": "paperclip", "ide-fast": "bolt",
+        "ide-autonomous": "refresh",
         "ide-compose-expand": "fit",
         "ide-terminal-ai": "sparkle",
         "ide-3d-close": "x",
@@ -13878,14 +14673,10 @@
       });
       sidebarTabs.select("files", false);
       modeControl = Studio.ui.segmented($("ide-mode"), value => {
-        state.mode = value;
-        Studio.store.set("ide-mode", value);
-        updateModeBadge();
-        const project = activeProject();
-        if (project) refreshContextPreview(project);
+        setAgentMode(value);
       });
-      if (!["ask", "edit", "auto"].includes(state.mode)) state.mode = "edit";
-      modeControl.select(state.mode, false);
+      if (!MODES.includes(state.mode)) state.mode = "edit";
+      modeControl.select(modeFor(activeProject()), false);
       updateModeBadge();
       updateFollowControl();
 
@@ -13917,6 +14708,7 @@
           project.model = state.model;
           Studio.store.set(`ide-model-${project.id}`, state.model);
           refreshContextPreview(project);
+          renderAttachments(project);
         }
       });
       $("ide-quick-open").addEventListener("click", openQuickOpen);
@@ -14070,6 +14862,14 @@
         Studio.store.set(`ide-fast-${project.id}`, project.fast);
         renderCompose(project);
       });
+      $("ide-autonomous").addEventListener("click", () => {
+        const project = activeProject();
+        if (!project) return;
+        project.autonomous = !project.autonomous;
+        Studio.store.set(`ide-autonomous-${project.id}`, project.autonomous);
+        renderCompose(project);
+        Studio.toast(`Autonomous mode ${project.autonomous ? "on" : "off"}.`, "info");
+      });
       $("ide-message").addEventListener("paste", event => {
         const project = activeProject();
         const files = Array.from(event.clipboardData && event.clipboardData.files || []);
@@ -14140,6 +14940,7 @@
       $("ide-status-problems").addEventListener("click", () => openFileProblems(activeProject()));
       $("ide-send").addEventListener("click", sendMessage);
       $("ide-stop").addEventListener("click", () => stopRun(activeProject()));
+      $("ide-run-stop-step").addEventListener("click", () => { void stopAfterStep(activeProject()); });
       $("ide-message").addEventListener("input", onComposerInput);
       $("ide-session-title-edit").addEventListener("click", () => startTitleEdit(activeProject()));
       $("ide-session-title").addEventListener("dblclick", () => startTitleEdit(activeProject()));

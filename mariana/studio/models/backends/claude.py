@@ -216,7 +216,9 @@ def stream(gateway, entry, request):
             # One breakpoint after the tool block caches tools + system together.
             tools = [*tools[:-1], {**tools[-1], "cache_control": {"type": "ephemeral"}}]
         arguments["tools"] = tools
-    effort = request.options.get("effort")
+    effort = request.options.get("effort") or request.options.get("reasoning_effort")
+    if effort == "minimal":
+        effort = "low"
     if effort in EFFORT_LEVELS:
         arguments["output_config"] = {"effort": effort}
     if request.options.get("show_reasoning"):

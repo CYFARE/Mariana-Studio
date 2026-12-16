@@ -147,3 +147,39 @@ def test_relative_command_resolves_against_the_configured_cwd(tmp_path, monkeypa
         assert started["tools"][0]["name"] == "echo"
     finally:
         manager.close()
+
+
+def test_chat_exposes_and_runs_mcp_tools(tmp_path):
+    import json
+
+    from mariana.studio.chat_solo import ChatSolo
+    from tests.test_studio_chat_solo import SoloGateway, chat_config, read_events
+
+    class FakeMcp:
+        def __init__(self):
+            self.calls = []
+
+        def tools(self):
+            return [{
+                "id": "mcp:fake:echo", "type": "mcp:fake:echo", "label": "Echo",
+                "description": "Echo text back", "params": [{"key": "text", "type": "text"}],
+            }]
+
+        def call_tool(self, name, arguments=None):
+            self.calls.append((name, arguments))
+            return {"content": [{"type": "text", "text": f"echo: {arguments.get('text')}"}],
+                    "is_error": False}
+
+    mcp = FakeMcp()
+    gateway = SoloGateway([
+        json.dumps({"tool": "mcp:fake:echo", "input": {"text": "hello"}}),
+        json.dumps({"final": "Echoed."}),
+    ])
+    chat = ChatSolo(tmp_path, gateway, mcp=mcp)
+    events = read_events(chat, chat_config(
+        chat_id="chat-mcp001", tools={"files": True}))
+    assert events[-1]["type"] == "done"
+    assert mcp.calls == [("mcp:fake:echo", {"text": "hello"})]
+    prepared = chat.prepare(chat_config(chat_id="chat-mcp001", tools={"files": True}))
+    assert "mcp:fake:echo" in [tool["id"] for tool in prepared.tools]
+    assert "mcp:fake:echo" in prepared.system

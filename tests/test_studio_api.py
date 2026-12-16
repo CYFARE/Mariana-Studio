@@ -62,10 +62,10 @@ def test_ide_opens_a_folder_in_place_over_http(api):
 def test_amp_protocol_workflow(api):
     _, base, _ = api
     protocol = request(base + "/api/agents/protocol")
-    assert protocol["protocol"] == "AMP" and protocol["version"] == "1.22"
+    assert protocol["protocol"] == "AMP" and protocol["version"] == "1.25"
     assert "assistant_delta" in protocol["event_types"]
     assert "reasoning_delta" in protocol["event_types"]
-    assert protocol["aml_version"] == "1.22"
+    assert protocol["aml_version"] == "1.25"
     assert protocol["tool_calling"]["formats"] == ["json", "dsml", "native"]
     assert "swarm" in protocol["node_types"]
     assert protocol["swarm"]["node_type"] == "swarm"
@@ -433,3 +433,17 @@ def test_system_overview_and_route_index(api):
             ("GET", "/api/system/events")} <= index
     assert all(route["summary"] for route in routes), [r for r in routes if not r["summary"]]
     assert len(index) == len(routes)  # no route is registered twice
+
+
+def test_system_inventory_route_serves_overview_tools_and_flatpaks(api):
+    _, base, _root = api
+    overview = request(base + "/api/system/inventory")
+    assert overview["section"] == "overview"
+    assert overview["system"]["os"]["system"]
+    assert overview["tools"]["count"] >= 0 and "display" in overview
+    tools = request(base + "/api/system/inventory?section=tools&query=python&limit=5")
+    assert tools["section"] == "tools" and "matches" in tools["tools"]
+    flatpaks = request(base + "/api/system/inventory?section=flatpaks")
+    assert "flatpaks" in flatpaks and "apps" in flatpaks["flatpaks"]
+    status, error = request_error(base + "/api/system/inventory?section=bogus")
+    assert status == 400 and "section" in error["error"]

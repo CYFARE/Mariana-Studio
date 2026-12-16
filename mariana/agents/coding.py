@@ -28,6 +28,7 @@ import shlex
 import shutil
 import sqlite3
 import struct
+import sys
 import tarfile
 import zipfile
 from pathlib import Path
@@ -489,7 +490,11 @@ def analyze_image(path: Path | str, *, ocr: bool = False) -> dict:
         from PIL import Image, ImageStat
     except ImportError:
         analysis["pixel_statistics"] = False
-        analysis["reason"] = "Install Pillow (`pip install pillow`) for brightness and colour analysis"
+        analysis["reason"] = (
+            "Pillow is not importable in this Python ("
+            f"{sys.executable}); install it with `{sys.executable} -m pip install "
+            "pillow` for brightness and colour analysis"
+        )
     else:
         try:
             with Image.open(io.BytesIO(payload)) as image:

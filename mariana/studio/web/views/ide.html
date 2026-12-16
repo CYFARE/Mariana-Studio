@@ -250,6 +250,19 @@
         <div id="ide-plan" class="ide-plan hidden"></div>
         <section id="ide-change-review" class="ide-change-review hidden" aria-label="Files changed by this conversation"></section>
         <div class="ide-transcript-wrap">
+          <div id="ide-run-strip" class="ide-run-strip hidden" role="status" aria-live="polite">
+            <span class="ide-run-strip-item ide-run-strip-steps">
+              <span class="ide-run-strip-label">Step</span>
+              <span id="ide-run-steps" class="numeric">0 / 0</span>
+            </span>
+            <span id="ide-run-auto" class="ide-run-strip-item muted tiny"></span>
+            <span id="ide-run-tool" class="ide-run-strip-item ide-run-strip-tool truncate"></span>
+            <span class="spacer"></span>
+            <span id="ide-run-context" class="ide-run-strip-item muted tiny numeric"></span>
+            <span id="ide-run-elapsed" class="ide-run-strip-item muted tiny numeric" title="Elapsed time">0:00</span>
+            <button id="ide-run-stop-step" class="button small ghost ide-run-strip-action" type="button"
+              title="Stop after the current step finishes">Stop after step</button>
+          </div>
           <div id="ide-3d-graph" class="ide-3d-graph hidden" role="group" aria-label="3D Agents graph">
             <canvas id="ide-3d-canvas" class="ide-3d-canvas" tabindex="0" role="application"
               aria-label="Interactive 3D graph of the agent run"
@@ -326,6 +339,7 @@
               <span class="ide-action-sep" aria-hidden="true"></span>
               <select id="ide-effort" class="ide-effort" aria-label="Reasoning effort" title="Reasoning effort">
                 <option value="">Effort: auto</option>
+                <option value="none">Off (no thinking)</option>
                 <option value="low">Low</option>
                 <option value="medium">Medium</option>
                 <option value="high">High</option>
@@ -334,6 +348,9 @@
               </select>
               <button id="ide-fast" class="icon-button small" type="button" aria-label="Fast mode"
                 aria-pressed="false" title="Fast mode when the provider supports it"></button>
+              <button id="ide-autonomous" class="icon-button small" type="button"
+                aria-label="Autonomous mode" aria-pressed="false"
+                title="Autonomous mode: keep working without asking, auto-approve confirm-gated tools, roll step/time budgets and resume after a restart"></button>
             </div>
             <span class="spacer"></span>
             <div class="ide-compose-group ide-compose-send">

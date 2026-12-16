@@ -93,6 +93,12 @@ def test_profiles_are_validated_and_kept(tmp_path):
         store.update({"agent_profiles": {"Not A Name": {}}})
     with pytest.raises(BadRequestError, match="permission_default"):
         store.update({"agent_profiles": {"review": {"permission_default": "maybe"}}})
+    autonomous = store.update({"agent_profiles": {
+        "unattended": {"autonomous": True, "effort": "max"},
+    }})
+    assert autonomous["agent_profiles"]["unattended"]["autonomous"] is True
+    quiet = store.update({"agent_profiles": {"quiet": {"effort": "none"}}})
+    assert quiet["agent_profiles"]["quiet"]["effort"] == "none"
 
 
 def test_compaction_and_instruction_settings_are_clamped_at_the_boundary(tmp_path):
@@ -612,3 +618,126 @@ def test_settings_view_removing_a_new_command_row_drops_it_from_state():
 })();
 """)
     assert result == {"rows": 0, "ids": []}
+
+
+def test_argv_permission_rules_are_validated_and_preserved(tmp_path):
+    store = SettingsStore(tmp_path)
+    updated = store.update({"tool_permissions": {
+        "default": "confirm",
+        "tools": {"shell.exec": {
+            "default": "confirm",
+            "always_allow": [{"argv": ["git", "push"]}, ["npm", "test"]],
+            "always_deny": [{"argv": ["rm", "-rf"], "case_sensitive": True}],
+        }},
+    }})
+    rules = updated["tool_permissions"]["tools"]["shell.exec"]
+    assert rules["always_allow"][0] == {"argv": ["git", "push"], "case_sensitive": False}
+    assert rules["always_allow"][1]["argv"] == ["npm", "test"]
+    assert rules["always_deny"][0]["case_sensitive"] is True
+    with pytest.raises(BadRequestError, match="cannot be always allowed"):
+        store.update({"tool_permissions": {"tools": {"shell.exec": {
+            "always_allow": [{"argv": ["bash"]}]}}}})
+    with pytest.raises(BadRequestError, match="whitespace"):
+        store.update({"tool_permissions": {"tools": {"shell.exec": {
+            "always_deny": [{"argv": ["git push"]}]}}}})
+    with pytest.raises(BadRequestError, match="unknown keys"):
+        store.update({"tool_permissions": {"tools": {"shell.exec": {
+            "always_deny": [{"argv": ["git"], "extra": 1}]}}}})
+
+
+def test_new_control_sections_are_validated_and_bounded(tmp_path):
+    store = SettingsStore(tmp_path)
+    settings = store.get()
+    for key in ("tool_rag", "approvals", "model_failover", "notifications",
+                "traffic", "side_questions", "lessons", "llm_telemetry",
+                "sandbox", "secrets", "browser"):
+        assert isinstance(settings[key], dict), key
+    updated = store.update({
+        "tool_rag": {"enabled": True, "top_k": 8, "min_catalog": 12},
+        "approvals": {"judge_enabled": True, "judge_model": "tiny", "turbo": False,
+                      "remote_expiry_seconds": 600},
+        "model_failover": {"enabled": True, "models": ["a", "b"], "soft_trip": 2},
+        "traffic": {"max_exchanges": 1000, "max_body_bytes": 4096},
+        "side_questions": {"max_concurrent": 2, "timeout_seconds": 30},
+        "lessons": {"mode": "shadow", "max_items": 50},
+        "llm_telemetry": {"record_bodies": True, "retention_days": 7},
+        "sandbox": {"mode": "auto", "env_allow": ["custom_key"],
+                    "network_allow": ["*.example.com"], "network_deny": ["bad.test"],
+                    "memory_mb": 1024},
+        "browser": {"profile_scope": "workspace", "takeover_seconds": 120},
+    })
+    assert updated["tool_rag"]["top_k"] == 8
+    assert updated["approvals"]["judge_model"] == "tiny"
+    assert updated["model_failover"]["models"] == ["a", "b"]
+    assert updated["traffic"]["max_exchanges"] == 1000
+    assert updated["lessons"]["mode"] == "shadow"
+    assert updated["sandbox"]["env_allow"] == ["CUSTOM_KEY"]
+    assert updated["browser"]["profile_scope"] == "workspace"
+    for bad in ({"tool_rag": {"top_k": 0}}, {"lessons": {"mode": "always"}},
+                {"sandbox": {"mode": "docker"}},
+                {"browser": {"profile_scope": "global"}}):
+        with pytest.raises(BadRequestError):
+            store.update(bad)
+    with pytest.raises(BadRequestError, match="unknown keys"):
+        store.update({"traffic": {"unknown": 1}})
+
+
+def test_notification_secrets_are_redacted_and_kept_on_update(tmp_path):
+    from mariana.studio.settings import redact
+
+    store = SettingsStore(tmp_path)
+    store.update({"notifications": {
+        "enabled": True,
+        "channels": [{
+            "id": "ops", "name": "Ops", "kind": "slack", "enabled": True,
+            "events": ["run_finished", "approval_requested"],
+            "config": {"webhook_url": "https://hooks.example/secret",
+                       "channel": "#builds"},
+        }],
+        "telegram_bridge": {"enabled": True, "token": "bot-token-123",
+                            "allowed_chats": ["123"], "poll_seconds": 5},
+    }})
+    visible = redact(store.get())
+    channel = visible["notifications"]["channels"][0]
+    assert "webhook_url" not in channel["config"]
+    assert channel["has_webhook_url"] is True
+    assert channel["config"]["channel"] == "#builds"
+    assert visible["notifications"]["telegram_bridge"]["has_token"] is True
+    assert "token" not in visible["notifications"]["telegram_bridge"]
+    assert "bot-token-123" not in json.dumps(visible)
+    # Echoing the redacted document back keeps the stored secrets.
+    echoed = visible["notifications"]
+    echoed["channels"][0]["config"]["channel"] = "#renamed"
+    updated = store.update({"notifications": echoed})
+    assert updated["notifications"]["channels"][0]["config"]["webhook_url"] == \
+        "https://hooks.example/secret"
+    assert updated["notifications"]["telegram_bridge"]["token"] == "bot-token-123"
+
+
+def test_settings_secrets_are_encrypted_at_rest_and_decrypted_on_load(tmp_path, monkeypatch):
+    monkeypatch.delenv("MARIANA_SECRET_KEY", raising=False)
+    store = SettingsStore(tmp_path)
+    store.update({"team": {"turn_credential": "turn-secret"},
+                  "mcp_servers": [{"id": "docs", "command": "server",
+                                    "env": {"API_TOKEN": "mcp-secret"}}]})
+    raw = (tmp_path / "agent-workspace" / "settings.json").read_text(encoding="utf-8")
+    assert "turn-secret" not in raw and "mcp-secret" not in raw
+    assert raw.count("enc:v1:") >= 2
+    loaded = SettingsStore(tmp_path)
+    assert loaded.get()["team"]["turn_credential"] == "turn-secret"
+    assert loaded.get()["mcp_servers"][0]["env"]["API_TOKEN"] == "mcp-secret"
+
+
+def test_profiles_accept_dynamic_budget_overrides(tmp_path):
+    store = SettingsStore(tmp_path)
+    updated = store.update({"agent_profiles": {
+        "careful": {"model": "wide-model", "max_steps": 64, "max_seconds": 1800},
+    }})
+    profile = updated["agent_profiles"]["careful"]
+    assert profile["max_steps"] == 64 and profile["max_seconds"] == 1800
+    with pytest.raises(BadRequestError, match="max_steps must be between"):
+        store.update({"agent_profiles": {"careful": {"max_steps": 0}}})
+    with pytest.raises(BadRequestError, match="max_seconds must be between"):
+        store.update({"agent_profiles": {"careful": {"max_seconds": 5}}})
+    with pytest.raises(BadRequestError, match="max_steps must be a number"):
+        store.update({"agent_profiles": {"careful": {"max_steps": "many"}}})

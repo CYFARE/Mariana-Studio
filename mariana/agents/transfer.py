@@ -37,6 +37,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from .envguard import sanitize_environment
+
 CHUNK = 1 << 20
 MIN_SEGMENT = 256 * 1024
 MAX_CONNECTIONS = 16
@@ -335,11 +337,13 @@ def _help_key(binary: Path, name: str) -> tuple[str, str, int] | None:
 
 def _help_output(binary, arguments: tuple[str, ...],
                  timeout: float = HELP_TIMEOUT) -> str:
+    environment = sanitize_environment(os.environ,
+                                       extra={"LC_ALL": "C", "LANG": "C"})
     try:
         result = subprocess.run(
             [str(binary), *arguments], stdin=subprocess.DEVNULL, capture_output=True,
             text=True, encoding="utf-8", errors="replace", timeout=timeout,
-            check=False, env={**os.environ, "LC_ALL": "C", "LANG": "C"},
+            check=False, env=environment,
         )
     except (OSError, subprocess.TimeoutExpired):
         return ""
@@ -1022,9 +1026,11 @@ def _run_accelerator(plan: dict, destination: Path, *, timeout: float,
                      cancelled=None, progress=None, total: int = 0) -> dict:
     """Run the help-derived argv without a shell, bounded and cancellable."""
     started = time.monotonic()
-    environment = {**os.environ}
-    environment.update({str(key): str(value)
-                        for key, value in (plan.get("environment") or {}).items()})
+    environment = sanitize_environment(
+        os.environ,
+        extra={str(key): str(value)
+               for key, value in (plan.get("environment") or {}).items()},
+    )
     try:
         process = subprocess.Popen(
             plan["command"], cwd=plan["cwd"], stdin=subprocess.DEVNULL,

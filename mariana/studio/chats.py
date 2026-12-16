@@ -441,7 +441,7 @@ def _clean_swarm(raw) -> dict | None:
                 agent[key] = max(0, item[key])
         if isinstance(item.get("usage"), dict):
             agent["usage"] = _clean_usage(item["usage"])
-        if agent["agent"] or agent["label"] or agent["output"]:
+        if agent.get("agent") or agent.get("label") or agent.get("output"):
             agents.append(agent)
     meta = {}
     raw_meta = raw.get("meta") if isinstance(raw.get("meta"), dict) else {}
@@ -949,6 +949,16 @@ class ChatStore:
             # view every caller expects.
             return _read_document(current, current["id"])
 
+    def _purge_runtime_data(self, chat_id: str) -> None:
+        """Delete conversation-scoped tool workspaces, spills and side questions."""
+        workspace = self.root / "agent-workspace"
+        shutil.rmtree(chat_files_path(self.root, chat_id, create=False), ignore_errors=True)
+        shutil.rmtree(workspace / "spill" / "chat" / chat_id, ignore_errors=True)
+        try:
+            (workspace / "side-questions" / f"{chat_id}.json").unlink(missing_ok=True)
+        except OSError:
+            pass
+
     def delete(self, chat_id: str) -> None:
         path = self._path(chat_id)
         with self._lock_for(str(chat_id)):
@@ -956,7 +966,7 @@ class ChatStore:
                 raise NotFoundError("Conversation not found")
             path.unlink()
             self._listing.pop(path, None)
-        shutil.rmtree(chat_files_path(self.root, chat_id, create=False), ignore_errors=True)
+        self._purge_runtime_data(str(chat_id))
 
     def clear(self) -> int:
         count = 0
@@ -964,6 +974,6 @@ class ChatStore:
             with self._lock_for(path.stem):
                 path.unlink(missing_ok=True)
             self._listing.pop(path, None)
-            shutil.rmtree(chat_files_path(self.root, path.stem, create=False), ignore_errors=True)
+            self._purge_runtime_data(path.stem)
             count += 1
         return count

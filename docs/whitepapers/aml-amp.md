@@ -1,10 +1,10 @@
 # AML and AMP: a portable language and protocol for local agent automation
 
-**Whitepaper · Mariana v2.3.7 · 2026-12-15**
+**Whitepaper · Mariana v2.3.8 · 2026-12-16**
 
 | | |
 | --- | --- |
-| Status | Implemented; AML 1.22 and AMP 1.22 |
+| Status | Implemented; AML 1.25 and AMP 1.25 |
 | Canonical specifications | [`mariana/agents/specs/AML.md`](../../mariana/agents/specs/AML.md), [`mariana/agents/specs/AMP.md`](../../mariana/agents/specs/AMP.md) |
 | Guide | [agentic.md](../agentic.md) |
 | Live specifications | `GET /api/agents/spec/aml`, `GET /api/agents/spec/amp` |
@@ -52,7 +52,20 @@ the registry to 52 built-in providers across web search, developer and
 reference sources, academic indexes and world, India, technology, science,
 business and sports RSS feeds, adds provider groups and comma-separated source
 lists, and keeps URL deduplication, per-family fallback and partial-failure
-reporting.
+reporting. AML 1.24 extends `file.read` with `max_chars`, `symbol` and `ranges`,
+returns `regex_error` plus a hint when `file.search` falls back to a literal
+search, and adds a secret-free `visual` probe to `env.inspect`. AML 1.25 adds
+`system.inspect` (a bounded host inventory: OS, kernel, CPU, memory, GPUs,
+display session, PATH and Flatpak executable search with paths, and installed
+Flatpak applications, cached at `agent-workspace/system-inventory.json`) and
+`script.run` (write and run a script in any installed language, Python by
+default, reusing or creating a virtual environment and installing requirements
+or validated package specs before direct argv execution without a shell). AML 1.23 adds
+`settings.autonomous` for unattended long-running
+flows: AI agent nodes roll their iteration budget while progress continues,
+confirm-gated abilities are auto-approved with an audit log line (hard denials
+still apply), `human` nodes resolve from their defaults, and the step/time
+ceilings are raised for multi-day runs.
 
 This paper describes the design, the document and execution models, the
 security boundary, and the tradeoffs. The canonical specifications remain the
@@ -102,7 +115,7 @@ name, nodes, and edges:
 
 ```json
 {
-  "aml": "1.22",
+  "aml": "1.25",
   "kind": "agent",
   "id": "daily-digest",
   "name": "Daily digest",
@@ -400,7 +413,8 @@ below.
   `POST /resume` continues.
 - **Human nodes** pause until a person approves, enters text, or chooses an
   option. `POST /api/agents/runs/{run_id}/input` supplies the answer. The
-  snapshot exposes `awaiting_input` while the run waits.
+  snapshot exposes `awaiting_input` while the run waits. In autonomous mode the
+  node uses its default immediately instead of waiting.
 
 ### 4.5 The swarm extension
 
@@ -574,9 +588,9 @@ behind them.
 
 ## References
 
-1. Mariana. *Agent Management Language (AML) v1.22.*
+1. Mariana. *Agent Management Language (AML) v1.25.*
    [`mariana/agents/specs/AML.md`](../../mariana/agents/specs/AML.md).
-2. Mariana. *Agent Management Protocol (AMP) v1.22.*
+2. Mariana. *Agent Management Protocol (AMP) v1.25.*
    [`mariana/agents/specs/AMP.md`](../../mariana/agents/specs/AMP.md).
 3. Mariana. *Agents in Mariana Studio: AML and AMP.*
    [`docs/agentic.md`](../agentic.md).
@@ -593,7 +607,7 @@ behind them.
   author      = {{Mariana contributors}},
   institution = {Mariana},
   year        = {2026},
-  version     = {2.3.7},
+  version     = {2.3.8},
   url         = {https://github.com/CYFARE/Mariana/blob/main/docs/whitepapers/aml-amp.md}
 }
 ```

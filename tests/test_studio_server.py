@@ -9,9 +9,11 @@ import urllib.request
 
 import pytest
 
+from mariana.studio import server as studio_server
 from mariana.studio.server import (
     _hostname,
     _is_loopback_host,
+    _open_studio_window,
     _require_bind_permission,
     make_server,
     run,
@@ -179,6 +181,42 @@ def test_a_non_loopback_bind_requires_an_explicit_opt_in(tmp_path, monkeypatch):
     assert not _is_loopback_host("") and not _is_loopback_host("0.0.0.0")
     monkeypatch.setenv("MARIANA_ALLOW_REMOTE", "1")
     _require_bind_permission("0.0.0.0", False)
+
+
+def test_studio_opens_in_an_app_window_when_chromium_is_available(monkeypatch):
+    calls = []
+    monkeypatch.setattr(studio_server, "system_chromium", lambda: "/opt/chrome")
+    monkeypatch.setattr(
+        studio_server.subprocess, "Popen",
+        lambda command, **options: calls.append((command, options)) or object(),
+    )
+    opened = []
+    monkeypatch.setattr(studio_server.webbrowser, "open", opened.append)
+    _open_studio_window("http://127.0.0.1:8765")
+    assert calls[0][0] == ["/opt/chrome", "--app=http://127.0.0.1:8765"]
+    assert calls[0][1]["stdin"] is studio_server.subprocess.DEVNULL
+    assert opened == []
+
+
+def test_studio_falls_back_to_a_browser_tab_without_chromium(monkeypatch):
+    monkeypatch.setattr(studio_server, "system_chromium", lambda: "")
+    opened = []
+    monkeypatch.setattr(studio_server.webbrowser, "open", opened.append)
+    _open_studio_window("http://127.0.0.1:8765")
+    assert opened == ["http://127.0.0.1:8765"]
+
+
+def test_studio_falls_back_when_the_app_window_cannot_launch(monkeypatch):
+    monkeypatch.setattr(studio_server, "system_chromium", lambda: "/opt/chrome")
+
+    def fail(*_args, **_kwargs):
+        raise OSError("browser is missing")
+
+    monkeypatch.setattr(studio_server.subprocess, "Popen", fail)
+    opened = []
+    monkeypatch.setattr(studio_server.webbrowser, "open", opened.append)
+    _open_studio_window("http://127.0.0.1:8765")
+    assert opened == ["http://127.0.0.1:8765"]
 
 
 def test_studio_cli_exposes_the_remote_bind_opt_in():

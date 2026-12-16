@@ -72,6 +72,17 @@ def terms(value) -> list[str]:
     return result
 
 
+def _timestamp(value, default: float) -> float:
+    """A finite persisted timestamp, falling back to ``default`` on bad data."""
+    try:
+        stamp = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return float(default)
+    if not math.isfinite(stamp) or stamp <= 0:
+        return float(default)
+    return stamp
+
+
 def _importance(value, text: str) -> float:
     try:
         score = float(value)
@@ -316,7 +327,9 @@ class AgentMemory:
         """Replace the store from a snapshot; malformed entries are skipped."""
         loaded: dict[str, dict] = {}
         order: list[str] = []
-        for raw in (items or [])[:self.max_items]:
+        if not isinstance(items, (list, tuple)):
+            items = []
+        for raw in items[:self.max_items]:
             if not isinstance(raw, dict):
                 continue
             text = _one_line(raw.get("text"))
@@ -326,15 +339,23 @@ class AgentMemory:
             item_id = str(raw.get("id") or f"mem-{uuid.uuid4().hex[:12]}")
             if item_id in loaded:
                 continue
+            created = _timestamp(raw.get("created"), time.time())
+            accessed = _timestamp(raw.get("accessed"), created)
+            try:
+                accesses = max(0, int(raw.get("accesses") or 0))
+            except (TypeError, ValueError, OverflowError):
+                accesses = 0
+            anchors_value = raw.get("anchors")
+            anchors = anchors_value if isinstance(anchors_value, (list, tuple)) else []
             item = {
                 "id": item_id, "text": text, "layer": layer,
                 "source": str(raw.get("source") or "")[:200],
                 "key": str(raw.get("key") or "")[:120],
                 "importance": _importance(raw.get("importance"), text),
-                "created": float(raw.get("created") or time.time()),
-                "accessed": float(raw.get("accessed") or time.time()),
-                "accesses": max(0, int(raw.get("accesses") or 0)),
-                "anchors": [str(value)[:240] for value in (raw.get("anchors") or [])][:MAX_ANCHORS],
+                "created": created,
+                "accessed": accessed,
+                "accesses": accesses,
+                "anchors": [str(value)[:240] for value in anchors][:MAX_ANCHORS],
                 "terms": terms(text),
             }
             if isinstance(raw.get("sources"), list):

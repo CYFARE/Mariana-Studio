@@ -24,10 +24,12 @@ import re
 import threading
 import time
 import urllib.parse
+from collections import deque
 from pathlib import Path
 
 from .. import browser_runtime
-from ..workspace import ensure_workspace
+from ..agents.envguard import sanitize_environment
+from ..workspace import ensure_workspace, read_json, write_json
 from .errors import BadRequestError, ConflictError, StudioError, UnavailableError
 from .validation import bounded_int, flag
 
@@ -343,6 +345,11 @@ class PlaywrightEngine:
         self._last_url = ""
         self._last_title = ""
         self._user_agent = ""
+        self._capture = config.get("capture")
+        self._capture_session = str(config.get("capture_session") or "browser-panel")
+        self._pending_requests: dict[int, dict] = {}
+        self._pending_order: deque = deque()
+        self._watched_pages: set[int] = set()
 
     # -- lifecycle --------------------------------------------------------
     def start(self) -> dict:
@@ -369,6 +376,7 @@ class PlaywrightEngine:
                              "height": int(self.viewport["height"])},
                 "locale": "en-US",
                 "ignore_default_args": ["--enable-automation"],
+                "env": sanitize_environment(os.environ),
                 **options,
             }
             if options["headless"] and self._user_agent:
@@ -421,6 +429,9 @@ class PlaywrightEngine:
         self._context = None
         self._playwright = None
         self._page = None
+        self._pending_requests.clear()
+        self._pending_order.clear()
+        self._watched_pages.clear()
 
     def state(self) -> dict:
         self._last_url = self._safe_url()
@@ -491,9 +502,110 @@ class PlaywrightEngine:
         self.running = False
 
     def _watch_page(self, page) -> None:
-        """Follow popups and keep dialogs from hanging a bounded tool call."""
+        """Follow popups, capture traffic and keep dialogs bounded."""
         try:
             page.on("dialog", self._on_dialog)
+        except Exception:  # noqa: BLE001
+            pass
+        marker = id(page)
+        if marker in self._watched_pages:
+            return
+        self._watched_pages.add(marker)
+        if self._capture is None:
+            return
+        try:
+            page.on("request", self._on_request)
+            page.on("response", self._on_response)
+            page.on("requestfailed", self._on_request_failed)
+        except Exception:  # noqa: BLE001 - an older Playwright may lack an event
+            pass
+
+    def _on_request(self, request) -> None:
+        try:
+            url = str(getattr(request, "url", "") or "")
+            if not url.startswith(("http://", "https://")):
+                return
+            key = id(request)
+            if len(self._pending_requests) >= 400 and self._pending_order:
+                oldest = self._pending_order.popleft()
+                self._pending_requests.pop(oldest, None)
+            try:
+                headers = dict(request.headers or {})
+            except Exception:  # noqa: BLE001
+                headers = {}
+            try:
+                body = request.post_data_buffer
+            except Exception:  # noqa: BLE001
+                body = None
+            self._pending_requests[key] = {
+                "ts": time.monotonic(), "method": str(getattr(request, "method", "GET")),
+                "url": url, "headers": headers, "body": body or b"",
+            }
+            self._pending_order.append(key)
+        except Exception:  # noqa: BLE001 - capture must never break the page
+            pass
+
+    def _emit_capture(self, entry: dict) -> None:
+        if self._capture is None:
+            return
+        try:
+            entry.setdefault("session_id", self._capture_session)
+            self._capture(entry)
+        except Exception:  # noqa: BLE001 - capture must never break the page
+            pass
+
+    def _on_response(self, response) -> None:
+        try:
+            request = response.request
+            url = str(getattr(request, "url", "") or "")
+            if not url.startswith(("http://", "https://")):
+                return
+            pending = self._pending_requests.pop(id(request), None)
+            headers = {}
+            try:
+                headers = dict(response.headers or {})
+            except Exception:  # noqa: BLE001
+                headers = {}
+            body = b""
+            try:
+                length = headers.get("content-length") or headers.get("Content-Length")
+                if not length or int(length) <= 4_000_000:
+                    body = response.body() or b""
+            except Exception:  # noqa: BLE001 - redirects/closed responses have no body
+                body = b""
+            duration = 0.0
+            if pending is not None:
+                duration = (time.monotonic() - pending.get("ts", time.monotonic())) * 1000.0
+            self._emit_capture({
+                "method": (pending or {}).get("method")
+                or str(getattr(request, "method", "GET")),
+                "url": url,
+                "status": int(getattr(response, "status", 0) or 0),
+                "request_headers": (pending or {}).get("headers") or {},
+                "request_body": (pending or {}).get("body") or b"",
+                "response_headers": headers, "response_body": body,
+                "content_type": headers.get("content-type", ""),
+                "duration_ms": duration, "note": "browser",
+            })
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_request_failed(self, request) -> None:
+        try:
+            url = str(getattr(request, "url", "") or "")
+            if not url.startswith(("http://", "https://")):
+                return
+            pending = self._pending_requests.pop(id(request), None) or {}
+            duration = (time.monotonic() - pending.get("ts", time.monotonic())) * 1000.0
+            self._emit_capture({
+                "method": pending.get("method") or str(getattr(request, "method", "GET")),
+                "url": url, "status": 0,
+                "request_headers": pending.get("headers") or {},
+                "request_body": pending.get("body") or b"",
+                "response_headers": {}, "response_body": b"",
+                "content_type": "", "duration_ms": duration,
+                "note": "browser request failed",
+            })
         except Exception:  # noqa: BLE001
             pass
 
@@ -1568,12 +1680,27 @@ def _short_error(failure: Exception) -> str:
 class BrowserService:
     """The IDE browser panel and the shared session agent abilities drive."""
 
-    def __init__(self, root: Path, settings=None, engine_factory=None):
+    def __init__(self, root: Path, settings=None, engine_factory=None, traffic=None):
         self.root = Path(root).resolve()
         self.workspace = ensure_workspace(self.root)
+        self.traffic = traffic
+        self._profiles_dir = self.workspace / "browser" / "profiles"
+        self._profile_state = self.workspace / "browser" / "profile.json"
+        try:
+            self._profiles_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        except OSError:
+            pass
+        saved_profile = ""
+        try:
+            record = read_json(self._profile_state, {})
+            if isinstance(record, dict):
+                saved_profile = str(record.get("profile") or "")
+        except Exception:  # noqa: BLE001 - a corrupt profile record falls back to shared
+            saved_profile = ""
         self.profile = Path(
             os.environ.get("MARIANA_BROWSER_PROFILE", "").strip()
-            or (self.workspace / "browser" / "profile")
+            or (self._profile_path(saved_profile) if saved_profile
+                else (self.workspace / "browser" / "profile"))
         ).expanduser()
         self.sessions_dir = self.profile.parent / "sessions"
         try:
@@ -1602,6 +1729,8 @@ class BrowserService:
         self._frame_at = 0.0
         self._frame_busy = False
         self._working = False
+        self._takeover = {"active": False, "until": 0.0, "reason": "",
+                         "requested_at": 0.0}
 
     # -- availability and status -----------------------------------------
     def _install_hint(self) -> str:
@@ -1663,7 +1792,109 @@ class BrowserService:
             "persistent": True,
             "agent_control": self._agent_control(),
             "viewport": viewport,
+            "takeover": self.takeover_status(),
         }
+
+    # -- operator takeover and isolated profiles --------------------------
+    def _takeover_seconds(self, value=None) -> float:
+        if value not in (None, ""):
+            try:
+                return max(30.0, min(3600.0, float(value)))
+            except (TypeError, ValueError, OverflowError):
+                pass
+        try:
+            configured = self._settings().get("browser", {}).get("takeover_seconds")
+            return max(30.0, min(3600.0, float(configured or 300)))
+        except Exception:  # noqa: BLE001
+            return 300.0
+
+    def _expire_takeover_locked(self) -> None:
+        if self._takeover["active"] and time.time() >= self._takeover["until"]:
+            self._takeover.update({"active": False, "until": 0.0, "reason": ""})
+
+    def takeover_status(self, now: float | None = None) -> dict:
+        moment = time.time() if now is None else float(now)
+        with self._lock:
+            self._expire_takeover_locked()
+            active = bool(self._takeover["active"])
+            until = self._takeover["until"] if active else 0.0
+            return {
+                "active": active, "until": until,
+                "remaining_seconds": max(0.0, until - moment) if active else 0.0,
+                "reason": self._takeover["reason"] if active else "",
+                "requested_at": self._takeover["requested_at"] if active else 0.0,
+            }
+
+    def take_over(self, reason: str = "", seconds=None) -> dict:
+        """Reserve the shared browser for the human (CAPTCHA, 2FA, login)."""
+        with self._lock:
+            self._takeover = {
+                "active": True, "until": time.time() + self._takeover_seconds(seconds),
+                "reason": str(reason or "")[:300], "requested_at": time.time(),
+            }
+        return self.takeover_status()
+
+    def hand_back(self) -> dict:
+        """Release a human takeover so the agent can continue in the same tab."""
+        with self._lock:
+            self._takeover = {"active": False, "until": 0.0, "reason": "",
+                             "requested_at": 0.0}
+        return self.takeover_status()
+
+    def _assert_agent_control(self) -> None:
+        with self._lock:
+            self._expire_takeover_locked()
+            active = bool(self._takeover["active"])
+            reason = self._takeover["reason"]
+            remaining = max(0, int(self._takeover["until"] - time.time()))
+        if active:
+            detail = f" ({reason})" if reason else ""
+            raise ConflictError(
+                f"The operator has taken over the browser{detail}; wait for Hand back or "
+                f"about {remaining}s for the takeover to expire")
+
+    def _profile_path(self, name: str = "") -> Path:
+        clean = str(name or "").strip().lower()
+        if not clean or clean in {"shared", "default"}:
+            return self.workspace / "browser" / "profile"
+        if not _SESSION_NAME.fullmatch(clean):
+            raise BadRequestError(
+                "Browser profile names use lowercase letters, digits and dashes, up to 49")
+        return self._profiles_dir / clean
+
+    def list_profiles(self) -> dict:
+        profiles = [{"name": "shared", "label": "Shared", "active": False}]
+        try:
+            for path in sorted(self._profiles_dir.iterdir()):
+                if path.is_dir() and _SESSION_NAME.fullmatch(path.name):
+                    profiles.append({"name": path.name, "label": path.name, "active": False})
+        except OSError:
+            pass
+        active = self._relative(self.profile)
+        for entry in profiles:
+            entry["active"] = self._relative(self._profile_path(entry["name"])) == active
+        return {"profiles": profiles, "active": active}
+
+    def switch_profile(self, name: str) -> dict:
+        """Switch the persistent profile (personal/shared vs per-task profiles)."""
+        target = self._profile_path(name)
+        if target == self.profile:
+            return self.list_profiles()
+        try:
+            with self._lock:
+                running = bool(self._state.get("running")) or self._engine is not None
+            if running:
+                self.close_browser()
+            target.mkdir(parents=True, exist_ok=True, mode=0o700)
+            self.profile = target
+            self.sessions_dir = target.parent / "sessions"
+            self.sessions_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            write_json(self._profile_state,
+                       {"profile": str(name or "shared"), "updated": time.time()},
+                       mode=0o600)
+        except OSError as error:
+            raise UnavailableError(f"Could not switch browser profile: {error}") from None
+        return self.list_profiles()
 
     def _relative(self, path: Path) -> str:
         try:
@@ -1687,6 +1918,9 @@ class BrowserService:
             home = str(self._settings().get("workbench", {}).get("browser_home") or "")
         except Exception:  # noqa: BLE001 - a settings failure keeps an empty home page
             home = ""
+        capture = None
+        if self.traffic is not None and self.traffic.should_capture("browser"):
+            capture = self._capture_exchange
         return {
             "profile": str(self.profile),
             "headless": _headless(),
@@ -1694,7 +1928,17 @@ class BrowserService:
             "executable": browser_binary(),
             "sessions": str(self.sessions_dir),
             "home": home,
+            "capture": capture,
+            "capture_session": "browser-panel",
         }
+
+    def _capture_exchange(self, entry: dict) -> None:
+        if self.traffic is None or not self.traffic.should_capture("browser"):
+            return
+        payload = dict(entry)
+        payload["source"] = "browser"
+        payload.setdefault("session_id", "browser-panel")
+        self.traffic.enqueue_exchange(**payload)
 
     def start(self) -> dict:
         """Start the persistent browser if it is not already running."""
@@ -1953,6 +2197,7 @@ class BrowserService:
     def fetch(self, url: str | None = None, guard=None, allow_private: bool = True,
               timeout_ms: int = 30_000, params: dict | None = None) -> dict:
         """Read the current page, or open ``url`` first and then read it."""
+        self._assert_agent_control()
         if url:
             url = _clean_url(url)
         self.ensure_started()
@@ -1966,6 +2211,7 @@ class BrowserService:
             params: dict | None = None, screenshot_path: str | None = None,
             full_page: bool = False) -> dict:
         """Run bounded actions on the shared page and return its new state."""
+        self._assert_agent_control()
         if url:
             url = _clean_url(url)
         self.ensure_started()
@@ -1980,6 +2226,7 @@ class BrowserService:
              guard=None, allow_private: bool = True, timeout_ms: int = 15_000,
              full_page: bool = False) -> dict:
         """Capture the shared page (optionally after actions) to ``path``."""
+        self._assert_agent_control()
         if url:
             url = _clean_url(url)
         self.ensure_started()
@@ -1993,6 +2240,7 @@ class BrowserService:
     # -- DOM, JavaScript, context and sessions ---------------------------
     def dom(self, params: dict, guard=None, allow_private: bool = True) -> dict:
         """Read or change elements in the shared page."""
+        self._assert_agent_control()
         action = str(params.get("action") or "query").strip().lower()
         if action not in DOM_ACTIONS:
             raise BadRequestError(
@@ -2022,6 +2270,7 @@ class BrowserService:
 
     def evaluate(self, params: dict, guard=None, allow_private: bool = True) -> dict:
         """Evaluate one JavaScript expression in the shared page."""
+        self._assert_agent_control()
         expression = str(params.get("expression") or "").strip()
         if not expression:
             raise BadRequestError("browser.eval needs an expression")
@@ -2038,6 +2287,7 @@ class BrowserService:
 
     def context(self, params: dict, guard=None, allow_private: bool = True) -> dict:
         """Inspect or change tabs, viewport, headers and emulation."""
+        self._assert_agent_control()
         action = str(params.get("action") or "info").strip().lower()
         if action not in CONTEXT_ACTIONS:
             raise BadRequestError(
@@ -2065,6 +2315,7 @@ class BrowserService:
 
     def session(self, params: dict, guard=None, allow_private: bool = True) -> dict:
         """Inspect or change cookies, storage and named session snapshots."""
+        self._assert_agent_control()
         action = str(params.get("action") or "info").strip().lower()
         if action not in SESSION_ACTIONS:
             raise BadRequestError(

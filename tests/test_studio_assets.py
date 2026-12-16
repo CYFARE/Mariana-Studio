@@ -1646,6 +1646,16 @@ def test_every_model_picker_uses_the_shared_provider_flow():
     assert "addEndpointDialog" in providers and "Studio.providers =" in providers
 
 
+def test_endpoint_dialog_exposes_model_settings_and_capabilities():
+    source = (WEB / "js/providers.js").read_text(encoding="utf-8")
+    for field in ("max_tokens", "max_output_tokens", "max_completion_tokens",
+                  "reasoning_effort", "parallel_tool_calls", "prompt_cache_key",
+                  "chat_completions", "interleaved_reasoning",
+                  "max_tokens_parameter", "applyModelProfile"):
+        assert field in source, field
+    assert "fillFromModel({ overwrite: true })" in source
+
+
 def test_provider_login_opens_the_verification_url_for_device_sign_ins():
     script = r"""
 const fs = require("fs"), vm = require("vm");
@@ -3747,6 +3757,12 @@ def test_ide_context_ring_skills_editor_and_swarm_cards():
     assert "function useSkill" not in source
     assert 'button("Use"' not in source
     assert "available to the agent automatically" in source
+    # A reused skills modal reloads its list instead of showing stale entries.
+    assert "if (typeof view.reload === \"function\") view.reload();" in source
+    assert "view.reload = reload;" in source
+    # Selecting a profile applies its model/effort/fast/autonomous defaults.
+    assert "profile.autonomous !== undefined" in source
+    assert "project.fast = Boolean(profile.fast);" in source
     css = (WEB / "css/ide.css").read_text(encoding="utf-8")
     assert ".ide-budget-ring" in css and ".ide-swarm-agent" in css
 
@@ -3821,7 +3837,7 @@ def test_ide_live_thinking_stays_inline_and_does_not_auto_collapse():
     assert "thinking-full" not in source
     for marker in (
         "if (live && !expanded && !userSet) setOpen(true);",
-        'thinkingBlock(entry.text || "", { seconds: entry.seconds, open: true })',
+        'thinkingBlock(entry.text || "", { seconds: entry.seconds })',
         'class: "ide-entry thinking live thinking-live"',
         "scrollTranscript(project);",
     ):
@@ -3838,7 +3854,7 @@ def test_ide_live_thinking_stays_inline_and_does_not_auto_collapse():
 def test_ide_queue_threads_review_and_agent_settings_are_wired():
     page = render_index()
     for dom_id in ("ide-queue", "ide-attachments", "ide-change-review",
-                   "ide-effort", "ide-fast", "ide-image"):
+                   "ide-effort", "ide-fast", "ide-image", "ide-autonomous"):
         assert page.count(f'id="{dom_id}"') == 1, dom_id
     assert 'id="ide-review-bar"' not in page
     assert 'id="ide-change-summary"' not in page
@@ -3853,6 +3869,7 @@ def test_ide_queue_threads_review_and_agent_settings_are_wired():
         "function focusChangeReview", "changePaths", "changedDirs", "changeReviewHunk",
         "reviewHunkBlock", "setReview", "alt+up", "alt+down", "mod+alt+j", "jumpMessage",
         "Copy message as Markdown", "Copy reply as Markdown",
+        "ide-autonomous", "autonomous: Boolean(project.autonomous)",
     ):
         assert marker in source, marker
     # Reviewing happens inside the agent panel, not in a modal or an editor bar.
@@ -3996,26 +4013,33 @@ def test_running_tool_calls_show_a_live_elapsed_clock():
     assert ".live-clock" in css
 
 
-def test_ide_focus_mode_is_a_persistent_toggle_and_defers_hidden_panes():
+def test_ide_focus_mode_expands_the_ide_without_hiding_panels():
     page = render_index()
     assert page.count('id="ide-focus-toggle"') == 1
     assert re.search(r'<button id="ide-focus-toggle"[^>]*aria-pressed="false"[^>]*>', page)
     source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
     for marker in (
         'focusMode: Boolean(Studio.store.get("ide-focus-mode", false))',
-        "function focusMode", "function deferHiddenRender", "function applyFocusMode",
-        "function setFocusMode", "function renderHiddenPanes", "function togglePane",
-        'Studio.store.set("ide-focus-mode"', "hiddenDirty",
-        "if (deferHiddenRender(project)) return;", "if (focusMode()) return;",
-        "renderHiddenPanes(project)", 'togglePane("sidebar")',
+        "function focusMode", "function applyFocusMode", "function setFocusMode",
+        "function toggleFocusMode", "function togglePane",
+        'Studio.store.set("ide-focus-mode"', "layout.toggle(name);",
+        'togglePane("sidebar")',
     ):
         assert marker in source, marker
+    for removed in ("deferHiddenRender", "renderHiddenPanes", "hiddenDirty",
+                    "editor only", "if (focusMode())",
+                    "if (state.focusMode) setFocusMode(false"):
+        assert removed not in source, removed
     assert "const focused = view.sidebar.collapsed" not in source
-    css = (WEB / "css/ide.css").read_text(encoding="utf-8")
-    for marker in ("body.ide-focus .ide-body", "body.ide-focus #ide-sidebar",
-                   "body.ide-focus #ide-agent", "body.ide-focus #ide-split-sidebar",
-                   "display: none !important;"):
-        assert marker in css, marker
+    ide_css = (WEB / "css/ide.css").read_text(encoding="utf-8")
+    assert "body.ide-focus" not in ide_css
+    shell_css = (WEB / "css/shell.css").read_text(encoding="utf-8")
+    for marker in (
+        "body.ide-focus .sidebar, body.ide-focus .topbar { display: none; }",
+        "body.ide-focus .app { grid-template-columns: minmax(0, 1fr); }",
+        "body.ide-focus .view.fill { height: 100vh; height: 100dvh; }",
+    ):
+        assert marker in shell_css, marker
 
 
 def test_ide_batches_high_frequency_dom_work():
@@ -4626,8 +4650,44 @@ def test_css_uses_tokens_and_web_assets_use_standard_names():
         assert not re.search(r"#[0-9a-fA-F]{3,8}\b", source.read_text(encoding="utf-8")), source.name
     for source in WEB.glob("**/*"):
         if source.is_file():
-            assert source.suffix in {".js", ".css", ".html", ".svg", ".wasm", ".c"}
+            assert source.suffix in {".js", ".css", ".html", ".svg", ".png", ".wasm",
+                                    ".webmanifest", ".c"}
             assert re.fullmatch(r"[a-z0-9.-]+", source.name), source.name
+
+
+def test_studio_ships_an_installable_app_shell(tmp_path):
+    page = render_index()
+    assert '<link rel="manifest" href="/manifest.webmanifest">' in page
+    assert 'id="app-theme-color" name="theme-color"' in page
+    assert 'name="apple-mobile-web-app-capable" content="yes"' in page
+    assert '<link rel="apple-touch-icon" href="/img/icon-180.png">' in page
+    manifest_record = read_asset("/manifest.webmanifest")
+    assert manifest_record and manifest_record[1] == "application/manifest+json; charset=utf-8"
+    manifest = json.loads(manifest_record[0])
+    assert manifest["name"] == "Mariana Studio"
+    assert manifest["display"] == "standalone"
+    assert manifest["start_url"] == "/"
+    sizes = set()
+    for icon in manifest["icons"]:
+        record = read_asset(icon["src"])
+        assert record and record[1] == "image/png", icon["src"]
+        body = record[0]
+        assert body.startswith(b"\x89PNG\r\n\x1a\n")
+        width = int.from_bytes(body[16:20], "big")
+        height = int.from_bytes(body[20:24], "big")
+        assert f"{width}x{height}" == icon["sizes"]
+        sizes.add(icon["sizes"])
+    assert {"192x192", "512x512"} <= sizes
+    worker, content_type = read_asset("/sw.js")
+    assert content_type.startswith("text/javascript")
+    assert b"skipWaiting" in worker and b"fetch" in worker
+    boot = (WEB / "js/boot.js").read_text(encoding="utf-8")
+    assert 'navigator.serviceWorker.register("/sw.js")' in boot
+    with studio(tmp_path) as (_, base):
+        with urllib.request.urlopen(base + "/manifest.webmanifest", timeout=15) as response:
+            assert response.headers["Content-Type"].startswith("application/manifest+json")
+        with urllib.request.urlopen(base + "/sw.js", timeout=15) as response:
+            assert response.status == 200 and response.read()
 
 
 def test_static_assets_are_served_with_csp_and_cannot_escape(tmp_path):
@@ -5900,4 +5960,195 @@ console.log(JSON.stringify({
         "firstPaint": True,
         "appended": True,
         "replacedText": True,
+    }
+
+
+def test_ide_remote_panel_is_wired_to_remote_routes():
+    source = (WEB / "js" / "views" / "ide.js").read_text(encoding="utf-8")
+    for marker in (
+        "openRemotePanel", "Remote servers and folders…", "remoteConnectionForm",
+        "/api/remote", "/api/remote/workspaces", "/api/remote/connections",
+        "waitForRemoteJob", "/api/settings",
+    ):
+        assert marker in source, marker
+
+
+def test_ide_run_strip_and_long_run_controls_are_present():
+    html = (WEB / "views" / "ide.html").read_text(encoding="utf-8")
+    for marker in (
+        'id="ide-run-strip"', 'id="ide-run-steps"', 'id="ide-run-auto"',
+        'id="ide-run-tool"', 'id="ide-run-context"', 'id="ide-run-elapsed"',
+        'id="ide-run-stop-step"',
+    ):
+        assert marker in html, marker
+    source = (WEB / "js" / "views" / "ide.js").read_text(encoding="utf-8")
+    for marker in (
+        'case "step_budget":', "stop-after-step", "/autonomous", "stopAfterStep(",
+        "switchRunAutonomous(", "continueAfterBudget(", "ide-run-strip",
+        "ide-vision-note", "ide-tool-image-button", "ide-recap-text",
+        "Working-set recap", "Full log", "Continue the task from where you stopped",
+    ):
+        assert marker in source, marker
+    css = (WEB / "css" / "ide.css").read_text(encoding="utf-8")
+    for marker in (
+        ".ide-run-strip", ".ide-tool-image", ".ide-vision-note", ".ide-recap-text",
+        ".ide-notice-actions",
+    ):
+        assert marker in css, marker
+
+
+def test_ide_session_markdown_is_concise_by_default_and_full_on_request():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const source = fs.readFileSync(process.argv[1], "utf8");
+const start = source.indexOf("const EXPLORATION_TOOLS = new Set([");
+const end = source.indexOf("async function copySession", start);
+if (start < 0 || end < 0) throw new Error("sessionMarkdown block not found");
+const block = source.slice(start, end);
+const sandbox = {
+  projectName: () => "Demo",
+  modeFor: () => "edit",
+  pretty: value => JSON.stringify(value, null, 2),
+  oneLine: (value, limit = 90) => {
+    const text = String(value ?? "").replace(/\s+/g, " ").trim();
+    return text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
+  },
+  format: { seconds: value => `${Number(value).toFixed(1)}s` },
+  cleanReasoning: text => text,
+  toolSummary: entry => {
+    const input = entry.input || {};
+    const output = entry.output || {};
+    if (entry.tool === "file.read") return [input.path || output.path, output.start_line ? `lines ${output.start_line}–${output.end_line}` : ""].filter(Boolean).join(" · ");
+    return input.path || input.query || input.command || "";
+  },
+  changeDiff: entry => entry.change || null,
+  console,
+};
+sandbox.window = sandbox;
+vm.createContext(sandbox);
+vm.runInContext(block + `
+  const project = { id: "demo" };
+  const session = {
+    title: "Modernise", model: "fake", mode: "edit",
+    transcript: [
+      { role: "user", text: "Make it modern" },
+      { role: "thinking", text: "SECRET-THOUGHT" },
+      { role: "tool", tool: "file.read", ok: true, input: { path: "app.py" }, output: { path: "app.py", start_line: 1, end_line: 20 }, elapsed: 0.2 },
+      { role: "tool", tool: "file.search", ok: true, input: { query: "App(" }, output: { matches: [] }, elapsed: 0.1 },
+      { role: "tool", tool: "file.edit", ok: true, input: { path: "app.py" }, output: { path: "app.py" }, change: { path: "app.py", diff: "-old\\n+new\\n" }, elapsed: 0.3 },
+      { role: "tool", tool: "code.verify", ok: true, input: { commands: ["pytest"] }, output: { checks: [{ command: "pytest -q", ok: true }] }, elapsed: 1.2 },
+      { role: "tool", tool: "screen.capture", ok: true, input: {}, output: { path: ".mariana/screenshots/shot.png", mime: "image/png" }, preview: { data_url: "data:image/png;base64,AAAA", path: ".mariana/screenshots/shot.png" }, elapsed: 0.4 },
+      { role: "notice", kind: "budget", text: "The step budget (40) ran out at step 40." },
+      { role: "assistant", text: "Done." },
+    ],
+  };
+  globalThis.result = {
+    concise: sessionMarkdown(project, session),
+    full: sessionMarkdown(project, session, { full: true }),
+  };
+`, sandbox);
+console.log(JSON.stringify(sandbox.result));
+"""
+    result = node_script(script, WEB / "js" / "views" / "ide.js")
+    concise = result["concise"]
+    full = result["full"]
+    assert "### Exploration" in concise
+    assert "- [ok] `file.read` app.py · lines 1–20 · 0.2s" in concise
+    assert "`file.search` App(" in concise
+    assert "SECRET-THOUGHT" not in concise
+    assert "```diff" in concise and "-old" in concise and "+new" in concise
+    assert "pytest -q`: passed" in concise
+    assert "![screen.capture .mariana/screenshots/shot.png](.mariana/screenshots/shot.png)" in concise
+    assert "> The step budget (40) ran out at step 40." in concise
+    assert '"path": "app.py"' not in concise and "```json" not in concise
+    assert "### file.read" in full and '"path": "app.py"' in full and "```json" in full
+    assert "<details><summary>Thinking</summary>" in full and "SECRET-THOUGHT" in full
+    assert concise.index("### Exploration") < concise.index("`file.search`") < concise.index("`file.edit`")
+
+
+def test_dependency_panel_explains_managed_python_and_platform_blocked_groups():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+function element(id) {
+  const classes = new Set();
+  return {
+    id, children: [], textContent: "", style: {}, attrs: {},
+    classList: {
+      add(name) { classes.add(name); },
+      remove(...names) { names.forEach(name => classes.delete(name)); },
+      contains(name) { return classes.has(name); },
+    },
+    setAttribute(name, value) { this.attrs[name] = String(value); },
+    append(...nodes) { this.children.push(...nodes); },
+    addEventListener() {},
+  };
+}
+const elements = {};
+function $(id) { return elements[id] || (elements[id] = element(id)); }
+const base = {
+  python: "/usr/bin/python3", auto_install: true, pip: true, busy: false,
+  missing_packages: [], installed: false, errors: [], job: null,
+};
+const managed = {
+  ...base,
+  can_install: false,
+  environment: { externally_managed: true, can_install: false, pip: true,
+    hint: "Run python mariana.py setup to create .venv." },
+  groups: [{ id: "finetune", title: "Fine-tuning", description: "", file: "requirements-finetune.txt",
+    required: false, packages: [], missing: ["transformers"], skipped: [], error: "", blocked: false, runtime: null, runtime_missing: false }],
+  missing: ["finetune"], blocked: [], blocked_packages: {},
+};
+const blocked = {
+  ...base,
+  can_install: true,
+  environment: { externally_managed: false, can_install: true, pip: true, hint: "" },
+  groups: [{ id: "finetune", title: "Fine-tuning", description: "", file: "requirements-finetune.txt",
+    required: false, packages: [], missing: [],
+    skipped: [{ name: "transformers", reason: "no compatible wheel" }], error: "", blocked: true, runtime: null, runtime_missing: false }],
+  missing: [], blocked: ["finetune"],
+  blocked_packages: { transformers: "no compatible wheel" },
+};
+const statuses = [managed, blocked];
+const calls = [];
+const Studio = {
+  $, h: (...args) => ({ args }), toast() {}, on() {}, confirm: async () => true,
+  api: async (url) => { calls.push(url); if (url.includes("/install")) throw new Error("must not install"); return statuses.shift(); },
+  store: { get(key, fallback) { return fallback; }, set() {} },
+  ui: {
+    render(container) { container.children = []; return container; },
+    button(label, options) { return { label, options }; },
+  },
+  models: { load: async () => {} },
+};
+const sandbox = { window: { Studio }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+(async () => {
+  Studio.dependencies.start();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const first = {
+    title: $("dependencies-title").textContent,
+    subtitle: $("dependencies-subtitle").textContent,
+    actions: $("dependencies-actions").children.map(button => button.label),
+  };
+  await Studio.dependencies.open();
+  const second = {
+    title: $("dependencies-title").textContent,
+    subtitle: $("dependencies-subtitle").textContent,
+    actions: $("dependencies-actions").children.map(button => button.label),
+  };
+  console.log(JSON.stringify({ calls, first, second }));
+})().catch(error => { console.error(error.stack || error); process.exit(1); });
+"""
+    result = node_script(script, WEB / "js/dependencies.js")
+    assert result["calls"] == ["/api/dependencies", "/api/dependencies"]
+    assert result["first"] == {
+        "title": "Python is managed by the system",
+        "subtitle": "Run python mariana.py setup to create .venv.",
+        "actions": ["Dismiss"],
+    }
+    assert result["second"] == {
+        "title": "Some optional features are unavailable on this platform",
+        "subtitle": "Unavailable: transformers. Studio will not retry them automatically.",
+        "actions": ["Retry anyway", "Dismiss"],
     }

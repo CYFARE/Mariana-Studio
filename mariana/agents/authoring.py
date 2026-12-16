@@ -11,6 +11,7 @@ import json
 
 from . import aml
 from .runtime import extract_json_object
+from .tools import format_tool_inputs
 
 MAX_DESCRIPTION_CHARS = 4000
 MAX_REPAIRS = 2
@@ -43,7 +44,7 @@ def _reference() -> str:
     for key, meta in aml.ABILITY_TYPES.items():
         if meta.get("danger"):
             continue  # never suggest the shell
-        params = ", ".join(field["key"] for field in meta.get("params", [])) or "none"
+        params = format_tool_inputs(key, meta.get("params", []))
         lines.append(f"- {key}: {meta['description']} Input keys: {params}.")
     return "\n".join(lines)
 

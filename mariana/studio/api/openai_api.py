@@ -29,7 +29,8 @@ def _config(body: dict) -> dict:
         "model": body.get("model"), "messages": body.get("messages"),
         "max_tokens": body.get("max_completion_tokens") or body.get("max_tokens"),
     }
-    for key in ("temperature", "top_p", "top_k", "seed", "stop", "device"):
+    for key in ("temperature", "top_p", "top_k", "seed", "stop", "device",
+                "reasoning_effort", "effort", "thinking", "response_format"):
         if body.get(key) is not None:
             config[key] = body[key]
     if isinstance(config.get("stop"), str):

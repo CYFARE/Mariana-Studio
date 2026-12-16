@@ -565,3 +565,27 @@ def test_a_folder_derived_destination_symlink_is_refused(server, tmp_path: Path)
     with pytest.raises(transfer.TransferError, match="symlink"):
         transfer.download(server, str(folder) + "/", allow_external=False, timeout=30)
     assert target.read_bytes() == b"safe"
+
+
+def test_accelerators_and_help_probes_scrub_server_secrets(monkeypatch, tmp_path: Path):
+    import sys
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-secret-1234567890")
+    monkeypatch.setenv("MARIANA_AGENT_TOKEN", "mariana-secret")
+    script = "import os; print('KEY=' + os.environ.get('OPENAI_API_KEY', ''))"
+    help_output = transfer._help_output(
+        sys.executable, ("-c", "import os; print(os.environ.get('OPENAI_API_KEY', ''))"))
+    assert "sk-test-secret" not in help_output
+
+    destination = tmp_path / "payload.bin"
+    destination.write_bytes(b"old")
+    plan = {
+        "tool": "fake-downloader",
+        "command": [sys.executable, "-c", script],
+        "cwd": str(tmp_path),
+        "environment": {"CUSTOM_FLAG": "yes"},
+    }
+    ran = transfer._run_accelerator(plan, destination, timeout=10)
+    assert "sk-test-secret" not in ran["output"]
+    assert "mariana-secret" not in ran["output"]
+    assert ran["returncode"] == 0

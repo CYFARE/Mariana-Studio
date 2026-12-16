@@ -11,18 +11,22 @@ abstract: >-
   painting and syntax highlighting off the full-document path. The Studio also
   provides an IDE coding agent with reviewable snapshots, multi-project agent
   tabs, inline live edit review, an authenticated browser panel, a workbench
-  dock, team rooms, and MCP/ACP integrations. Web and news search run through
-  a unified provider registry with more than fifty built-in web, developer,
-  academic and RSS news sources, provider groups and per-family fallback. The
-  repository includes whitepapers for Sprint-DRV, CF-LoopT, SAINT, AXIOM,
-  Next-Concept Modeling, the AML/AMP agent language and protocol, and the swarm
-  mission ledger.
+  dock, team rooms, and MCP/ACP integrations. Agents can run unattended long
+  sessions, inspect a persisted host tool inventory, write and run scripts in
+  installed languages with project virtual environments, and use cross-platform
+  screen capture; run budgets scale with the model context window and optional
+  Python dependencies are checked and installed at startup with platform-safe
+  guidance. Web and news search run through a unified provider registry with
+  more than fifty built-in web, developer, academic and RSS news sources,
+  provider groups and per-family fallback. The repository includes whitepapers
+  for Sprint-DRV, CF-LoopT, SAINT, AXIOM, Next-Concept Modeling, the AML/AMP
+  agent language and protocol, and the swarm mission ledger.
 authors:
   - name: "Mariana contributors"
 repository-code: "https://github.com/CYFARE/Mariana"
 license: AGPL-3.0-only
-version: "2.3.7"
-date-released: "2026-12-15"
+version: "2.3.8"
+date-released: "2026-12-16"
 keywords:
   - language-model
   - diffusion
@@ -48,3 +52,14 @@ keywords:
   - frontend
   - performance
   - incremental-rendering
+  - autonomous-agents
+  - scripting
+  - virtual-environments
+  - host-inventory
+  - screen-capture
+  - traffic-capture
+  - shell-sessions
+  - approvals
+  - remote-workspaces
+  - custom-tools
+  - telemetry

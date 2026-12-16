@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import json
 
-from mariana.agents.runtime import parse_model_action
+from mariana.agents.runtime import normalize_plan, parse_model_action
 from mariana.agents.swarm import _model_action
 from mariana.agents.toolcalls import (
-    extract_tool_call_batch, has_tool_markup, parse_dsml_tool_calls,
-    strip_reasoning_markup, usable_text,
+    MAX_HISTORY_REASONING_CHARS, assistant_turn, clean_tool_id, extract_tool_call_batch,
+    has_tool_markup, parse_dsml_tool_calls, strip_reasoning_markup, usable_text,
 )
 
 DSML_READS = """<｜｜DSML｜｜ calls>
@@ -245,12 +245,52 @@ def test_a_single_step_plan_envelope_is_a_plan_update():
 
 
 def test_plan_envelopes_accept_items_and_tasks():
-    for key in ("items", "tasks"):
+    for key in ("items", "tasks", "list", "todos"):
         action, calls = parse_model_action(json.dumps(
             {"tool": "plan", "input": {key: [
                 {"task": "Inspect the shell", "status": "active"}]}}))
         assert calls == []
         assert action == {"plan": [{"text": "Inspect the shell", "status": "active"}]}
+
+
+def test_dead_generic_envelopes_never_emit_a_literal_tool():
+    for text in (
+        json.dumps({"tool": "calls", "input": []}),
+        json.dumps({"tool": "tools", "input": {}}),
+        json.dumps({"calls": [{"tool": "calls", "input": {}}]}),
+        json.dumps({"tool": "calls", "input": {"calls": []}}),
+        json.dumps({"tool": "calls", "input": "not json"}),
+    ):
+        action, calls = parse_model_action(text)
+        assert calls == [], text
+        assert action in (None, {"calls": []}), (text, action)
+
+
+def test_flattened_call_arguments_keep_legitimate_name_id_and_type_keys():
+    explicit = json.dumps({"tool": "http.fetch", "url": "https://x.test",
+                           "name": "display", "id": "abc", "type": "GET"})
+    _action, calls = parse_model_action(explicit)
+    assert calls == [{"tool": "http.fetch", "input": {
+        "url": "https://x.test", "name": "display", "id": "abc", "type": "GET"}}]
+    # A name-keyed flattened object consumes only name, not other input keys.
+    named = json.dumps({"calls": [
+        {"name": "file.read", "path": "a.py", "type": "text"}]})
+    _action, named_calls = parse_model_action(named)
+    assert named_calls == [{"tool": "file.read", "input": {
+        "path": "a.py", "type": "text"}}]
+    # Provider function wrapper is stripped while its input keys survive.
+    wrapped = json.dumps({"function": {"name": "file.read",
+                                       "arguments": {"path": "a.py"}}})
+    _action, wrapped_calls = parse_model_action(wrapped)
+    assert wrapped_calls == [{"tool": "file.read", "input": {"path": "a.py"}}]
+
+
+def test_leaked_attribute_text_in_an_invoke_name_is_trimmed():
+    text = ('<｜｜DSML｜｜ invoke name="file.read\" string=\"false">'
+            '<｜｜DSML｜｜ parameter name="path" string="true">a.py</｜｜DSML｜｜ parameter>'
+            '</｜｜DSML｜｜ invoke>')
+    assert parse_dsml_tool_calls(text) == [
+        {"tool": "file.read", "input": {"path": "a.py"}}]
 
 
 def test_a_plan_beside_an_empty_input_is_still_a_plan_update():
@@ -651,3 +691,74 @@ def test_plain_html_with_call_words_is_not_tool_markup():
     text = '<span title="calls">hello</span>'
     assert not has_tool_markup(text)
     assert usable_text(text) == text
+
+
+def test_nested_calls_envelopes_are_unwrapped_to_real_tools():
+    inner = [{"tool": "file.read", "input": {"path": "a.py"}}]
+    for payload in (
+        {"tool": "calls", "input": {"input": {"calls": inner}}},
+        {"calls": [{"tool": "calls", "input": {"input": {"calls": inner}}}]},
+        {"tool": 'calls" string="false', "input": {"calls": inner}},
+    ):
+        action, calls = parse_model_action(json.dumps(payload))
+        assert calls == inner
+        assert action == {"calls": inner}
+
+
+def test_plan_envelopes_accept_a_list_key():
+    action, calls = parse_model_action(json.dumps(
+        {"tool": "plan", "input": {"list": [{"text": "Verify", "status": "active"}]}}))
+    assert calls == [] and action == {"plan": [{"text": "Verify", "status": "active"}]}
+    action, calls = parse_model_action(json.dumps(
+        {"plan": {"list": [{"text": "Verify", "status": "done"}]}}))
+    assert calls == []
+    assert normalize_plan(action["plan"]) == [{"text": "Verify", "status": "done"}]
+
+
+def test_damaged_escaped_quotes_in_markup_attributes_are_decoded():
+    text = ('<invoke name=\\"calls\\" string=\\"false\\">'
+            '<parameter name=\\"input\\">'
+            '{"calls": [{"tool": "file.read", "input": {"path": "a.py"}}]}'
+            '</parameter></invoke>')
+    assert parse_dsml_tool_calls(text) == [
+        {"tool": "file.read", "input": {"path": "a.py"}},
+    ]
+    escaped = ('<invoke name=\\"file.read\\">'
+               '<parameter name=\\"path\\">a.py</parameter></invoke>')
+    assert parse_dsml_tool_calls(escaped) == [
+        {"tool": "file.read", "input": {"path": "a.py"}},
+    ]
+
+
+def test_a_damaged_calls_invoke_with_a_single_call_payload_recovers_the_call():
+    text = ('<invoke name="calls" string="false">'
+            '<parameter name="input">'
+            '{"calls": {"tool": "file.read", "input": {"path": "a.py"}}}'
+            '</parameter></invoke>')
+    assert parse_dsml_tool_calls(text) == [
+        {"tool": "file.read", "input": {"path": "a.py"}},
+    ]
+
+
+def test_arguments_flattened_beside_the_tool_name_are_kept():
+    _action, calls = parse_model_action(json.dumps(
+        {"tool": "calls", "input": {"tool": "file.read", "path": "a.py"}}))
+    assert calls == [{"tool": "file.read", "input": {"path": "a.py"}}]
+    _action, calls = parse_model_action(json.dumps({"tool": "file.read", "path": "b.py"}))
+    assert calls == [{"tool": "file.read", "input": {"path": "b.py"}}]
+
+
+def test_leaked_markup_attributes_are_stripped_from_a_tool_id():
+    assert clean_tool_id('calls" string="false') == "calls"
+    assert clean_tool_id('calls\\" string=\\"false\\"') == "calls"
+    assert clean_tool_id("file.read") == "file.read"
+    assert clean_tool_id("mcp:server:tool") == "mcp:server:tool"
+
+
+def test_assistant_turn_preserves_bounded_reasoning_content():
+    assert assistant_turn("abcdef", "because", 4) == {
+        "role": "assistant", "content": "abcd", "reasoning_content": "because",
+    }
+    assert assistant_turn("answer", "") == {"role": "assistant", "content": "answer"}
+    bounded = assistant_turn("answer", "x" * (MAX_HISTORY_REASONING_CHARS + 50))
+    assert len(bounded["reasoning_content"]) == MAX_HISTORY_REASONING_CHARS

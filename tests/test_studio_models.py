@@ -340,11 +340,145 @@ def test_endpoint_entries_describe_what_the_backend_supports(monkeypatch):
     assert claude["detail"]["refusal_fallback"] is True
 
 
+def test_endpoint_model_profiles_auto_fill_best_settings(tmp_path, gateway):
+    gateway.add_endpoint({
+        "name": "deepseek-flash", "kind": "openai",
+        "base_url": "https://api.deepseek.com/v1", "model": "deepseek-flash",
+        "provider": "deepseek",
+        "max_tokens": 0, "max_output_tokens": 0, "max_completion_tokens": 0,
+        "reasoning_effort": "max",
+        "capabilities": {
+            "tools": True, "images": False, "parallel_tool_calls": True,
+            "prompt_cache_key": True, "chat_completions": True,
+            "interleaved_reasoning": True, "max_tokens_parameter": False,
+        },
+    })
+    stored = gateway.endpoints.load()[0]
+    assert stored["max_output_tokens"] == 65_536
+    assert "max_tokens" not in stored and "max_completion_tokens" not in stored
+    assert stored["reasoning_effort"] == "max"
+    assert stored["capabilities"]["max_tokens_parameter"] is False
+    entry = next(item for item in gateway.catalog(force=True)
+                 if item["name"] == "deepseek-flash")
+    assert entry["detail"]["max_output_tokens"] == 65_536
+    assert entry["detail"]["reasoning_effort"] == "max"
+    assert entry["detail"]["capabilities"]["images"] is False
+    assert entry["defaults"]["max_tokens"] == 65_536
+    assert entry["capabilities"]["reasoning"] is True
+    assert entry["capabilities"]["effort"] is True
+
+
+def test_endpoint_profile_is_used_when_fields_are_omitted(tmp_path):
+    store = EndpointStore(tmp_path)
+    stored = store.upsert({
+        "name": "DeepSeek auto", "kind": "openai",
+        "base_url": "https://api.deepseek.com/v1", "model": "deepseek-flash",
+        "provider": "deepseek",
+    })
+    assert stored["max_output_tokens"] == 65_536
+    assert stored["reasoning_effort"] == "high"
+    assert stored["context_length"] == 1_048_576
+    assert stored["capabilities"]["max_tokens_parameter"] is True
+    assert stored["capabilities"]["images"] is True
+    assert stored["capabilities"]["interleaved_reasoning"] is True
+    assert stored["capabilities"]["parallel_tool_calls"] is False
+    assert stored["capabilities"]["prompt_cache_key"] is False
+    entry = endpoint_entry(stored)
+    assert entry["detail"]["reasoning_effort"] == "high"
+    assert entry["detail"]["capabilities"]["parallel_tool_calls"] is False
+
+
+def test_endpoint_capabilities_and_reasoning_effort_are_validated(tmp_path):
+    store = EndpointStore(tmp_path)
+    base = {"name": "Check", "kind": "openai", "base_url": "https://x/v1",
+            "model": "deepseek-flash", "provider": "deepseek"}
+    with pytest.raises(ModelError, match="reasoning_effort must be one of"):
+        store.upsert({**base, "reasoning_effort": "turbo"})
+    with pytest.raises(ModelError, match="capabilities must be an object"):
+        store.upsert({**base, "capabilities": ["tools"]})
+    stored = store.upsert({
+        **base, "reasoning_effort": "high",
+        "capabilities": {"images": True, "max_tokens_parameter": True},
+    })
+    assert stored["reasoning_effort"] == "high"
+    assert stored["capabilities"]["images"] is True
+    assert stored["capabilities"]["max_tokens_parameter"] is True
+    assert stored["capabilities"]["interleaved_reasoning"] is True
+
+
+def test_endpoint_update_preserves_same_model_settings_and_resets_on_model_change(tmp_path):
+    store = EndpointStore(tmp_path)
+    base = {"name": "Stable", "kind": "openai", "base_url": "https://x/v1",
+            "model": "deepseek-flash", "provider": "deepseek"}
+    first = store.upsert({
+        **base, "max_output_tokens": 12000, "reasoning_effort": "high",
+        "capabilities": {"images": True},
+    })
+    assert first["max_output_tokens"] == 12000
+    assert first["reasoning_effort"] == "high"
+    assert first["capabilities"]["images"] is True
+    second = store.upsert({**base, "id": first["id"]})
+    assert second["max_output_tokens"] == 12000
+    assert second["reasoning_effort"] == "high"
+    assert second["capabilities"]["images"] is True
+    automatic = store.upsert({
+        **base, "id": first["id"], "max_output_tokens": 0, "reasoning_effort": "",
+    })
+    assert automatic["max_output_tokens"] == 65_536
+    assert automatic["reasoning_effort"] == "high"
+    changed = store.upsert({
+        "id": first["id"], "name": "Stable", "kind": "openai",
+        "base_url": "https://x/v1", "model": "example-model",
+    })
+    assert "max_output_tokens" not in changed
+    assert "reasoning_effort" not in changed
+
+
+def test_suggest_model_settings_uses_provider_metadata_and_family_profiles():
+    from mariana.studio.models.endpoints import suggest_model_settings
+
+    metadata = {
+        "id": "claude-opus-5-5", "context_length": 1_000_000,
+        "top_provider": {"max_completion_tokens": 128_000},
+        "capabilities": {"tools": True, "images": True},
+    }
+    suggestion = suggest_model_settings(
+        "claude-opus-5-5", kind="anthropic", provider="anthropic", metadata=metadata)
+    assert suggestion["context_length"] == 1_000_000
+    assert suggestion["max_output_tokens"] == 128_000
+    assert suggestion["capabilities"]["tools"] is True
+    assert suggestion["capabilities"]["images"] is True
+    deepseek = suggest_model_settings("deepseek-flash", kind="openai", provider="deepseek")
+    assert deepseek["max_output_tokens"] == 65_536
+    assert deepseek["context_length"] == 1_048_576
+    assert deepseek["reasoning_effort"] == "high"
+    assert deepseek["capabilities"]["max_tokens_parameter"] is True
+    assert deepseek["capabilities"]["images"] is True
+    assert deepseek["capabilities"]["parallel_tool_calls"] is False
+    assert deepseek["capabilities"]["prompt_cache_key"] is False
+    assert deepseek["capabilities"]["interleaved_reasoning"] is True
+    pro = suggest_model_settings("deepseek-v4-pro", kind="openai", provider="deepseek")
+    assert pro["capabilities"]["images"] is False
+    pro_meta = suggest_model_settings(
+        "deepseek-flash", kind="openai", provider="deepseek", metadata={
+            "context_window": 1_048_576, "max_output_tokens": 393_216,
+            "input_modalities": ["text", "image"],
+            "effort": {"supported_levels": ["low", "high", "max"],
+                       "default_level": "high"},
+        })
+    assert pro_meta["context_length"] == 1_048_576
+    assert pro_meta["max_output_tokens"] == 393_216
+    assert pro_meta["reasoning_effort"] == "high"
+
+
 def test_provider_presets_and_default_token_limits(gateway):
     presets = {preset["id"]: preset for preset in gateway.providers()}
     assert presets["anthropic"]["kind"] == "anthropic"
     assert presets["anthropic"]["default_model"] == "claude-opus-5-5"
     assert presets["ollama"]["local"] is True and presets["openai"]["key_env"] == "OPENAI_API_KEY"
+    assert presets["deepseek"]["base_url"] == "https://api.deepseek.com"
+    assert presets["deepseek"]["default_model"] == "deepseek-flash"
+    assert presets["deepseek"]["models"] == ["deepseek-flash", "deepseek-v4-pro"]
     assert all(preset["kind"] in {"openai", "ollama", "anthropic"} for preset in presets.values())
     assert gateway._default_max_tokens({"runtime": "anthropic", "detail": {}}) == 16000
     assert gateway._default_max_tokens({"runtime": "anthropic", "detail": {"max_output_tokens": 4096}}) == 4096

@@ -84,8 +84,7 @@ _V31_CALL = re.compile(
     re.DOTALL)
 _V31_TOKEN = re.compile(r"<｜tool\u2581(?:calls|call|sep)\u2581(?:begin|end)｜>")
 _THINK = re.compile(r"<think\b[^>]*>(.*?)</think\s*>", re.IGNORECASE | re.DOTALL)
-_ATTRIBUTE = re.compile(
-    r"([A-Za-z_][\w:.-]*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'<>`]+))")
+_ATTRIBUTE_KEY = re.compile(r"([A-Za-z_][\w:.-]*)\s*=\s*")
 # A bare ``</｜｜DSML｜｜>`` closer can lose the ``parameter`` word while the
 # payload itself is intact.  It still ends the current parameter value.
 _BARE_DSML_CLOSER = re.compile(
@@ -133,6 +132,29 @@ def clean_tool_value(value):
     return value
 
 
+_LEAKED_ID_ATTRIBUTE = re.compile(
+    r"""\s+[A-Za-z_][\w:.-]*\s*=\s*(?:\\?["'][^"']*\\?["']|\S+)""")
+_ID_BREAK = re.compile(r"""[\s\\"']""")
+
+
+def clean_tool_id(value) -> str:
+    """A tool id with leaked markup attributes or quote fragments removed.
+
+    A model copying a damaged ``<invoke name="calls" string="false">`` can put
+    the attribute tail into the id itself (``calls" string="false``).  Tool
+    ids never contain whitespace or quote characters, so the id ends at the
+    first one and a leaked ``key=value`` tail is discarded whole.
+    """
+    text = clean_tool_text(value or "").strip()
+    if not text:
+        return ""
+    text = _LEAKED_ID_ATTRIBUTE.sub("", text)
+    cut = _ID_BREAK.search(text)
+    if cut:
+        text = text[:cut.start()]
+    return text.strip()[:200]
+
+
 class _Tag(NamedTuple):
     kind: str
     closing: bool
@@ -144,14 +166,64 @@ class _Tag(NamedTuple):
 
     @property
     def name(self) -> str:
-        return self.attributes.get("name", "").strip()
+        return clean_tool_id(self.attributes.get("name", ""))
+
+
+def _read_attribute_value(text: str, pos: int) -> tuple[str, int]:
+    """One attribute value and the position after it.
+
+    Quoted values may be written with backslash-escaped delimiters
+    (``name=\\"calls\\"``) by clients that JSON-escaped the markup twice; the
+    escaped quote is still the delimiter, not part of the value.
+    """
+    length = len(text)
+    escaped = (pos < length and text[pos] == "\\"
+               and pos + 1 < length and text[pos + 1] in "\"'")
+    if escaped:
+        pos += 1
+    if pos < length and text[pos] in "\"'":
+        quote = text[pos]
+        pos += 1
+        if escaped:
+            closer = "\\" + quote
+            end = text.find(closer, pos)
+            if end >= 0:
+                return text[pos:end], end + len(closer)
+            end = text.find(quote, pos)
+            if end < 0:
+                return text[pos:], length
+            return text[pos:end], end + 1
+        chars: list[str] = []
+        while pos < length:
+            char = text[pos]
+            if char == "\\" and pos + 1 < length and text[pos + 1] in (quote, "\\"):
+                chars.append(text[pos + 1])
+                pos += 2
+                continue
+            if char == quote:
+                pos += 1
+                break
+            chars.append(char)
+            pos += 1
+        return "".join(chars), pos
+    start = pos
+    while (pos < length and not text[pos].isspace()
+           and text[pos] not in "\"'<>`\\"):
+        pos += 1
+    return text[start:pos], pos
 
 
 def _attributes(raw: str) -> dict[str, str]:
     found: dict[str, str] = {}
-    for match in _ATTRIBUTE.finditer(raw or ""):
-        value = next((group for group in match.groups()[1:] if group is not None), "")
+    text = raw or ""
+    index = 0
+    while index < len(text):
+        match = _ATTRIBUTE_KEY.search(text, index)
+        if not match:
+            break
+        value, end = _read_attribute_value(text, match.end())
         found[match.group(1).lower()] = html.unescape(value)
+        index = max(end, match.end())
     return found
 
 
@@ -231,7 +303,7 @@ def _value(text: str, is_string: bool = False):
 
 
 def _canonical_call(name: str,
-                    parameters: dict[str, tuple[str, bool]]) -> dict | None:
+                    parameters: dict[str, tuple[str, bool]]) -> dict | list[dict] | None:
     """One invoke reduced to ``{"tool": id, "input": {...}}``.
 
     ``tool``/``input``/``arguments`` are ordinary parameter names on a named
@@ -239,6 +311,8 @@ def _canonical_call(name: str,
     (``name="calls"`` or empty), which is Mariana's damaged-output spelling.
     The reverse damage names the invoke ``input`` and keeps ``tool`` as a
     parameter; that is treated as generic while the parameter is present.
+    A generic invoke may also carry a whole ``{"calls": [...]}`` batch in its
+    JSON payload; that expands to the list of calls.
     """
     generic = (not name or name.lower() in _GENERIC_INVOKES
                or (name.lower() in _DAMAGED_ENVELOPE_INVOKES and "tool" in parameters))
@@ -246,7 +320,7 @@ def _canonical_call(name: str,
     arguments: dict = {}
     if generic:
         raw_tool, _ = parameters.pop("tool", (None, True))
-        tool_id = clean_tool_text(html.unescape(raw_tool or "")).strip()
+        tool_id = clean_tool_id(html.unescape(raw_tool or ""))
         raw_input, input_is_string = parameters.pop("input", (None, False))
         if raw_input is not None:
             parsed = _value(raw_input, input_is_string)
@@ -256,8 +330,23 @@ def _canonical_call(name: str,
                 arguments = {"input": parsed}
             else:
                 arguments = {"input": clean_tool_text(html.unescape(raw_input)).strip()}
+        if not tool_id:
+            nested_tool = arguments.get("tool")
+            if isinstance(nested_tool, str) and nested_tool.strip():
+                tool_id = clean_tool_id(nested_tool)
+                arguments = {key: value for key, value in arguments.items()
+                             if key != "tool"}
+            if tool_id.lower() in _GENERIC_INVOKES:
+                expanded = _calls_from_value({"tool": tool_id, "input": arguments})
+                if expanded:
+                    return expanded
+                tool_id = ""
+            if not tool_id:
+                expanded = _calls_from_value(arguments) if arguments else []
+                if expanded:
+                    return expanded
     else:
-        tool_id = name
+        tool_id = clean_tool_id(name)
     for key, (raw, is_string) in parameters.items():
         if generic and key in {"arguments", "args"}:
             parsed = _value(raw, is_string)
@@ -267,7 +356,7 @@ def _canonical_call(name: str,
         if key not in arguments:
             arguments[key] = _value(raw, is_string)
     if not tool_id and isinstance(arguments.get("tool"), str):
-        tool_id = arguments.pop("tool").strip()
+        tool_id = clean_tool_id(arguments.pop("tool"))
     if not tool_id:
         return None
     return {"tool": tool_id[:200], "input": arguments}
@@ -281,6 +370,7 @@ def _direct_call(name: str, value, known_tools: set[str] | None = None) -> dict 
     non-existent ``input`` tool, so a dotless name is only accepted when the
     caller supplies the granted ability ids.  A JSON body is kept as the input.
     """
+    name = clean_tool_id(name)
     if not name or any(character.isspace() for character in name):
         return None
     if "." not in name and name not in (known_tools or set()):
@@ -347,7 +437,7 @@ def parse_dsml_action(text: str,
         nonlocal invoke
         if invoke is None:
             return
-        name = clean_tool_text(str(invoke["name"] or "")).strip()
+        name = clean_tool_id(str(invoke["name"] or ""))
         lowered_name = name.lower()
         parameters = invoke["parameters"]
         if invoke.get("duplicate"):
@@ -364,7 +454,9 @@ def parse_dsml_action(text: str,
                         break
             else:
                 call = _canonical_call(name, parameters)
-                if call:
+                if isinstance(call, list):
+                    calls.extend(call)
+                elif call:
                     calls.append(call)
         else:
             body = body_of(invoke["start"], end)
@@ -372,7 +464,8 @@ def parse_dsml_action(text: str,
             if lowered_name == "plan":
                 plan = value.get("plan") if isinstance(value, dict) else value
                 if isinstance(plan, dict):
-                    plan = plan.get("items") or plan.get("steps") or plan
+                    plan = (plan.get("items") or plan.get("steps") or plan.get("list")
+                            or plan.get("todos") or plan.get("tasks") or plan)
                 if isinstance(plan, list) and plan:
                     action["plan"] = plan
             elif lowered_name in _FINAL_INVOKES:
@@ -464,7 +557,7 @@ def _v31_calls(text: str) -> list[dict]:
     bodies = [match.group("body") for match in blocks] or [text]
     for body in bodies:
         for match in _V31_CALL.finditer(body):
-            name = clean_tool_text(match.group("name") or "").strip()
+            name = clean_tool_id(match.group("name") or "")
             if not name:
                 continue
             raw_args = (match.group("args") or "").strip()
@@ -488,30 +581,80 @@ def _json_value(text: str):
         return None
 
 
-def _calls_from_value(value) -> list[dict]:
-    """Expand a call object, a list of them, or a ``{"calls": [...]}`` envelope."""
+def _calls_from_value(value, depth: int = 0) -> list[dict]:
+    """Expand a call object, a list of them, or a nested calls envelope.
+
+    Envelopes nest: ``{"tool": "calls", "input": {"input": {"calls": [...]}}}``
+    is still one batch.  Each layer is unwrapped so no literal tool named
+    ``calls`` reaches the executor.
+    """
+    if depth > 5:
+        return []
+    if isinstance(value, str):
+        text = clean_tool_text(value).strip()
+        if text[:1] not in {"[", "{"}:
+            return []
+        try:
+            value = json.loads(text)
+        except (TypeError, ValueError):
+            return []
     if isinstance(value, dict):
-        value = value.get("calls") if isinstance(value.get("calls"), list) else [value]
-    if not isinstance(value, list):
+        name = clean_tool_id(value.get("tool") or value.get("name") or "").lower()
+        if name in _GENERIC_INVOKES:
+            payload = value.get("input", value.get("arguments", value.get("args")))
+            if payload is None:
+                payload = {key: value[key] for key in
+                           ("calls", "tools", "tool_calls", "input") if key in value}
+                payload = payload or None
+            return _calls_from_value(payload, depth + 1) if payload is not None else []
+        if name:
+            return _calls_from_value([value], depth + 1)
+        for key in ("calls", "tools", "tool_calls", "input", "arguments", "args"):
+            if key in value:
+                return _calls_from_value(value[key], depth + 1)
+        return []
+    if not isinstance(value, (list, tuple)):
         return []
     calls: list[dict] = []
-    for item in value:
+    for item in list(value)[:MAX_CALLS * 2]:
+        if isinstance(item, dict):
+            item_name = clean_tool_id(item.get("tool") or item.get("name") or "").lower()
+            if not item_name or item_name in _GENERIC_INVOKES:
+                # A generic envelope that expands to nothing is not a real
+                # tool: never emit a literal "calls"/"tools" call.
+                nested_calls = _calls_from_value(item, depth + 1)
+                if nested_calls:
+                    calls.extend(nested_calls)
+                    if len(calls) >= MAX_CALLS:
+                        break
+                continue
         call = _call_from_object(item)
         if call:
             calls.append(call)
         if len(calls) >= MAX_CALLS:
             break
-    return calls
+    return calls[:MAX_CALLS]
 
 
 def _call_from_object(item) -> dict | None:
     """One ``{"tool": id, "input": {...}}`` object from a JSON batch."""
     if not isinstance(item, dict):
         return None
-    tool_id = clean_tool_text(item.get("tool") or item.get("name") or "").strip()
+    tool_id = clean_tool_id(item.get("tool") or item.get("name") or "")
     if not tool_id:
         return None
-    arguments = item.get("input", item.get("arguments", item.get("args", {})))
+    arguments = item.get("input", item.get("arguments", item.get("args")))
+    if arguments is None:
+        # A flattened object puts the input keys beside the tool name.  Strip
+        # only the key that supplied the tool id and the provider's function
+        # wrapper; name/id/type beside an explicit tool are legitimate inputs.
+        consumed = {"function"}
+        if item.get("tool"):
+            consumed.add("tool")
+        elif item.get("name"):
+            consumed.add("name")
+        arguments = {key: value for key, value in item.items()
+                     if key not in consumed} or None
     if isinstance(arguments, str):
         arguments = _json_value(arguments) or clean_tool_text(arguments)
     if isinstance(arguments, dict):
@@ -694,6 +837,27 @@ def strip_reasoning_markup(value) -> str:
     return re.sub(r"\n{3,}", "\n\n", protected).strip()
 
 
+MAX_HISTORY_REASONING_CHARS = 24_000
+
+
+def assistant_turn(content: str, reasoning: str = "", limit: int = 0) -> dict:
+    """Build one assistant history message, preserving API reasoning content.
+
+    DeepSeek's thinking mode requires the prior ``reasoning_content`` to be
+    returned whenever a request carries native tools; providers that do not use
+    it ignore the extra field.  ``limit`` bounds the visible content when the
+    caller wants the historical truncation used by its loop.
+    """
+    text = str(content or "")
+    if limit and limit > 0:
+        text = text[:limit]
+    message = {"role": "assistant", "content": text}
+    reasoning_text = str(reasoning or "")
+    if reasoning_text:
+        message["reasoning_content"] = reasoning_text[:MAX_HISTORY_REASONING_CHARS]
+    return message
+
+
 def usable_text(value) -> str:
     """Prose from a reply, or ``""`` when the reply is only tool-call markup.
 
@@ -755,8 +919,8 @@ def _canonical_tool_call(value) -> dict | None:
     if not isinstance(value, dict):
         return None
     function = value.get("function") if isinstance(value.get("function"), dict) else {}
-    name = clean_tool_text(function.get("name") or value.get("tool")
-                           or value.get("name") or "").strip()
+    name = clean_tool_id(function.get("name") or value.get("tool")
+                         or value.get("name") or "")
     if not name:
         return None
     arguments = function.get(
@@ -880,5 +1044,6 @@ __all__ = [
     "extract_action_object", "extract_action_span", "extract_json_objects",
     "extract_tool_call_batch", "first_call_span", "has_tool_markup",
     "json_action_outranks_markup", "parse_dsml_action", "parse_dsml_tool_calls",
-    "strip_tool_markup", "usable_text", "clean_tool_text", "clean_tool_value",
+    "strip_tool_markup", "assistant_turn", "usable_text", "clean_tool_text",
+    "clean_tool_value",
 ]

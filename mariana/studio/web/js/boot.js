@@ -28,6 +28,10 @@
       const next = resolved(mode);
       document.documentElement.dataset.theme = next;
       document.documentElement.dataset.themeMode = mode;
+      const meta = $("app-theme-color");
+      const surface = getComputedStyle(document.documentElement)
+        .getPropertyValue("--bg").trim();
+      if (meta && surface) meta.setAttribute("content", surface);
       Studio.store.set("theme", mode);
       $("theme-icon").setAttribute("href", `#i-${entry(mode).icon}`);
       $("theme-toggle").setAttribute("aria-label", `Theme: ${entry(mode).label}. Choose theme`);
@@ -63,6 +67,11 @@
       "agents-zoom-out": "zoom-out", "agents-zoom-in": "zoom-in", "agents-fit": "fit", "agents-layout": "layout",
     })) putIcon(id, name);
     theme();
+    if ("serviceWorker" in navigator && window.isSecureContext) {
+      navigator.serviceWorker.register("/sw.js").catch(() => {
+        /* Service workers are optional; Studio stays fully usable without one. */
+      });
+    }
     $("shell-command-key").textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ K" : "Ctrl K";
     const collapsed = Studio.store.get("sidebar-collapsed", false);
     $("app").classList.toggle("collapsed", collapsed);

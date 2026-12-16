@@ -546,6 +546,36 @@ def test_large_write_keeps_its_path_in_the_tool_call_transcript(service):
     assert step["input"]["path"] == "big.py"
 
 
+def test_the_ide_prompt_marks_required_keys_and_forbids_extra_wrappers(service):
+    workspace = make_workspace(service)
+    tools = service._tools_for_mode("ask", workspace["id"])
+    sections = service._system_sections(
+        workspace["id"], "ask", tools, service.workspace_path(workspace["id"]),
+        None, {}, {})
+    prompt = "\n".join(section["text"] for section in sections)
+    assert "path (required)" in prompt
+    assert "wrap them in another input or arguments object" in prompt
+    assert "Required input keys are marked (required)" in prompt
+
+
+def test_a_nested_input_wrapper_tool_call_runs_without_a_repair(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        json.dumps({"tool": "file.read",
+                    "input": {"input": {"path": "main.py"}}}),
+        '{"final": "Read the GUI."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Read it", "mode": "ask"})
+    final = run_until_finished(service, started["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+    calls = [event for event in final["events"] if event["type"] == "tool_call"]
+    assert calls and calls[0]["input"]["path"] == "main.py"
+    results = [event for event in final["events"] if event["type"] == "tool_result"]
+    assert results and results[0]["ok"] is True
+    assert not any("missing required input" in event.get("message", "")
+                   for event in final["events"] if event["type"] == "log")
+
+
 def test_coding_prompt_requires_a_real_check_for_unsupported_languages(service):
     workspace = make_workspace(service)
     gateway = ScriptedGateway(['{"final": "done"}'])
@@ -1385,7 +1415,7 @@ def test_a_reasoning_only_reply_is_retried_with_a_larger_budget(service):
     assert final["output"] == "Restructured the vault."
     assert len(gateway.calls) == 2
     assert gateway.calls[1]["max_tokens"] == gateway.calls[0]["max_tokens"] * 2
-    assert gateway.calls[1]["reasoning_effort"] == "low"
+    assert "reasoning_effort" not in gateway.calls[1]
     ends = [event for event in final["events"] if event["type"] == "assistant_end"]
     assert ends[0]["empty"] is True and ends[0]["retrying"] is True
     assert ends[-1]["empty"] is False and ends[-1]["retrying"] is False
@@ -1447,6 +1477,38 @@ def test_reasoning_markup_never_reaches_the_ide_transcript(service):
     assert thinking and all("DSML" not in entry["text"] for entry in thinking)
 
 
+def test_ide_replays_reasoning_content_in_tool_history(service):
+    class ReplayGateway(ScriptedGateway):
+        def stream(self, config, cancelled=None):
+            self.calls.append(copy.deepcopy(config))
+            yield {"type": "start", "model_id": "fake-coder", "model": "fake"}
+            if len(self.calls) == 1:
+                yield {"type": "reasoning", "text": "Read the file first."}
+                reply = '{"tool": "file.read", "input": {"path": "main.py"}}'
+                yield {"type": "delta", "text": reply}
+                yield {"type": "done", "reply": reply, "reasoning": "Read the file first.",
+                       "finish_reason": "stop",
+                       "usage": {"prompt_tokens": 5, "completion_tokens": 3}}
+                return
+            reply = '{"final": "Done."}'
+            yield {"type": "delta", "text": reply}
+            yield {"type": "done", "reply": reply, "finish_reason": "stop",
+                   "usage": {"prompt_tokens": 5, "completion_tokens": 3}}
+
+    workspace = make_workspace(service)
+    gateway = ReplayGateway([])
+    service.gateway = gateway
+    started = service.start_run(workspace["id"], {
+        "message": "Inspect main.py", "mode": "ask",
+    })
+    final = run_until_finished(service, started["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+    second = gateway.calls[1]["messages"]
+    assistant = [item for item in second if item.get("role") == "assistant"][-1]
+    assert "file.read" in assistant["content"]
+    assert assistant["reasoning_content"] == "Read the file first."
+
+
 def test_a_silent_reasoning_model_fails_with_actionable_guidance(service):
     workspace = make_workspace(service)
     gateway = ReasoningGateway(silent=True)
@@ -1459,6 +1521,9 @@ def test_a_silent_reasoning_model_fails_with_actionable_guidance(service):
     assert len(gateway.calls) == 2
     assert final["status"] == "failed"
     assert "output budget" in final["error"]
+    assert "Lower its reasoning effort" not in final["error"]
+    logs = [event.get("message", "") for event in final["events"] if event["type"] == "log"]
+    assert not any("lower reasoning effort" in message.lower() for message in logs)
     transcript = service.get_session(started["session"]["id"])["transcript"]
     assert any(entry["role"] == "error" for entry in transcript)
     assert not any(entry["role"] == "assistant" for entry in transcript)
@@ -1479,7 +1544,25 @@ def test_a_saved_endpoint_limit_is_used_for_the_emergency_retry(service):
     # larger budget the user configured on the saved endpoint.
     assert gateway.calls[0]["max_tokens"] == ide_module.MAX_OUTPUT_TOKENS
     assert gateway.calls[1]["max_tokens"] == 32_768
-    assert gateway.calls[1]["reasoning_effort"] == "low"
+    assert "reasoning_effort" not in gateway.calls[1]
+
+
+def test_a_retry_keeps_the_configured_reasoning_effort(service):
+    workspace = make_workspace(service)
+    gateway = ReasoningGateway()
+    service.gateway = gateway
+    started = service.start_run(workspace["id"], {
+        "message": "Restructure the notes", "mode": "edit", "effort": "max",
+    })
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    assert len(gateway.calls) == 2
+    assert gateway.calls[0]["reasoning_effort"] == "max"
+    assert gateway.calls[1]["reasoning_effort"] == "max"
+    assert gateway.calls[1]["effort"] == "max"
+    messages = [event["message"] for event in final["events"] if event["type"] == "log"]
+    assert not any("lower reasoning effort" in message.lower() for message in messages)
 
 
 def test_a_max_tokens_finish_reason_uses_the_exhausted_budget_message(service):
@@ -1692,6 +1775,222 @@ def test_auto_continue_stops_at_its_safety_limit(service, monkeypatch):
     assert final["exhausted"] is True
     logs = [event["message"] for event in final["events"] if event["type"] == "log"]
     assert sum("Auto-continued" in message for message in logs) == 2
+
+
+def test_an_autonomous_run_extends_its_step_budget_without_auto_continue(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        '{"tool": "file.read", "input": {"path": "main.py"}}',
+        '{"tool": "file.read", "input": {"path": "README.md"}}',
+        '{"final": "Finished the autonomous sweep."}',
+    ])
+    started = service.start_run(workspace["id"], {
+        "message": "Inspect the project", "mode": "ask", "max_steps": 2,
+        "max_seconds": 30, "autonomous": True,
+    })
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    assert final["output"] == "Finished the autonomous sweep."
+    assert final["autonomous"] is True
+    logs = [event["message"] for event in final["events"] if event["type"] == "log"]
+    assert any("Auto-continued the autonomous run" in message for message in logs)
+    session = service.get_session(started["session"]["id"])
+    assert session["autonomous"] is True
+
+
+def test_an_autonomous_run_auto_approves_confirm_gated_tools(tmp_path):
+    from mariana.studio.approvals import ApprovalRegistry
+
+    approvals = ApprovalRegistry(tmp_path)
+    service = IdeService(tmp_path, ScriptedGateway([]), skills_roots=[],
+                         settings=lambda: {
+                             "tool_permissions": {"default": "confirm", "tools": {}},
+                         })
+    service.approvals = approvals
+    try:
+        workspace = make_workspace(service)
+        service.gateway = ScriptedGateway([
+            '{"tool": "file.read", "input": {"path": "main.py"}}',
+            '{"final": "Read without waiting."}',
+        ])
+        started = service.start_run(workspace["id"], {
+            "message": "Read main", "mode": "ask", "autonomous": True,
+        })
+        final = run_until_finished(service, started["run"]["id"])
+
+        assert final["status"] == "completed", final.get("error")
+        assert not any(event["type"] == "permission_request" for event in final["events"])
+        results = [event for event in final["events"] if event["type"] == "tool_result"]
+        assert results and results[0]["ok"] is True
+        history = approvals.history()["decisions"]
+        assert any(item["decided_by"] == "autonomous"
+                   and item["decision"] == "allow" for item in history)
+    finally:
+        service.close()
+
+
+def test_an_autonomous_ask_user_does_not_block_the_run(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        '{"tool": "ask_user", "input": {"question": "Pick a path", '
+        '"options": ["a.py", "b.py"]}}',
+        '{"final": "Decided autonomously."}',
+    ])
+    started = service.start_run(workspace["id"], {
+        "message": "Choose and continue", "mode": "edit", "autonomous": True,
+        "max_seconds": 30,
+    })
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    assert final["output"] == "Decided autonomously."
+    assert not any(event["type"] == "elicitation_request" for event in final["events"])
+    results = [event for event in final["events"] if event["type"] == "tool_result"]
+    assert results and results[0]["ok"] is True
+    assert results[0]["output"].get("autonomous") is True
+
+
+def test_an_autonomous_run_retries_more_transient_failures(service, monkeypatch):
+    monkeypatch.setattr(ide_module, "AUTONOMOUS_RETRY_BASE_SECONDS", 0.001)
+
+    class RetryManyGateway(ScriptedGateway):
+        def __init__(self):
+            super().__init__([])
+            self.calls = []
+
+        def stream(self, config, cancelled=None):
+            self.calls.append(copy.deepcopy(config))
+            if len(self.calls) <= 4:
+                raise UnavailableError("endpoint temporarily unavailable")
+            yield {"type": "start", "model_id": "fake-coder", "model": "fake"}
+            reply = '{"final": "Recovered after five attempts."}'
+            yield {"type": "delta", "text": reply}
+            yield {"type": "done", "reply": reply, "usage": {"completion_tokens": 4}}
+
+    workspace = make_workspace(service)
+    service.gateway = RetryManyGateway()
+    started = service.start_run(workspace["id"], {
+        "message": "Recover from endpoint failures", "mode": "ask",
+        "max_steps": 1, "max_seconds": 30, "effort": "max", "autonomous": True,
+    })
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    assert final["output"] == "Recovered after five attempts."
+    assert len(service.gateway.calls) == 5
+    assert all(call.get("reasoning_effort") == "max"
+               for call in service.gateway.calls)
+
+
+def test_an_autonomous_run_retries_an_empty_output_budget(service):
+    class EmptyThenFinalGateway(ScriptedGateway):
+        def __init__(self):
+            super().__init__([])
+            self.calls = []
+
+        def stream(self, config, cancelled=None):
+            self.calls.append(copy.deepcopy(config))
+            yield {"type": "start", "model_id": "fake-coder", "model": "fake"}
+            if len(self.calls) <= 3:
+                yield {"type": "reasoning", "text": "Still thinking."}
+                yield {"type": "done", "reply": "", "finish_reason": "length",
+                       "usage": {"completion_tokens": config["max_tokens"]}}
+                return
+            reply = '{"final": "Visible after the retry."}'
+            yield {"type": "delta", "text": reply}
+            yield {"type": "done", "reply": reply, "finish_reason": "stop",
+                   "usage": {"completion_tokens": 5}}
+
+    workspace = make_workspace(service)
+    service.gateway = EmptyThenFinalGateway()
+    started = service.start_run(workspace["id"], {
+        "message": "Produce a visible answer", "mode": "ask", "max_steps": 1,
+        "max_seconds": 30, "effort": "max", "autonomous": True,
+    })
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    assert final["output"] == "Visible after the retry."
+    assert all(call.get("reasoning_effort") == "max"
+               for call in service.gateway.calls)
+
+
+def test_an_autonomous_time_segment_rolls_over_on_progress(service, monkeypatch):
+    real_time = ide_module.time
+    clock = {"now": 1_000_000.0}
+
+    class FakeTime:
+        def time(self):
+            return clock["now"]
+
+        def __getattr__(self, name):
+            return getattr(real_time, name)
+
+    class SlowGateway(ScriptedGateway):
+        def stream(self, config, cancelled=None):
+            self.calls.append(copy.deepcopy(config))
+            clock["now"] += 20.0
+            reply = self.replies.pop(0) if self.replies else '{"final": "done"}'
+            yield {"type": "start", "model_id": "fake-coder", "model": "fake"}
+            yield {"type": "delta", "text": reply}
+            yield {"type": "done", "reply": reply, "usage": {"completion_tokens": 3}}
+
+    monkeypatch.setattr(ide_module, "time", FakeTime())
+    workspace = make_workspace(service)
+    service.gateway = SlowGateway([
+        '{"tool": "file.read", "input": {"path": "main.py"}}',
+        '{"tool": "file.read", "input": {"path": "README.md"}}',
+        '{"final": "Finished after the time rollover."}',
+    ])
+    started = service.start_run(workspace["id"], {
+        "message": "Keep working past the segment", "mode": "ask",
+        "max_steps": 4, "max_seconds": 30, "autonomous": True,
+    })
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    assert final["output"] == "Finished after the time rollover."
+    logs = [event["message"] for event in final["events"] if event["type"] == "log"]
+    assert any("Extended the time budget" in message for message in logs)
+
+
+def test_an_interrupted_autonomous_session_resumes_after_restart(tmp_path):
+    first = IdeService(tmp_path, ScriptedGateway([]), skills_roots=[])
+    try:
+        workspace = make_workspace(first)
+        session = first._new_session(workspace["id"], "Finish the migration", "ask",
+                                     "fake-coder")
+        session.update({
+            "autonomous": True, "status": "running", "task": "Finish the migration",
+            "run_limits": {"max_steps": 2, "max_seconds": 30},
+            "plan": [{"text": "Verify the edit", "status": "active"}],
+            "messages": [
+                {"role": "user", "content": "Finish the migration"},
+                {"role": "tool_result", "content": "Tool results: read main.py"},
+            ],
+            "transcript": [{"role": "user", "text": "Finish the migration"}],
+        })
+        first._save_session(session)
+        session_id = session["id"]
+    finally:
+        first.close()
+
+    gateway = ScriptedGateway(['{"final": "Resumed after the restart."}'])
+    restarted = IdeService(tmp_path, gateway, skills_roots=[])
+    try:
+        resumed = restarted.resume_interrupted()
+        assert len(resumed) == 1 and resumed[0]["session_id"] == session_id
+        final = run_until_finished(restarted, resumed[0]["run_id"])
+        assert final["status"] == "completed", final.get("error")
+        assert final["output"] == "Resumed after the restart."
+        saved = restarted.get_session(session_id, include_messages=True)
+        assert saved["resume_count"] == 1
+        assert saved["autonomous"] is True
+        system = gateway.calls[0]["messages"][0]["content"]
+        assert "Current plan" in system and "Verify the edit" in system
+    finally:
+        restarted.close()
 
 
 def test_a_stalled_long_run_stops_at_its_step_budget(service):
@@ -2022,9 +2321,10 @@ def test_a_follow_up_run_keeps_the_previous_plan(service):
     assert final["status"] == "completed", final.get("error")
     prompt = gateway.calls[0]["messages"][0]["content"]
     assert "Current plan from earlier turns" in prompt and "Keep me" in prompt
-    # The follow-up saw the preserved plan and its successful finish closed it.
+    # The follow-up saw the preserved plan and its successful finish closed it;
+    # with no tool evidence the auto-closed step is flagged unverified.
     assert service.get_session(session["id"])["plan"] == [
-        {"text": "Keep me", "status": "done"},
+        {"text": "Keep me", "status": "done", "unverified": True},
     ]
 
 
@@ -2381,17 +2681,25 @@ def test_public_web_and_news_tools_are_available_in_every_mode(service):
 def test_the_os_access_setting_offers_shell_and_private_web(tmp_path, monkeypatch):
     monkeypatch.delenv("MARIANA_AGENT_ALLOW_SHELL", raising=False)
     monkeypatch.delenv("MARIANA_AGENT_ALLOW_OS", raising=False)
+    monkeypatch.delenv("MARIANA_VISION_ENDPOINT", raising=False)
+    monkeypatch.delenv("MARIANA_VISION_MODEL", raising=False)
     instance = IdeService(tmp_path, ScriptedGateway([]), skills_roots=[],
                           settings=lambda: {"allow_os_access": True})
     try:
         tools = {tool["id"]: tool for tool in instance._tools_for_mode("auto")}
         assert {"shell.exec", "web.search", "news.headlines", "browser.fetch", "browser.act",
-                "browser.screenshot", "vision.analyze", "env.create", "env.run",
+                "browser.screenshot", "env.create", "env.run",
                 "code.verify"} <= set(tools)
+        # An unconfigured image model can only fail, so it is hidden until set up.
+        assert "vision.analyze" not in tools
         assert {"file.inspect", "image.inspect", "env.inspect", "code.outline"} <= set(tools)
         assert tools["http.fetch"]["config"]["allow_private"] is True
         assert tools["web.search"]["config"]["allow_private"] is True
         assert instance.os_access is True
+        monkeypatch.setenv("MARIANA_VISION_ENDPOINT", "https://vision.invalid")
+        monkeypatch.setenv("MARIANA_VISION_MODEL", "vision-test")
+        configured = {tool["id"] for tool in instance._tools_for_mode("auto")}
+        assert "vision.analyze" in configured
     finally:
         instance.close()
 
@@ -3021,6 +3329,147 @@ def test_a_confirm_gated_shell_call_waits_for_the_user(service, monkeypatch):
     results = [event for event in final["events"] if event["type"] == "tool_result"]
     assert results and results[0]["ok"] is True
     assert results[0]["output"]["stdout"] == "permitted"
+
+
+def test_turbo_auto_approves_confirm_gated_ability_tools_with_audit(tmp_path):
+    from mariana.studio.approvals import ApprovalRegistry
+    from mariana.studio.models.backends import native_tools
+
+    approvals = ApprovalRegistry(tmp_path)
+    service = IdeService(
+        tmp_path, ScriptedGateway([
+            json.dumps({"tool": "file.write", "input": {"path": "turbo.txt",
+                                                         "content": "ok\n"}}),
+            '{"final": "Wrote it."}',
+        ]), skills_roots=[], approvals=approvals,
+        settings=lambda: {
+            "tool_permissions": {
+                "default": "allow",
+                "tools": {"file.write": {"default": "confirm"}},
+            },
+            "approvals": {"turbo": True},
+        },
+    )
+    try:
+        workspace = make_workspace(service)
+        started = service.start_run(workspace["id"], {"message": "Write it", "mode": "edit"})
+        final = run_until_finished(service, started["run"]["id"])
+        assert final["status"] == "completed", final.get("error")
+        assert not [event for event in final["events"]
+                    if event["type"] == "permission_request"]
+        assert (service.workspace_path(workspace["id"]) / "turbo.txt").is_file()
+        history = approvals.history()["decisions"]
+        assert any(item["tool"] == "file.write" and item["decided_by"] == "turbo"
+                   for item in history)
+        # Skill tools expose their parameters to native function calling too.
+        service.create_skill(workspace["id"], {
+            "name": "Release notes", "description": "Draft a note",
+            "instructions": "Read the changelog.",
+        })
+        tools = service._tools_for_mode("ask", workspace["id"])
+        tool_map = {tool["id"]: tool for tool in tools}
+        assert tool_map["skill.search"]["params"]
+        assert tool_map["skill.read"]["params"]
+        schemas, aliases = native_tools(tools)
+        by_id = {aliases[schema["function"]["name"]]: schema for schema in schemas}
+        search_schema = by_id["skill.search"]["function"]
+        read_schema = by_id["skill.read"]["function"]
+        assert "query" in search_schema["parameters"]["properties"]
+        assert "Search the skill graph" in search_schema["description"]
+        assert "name" in read_schema["parameters"]["properties"]
+        assert "Load one relevant skill" in read_schema["description"]
+    finally:
+        service.close()
+
+
+def test_resume_session_parses_flags_clamps_limits_and_skips_subagents(tmp_path, service):
+    workspace = make_workspace(service, "resume-flags")
+    session = service._new_session(workspace["id"], "Old task", "ask", "fake-coder")
+    session.update({
+        "autonomous": True, "status": "interrupted", "task": "Old task",
+        "run_limits": {"max_steps": 5000, "max_seconds": 20000}, "resume_count": 0,
+    })
+    service._save_session(session)
+    service.gateway = ScriptedGateway(['{"final": "Resumed normally."}'])
+    started = service.resume_session(session["id"], {"autonomous": "false"})
+    saved = service.get_session(session["id"])
+    assert saved["autonomous"] is False
+    assert saved["run_limits"]["max_steps"] <= ide_module.MAX_STEPS
+    assert saved["run_limits"]["max_seconds"] <= ide_module.MAX_SECONDS
+    final = run_until_finished(service, started["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+
+    # A failed resume must not consume the autonomous resume budget.
+    counted = service._new_session(workspace["id"], "Resume limit", "ask", "fake-coder")
+    counted.update({
+        "autonomous": True, "status": "interrupted", "task": "Resume limit",
+        "run_limits": {"max_steps": "bad", "max_seconds": 30},
+        "resume_count": ide_module.AUTONOMOUS_MAX_RESUMES - 1,
+    })
+    service._save_session(counted)
+    with pytest.raises(BadRequestError):
+        service.resume_session(counted["id"])
+    assert service.get_session(counted["id"])["resume_count"] == \
+        ide_module.AUTONOMOUS_MAX_RESUMES - 1
+
+
+def test_resume_interrupted_skips_orphaned_subagent_sessions(tmp_path):
+    service = IdeService(tmp_path, ScriptedGateway([]), skills_roots=[])
+    try:
+        workspace = make_workspace(service, "resume-subagent")
+        child = service._new_session(workspace["id"], "Child task", "ask", "fake-coder")
+        child.update({
+            "subagent": True, "parent_session_id": "ide-parent",
+            "autonomous": True, "status": "running", "task": "Child task",
+            "run_limits": {"max_steps": 2, "max_seconds": 30},
+        })
+        service._save_session(child)
+        assert service.resume_interrupted() == []
+        saved = service.get_session(child["id"])
+        assert saved["subagent"] is True and not saved.get("active_run_id")
+        assert service.list_sessions(workspace["id"]) == [] or all(
+            item["id"] != child["id"] for item in service.list_sessions(workspace["id"]) if item.get("status") == "running")
+    finally:
+        service.close()
+
+
+def test_non_numeric_tool_arguments_return_a_tool_error(service, monkeypatch):
+    monkeypatch.setenv("MARIANA_AGENT_ALLOW_SHELL", "1")
+    workspace = make_workspace(service, "numeric-args")
+
+    class FakeMissions:
+        def list(self, limit=20):
+            raise AssertionError("mission.list should not run")
+
+    class FakeShells:
+        def read(self, *args, **kwargs):
+            raise AssertionError("shell.read should not run")
+
+    service.missions = FakeMissions()
+    service.shells = FakeShells()
+    run = IdeRun("ide-run-numeric", "ide-session-numeric", workspace["id"], "go")
+    session = {"id": "ide-session-numeric", "mode": "auto"}
+    observation, ok, _change, _args = service._execute_defined_tool(
+        run, workspace["id"], session,
+        {"id": "mission.list", "type": "mission.list", "config": {}},
+        "mission.list", {"limit": {"x": 1}})
+    assert ok is False and "error" in observation
+    observation, ok, _change, _args = service._execute_defined_tool(
+        run, workspace["id"], session,
+        {"id": "shell.read", "type": "shell.read", "config": {}},
+        "shell.read", {"session_id": "sh-1", "limit": [1], "wait": []})
+    assert ok is False and "error" in observation
+
+
+def test_search_excluded_paths_do_not_consume_the_result_limit(service):
+    workspace = make_workspace(service, "search-excluded")
+    service.create_folder(workspace["id"], "aaa")
+    service.write_file(workspace["id"], "aaa/secret.py",
+                       "NEEDLE hidden\n" * 10, version="")
+    service.write_file(workspace["id"], "zzz/visible.py", "NEEDLE visible\n", version="")
+    service.update_settings(workspace["id"], {"excluded": ["aaa"]})
+    found = service.search(workspace["id"], {"query": "NEEDLE", "max_results": 2})
+    assert [match["path"] for match in found["matches"]] == ["zzz/visible.py"]
 
 
 def test_a_finished_run_denies_a_permission_request_with_an_empty_decision():
@@ -4200,6 +4649,18 @@ def test_duplicating_a_thread_keeps_effort_and_fast(service):
     assert duplicate["title"].endswith("(copy)")
 
 
+def test_duplicating_and_continuing_keep_the_session_profile(service):
+    workspace = make_workspace(service, "profile-copy")
+    source = service._new_session(workspace["id"], "Review the diff", "ask",
+                                  "fake-coder", profile="review")
+    source["transcript"].append({"role": "user", "text": "Review the diff"})
+    service._save_session(source)
+    duplicate = service.duplicate_session(source["id"])
+    continued = service.continue_session(source["id"])
+    assert service.get_session(duplicate["id"])["profile"] == "review"
+    assert service.get_session(continued["id"])["profile"] == "review"
+
+
 def test_dsml_sentinel_residue_in_tool_arguments_is_cleaned(service):
     workspace = make_workspace(service, "sentinel")
     root = service.workspace_path(workspace["id"])
@@ -4494,6 +4955,20 @@ def test_effort_fast_and_images_reach_the_run(service):
             "message": "Bad image", "attachments": [{"data_url": "data:text/plain;base64,abc"}]})
     with pytest.raises(BadRequestError, match="effort must be"):
         service.start_run(workspace["id"], {"message": "Bad effort", "effort": "turbo"})
+
+
+def test_effort_none_is_accepted_and_reaches_the_model(service):
+    workspace = make_workspace(service, "effort-none")
+    gateway = ScriptedGateway(['{"final": "No thinking needed."}'])
+    service.gateway = gateway
+    started = service.start_run(workspace["id"], {
+        "message": "Answer directly", "mode": "ask", "effort": "none",
+    })
+    final = run_until_finished(service, started["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+    assert gateway.calls[0]["effort"] == "none"
+    assert gateway.calls[0]["reasoning_effort"] == "none"
+    assert service.get_session(started["session"]["id"])["effort"] == "none"
 
 
 def test_swarm_member_lists_accept_a_single_string(service):
@@ -5808,3 +6283,1170 @@ def test_prompt_browser_status_is_cached_and_browser_calls_invalidate_it(tmp_pat
         assert panel.status_calls == 2
     finally:
         instance.close()
+
+
+def test_damaged_calls_envelopes_execute_without_an_unknown_tool_round(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        json.dumps({"tool": "calls", "input": {"input": {"calls": [
+            {"tool": "file.read", "input": {"path": "main.py"}},
+        ]}}}),
+        json.dumps({"tool": 'calls" string="false', "input": {"calls": [
+            {"tool": "file.search", "input": {"query": "def greet"}},
+        ]}}),
+        '{"final": "Done."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Inspect", "mode": "edit"})
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    calls = [event for event in final["events"] if event["type"] == "tool_call"]
+    assert [call["tool"] for call in calls] == ["file.read", "file.search"]
+    results = [event for event in final["events"] if event["type"] == "tool_result"]
+    assert results and all(result["ok"] for result in results)
+    logs = [event.get("message", "") for event in final["events"] if event["type"] == "log"]
+    assert not any("did not exist" in message or "malformed" in message
+                   for message in logs)
+
+
+def test_a_plan_list_envelope_records_the_plan_without_a_tool_round(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        json.dumps({"tool": "plan", "input": {"list": [
+            {"text": "Read main.py", "status": "active"},
+        ]}}),
+        '{"final": "Recorded."}',
+    ])
+    started = service.start_run(workspace["id"], {
+        "message": "Plan it", "mode": "auto", "max_steps": 3,
+    })
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    plans = [event for event in final["events"] if event["type"] == "plan"]
+    assert plans and plans[-1]["plan"][0]["text"] == "Read main.py"
+    assert not [event for event in final["events"] if event["type"] == "tool_call"]
+
+
+def test_an_unknown_tool_id_is_repaired_before_it_can_burn_a_tool_round(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        '{"tool": "file.raed", "input": {"path": "main.py"}}',
+        '{"tool": "file.read", "input": {"path": "main.py"}}',
+        '{"final": "Read it."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Read main", "mode": "ask"})
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    calls = [event for event in final["events"] if event["type"] == "tool_call"]
+    assert [call["tool"] for call in calls] == ["file.read"]
+    results = [event for event in final["events"] if event["type"] == "tool_result"]
+    assert len(results) == 1 and results[0]["ok"] is True
+    logs = [event.get("message", "") for event in final["events"] if event["type"] == "log"]
+    assert any("did not exist" in message for message in logs)
+
+
+def test_unknown_tool_error_names_the_runs_actual_mode_and_stays_compact(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway(['{"final": "Ready."}'])
+    first = service.start_run(workspace["id"], {"message": "Start", "mode": "ask"})
+    run_until_finished(service, first["run"]["id"])
+    session_id = first["session"]["id"]
+
+    service.gateway = ScriptedGateway([
+        '{"tool": "file.delete", "input": {"path": "main.py"}}',
+        '{"final": "Cannot delete in Edit mode."}',
+    ])
+    started = service.start_run(workspace["id"], {
+        "message": "Delete main", "mode": "edit", "session_id": session_id,
+    })
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    results = [event for event in final["events"] if event["type"] == "tool_result"]
+    assert results, "the disabled tool should produce one tool result"
+    error = results[0]["output"]["error"]
+    assert "not enabled in Edit mode" in error
+    assert "Auto mode" not in error and "Ask mode" not in error
+    assert "Use one of:" not in error
+    assert len(error) < 240
+
+
+def test_ide_agent_mode_is_per_tab_and_sent_with_each_run():
+    fields = ide_js_block("const AGENT_FIELDS = new Set([", "]);")
+    assert '"mode"' in fields
+    defaults = ide_js_block("function agentTabDefaults(base, descriptor)",
+                            "function createAgentView")
+    assert "ide-mode-${descriptor.id}" in defaults
+    preview = ide_js_block("function contextPreviewBody(project",
+                           "function updateContextSummary")
+    assert "mode: modeFor(project)" in preview and "mode: state.mode" not in preview
+    send = ide_js_block("async function sendMessage(options = {})",
+                        "async function drainQueue")
+    assert "mode: modeFor(project)" in send and "mode: state.mode" not in send
+    assert "project.session.mode = result.session.mode || body.mode" in send
+    load = ide_js_block("async function loadSession(project", "function newSession(project)")
+    assert "MODES.includes(session.mode)" in load
+    assert "rememberTabMode(project, session.mode)" in load
+    assert "modeControl.select(modeFor(project), false)" in load
+    export_block = ide_js_block("function sessionMarkdown(project, session",
+                                "async function copySession")
+    assert "session.mode || modeFor(project)" in export_block
+    mode_fns = ide_js_block("function modeFor(project)", "function fillModelSelect")
+    assert "function setAgentMode" in mode_fns
+    assert "rememberTabMode(project, mode)" in mode_fns
+
+
+def test_mode_for_ignores_global_state_and_activate_view_updates_it():
+    mode_body = ide_js_block("function modeFor(project)", "function rememberTabMode")
+    assert "state.mode" not in mode_body
+    assert 'return MODES.includes(value) ? value : "edit";' in mode_body
+    activate = ide_js_block("async function activateView(viewId)", "function renderProjects")
+    assert "state.mode = modeFor(view)" in activate
+
+
+def test_prompt_pieces_put_boundary_rules_last_and_reserve_their_room(service, monkeypatch):
+    from mariana.agents.untrusted import RULE_MARKER, UNTRUSTED_RULES
+
+    monkeypatch.setattr(ide_module, "MAX_PROMPT_CHARS", 4_000)
+    workspace = make_workspace(service)
+    tools = service._tools_for_mode("ask", workspace["id"])
+    pieces, prompt, truncated = service._prompt_pieces(
+        workspace["id"], "ask", tools, service.workspace_path(workspace["id"]),
+        None, {}, "x" * 3_000, [], {})
+    assert pieces[-1]["id"] == "untrusted-boundary"
+    assert prompt.rstrip().endswith(UNTRUSTED_RULES)
+    assert prompt.count(RULE_MARKER) == 1
+    assert truncated is True
+    assert len(prompt) <= ide_module.MAX_PROMPT_CHARS
+    full = service._system_prompt(
+        workspace["id"], "ask", tools, service.workspace_path(workspace["id"]),
+        None, {}, {})
+    assert full.rstrip().endswith(UNTRUSTED_RULES)
+    assert full.count(RULE_MARKER) == 1
+
+
+def test_context_budget_applies_tool_rag_to_external_catalogues(tmp_path):
+    class FakeMcp:
+        def tools(self):
+            return [{
+                "id": f"mcp:server-{index}:tool", "type": f"mcp:server-{index}:tool",
+                "label": f"Tool {index}",
+                "description": f"Handles domain action {index} for solar calendar events",
+                "params": [{"key": "query"}], "config": {},
+            } for index in range(30)] + [{
+                "id": "mcp:git:diff", "type": "mcp:git:diff", "label": "Git diff",
+                "description": "Show working tree git diff for a repository",
+                "params": [{"key": "path"}], "config": {},
+            }]
+
+    settings = {"tool_rag": {"enabled": False, "top_k": 3, "min_catalog": 10}}
+    service = IdeService(tmp_path, ScriptedGateway([]), skills_roots=[],
+                         settings=lambda: settings, mcp=FakeMcp())
+    try:
+        workspace = make_workspace(service)
+        payload = {"message": "show the git diff", "mode": "ask"}
+        full = service.context_budget(workspace["id"], payload)
+        settings["tool_rag"]["enabled"] = True
+        projected = service.context_budget(workspace["id"], payload)
+        assert projected["prompt"]["chars"] < full["prompt"]["chars"]
+        assert projected["prompt"]["chars"] > 0
+    finally:
+        service.close()
+
+
+def test_ask_mode_hides_writing_custom_tools_and_execution_enforces_it(tmp_path):
+    from mariana.studio.ide import IdeRun
+
+    class FakeCustomTools:
+        def __init__(self):
+            self.executed = []
+
+        def catalog(self):
+            return [{"id": "custom:reader", "type": "custom:reader", "label": "Reader"},
+                    {"id": "custom:poster", "type": "custom:poster", "label": "Poster"},
+                    {"id": "custom:runner", "type": "custom:runner", "label": "Runner"}]
+
+        def get(self, tool_id):
+            return {"custom:reader": {"kind": "http", "config": {"method": "GET"}},
+                    "custom:poster": {"kind": "http", "config": {"method": "POST"}},
+                    "custom:runner": {"kind": "command", "config": {}}}[tool_id]
+
+        def execute(self, tool_id, arguments, **kwargs):
+            self.executed.append(tool_id)
+            return {"ok": True}, True
+
+    store = FakeCustomTools()
+    service = IdeService(tmp_path, ScriptedGateway([]), skills_roots=[],
+                         custom_tools=store)
+    try:
+        workspace = make_workspace(service)
+        ask_ids = [tool["id"] for tool in service._tools_for_mode("ask", workspace["id"])]
+        edit_ids = [tool["id"] for tool in service._tools_for_mode("edit", workspace["id"])]
+        assert "custom:reader" in ask_ids
+        assert "custom:poster" not in ask_ids and "custom:runner" not in ask_ids
+        assert {"custom:reader", "custom:poster", "custom:runner"} <= set(edit_ids)
+
+        run = IdeRun("run-custom", "sess-custom", workspace["id"], "msg")
+        definition = {"id": "custom:poster", "type": "custom:poster", "config": {}}
+        observation, ok, _change, _args = service._execute_defined_tool(
+            run, workspace["id"], {"mode": "ask"}, definition, "custom:poster", {})
+        assert ok is False and "not enabled in Ask mode" in observation["error"]
+        assert store.executed == []
+    finally:
+        service.close()
+
+
+def test_ide_remote_sync_is_limited_to_the_current_workspace(tmp_path):
+    from mariana.studio.ide import IdeRun
+
+    class FakeRemote:
+        def __init__(self):
+            self.calls = []
+
+        def sync_workspace(self, workspace_id, **kwargs):
+            self.calls.append((workspace_id, kwargs))
+            return {"workspace_id": workspace_id, "conflicts": [], "skipped": [],
+                    "errors": [], "actions": []}
+
+    remote = FakeRemote()
+    service = IdeService(tmp_path, ScriptedGateway([]), skills_roots=[],
+                         settings=lambda: {"allow_os_access": True})
+    service.remote = remote
+    try:
+        workspace = make_workspace(service)
+        run = IdeRun("run-remote", "sess-remote", workspace["id"], "msg")
+        definition = {"id": "remote.sync", "type": "remote.sync", "config": {}}
+        observation, ok, _change, _args = service._execute_defined_tool(
+            run, workspace["id"], {"mode": "auto"}, definition, "remote.sync",
+            {"workspace_id": "other-workspace"})
+        assert ok is False and "current workspace" in observation["error"]
+        assert remote.calls == []
+        observation, ok, _change, _args = service._execute_defined_tool(
+            run, workspace["id"], {"mode": "auto"}, definition, "remote.sync",
+            {"workspace_id": workspace["id"], "direction": "pull", "prune": True})
+        assert ok is True and observation["workspace_id"] == workspace["id"]
+        assert remote.calls[-1][0] == workspace["id"]
+        assert remote.calls[-1][1]["direction"] == "pull"
+        assert remote.calls[-1][1]["prune"] is True
+    finally:
+        service.close()
+
+
+def test_ide_traffic_tools_redact_and_scope_results(service):
+    from mariana.studio.ide import IdeRun
+
+    class FakeTraffic:
+        def __init__(self):
+            self.calls = []
+
+        def search(self, query, **kwargs):
+            self.calls.append(("search", kwargs))
+            return {"exchanges": [{
+                "url": "https://user:pass@example.test/x",
+                "request_headers": [["Authorization", "Bearer secret-token"]],
+            }]}
+
+        def get(self, identifier, **kwargs):
+            self.calls.append(("get", kwargs))
+            return {"url": "https://user:pass@example.test/x",
+                    "request_headers": [["Authorization", "Bearer secret-token"]],
+                    "response_body": "Authorization: Bearer body-secret"}
+
+        def surface(self, **kwargs):
+            return {"routes": []}
+
+        def export_har(self, **kwargs):
+            self.calls.append(("har", kwargs))
+            return {"log": {"entries": [{"request": {
+                "url": "https://user:pass@example.test/x",
+                "headers": [{"name": "Authorization", "value": "Bearer secret-token"}],
+            }}]}}
+
+        def replay(self, identifier, **kwargs):
+            self.calls.append(("replay", kwargs))
+            return {"exchange": {
+                "url": "https://user:pass@example.test/x",
+                "request_headers": [["Authorization", "Bearer secret-token"]],
+            }}
+
+    traffic = FakeTraffic()
+    service.traffic = traffic
+    workspace = make_workspace(service)
+    run = IdeRun("run-traffic", "sess-traffic", workspace["id"], "msg")
+    session = {"mode": "auto"}
+
+    def call(tool, arguments):
+        definition = {"id": tool, "type": tool, "config": {}}
+        return service._execute_defined_tool(
+            run, workspace["id"], session, definition, tool, arguments)
+
+    observation, ok, _change, _args = call("traffic.search", {"query": "x"})
+    assert ok is True and traffic.calls[-1][1]["session_id"] == "sess-traffic"
+    assert "secret-token" not in str(observation) and "user:pass" not in str(observation)
+    observation, ok, _change, _args = call("traffic.get", {"id": "tx-1"})
+    assert ok is True and "body-secret" not in str(observation)
+    assert "secret-token" not in str(observation)
+    observation, ok, _change, _args = call("traffic.har", {})
+    assert ok is True and traffic.calls[-1][1]["session_id"] == "sess-traffic"
+    assert "secret-token" not in str(observation)
+    observation, ok, _change, _args = call("traffic.replay", {"id": "tx-1"})
+    assert ok is True
+    assert traffic.calls[-1][1]["session_id"] == "sess-traffic"
+    assert traffic.calls[-1][1]["workspace_id"] == workspace["id"]
+    assert "secret-token" not in str(observation)
+
+
+def test_ide_observation_keeps_spill_handle_within_budget(service):
+    big = "x" * 50_000
+    store = service._spill_store("sess-spill")
+    bounded = service._bounded_observation(
+        big, 300, spill=store, field="tool:shell.exec")
+    assert isinstance(bounded, dict) and bounded.get("spill_id")
+    assert len(json.dumps(bounded, ensure_ascii=False, default=str)) <= 300
+    message = service._observation_message(
+        [{"tool": "shell.exec", "ok": True, "result": big}], {}, spill=store)
+    assert '"spill_id"' in message
+    assert len(message) <= ide_module.MAX_OBSERVATION_TOTAL_CHARS
+
+
+def test_custom_tools_receive_the_sandbox_policy(tmp_path):
+    from mariana.studio.ide import IdeRun
+
+    class FakeCustomTools:
+        def __init__(self):
+            self.sandbox = None
+
+        def catalog(self):
+            return []
+
+        def get(self, tool_id):
+            return {"id": tool_id, "kind": "command", "config": {}}
+
+        def execute(self, tool_id, arguments, **kwargs):
+            self.sandbox = kwargs.get("sandbox")
+            return {"ok": True}, True
+
+    store = FakeCustomTools()
+    settings = {"sandbox": {"env_allow": ["SAFE_FLAG"],
+                            "network_deny": ["blocked.test"], "memory_mb": 128}}
+    service = IdeService(tmp_path, ScriptedGateway([]), skills_roots=[],
+                         settings=lambda: settings, custom_tools=store)
+    try:
+        workspace = make_workspace(service)
+        run = IdeRun("run-sandbox", "sess-sandbox", workspace["id"], "msg")
+        definition = {"id": "custom:echo", "type": "custom:echo", "config": {}}
+        observation, ok, _change, _args = service._execute_defined_tool(
+            run, workspace["id"], {"mode": "auto"}, definition, "custom:echo",
+            {"text": "hi"})
+        assert ok is True
+        assert store.sandbox["env_allow"] == ["SAFE_FLAG"]
+        assert store.sandbox["network_deny"] == ["blocked.test"]
+        assert store.sandbox["memory_mb"] == 128
+    finally:
+        service.close()
+
+
+def test_session_and_workspace_deletion_close_shells_and_remove_spill_files(tmp_path):
+    class FakeShells:
+        def __init__(self):
+            self.closed = []
+
+        def close_owner(self, owner):
+            self.closed.append(owner)
+            return 1
+
+    shells = FakeShells()
+    service = IdeService(tmp_path, ScriptedGateway([]), skills_roots=[])
+    service.shells = shells
+    try:
+        workspace = make_workspace(service)
+        service.gateway = ScriptedGateway(['{"final": "Done."}'])
+        started = service.start_run(workspace["id"], {"message": "Hi", "mode": "ask"})
+        run_until_finished(service, started["run"]["id"])
+        session_id = started["session"]["id"]
+        store = service._spill_store(session_id)
+        store.write("payload")
+        spill_dir = store.directory
+        assert spill_dir.exists()
+        assert service.delete_session(session_id) is True
+        assert f"ide:{session_id}" in shells.closed
+        assert not spill_dir.exists()
+
+        workspace_two = make_workspace(service, name="second")
+        service.gateway = ScriptedGateway(['{"final": "Done."}'])
+        started_two = service.start_run(workspace_two["id"],
+                                        {"message": "Hi", "mode": "ask"})
+        run_until_finished(service, started_two["run"]["id"])
+        session_two = started_two["session"]["id"]
+        store_two = service._spill_store(session_two)
+        store_two.write("payload")
+        spill_two = store_two.directory
+        shells.closed.clear()
+        assert service.delete_workspace(workspace_two["id"]) is True
+        assert f"ide:{session_two}" in shells.closed
+        assert not spill_two.exists()
+    finally:
+        service.close()
+
+
+def test_agent_edits_revert_and_undo_notify_remote_auto_sync(service):
+    class FakeRemote:
+        def __init__(self):
+            self.notes = []
+
+        def note_local_change(self, workspace_id, relative, deleted=False):
+            self.notes.append((workspace_id, relative, bool(deleted)))
+
+    remote = FakeRemote()
+    service.remote = remote
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        json.dumps({"tool": "file.write", "input": {
+            "path": "note.txt", "content": "hello\n"}}),
+        '{"final": "Wrote it."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Write a note", "mode": "edit"})
+    final = run_until_finished(service, started["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+    session_id = started["session"]["id"]
+    assert any(rel == "note.txt" and not deleted for _ws, rel, deleted in remote.notes)
+
+    remote.notes.clear()
+    service.revert_change(session_id, "note.txt")
+    assert any(rel == "note.txt" and deleted for _ws, rel, deleted in remote.notes)
+
+    remote.notes.clear()
+    service.undo_last_reject(session_id)
+    assert any(rel == "note.txt" and not deleted for _ws, rel, deleted in remote.notes)
+
+
+class PauseGateway(ScriptedGateway):
+    """Pause the first stream so a test can control a live run."""
+
+    def __init__(self, replies):
+        super().__init__(replies)
+        self.blocked = threading.Event()
+        self.release = threading.Event()
+
+    def stream(self, config, cancelled=None):
+        self.calls.append(copy.deepcopy(config))
+        if len(self.calls) == 1:
+            self.blocked.set()
+            self.release.wait(5)
+        reply = self.replies.pop(0) if self.replies else '{"final": "done"}'
+        yield {"type": "start", "model_id": "fake-coder", "model": "fake"}
+        yield {"type": "delta", "text": reply}
+        yield {"type": "done", "reply": reply,
+               "usage": {"prompt_tokens": 5, "completion_tokens": 3}, "elapsed": 0.01}
+
+
+def test_step_budget_events_track_steps_and_auto_continue(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        '{"plan": [{"text": "Inspect the shell", "status": "done"}, '
+        '{"text": "Fix the bug", "status": "active"}]}',
+        '{"final": "Fixed after continuing."}',
+    ])
+    started = service.start_run(workspace["id"], {
+        "message": "Fix the bug", "mode": "ask", "max_steps": 1,
+        "auto_continue": True,
+    })
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    started_event = next(e for e in final["events"] if e["type"] == "run_started")
+    assert started_event["max_steps"] == 1 and started_event["auto_continue"] is True
+    budgets = [e for e in final["events"] if e["type"] == "step_budget"]
+    assert budgets and budgets[0]["iteration"] == 1 and budgets[0]["limit"] == 1
+    extended = [e for e in budgets if e.get("extended")]
+    assert extended and extended[0]["reason"] == "auto_continue"
+    assert extended[0]["limit"] > 1 and extended[0]["auto_continues"] == 1
+    assert extended[0]["extended_by"] > 0
+    assert budgets[-1]["iteration"] == 2 and budgets[-1]["limit"] == extended[0]["limit"]
+
+
+def test_stop_after_step_ends_the_run_at_the_next_boundary(service):
+    workspace = make_workspace(service)
+    gateway = PauseGateway([
+        '{"tool": "file.read", "input": {"path": "main.py"}}',
+        '{"final": "should not be reached"}',
+    ])
+    service.gateway = gateway
+    started = service.start_run(workspace["id"], {
+        "message": "Read then stop", "mode": "ask", "max_steps": 4,
+    })
+    run_id = started["run"]["id"]
+    assert gateway.blocked.wait(5)
+    stopped = service.stop_after_step(run_id)
+    assert stopped["stop_after_step"] is True
+    gateway.release.set()
+    final = run_until_finished(service, run_id)
+
+    assert final["status"] == "completed", final.get("error")
+    assert final["exhausted"] is True
+    assert "at your request" in final["output"]
+    budgets = [e for e in final["events"] if e["type"] == "step_budget"]
+    assert budgets[-1].get("exhausted") is True
+    session = service.get_session(started["session"]["id"])
+    notices = [e for e in session["transcript"] if e.get("kind") == "stop_after_step"]
+    assert notices and "at your request" in notices[0]["text"]
+    with pytest.raises(ConflictError, match="already finished"):
+        service.stop_after_step(run_id)
+
+
+def test_switching_a_live_run_to_autonomous_auto_approves_later_tools(service, monkeypatch):
+    monkeypatch.setenv("MARIANA_AGENT_ALLOW_SHELL", "1")
+    service._server_settings = lambda: {
+        "tool_permissions": {
+            "default": "allow",
+            "tools": {"shell.exec": {"default": "confirm"}},
+        },
+    }
+    workspace = make_workspace(service)
+    gateway = PauseGateway([
+        '{"tool": "shell.exec", "input": {"command": "printf autonomous"}}',
+        '{"final": "Ran it."}',
+    ])
+    service.gateway = gateway
+    started = service.start_run(workspace["id"], {
+        "message": "Run", "mode": "auto", "max_seconds": 30,
+    })
+    run_id = started["run"]["id"]
+    assert gateway.blocked.wait(5)
+    switched = service.switch_to_autonomous(run_id)
+    assert switched["autonomous"] is True
+    gateway.release.set()
+    final = run_until_finished(service, run_id)
+
+    assert final["status"] == "completed", final.get("error")
+    assert not any(e["type"] == "permission_request" for e in final["events"])
+    results = [e for e in final["events"] if e["type"] == "tool_result"]
+    assert results and results[0]["ok"] is True
+    assert results[0]["output"]["stdout"] == "autonomous"
+    session = service.get_session(started["session"]["id"])
+    assert session["autonomous"] is True
+    assert any(e.get("kind") == "mode" for e in session["transcript"])
+    with pytest.raises(ConflictError, match="already finished"):
+        service.switch_to_autonomous(run_id)
+
+
+def test_a_run_without_tool_evidence_flags_auto_closed_plan_steps_unverified(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        '{"plan": [{"text": "Inspect", "status": "active"}, '
+        '{"text": "Verify", "status": "pending"}]}',
+        '{"final": "All done."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Do it", "mode": "ask"})
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    session = service.get_session(started["session"]["id"])
+    assert [item["status"] for item in session["plan"]] == ["done", "done"]
+    assert all(item.get("unverified") for item in session["plan"])
+    plan_event = [e for e in final["events"] if e["type"] == "plan"][-1]
+    assert plan_event["message"] == "Plan completed"
+    assert plan_event["unverified"] == ["Inspect", "Verify"]
+
+
+def test_a_run_with_tool_evidence_closes_plan_steps_without_the_flag(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        '{"plan": [{"text": "Write the file", "status": "active"}]}',
+        '{"tool": "file.write", "input": {"path": "made.txt", "content": "ok\\n"}}',
+        '{"final": "Wrote it."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Write", "mode": "edit"})
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    session = service.get_session(started["session"]["id"])
+    assert session["plan"] == [{"text": "Write the file", "status": "done"}]
+    plan_event = [e for e in final["events"] if e["type"] == "plan"][-1]
+    assert plan_event["unverified"] == []
+
+
+def test_a_mutating_shell_command_asks_for_confirmation_and_reports_changes(
+        service, monkeypatch):
+    monkeypatch.setenv("MARIANA_AGENT_ALLOW_SHELL", "1")
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        '{"tool": "shell.exec", "input": {"command": "printf made > out.txt"}}',
+        '{"final": "Done."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Make a file", "mode": "auto"})
+    run_id = started["run"]["id"]
+    permission = wait_for(lambda: next((
+        event for event in service.get_run(run_id)["events"]
+        if event["type"] == "permission_request"
+    ), None), timeout=5.0)
+    assert permission["tool"] == "shell.exec"
+    assert "modify project files" in permission["reason"]
+    assert service.answer_permission(run_id, permission["request_id"], "allow")["answered"]
+    final = run_until_finished(service, run_id)
+
+    assert final["status"] == "completed", final.get("error")
+    assert (service.workspace_path(workspace["id"]) / "out.txt").read_text() == "made"
+    results = [event for event in final["events"] if event["type"] == "tool_result"]
+    assert results and results[0]["ok"] is True
+    assert "out.txt" in results[0]["output"]["changed_files"]
+    assert "workspace file" in results[0]["output"]["hint"]
+    session = service.get_session(started["session"]["id"])
+    assert any(e.get("kind") == "shell_source_change" for e in session["transcript"])
+
+
+def test_an_autonomous_run_approves_a_mutating_shell_command_without_asking(
+        service, monkeypatch):
+    monkeypatch.setenv("MARIANA_AGENT_ALLOW_SHELL", "1")
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        '{"tool": "shell.exec", "input": {"command": "printf auto > auto.txt"}}',
+        '{"final": "Done."}',
+    ])
+    started = service.start_run(workspace["id"], {
+        "message": "Make", "mode": "auto", "autonomous": True, "max_seconds": 30,
+    })
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    assert not any(e["type"] == "permission_request" for e in final["events"])
+    results = [event for event in final["events"] if event["type"] == "tool_result"]
+    assert results and results[0]["ok"] is True
+    assert (service.workspace_path(workspace["id"]) / "auto.txt").read_text() == "auto"
+
+
+def test_a_shell_script_that_changes_workspace_files_is_reported(service, monkeypatch):
+    monkeypatch.setenv("MARIANA_AGENT_ALLOW_SHELL", "1")
+    workspace = make_workspace(service)
+    command = (f"{shlex.quote(sys.executable)} -c "
+               + shlex.quote("open('made.txt', 'w').write('by script')"))
+    service.gateway = ScriptedGateway([
+        json.dumps({"tool": "shell.exec", "input": {"command": command}}),
+        '{"final": "Ran."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Run a script", "mode": "auto"})
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    assert not any(e["type"] == "permission_request" for e in final["events"])
+    result = next(event for event in final["events"] if event["type"] == "tool_result")
+    assert result["ok"] is True
+    assert "made.txt" in result["output"]["changed_files"]
+    assert "review the diff" in result["output"]["hint"].lower()
+    session = service.get_session(started["session"]["id"])
+    assert any(e.get("kind") == "shell_source_change" for e in session["transcript"])
+
+
+def test_repeated_identical_failures_add_a_correction_hint(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway([
+        '{"tool": "file.read", "input": {"path": "missing.py"}}',
+        '{"tool": "file.read", "input": {"path": "missing.py"}}',
+        '{"final": "Gave up."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Read missing", "mode": "ask"})
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    results = [event for event in final["events"] if event["type"] == "tool_result"]
+    assert len(results) == 2 and all(not result["ok"] for result in results)
+    hints = [str(result["output"].get("hint") or "") for result in results]
+    assert "failure 2" not in hints[0]
+    assert "failure 2" in hints[1] and "same error" in hints[1]
+    logs = [event for event in final["events"]
+            if event["type"] == "log" and "same error" in str(event.get("message"))
+            and event.get("level") == "warning"]
+    assert logs
+
+
+def test_consolidation_recap_keeps_the_working_set(service):
+    messages = [
+        {"role": "user", "content": "Restyle the window"},
+        {"role": "assistant", "content": json.dumps({
+            "tool": "file.read",
+            "input": {"path": "app.py", "ranges": [[1, 40], [80, 120]]}})},
+        {"role": "user", "content": "Tool results:\nread ok"},
+        {"role": "assistant", "content": json.dumps({
+            "tool": "file.edit",
+            "input": {"path": "app.py", "old": "a", "new": "b"}})},
+        {"role": "user", "content": "Tool results:\nedited"},
+    ]
+    session = {"changes": {"app.py": {"added": 4, "removed": 2, "reverted": False}}}
+    recap = service._consolidation_summary(messages, session=session)
+    assert "- Task: Restyle the window" in recap
+    assert "Files already read: app.py (lines 1-40, 80-120)" in recap
+    assert "Files changed: app.py (+4/−2)" in recap
+    assert "do not restart the survey" in recap
+
+
+def test_observation_message_drops_transport_metadata(service):
+    message = service._observation_message([
+        {"tool": "file.read", "ok": True, "result": {
+            "path": "a.py", "content": "value = 1\n", "ability": "probe",
+            "type": "file.read", "permission": "allow"}},
+    ], {})
+    assert '"ability"' not in message and '"permission"' not in message
+    assert '"type"' not in message
+    assert "a.py" in message and "value = 1" in message
+
+
+def test_a_trimmed_read_keeps_the_full_content_behind_a_spill_id(service):
+    content = "".join(f"line {index} " + "x" * 80 + "\n" for index in range(1, 101))
+    observation = {
+        "path": "big.py", "content": content, "start_line": 1, "end_line": 100,
+        "total_lines": 2000, "truncated": False, "language": "Python",
+    }
+    store = service._spill_store("sess-read-spill")
+    bounded = service._bounded_observation(observation, 4000, spill=store)
+    assert bounded["path"] == "big.py" and bounded["truncated"] is True
+    assert bounded["end_line"] < 100 and bounded["next_start_line"] == bounded["end_line"] + 1
+    assert bounded.get("spill_id")
+    assert "spill.read" in bounded["hint"]
+    page = store.read(bounded["spill_id"], offset=0, limit=20_000)
+    assert page["text"] == content
+
+
+def test_replacing_a_large_file_with_file_write_adds_a_review_hint(service):
+    workspace = make_workspace(service)
+    root = service.workspace_path(workspace["id"])
+    (root / "big.txt").write_text(
+        "".join(f"old line {index}\n" for index in range(80)), encoding="utf-8")
+    replacement = "".join(f"new line {index}\n" for index in range(80))
+    service.gateway = ScriptedGateway([
+        json.dumps({"tool": "file.write", "input": {
+            "path": "big.txt", "content": replacement}}),
+        '{"final": "Rewrote it."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Rewrite", "mode": "edit"})
+    final = run_until_finished(service, started["run"]["id"])
+
+    assert final["status"] == "completed", final.get("error")
+    result = next(event for event in final["events"] if event["type"] == "tool_result")
+    assert result["ok"] is True
+    assert "large existing file" in result["output"]["hint"]
+
+
+def test_screen_capture_saves_a_preview_and_records_a_lesson(tmp_path, monkeypatch):
+    from mariana.studio.lessons import LessonStore
+
+    monkeypatch.setenv("MARIANA_AGENT_ALLOW_OS", "1")
+    monkeypatch.setenv("MARIANA_AGENT_ALLOW_SHELL", "1")
+    lessons = LessonStore(tmp_path / "lessons")
+    root = tmp_path / "ide"
+    root.mkdir()
+    service = IdeService(root, ScriptedGateway([]), skills_roots=[], lessons=lessons)
+    png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    calls = []
+
+    def fake_capture(path, window=""):
+        calls.append((Path(path), window))
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_bytes(png)
+        return {"method": "import", "window": window or "root"}
+
+    monkeypatch.setattr(ide_module, "capture_screen", fake_capture)
+    try:
+        workspace = make_workspace(service)
+        run = IdeRun("ide-run-capture", "ide-session", workspace["id"], "look")
+        observation, ok, _change, _arguments = service._screen_capture_tool(
+            run, workspace["id"], {})
+        assert ok is True
+        assert observation["path"].startswith(".mariana/screenshots/")
+        assert observation["mime"] == "image/png" and observation["method"] == "import"
+        assert observation["width"] == 1 and observation["height"] == 1
+        assert calls and calls[0][0].name.endswith(".png")
+        session = {"transcript": [], "changes": {}}
+        service._complete_tool(run, session, "screen.capture", {}, "call-1", 1,
+                               observation, True, None, False, "sig",
+                               workspace_id=workspace["id"])
+        step = session["transcript"][-1]
+        assert step["preview"]["data_url"].startswith("data:image/png;base64,")
+        listed = lessons.list(workspace_id=workspace["id"])["lessons"]
+        assert any("import" in lesson["text"] for lesson in listed)
+        assert "screen.capture" in [tool["id"] for tool in service._tools_for_mode("auto")]
+    finally:
+        service.close()
+
+
+class _BudgetGateway(ScriptedGateway):
+    """A gateway whose catalog reports a specific context window and output limit."""
+
+    def __init__(self, replies, window, output=4_096):
+        super().__init__(replies)
+        self.window = window
+        self.output = output
+
+    def catalog(self, force=False):
+        detail = {"max_output_tokens": self.output}
+        if self.window is not None:
+            detail["context_window"] = self.window
+        return [{"id": "fake-coder", "name": "Fake coder", "available": True,
+                 "capabilities": {"chat": True}, "reason": "", "detail": detail}]
+
+
+def _started_event(final):
+    return next(event for event in final["events"] if event["type"] == "run_started")
+
+
+def test_default_run_budget_scales_with_the_model_context_window(service):
+    workspace = make_workspace(service)
+    service.gateway = _BudgetGateway(['{"final": "Large done."}'], 1_000_000)
+    started = service.start_run(workspace["id"], {"message": "Work", "mode": "ask"})
+    final = run_until_finished(service, started["run"]["id"])
+    event = _started_event(final)
+    assert event["max_steps"] > ide_module.DEFAULT_MAX_STEPS
+    assert event["max_seconds"] > ide_module.DEFAULT_MAX_SECONDS
+    assert event["budget_basis"]["context_known"] is True
+    assert event["budget_basis"]["context_window"] == 1_000_000
+    assert "1,000,000-token context" in event["budget_basis"]["reason"]
+
+    service.gateway = _BudgetGateway(['{"final": "Small done."}'], 8_192)
+    started = service.start_run(workspace["id"], {"message": "Small", "mode": "ask"})
+    final = run_until_finished(service, started["run"]["id"])
+    small = _started_event(final)
+    assert small["max_steps"] < ide_module.DEFAULT_MAX_STEPS
+    assert small["max_seconds"] < ide_module.DEFAULT_MAX_SECONDS
+    assert "8,192-token context" in small["budget_basis"]["reason"]
+
+
+def test_unknown_context_keeps_the_standard_run_budget(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway(['{"final": "Standard done."}'])
+    started = service.start_run(workspace["id"], {"message": "Work", "mode": "ask"})
+    final = run_until_finished(service, started["run"]["id"])
+    event = _started_event(final)
+    assert event["max_steps"] == ide_module.DEFAULT_MAX_STEPS
+    assert event["max_seconds"] == ide_module.DEFAULT_MAX_SECONDS
+    assert event["budget_basis"]["context_known"] is False
+
+
+def test_explicit_and_profile_budgets_override_the_dynamic_default(tmp_path):
+    gateway = _BudgetGateway(['{"final": "One."}', '{"final": "Two."}', '{"final": "Three."}'],
+                             1_000_000)
+    service = IdeService(tmp_path, gateway, skills_roots=[], settings={
+        "agent_profiles": {"brief": {"max_steps": 5, "max_seconds": 120}},
+    })
+    try:
+        workspace = make_workspace(service)
+        started = service.start_run(workspace["id"], {
+            "message": "Explicit", "mode": "ask", "max_steps": 3, "max_seconds": 45})
+        event = _started_event(run_until_finished(service, started["run"]["id"]))
+        assert event["max_steps"] == 3 and event["max_seconds"] == 45
+        assert event["budget_basis"]["explicit"] == {"max_steps": True, "max_seconds": True}
+
+        started = service.start_run(workspace["id"], {
+            "message": "Profile", "mode": "ask", "profile": "brief"})
+        profiled = _started_event(run_until_finished(service, started["run"]["id"]))
+        assert profiled["max_steps"] == 5 and profiled["max_seconds"] == 120
+        assert profiled["budget_basis"]["profile"] == "brief"
+        assert profiled["budget_basis"]["profile_override"] is True
+
+        started = service.start_run(workspace["id"], {
+            "message": "Profile with explicit", "mode": "ask", "profile": "brief",
+            "max_steps": 2})
+        mixed = _started_event(run_until_finished(service, started["run"]["id"]))
+        assert mixed["max_steps"] == 2 and mixed["max_seconds"] == 120
+        assert mixed["budget_basis"]["explicit"]["max_steps"] is True
+        assert mixed["budget_basis"]["explicit"]["max_seconds"] is False
+    finally:
+        service.close()
+
+
+def test_context_budget_reports_the_dynamic_run_limits(service):
+    workspace = make_workspace(service)
+    service.gateway = _BudgetGateway([], 1_000_000)
+    budget = service.context_budget(workspace["id"], {"message": "Estimate", "mode": "ask"})
+    limits = budget["run_limits"]
+    assert limits["context_known"] is True and limits["context_window"] == 1_000_000
+    assert limits["max_steps"] > ide_module.DEFAULT_MAX_STEPS
+    assert "reason" in limits
+
+
+def test_send_message_lets_the_server_choose_the_run_budget():
+    block = ide_js_block("async function sendMessage(", "\n  async function ")
+    assert "max_steps:" not in block and "max_seconds:" not in block
+    assert "auto_continue: true" in block
+
+
+_PNG_BYTES = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+
+
+def _fake_pillow(monkeypatch, grab=None, image_cls=None):
+    import types
+
+    module = types.ModuleType("PIL")
+    class FakeGrab:
+        @staticmethod
+        def grab(**kwargs):
+            if grab is not None:
+                return grab(**kwargs)
+            return (image_cls or FakeImage)()
+    class FakeImage:
+        def save(self, path, format="PNG"):
+            Path(path).write_bytes(_PNG_BYTES)
+    module.ImageGrab = FakeGrab
+    monkeypatch.setitem(sys.modules, "PIL", module)
+    return module
+
+
+def test_region_parsing_and_window_region_exclusion(tmp_path):
+    assert ide_module._parse_region("0,0,1280,720") == (0, 0, 1280, 720)
+    assert ide_module._parse_region({"x": 1, "y": 2, "width": 3, "height": 4}) == (1, 2, 3, 4)
+    assert ide_module._parse_region("10 20 30 40") == (10, 20, 30, 40)
+    assert ide_module._parse_region("") is None
+    with pytest.raises(ValueError, match="four integers"):
+        ide_module._parse_region("0,0,10")
+    with pytest.raises(ValueError, match="positive"):
+        ide_module._parse_region("0,0,0,10")
+    with pytest.raises(ValueError, match="either window or region"):
+        ide_module.capture_screen(tmp_path / "x.png", window="active", region="0,0,10,10")
+
+
+def test_x11_screen_capture_uses_image_magick_and_reports_method(tmp_path, monkeypatch):
+    monkeypatch.setenv("DISPLAY", ":0")
+    monkeypatch.setenv("XDG_SESSION_TYPE", "x11")
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    binaries = {"import": "/usr/bin/import", "scrot": "/usr/bin/scrot"}
+    monkeypatch.setattr(ide_module.shutil, "which", lambda name: binaries.get(name))
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        Path(command[-1]).write_bytes(_PNG_BYTES)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(ide_module.subprocess, "run", fake_run)
+    result = ide_module.capture_screen(tmp_path / "shot.png")
+    assert result["method"] == "import-root" and result["platform"] == "linux"
+    assert result["window"] == "screen" and result["bytes"] == len(_PNG_BYTES)
+    assert calls[0][:3] == ["/usr/bin/import", "-window", "root"]
+
+
+def test_x11_window_capture_resolves_active_and_title(tmp_path, monkeypatch):
+    monkeypatch.setenv("DISPLAY", ":0")
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.setenv("XDG_SESSION_TYPE", "x11")
+    monkeypatch.setattr(ide_module.shutil, "which",
+                        lambda name: "/usr/bin/import" if name == "import" else None)
+    monkeypatch.setattr(ide_module, "_x11_active_window", lambda: "0x2a")
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        Path(command[-1]).write_bytes(_PNG_BYTES)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(ide_module.subprocess, "run", fake_run)
+    active = ide_module.capture_screen(tmp_path / "a.png", window="active")
+    assert active["method"] == "import-window" and calls[-1][:3] == [
+        "/usr/bin/import", "-window", "0x2a"]
+    monkeypatch.setattr(ide_module.shutil, "which", lambda name: {
+        "import": "/usr/bin/import", "xdotool": "/usr/bin/xdotool",
+    }.get(name))
+    monkeypatch.setattr(ide_module, "_x11_run",
+                        lambda args, timeout=5.0: "0x3b\n0x4c\n"
+                        if "search" in args and "Editor" in args else "")
+    titled = ide_module.capture_screen(tmp_path / "t.png", window="Editor")
+    assert titled["method"] == "import-window" and "0x4c" in calls[-1]
+    with pytest.raises(ValueError, match="No window matches"):
+        ide_module.capture_screen(tmp_path / "m.png", window="Missing")
+
+
+def test_x11_screen_capture_supports_region_and_scrot_fallback(tmp_path, monkeypatch):
+    monkeypatch.setenv("DISPLAY", ":0")
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.setenv("XDG_SESSION_TYPE", "x11")
+    monkeypatch.setattr(ide_module.shutil, "which",
+                        lambda name: "/usr/bin/scrot" if name == "scrot" else None)
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        Path(command[-1]).write_bytes(_PNG_BYTES)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(ide_module.subprocess, "run", fake_run)
+    result = ide_module.capture_screen(tmp_path / "r.png", region="10,20,300,200")
+    assert result["method"] == "scrot-region" and result["region"] == "10,20,300,200"
+    assert calls[0][:3] == ["/usr/bin/scrot", "-o", "-a"]
+    assert calls[0][3] == "10,20,300,200"
+
+
+def test_wayland_capture_uses_compositor_geometry_for_the_active_window(tmp_path, monkeypatch):
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.setattr(ide_module.shutil, "which", lambda name: {
+        "grim": "/usr/bin/grim", "hyprctl": "/usr/bin/hyprctl"}.get(name))
+    monkeypatch.setattr(ide_module, "_x11_run", lambda args, timeout=5.0: json.dumps({
+        "at": [10, 20], "size": [640, 480], "title": "Editor", "class": "code"})
+        if "hyprctl" in args[0] else "")
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        Path(command[-1]).write_bytes(_PNG_BYTES)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(ide_module.subprocess, "run", fake_run)
+    result = ide_module.capture_screen(tmp_path / "w.png", window="active")
+    assert result["method"] == "grim-window"
+    assert calls[0] == ["/usr/bin/grim", "-g", "10,20 640x480", str(tmp_path / "w.png")]
+
+
+def test_wayland_sway_tree_resolves_titles_and_active_node():
+    tree = {"type": "root", "nodes": [{"type": "output", "nodes": [
+        {"type": "con", "app_id": "firefox", "name": "Docs", "focused": False,
+         "rect": {"x": 0, "y": 0, "width": 800, "height": 600}},
+        {"type": "con", "app_id": "editor", "name": "main.py", "focused": True,
+         "rect": {"x": 5, "y": 6, "width": 640, "height": 480}},
+    ]}]}
+    import mariana.studio.ide as module
+    original_which = module.shutil.which
+    original_run = module._x11_run
+    module.shutil.which = lambda name: "/usr/bin/swaymsg" if name == "swaymsg" else None
+    module._x11_run = lambda args, timeout=5.0: json.dumps(tree)
+    try:
+        active = module._wayland_window_geometry("active")
+        assert active["x"] == 5 and active["w"] == 640 and active["compositor"] == "sway"
+        titled = module._wayland_window_geometry("Docs")
+        assert titled["class"] == "firefox" and titled["h"] == 600
+        assert module._wayland_window_geometry("missing-title") is None
+    finally:
+        module.shutil.which = original_which
+        module._x11_run = original_run
+
+
+def test_headless_capture_reports_an_actionable_hint(tmp_path, monkeypatch):
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.delenv("XDG_SESSION_TYPE", raising=False)
+    monkeypatch.setattr(ide_module.shutil, "which", lambda name: None)
+    _fake_pillow(monkeypatch, grab=lambda **kwargs: (_ for _ in ()).throw(
+        RuntimeError("no display")))
+    with pytest.raises(ValueError, match="No display session"):
+        ide_module.capture_screen(tmp_path / "none.png")
+
+
+def test_macos_capture_uses_screencapture_for_screen_region_and_window(tmp_path, monkeypatch):
+    monkeypatch.setattr(ide_module.sys, "platform", "darwin")
+    monkeypatch.setattr(ide_module.shutil, "which",
+                        lambda name: "/usr/bin/screencapture" if name == "screencapture" else None)
+    monkeypatch.setattr(ide_module, "_macos_window_id",
+                        lambda value: "12345" if value == "active" else "")
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        Path(command[-1]).write_bytes(_PNG_BYTES)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(ide_module.subprocess, "run", fake_run)
+    screen = ide_module.capture_screen(tmp_path / "s.png")
+    assert screen["method"] == "screencapture" and screen["platform"] == "macos"
+    assert calls[-1] == ["/usr/bin/screencapture", "-x", str(tmp_path / "s.png")]
+    cropped = ide_module.capture_screen(tmp_path / "r.png", region="10,20,300,200")
+    assert cropped["method"] == "screencapture-region"
+    assert calls[-1][:4] == ["/usr/bin/screencapture", "-x", "-R", "10,20,300,200"]
+    window = ide_module.capture_screen(tmp_path / "w.png", window="active")
+    assert window["method"] == "screencapture-window"
+    assert "-l" in calls[-1] and "12345" in calls[-1]
+
+
+def test_windows_capture_uses_dpi_aware_pillow_for_screen_and_windows(tmp_path, monkeypatch):
+    monkeypatch.setattr(ide_module, "_windows_hwnd",
+                        lambda value, kind: 0 if value == "no such window" else 4242)
+    monkeypatch.setattr(ide_module, "_windows_rect", lambda hwnd: (1, 2, 101, 52))
+    grabs = []
+
+    class FakeImage:
+        def save(self, path, format="PNG"):
+            Path(path).write_bytes(_PNG_BYTES)
+
+    def grab(**kwargs):
+        grabs.append(kwargs)
+        return FakeImage()
+
+    _fake_pillow(monkeypatch, grab=grab)
+    failures: list[str] = []
+    window = ide_module._windows_capture(tmp_path / "win.png", "active", None, failures)
+    assert window["method"] == "pillow-window"
+    assert grabs[-1] == {"all_screens": True, "bbox": (1, 2, 101, 52)}
+    screen = ide_module._windows_capture(tmp_path / "scr.png", "", (0, 0, 640, 480), failures)
+    assert screen["method"] == "pillow-region"
+    assert grabs[-1]["bbox"] == (0, 0, 640, 480)
+    missing = ide_module._windows_capture(tmp_path / "no.png", "no such window", None, failures)
+    assert missing is None and "no such window" in failures[-1]
+
+
+def test_windows_capture_falls_back_to_powershell_without_pillow(tmp_path, monkeypatch):
+    _fake_pillow(monkeypatch, grab=lambda **kwargs: (_ for _ in ()).throw(
+        RuntimeError("pillow unavailable")))
+    monkeypatch.setattr(ide_module.shutil, "which",
+                        lambda name: "/usr/bin/pwsh" if name in {"pwsh", "pwsh.exe"} else None)
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        out = Path(command[-1]) if False else tmp_path / "ps.png"
+        out.write_bytes(_PNG_BYTES)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(ide_module.subprocess, "run", fake_run)
+    failures: list[str] = []
+    result = ide_module._windows_capture(tmp_path / "ps.png", "", None, failures)
+    assert result["method"] == "powershell"
+    assert calls[0][0] == "/usr/bin/pwsh" and "CopyFromScreen" in calls[0][-1]
+
+
+def test_screen_capture_tool_forwards_region_and_records_platform(tmp_path, monkeypatch):
+    monkeypatch.setenv("MARIANA_AGENT_ALLOW_OS", "1")
+    monkeypatch.setenv("MARIANA_AGENT_ALLOW_SHELL", "1")
+    service = IdeService(tmp_path / "ide", ScriptedGateway([]), skills_roots=[])
+    seen = []
+
+    def fake_capture(path, window="", region=None):
+        seen.append((window, region))
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_bytes(_PNG_BYTES)
+        return {"method": "grim-region", "region": region, "platform": "linux"}
+
+    monkeypatch.setattr(ide_module, "capture_screen", fake_capture)
+    try:
+        workspace = make_workspace(service)
+        run = IdeRun("ide-run-region", "ide-session", workspace["id"], "look")
+        observation, ok, _change, _arguments = service._screen_capture_tool(
+            run, workspace["id"], {"region": "0,0,10,10"})
+        assert ok is True and observed_ok(observation)
+        assert observation["region"] == "0,0,10,10" and observation["platform"] == "linux"
+        assert seen == [("", "0,0,10,10")]
+    finally:
+        service.close()
+
+
+def observed_ok(observation):
+    return observation.get("ok") is True and observation["width"] == 1
+
+
+def test_x11_active_window_falls_back_to_scrot_without_window_lookup_tools(tmp_path, monkeypatch):
+    monkeypatch.setenv("DISPLAY", ":0")
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.setenv("XDG_SESSION_TYPE", "x11")
+    monkeypatch.setattr(ide_module.shutil, "which",
+                        lambda name: "/usr/bin/scrot" if name == "scrot" else None)
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        Path(command[-1]).write_bytes(_PNG_BYTES)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(ide_module.subprocess, "run", fake_run)
+    result = ide_module.capture_screen(tmp_path / "active.png", window="active")
+    assert result["method"] == "scrot-active"
+    assert calls[0][:3] == ["/usr/bin/scrot", "-o", "-u"]

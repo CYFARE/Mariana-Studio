@@ -8,6 +8,7 @@ from pathlib import Path
 import torch
 
 from ... import __version__
+from ... import system_inventory
 from ...device import describe, pick_device
 from ..app import NAME
 from ..errors import BadRequestError
@@ -88,6 +89,24 @@ def read_system(app, request):
         },
         "runtimes": app.gateway.runtimes(),
     }
+
+
+@router.get("/api/system/inventory")
+def read_system_inventory(app, request):
+    """Host inventory: OS, kernel, CPU, memory, GPUs, display, PATH tools and Flatpaks."""
+    section = request.arg("section") or "overview"
+    query = request.arg("query") or ""
+    refresh = request.flag("refresh")
+    raw_limit = request.arg("limit")
+    try:
+        limit = int(raw_limit) if raw_limit not in (None, "") else 100
+    except (TypeError, ValueError):
+        limit = 100
+    try:
+        return system_inventory.query_inventory(
+            app.root, section=section, query=query, limit=limit, refresh=refresh)
+    except ValueError as failure:
+        raise BadRequestError(str(failure)) from failure
 
 
 @router.get("/api/system/events")

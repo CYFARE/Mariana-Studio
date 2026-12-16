@@ -183,6 +183,8 @@ def test_native_tools_use_safe_aliases_and_json_schema():
                                         "description": "First line"}
     assert properties["mode"]["enum"] == ["text", "bytes"]
     assert function["parameters"]["required"] == ["path"]
+    assert "do not wrap them under input or arguments" in (
+        function["parameters"]["description"].lower())
 
 
 def test_native_tool_schemas_follow_per_tool_required_fields_and_free_json():
@@ -480,20 +482,225 @@ def test_ollama_native_tool_calls_are_parsed(gateway):
     assert payload["tools"][0]["function"]["name"] == "file_read"
 
 
-def test_deepseek_endpoints_use_the_text_tool_path(gateway):
+def test_deepseek_endpoints_use_native_tools_and_thinking(gateway):
     provider = mock_provider({
-        ("POST", "/v1/chat/completions"): lambda handler, payload: (200, {
-            "choices": [{"message": {"content": '{"final": "text path"}'},
-                          "finish_reason": "stop"}],
-        }),
+        ("POST", "/v1/chat/completions"): lambda handler, payload: (200, sse(
+            {"choices": [{"delta": {"reasoning_content": "Need the notes."}}]},
+            {"choices": [{"delta": {"tool_calls": [{
+                "index": 0, "function": {"name": "file_read",
+                                         "arguments": '{"path": "notes'}}]}}]},
+            {"choices": [{"delta": {"tool_calls": [{
+                "index": 0, "function": {"arguments": '.txt"}'}}]}}]},
+            {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+            "[DONE]",
+        )),
     })
     tool = {"id": "file.read", "type": "file.read", "params": [{"key": "path"}]}
     with serving(provider) as base:
-        entry = add(gateway, "DeepSeek text", "openai", f"{base}/v1",
+        entry = add(gateway, "DeepSeek native", "openai", f"{base}/v1",
                     model="deepseek-flash", provider="deepseek")
-        result = gateway.chat({"model": entry["id"], "message": "read", "tools": [tool]})
-    assert result["reply"] == '{"final": "text path"}'
-    assert "tools" not in provider.calls[-1]["payload"]
+        result = gateway.chat({"model": entry["id"], "message": "read",
+                               "tools": [tool]})
+    assert json.loads(result["reply"]) == {
+        "calls": [{"tool": "file.read", "input": {"path": "notes.txt"}}],
+    }
+    assert result["reasoning"] == "Need the notes."
+    payload = provider.calls[-1]["payload"]
+    assert payload["tools"][0]["function"]["name"] == "file_read"
+    assert payload["reasoning_effort"] == "high"
+    assert payload["max_tokens"] == 65_536 and "max_completion_tokens" not in payload
+    assert "parallel_tool_calls" not in payload and "prompt_cache_key" not in payload
+
+
+def test_deepseek_replays_reasoning_content_with_tools(gateway):
+    provider = mock_provider({
+        ("POST", "/v1/chat/completions"): lambda handler, payload: (200, {
+            "choices": [{"message": {"content": "done"}, "finish_reason": "stop"}],
+        }),
+    })
+    messages = [
+        {"role": "user", "content": "read"},
+        {"role": "assistant", "content": '{"calls": []}',
+         "reasoning_content": "I checked the file."},
+        {"role": "user", "content": "next"},
+        {"role": "assistant", "content": "old answer"},
+        {"role": "user", "content": "again"},
+    ]
+    tool = {"id": "file.read", "type": "file.read", "params": [{"key": "path"}]}
+    with serving(provider) as base:
+        entry = add(gateway, "DeepSeek replay", "openai", f"{base}/v1",
+                    model="deepseek-flash", provider="deepseek")
+        gateway.chat({"model": entry["id"], "messages": messages, "tools": [tool]})
+        sent = provider.calls[-1]["payload"]["messages"]
+        assert sent[1]["reasoning_content"] == "I checked the file."
+        assert sent[3]["reasoning_content"] == ""
+        gateway.chat({"model": entry["id"], "messages": messages})
+        sent = provider.calls[-1]["payload"]["messages"]
+        assert "reasoning_content" not in sent[1]
+        assert "reasoning_content" not in sent[3]
+
+
+def test_deepseek_thinking_controls_and_effort_mapping():
+    messages = [{"role": "user", "content": "hi"}]
+    for effort, expected in (("minimal", "low"), ("low", "low"), ("medium", "high"),
+                             ("high", "high"), ("xhigh", "high"), ("max", "max"),
+                             ("ultra", "max")):
+        request = ChatRequest(messages=messages, options={
+            "provider": "deepseek", "reasoning_effort": effort})
+        payload = openai.build_payload("deepseek-flash", request, False)
+        assert payload["reasoning_effort"] == expected, effort
+        assert "thinking" not in payload, effort
+    off = openai.build_payload("deepseek-flash", ChatRequest(
+        messages=messages, options={"provider": "deepseek", "reasoning_effort": "none"}), False)
+    assert off["thinking"] == {"type": "disabled"} and "reasoning_effort" not in off
+    forced_off = openai.build_payload("deepseek-flash", ChatRequest(
+        messages=messages, options={"provider": "deepseek", "reasoning_effort": "high",
+                                    "thinking": {"type": "disabled"}}), False)
+    assert forced_off["thinking"] == {"type": "disabled"}
+    assert "reasoning_effort" not in forced_off
+    forced_on = openai.build_payload("deepseek-flash", ChatRequest(
+        messages=messages, options={"provider": "deepseek", "reasoning_effort": "low",
+                                    "thinking": {"type": "enabled"}}), False)
+    assert forced_on["thinking"] == {"type": "enabled"}
+    assert forced_on["reasoning_effort"] == "low"
+    enabled_without_effort = openai.build_payload("deepseek-flash", ChatRequest(
+        messages=messages, options={"provider": "deepseek", "reasoning_effort": "none",
+                                    "thinking": {"type": "enabled"}}), False)
+    assert enabled_without_effort["thinking"] == {"type": "enabled"}
+    assert "reasoning_effort" not in enabled_without_effort
+    structured = openai.build_payload("deepseek-flash", ChatRequest(
+        messages=messages, options={"provider": "deepseek",
+                                    "response_format": {"type": "json_object"}}), False)
+    assert structured["response_format"] == {"type": "json_object"}
+    assert "seed" not in openai.build_payload("deepseek-flash", ChatRequest(
+        messages=messages, options={"provider": "deepseek", "seed": "7"}), False)
+    legacy = openai.build_payload("deepseek-flash", ChatRequest(
+        messages=messages, options={"provider": "deepseek",
+                                    "endpoint_capabilities": {"max_tokens_parameter": False}}),
+        False)
+    assert "max_tokens" in legacy and "max_completion_tokens" not in legacy
+
+
+def test_deepseek_content_filter_refusal_carries_a_notice(gateway):
+    provider = mock_provider({
+        ("POST", "/v1/chat/completions"): lambda handler, payload: (200, sse(
+            {"choices": [{"delta": {"refusal": "The following images were blocked: m.1"},
+                            "finish_reason": "content_filter"}]},
+            "[DONE]",
+        )),
+    })
+    with serving(provider) as base:
+        entry = add(gateway, "DeepSeek refusal", "openai", f"{base}/v1",
+                    model="deepseek-flash", provider="deepseek")
+        result = gateway.chat({"model": entry["id"], "message": "hi"})
+    assert result["empty"] is True and result["finish_reason"] == "content_filter"
+    assert "declined" in result["notice"] and "blocked" in result["notice"]
+
+
+def test_endpoint_capabilities_control_parameters_and_tools():
+    tool = {"id": "file.read", "type": "file.read", "params": [{"key": "path"}]}
+    messages = [{"role": "user", "content": "hi"}]
+    request = ChatRequest(
+        messages=messages, max_tokens=128,
+        options={
+            "endpoint_capabilities": {
+                "max_tokens_parameter": False, "tools": False, "images": False,
+                "parallel_tool_calls": True, "prompt_cache_key": False,
+            },
+            "tools": [tool], "reasoning_effort": "xhigh",
+            "provider": "groq", "prompt_cache": True,
+            "prompt_cache_key": "stable",
+        },
+    )
+    payload = openai.build_payload("m", request, False)
+    assert payload["max_completion_tokens"] == 128 and "max_tokens" not in payload
+    assert payload["reasoning_effort"] == "xhigh"
+    assert "tools" not in payload and "parallel_tool_calls" not in payload
+    assert "prompt_cache_key" not in payload
+    with_tools = ChatRequest(
+        messages=messages, max_tokens=64,
+        options={
+            "endpoint_capabilities": {
+                "tools": True, "parallel_tool_calls": True,
+                "prompt_cache_key": True,
+            },
+            "tools": [tool], "provider": "groq",
+            "prompt_cache": True, "prompt_cache_key": "stable",
+        },
+    )
+    second = openai.build_payload("m", with_tools, False)
+    assert second["tools"] and second["parallel_tool_calls"] is True
+    assert second["max_tokens"] == 64
+    assert second["prompt_cache_key"] == "stable"
+
+
+def test_max_completion_tokens_rejection_falls_back_to_max_tokens():
+    payload = {"model": "m", "messages": [], "max_completion_tokens": 64}
+    error = UpstreamError("no", detail={
+        "status": 400, "body": "Unknown parameter: max_completion_tokens"})
+    adapted = openai.adapt_payload(payload, error)
+    assert adapted == {"model": "m", "messages": [], "max_tokens": 64}
+
+
+def test_parallel_tool_calls_rejection_keeps_the_tools():
+    payload = {"model": "m", "tools": [{"type": "function"}],
+               "parallel_tool_calls": True}
+    error = UpstreamError("no", detail={
+        "status": 400, "body": "Unknown parameter: parallel_tool_calls"})
+    adapted = openai.adapt_payload(payload, error)
+    assert "parallel_tool_calls" not in adapted and "tools" in adapted
+
+
+def test_endpoint_capabilities_and_default_effort_shape_the_request(gateway):
+    provider = mock_provider({
+        ("POST", "/v1/chat/completions"): lambda handler, payload: (200, {
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+        }),
+    })
+    tool = {"id": "file.read", "type": "file.read", "params": [{"key": "path"}]}
+    image = "data:image/png;base64,iVBORw0KGgo="
+    with serving(provider) as base:
+        deepseek = add(gateway, "DeepSeek caps", "openai", f"{base}/v1",
+                       model="deepseek-flash", provider="deepseek")
+        result = gateway.chat({"model": deepseek["id"], "message": "hi", "tools": [tool]})
+        payload = provider.calls[-1]["payload"]
+        assert result["reply"] == "ok"
+        assert payload["max_tokens"] == 65_536 and "max_completion_tokens" not in payload
+        assert payload["reasoning_effort"] == "high"
+        assert payload["tools"][0]["function"]["name"] == "file_read"
+        assert "parallel_tool_calls" not in payload
+        gateway.chat({"model": deepseek["id"], "messages": [{
+            "role": "user", "content": [
+                {"type": "text", "text": "Look"},
+                {"type": "image_url", "image_url": {"url": image}},
+            ],
+        }]})
+        image_payload = provider.calls[-1]["payload"]
+        assert isinstance(image_payload["messages"][0]["content"], list)
+
+        text_only = add(gateway, "Text only", "openai", f"{base}/v1",
+                        model="text-model", reasoning_effort="high",
+                        capabilities={"images": False, "tools": False,
+                                      "max_tokens_parameter": False})
+        gateway.chat({"model": text_only["id"], "messages": [{
+            "role": "user", "content": [
+                {"type": "text", "text": "Look"},
+                {"type": "image_url", "image_url": {"url": image}},
+            ],
+        }], "tools": [tool]})
+        payload = provider.calls[-1]["payload"]
+        assert payload["max_completion_tokens"] == 4_096 and "max_tokens" not in payload
+        assert payload["reasoning_effort"] == "high"
+        assert isinstance(payload["messages"][0]["content"], str)
+        assert "cannot view" in payload["messages"][0]["content"]
+        assert "tools" not in payload
+
+        parallel = add(gateway, "Parallel", "openai", f"{base}/v1",
+                       model="parallel-model",
+                       capabilities={"tools": True, "parallel_tool_calls": True})
+        gateway.chat({"model": parallel["id"], "message": "hi", "tools": [tool]})
+        payload = provider.calls[-1]["payload"]
+        assert payload["tools"] and payload["parallel_tool_calls"] is True
 
 
 def test_rejected_parameters_are_dropped_or_renamed_and_retried(gateway):
@@ -604,6 +811,87 @@ def test_listing_models_of_a_server(gateway):
     assert openai.chat_url("https://x/v1/", "") == "https://x/v1/chat/completions"
     assert openai.chat_url("https://x/v1/chat/completions") == "https://x/v1/chat/completions"
     assert openai.chat_url("https://x", "custom") == "https://x/custom"
+
+
+def test_provider_models_include_suggested_profiles_from_metadata(gateway):
+    provider = mock_provider({
+        ("GET", "/v1/models"): lambda handler, payload: (200, {"data": [
+            {"id": "deepseek-flash", "context_length": 131072,
+             "top_provider": {"max_completion_tokens": 65536},
+             "supported_parameters": ["tools", "reasoning_effort"],
+             "architecture": {"input_modalities": ["text"]}},
+            {"id": "generic-model", "context_length": 32768,
+             "top_provider": {"max_completion_tokens": 16384},
+             "architecture": {"input_modalities": ["text"]}},
+        ]}),
+    })
+    with serving(provider) as base:
+        models = gateway.provider_models({
+            "kind": "openai", "base_url": f"{base}/v1",
+            "provider": "deepseek", "api_key": "k",
+        })
+    deepseek = next(item for item in models if item["id"] == "deepseek-flash")
+    assert deepseek["context_length"] == 131072
+    assert deepseek["max_output_tokens"] == 65536
+    assert deepseek["reasoning_effort"] == "high"
+    assert deepseek["capabilities"]["images"] is False
+    assert deepseek["capabilities"]["max_tokens_parameter"] is True
+    assert deepseek["capabilities"]["interleaved_reasoning"] is True
+    generic = next(item for item in models if item["id"] == "generic-model")
+    assert generic["max_output_tokens"] == 16384
+    assert generic["capabilities"]["images"] is False
+
+
+def test_provider_model_cache_separates_provider_profiles(gateway):
+    provider = mock_provider({
+        ("GET", "/v1/models"): lambda handler, payload: (200, {
+            "data": [{"id": "plain-model"}]}),
+    })
+    with serving(provider) as base:
+        deepseek_view = gateway.provider_models({
+            "kind": "openai", "base_url": f"{base}/v1",
+            "provider": "deepseek", "api_key": "k",
+        })
+        plain_view = gateway.provider_models({
+            "kind": "openai", "base_url": f"{base}/v1",
+            "provider": "custom", "api_key": "k",
+        })
+    assert deepseek_view[0]["reasoning_effort"] == "high"
+    assert "reasoning_effort" not in plain_view[0]
+
+
+def test_deepseek_model_list_metadata_from_the_api(gateway):
+    provider = mock_provider({
+        ("GET", "/v1/models"): lambda handler, payload: (200, {"object": "list", "data": [
+            {"id": "deepseek-flash", "object": "model", "owned_by": "deepseek",
+             "name": "DeepSeek-V4.1-Flash", "context_window": 1_048_576,
+             "max_output_tokens": 393_216,
+             "input_modalities": ["text", "image"], "output_modalities": ["text"],
+             "effort": {"supported_levels": ["low", "high", "max"],
+                        "default_level": "high"}},
+            {"id": "deepseek-v4-pro", "object": "model", "owned_by": "deepseek",
+             "name": "DeepSeek-V4-Pro", "context_window": 1_048_576,
+             "max_output_tokens": 393_216, "input_modalities": ["text"],
+             "effort": {"supported_levels": ["low", "high", "max"],
+                        "default_level": "high"}},
+        ]}),
+    })
+    with serving(provider) as base:
+        models = gateway.provider_models({
+            "kind": "openai", "base_url": f"{base}/v1",
+            "provider": "deepseek", "api_key": "k",
+        })
+    flash = next(item for item in models if item["id"] == "deepseek-flash")
+    pro = next(item for item in models if item["id"] == "deepseek-v4-pro")
+    assert flash["name"] == "DeepSeek-V4.1-Flash"
+    assert flash["context_length"] == 1_048_576
+    assert flash["max_output_tokens"] == 393_216
+    assert flash["reasoning_effort"] == "high"
+    assert flash["capabilities"]["images"] is True
+    assert flash["capabilities"]["max_tokens_parameter"] is True
+    assert flash["capabilities"]["parallel_tool_calls"] is False
+    assert flash["capabilities"]["prompt_cache_key"] is False
+    assert pro["capabilities"]["images"] is False
 
 
 def test_context_length_probes_models_props_and_ollama_show():

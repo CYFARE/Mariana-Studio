@@ -148,7 +148,8 @@ def list_skills(app, request):
 def read_skill(app, request):
     """One skill with its editable instructions."""
     return {"skill": app.ide.read_skill(
-        request.params["id"], request.params["name"], include_instructions=True)}
+        request.params["id"], request.params["name"], include_instructions=True,
+        file=request.arg("file"))}
 
 
 @router.post("/api/ide/workspaces/{id}/skills")
@@ -327,6 +328,12 @@ def continue_session(app, request):
     return created({"session": app.ide.continue_session(request.params["session_id"])})
 
 
+@router.post("/api/ide/sessions/{session_id}/resume")
+def resume_session(app, request):
+    """Resume an interrupted conversation, preserving its autonomous mode."""
+    return accepted(app.ide.resume_session(request.params["session_id"], request.json))
+
+
 @router.get("/api/ide/sessions/{session_id}/review")
 def review_session(app, request):
     """Pending file changes and their hunks for the review panes."""
@@ -430,6 +437,18 @@ def answer_elicitation(app, request):
 def cancel_run(app, request):
     """Ask a running coding agent to stop after its current tool."""
     return app.ide.cancel_run(request.params["run_id"])
+
+
+@router.post("/api/ide/runs/{run_id}/stop-after-step")
+def stop_after_step(app, request):
+    """Stop a run at the next step boundary instead of interrupting the current call."""
+    return app.ide.stop_after_step(request.params["run_id"])
+
+
+@router.post("/api/ide/runs/{run_id}/autonomous")
+def switch_to_autonomous(app, request):
+    """Switch a live run to autonomous mode without starting a new turn."""
+    return app.ide.switch_to_autonomous(request.params["run_id"])
 
 
 @router.post("/api/ide/runs/{run_id}/tools/{call_id}/stop")

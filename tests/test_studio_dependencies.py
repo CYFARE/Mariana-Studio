@@ -55,7 +55,7 @@ def test_status_lists_groups_and_missing_packages(registry, monkeypatch):
     assert status["python"] == sys.executable
 
 
-def test_platform_markers_are_evaluated_conservatively(tmp_path, monkeypatch):
+def test_platform_markers_are_evaluated_for_this_interpreter(tmp_path, monkeypatch):
     from mariana.studio import dependencies
 
     path = tmp_path / "requirements.txt"
@@ -63,14 +63,155 @@ def test_platform_markers_are_evaluated_conservatively(tmp_path, monkeypatch):
         'linux-only; platform_system == "Linux"\n'
         'mac-only; platform_system == "Darwin"\n'
         'always>=1\n'
-        'unknown; python_version < "3.12"\n',
+        'old-python; python_version < "3.0"\n'
+        'either; platform_system == "Linux" or os_name == "nt"\n'
+        'combo; platform_system == "Linux" and platform_machine != "wasm32"\n'
+        'unknown; custom_flag == "yes"\n',
         encoding="utf-8")
     monkeypatch.setattr(dependencies.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(dependencies.platform, "machine", lambda: "x86_64")
     assert [item["name"] for item in dependencies._packages(path)[0]] == [
-        "linux-only", "always", "unknown"]
+        "linux-only", "always", "either", "combo", "unknown"]
     monkeypatch.setattr(dependencies.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(dependencies.platform, "machine", lambda: "arm64")
     assert [item["name"] for item in dependencies._packages(path)[0]] == [
         "mac-only", "always", "unknown"]
+
+
+def test_marker_parser_handles_boolean_and_version_operators(monkeypatch):
+    from mariana.studio import dependencies
+
+    monkeypatch.setattr(dependencies.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(dependencies.platform, "machine", lambda: "x86_64")
+    assert dependencies._marker_applies('python_version >= "3.8"') is True
+    assert dependencies._marker_applies('python_version ~= "3.10"') is True
+    assert dependencies._marker_applies(
+        '(platform_system == "Linux" and os_name == "posix") or sys_platform == "win32"') is True
+    assert dependencies._marker_applies('platform_machine != "wasm32"') is True
+    assert dependencies._marker_applies('platform_machine == "wasm32"') is False
+    assert dependencies._marker_applies(
+        '"linux" in sys_platform and implementation_name == "cpython"') is True
+    # An unsupported variable stays installable instead of dropping a dependency.
+    assert dependencies._marker_applies('mystery_flag == "yes"') is True
+
+
+def _stateful_manager(tmp_path, registry, settings=None):
+    return DependencyManager(
+        ROOT, registry,
+        settings or (lambda: {"auto_install_dependencies": True}),
+        requirements_root=ROOT, browser_ready=lambda: True,
+        state_path=tmp_path / "dependencies-state.json",
+    )
+
+
+def test_externally_managed_python_reports_guidance_and_never_starts_pip(tmp_path, registry, monkeypatch):
+    instance = _stateful_manager(tmp_path, registry)
+    monkeypatch.setattr(instance, "_installed", lambda name: None)
+    monkeypatch.setattr(instance, "_environment", lambda: {
+        "python": sys.executable, "version": "3.14.0", "in_venv": False,
+        "externally_managed": True, "pip": True, "can_install": False,
+        "hint": ("This Python is managed by the operating system. Run "
+                 "python mariana.py setup to create .venv."),
+    })
+    calls = []
+    monkeypatch.setattr(registry, "run_process", lambda *args, **kwargs: calls.append(args) or 0)
+    status = instance.status()
+    assert status["can_install"] is False
+    assert status["environment"]["externally_managed"] is True
+    with pytest.raises(UnavailableError, match="managed by the operating system"):
+        instance.install(["finetune"])
+    result = instance.startup_check()
+    assert result["started"] is False and result["missing"]
+    assert "managed by the operating system" in result["reason"]
+    assert calls == []
+
+
+def test_missing_pip_blocks_installation_without_a_job(tmp_path, registry, monkeypatch):
+    instance = _stateful_manager(tmp_path, registry)
+    monkeypatch.setattr(instance, "_installed", lambda name: None)
+    monkeypatch.setattr(instance, "_pip_available", lambda: False)
+    status = instance.status()
+    assert status["pip"] is False and status["can_install"] is False
+    result = instance.startup_check()
+    assert result["started"] is False and "pip is not available" in result["reason"]
+
+
+def test_platform_incompatible_package_is_remembered_and_not_retried(tmp_path, registry, monkeypatch):
+    instance = _stateful_manager(tmp_path, registry)
+    monkeypatch.setattr(instance, "_installed",
+                        lambda name: None if name == "transformers" else "1.0")
+    calls = []
+
+    def fail_transformers(job, command, **kwargs):
+        calls.append(command)
+        job.log("ERROR: Could not find a version that satisfies the requirement transformers")
+        return 1
+
+    monkeypatch.setattr(registry, "run_process", fail_transformers)
+    started = instance.install(["finetune"])
+    job = settled(registry, started["job"]["id"])
+    assert job["status"] == "failed"
+    assert "Recorded as unavailable" in job["error"]
+    assert "transformers" in job["error"]
+    status = instance.status()
+    finetune = next(group for group in status["groups"] if group["id"] == "finetune")
+    assert finetune["missing"] == [] and finetune["blocked"] is True
+    assert [item["name"] for item in finetune["skipped"]] == ["transformers"]
+    assert status["missing"] == [] and status["blocked"] == ["finetune"]
+    assert status["installed"] is False
+    assert "transformers" in status["blocked_packages"]
+    assert (tmp_path / "dependencies-state.json").is_file()
+    assert len(calls) == 1
+
+    result = instance.startup_check()
+    assert result["started"] is False and result["missing"] == []
+    assert len(calls) == 1
+
+    # A fresh manager on the same host keeps the memory and does not retry.
+    second = _stateful_manager(tmp_path, registry)
+    monkeypatch.setattr(second, "_installed",
+                        lambda name: None if name == "transformers" else "1.0")
+    monkeypatch.setattr(registry, "run_process", lambda *args, **kwargs: calls.append(args) or 0)
+    second_status = second.status()
+    assert second_status["blocked"] == ["finetune"]
+    assert second.startup_check()["started"] is False
+    assert len(calls) == 1
+
+    # An explicit retry clears the memory for the selected group and tries once.
+    retry = second.install(["finetune"])
+    assert retry["started"] is True
+    assert settled(registry, retry["job"]["id"])["status"] == "completed"
+    assert "transformers" not in second.status()["blocked_packages"]
+
+
+def test_startup_check_installs_missing_groups_in_the_background(tmp_path, registry, monkeypatch):
+    instance = _stateful_manager(tmp_path, registry)
+    monkeypatch.setattr(instance, "_installed", lambda name: None)
+    calls = []
+
+    def ok(job, command, **kwargs):
+        calls.append(command)
+        return 0
+
+    monkeypatch.setattr(registry, "run_process", ok)
+    result = instance.startup_check()
+    assert result["checked"] is True and result["started"] is True
+    assert result["missing"] == ["core", "finetune", "export", "data", "browser"]
+    job = settled(registry, result["job"]["id"])
+    assert job["status"] == "completed"
+    assert len(calls) == 5  # one pip command per group; browser runtime is ready
+
+
+def test_startup_check_respects_the_auto_install_setting(tmp_path, registry, monkeypatch):
+    instance = _stateful_manager(
+        tmp_path, registry, settings=lambda: {"auto_install_dependencies": False})
+    monkeypatch.setattr(instance, "_installed", lambda name: None)
+    calls = []
+    monkeypatch.setattr(registry, "run_process", lambda *args, **kwargs: calls.append(args) or 0)
+    result = instance.startup_check()
+    assert result["checked"] is True and result["started"] is False
+    assert "disabled" in result["reason"]
+    assert calls == []
 
 
 def test_auto_install_preference_and_environment_override(registry, monkeypatch):

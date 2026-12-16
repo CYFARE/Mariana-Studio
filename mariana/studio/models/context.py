@@ -12,6 +12,10 @@ CONTEXT_KEYS = (
     "max_context_length", "max_model_len", "max_input_tokens",
     "n_ctx", "n_ctx_train", "max_position_embeddings", "n_positions",
 )
+OUTPUT_KEYS = (
+    "max_output_tokens", "max_completion_tokens", "max_tokens", "max_output",
+    "output_token_limit", "max_tokens_limit", "max_output_length",
+)
 _NESTED_KEYS = ("meta", "metadata", "model_info", "config", "default_generation_settings",
                  "parameters", "text_config", "llm_config", "language_config")
 
@@ -60,6 +64,19 @@ def model_context(item: dict | None) -> int | None:
                     values.append(positive_int(value.strip()))
     value = max(values)
     return value or None
+
+
+def model_output_tokens(item: dict | None) -> int:
+    """The largest output-token limit reported by a raw provider model object."""
+    if not isinstance(item, dict):
+        return 0
+    values = [positive_int(item.get(key)) for key in OUTPUT_KEYS]
+    for key in ("limits", "capabilities", "top_provider", *_NESTED_KEYS):
+        nested = item.get(key)
+        if isinstance(nested, dict):
+            values.extend(positive_int(nested.get(output_key))
+                          for output_key in OUTPUT_KEYS)
+    return max(values, default=0)
 
 
 def entry_context(entry: dict | None) -> int:

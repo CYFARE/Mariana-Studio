@@ -14,7 +14,7 @@ import urllib.parse
 import urllib.request
 
 from ...errors import UnavailableError, UpstreamError
-from ..context import model_context, positive_int
+from ..context import model_context, model_output_tokens, positive_int
 from ..endpoints import resolve_key
 from . import (
     canonical_calls,
@@ -28,6 +28,74 @@ from . import (
 
 TIMEOUT = 300
 MAX_PARAMETER_RETRIES = 3
+DEEPSEEK_EFFORT_MAP = {
+    "minimal": "low", "low": "low", "medium": "high", "high": "high",
+    "xhigh": "high", "max": "max", "ultra": "max",
+}
+
+
+def is_deepseek(model: str, options: dict | None = None) -> bool:
+    """Whether a request targets DeepSeek's Chat Completions API."""
+    options = options if isinstance(options, dict) else {}
+    provider = str(options.get("provider") or "").strip().lower()
+    return provider == "deepseek" or str(model or "").strip().lower().startswith("deepseek-")
+
+
+def _deepseek_reasoning_options(options: dict, payload: dict) -> None:
+    """Apply DeepSeek's thinking toggle and mapped reasoning_effort values."""
+    thinking = options.get("thinking")
+    explicit = ""
+    if isinstance(thinking, dict):
+        explicit = str(thinking.get("type") or "").strip().lower()
+    elif isinstance(thinking, bool):
+        explicit = "enabled" if thinking else "disabled"
+    elif isinstance(thinking, str):
+        explicit = thinking.strip().lower()
+    if explicit not in {"enabled", "disabled"}:
+        explicit = ""
+    effort = str(options.get("reasoning_effort") or options.get("effort") or "").strip().lower()
+    if explicit == "disabled" or (not explicit and effort == "none"):
+        payload["thinking"] = {"type": "disabled"}
+        return
+    if explicit == "enabled":
+        payload["thinking"] = {"type": "enabled"}
+    mapped = DEEPSEEK_EFFORT_MAP.get(effort)
+    if mapped and not (explicit == "enabled" and effort == "none"):
+        payload["reasoning_effort"] = mapped
+
+
+def _deepseek_messages(messages: list[dict], with_tools: bool) -> list[dict]:
+    """Replay reasoning_content on every assistant turn when tools are sent.
+
+    DeepSeek returns 400 if a tool-carrying request omits reasoning_content on
+    an earlier assistant message.  Without tools the field is ignored, so it is
+    dropped to keep that context lean.
+    """
+    prepared = []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        item = dict(message)
+        if item.get("role") == "assistant":
+            reasoning_text = item.get("reasoning_content")
+            if with_tools:
+                item["reasoning_content"] = (reasoning_text
+                                             if isinstance(reasoning_text, str) else "")
+            else:
+                item.pop("reasoning_content", None)
+        else:
+            item.pop("reasoning_content", None)
+        prepared.append(item)
+    return prepared
+
+
+def _without_reasoning(messages: list[dict]) -> list[dict]:
+    """Keep reasoning_content out of requests to providers that do not define it."""
+    return [
+        ({key: value for key, value in message.items() if key != "reasoning_content"}
+         if isinstance(message, dict) and "reasoning_content" in message else message)
+        for message in messages
+    ]
 
 
 def chat_url(base_url: str, api_path: str = "") -> str:
@@ -103,6 +171,10 @@ def adapt_payload(payload: dict, error: UpstreamError) -> dict | None:
         adapted.pop("stream_options")
     elif "max_completion_tokens" in text and "max_tokens" in adapted:
         adapted["max_completion_tokens"] = adapted.pop("max_tokens")
+    elif "max_tokens" in text and "max_completion_tokens" in adapted:
+        adapted["max_tokens"] = adapted.pop("max_completion_tokens")
+    elif "max_completion_tokens" in text and "max_completion_tokens" in adapted:
+        adapted["max_tokens"] = adapted.pop("max_completion_tokens")
     elif "top_k" in text and "top_k" in adapted:
         adapted.pop("top_k")
     elif "top_p" in text and "top_p" in adapted:
@@ -117,6 +189,8 @@ def adapt_payload(payload: dict, error: UpstreamError) -> dict | None:
         adapted.pop("prompt_cache_key")
     elif "cache_prompt" in text and "cache_prompt" in adapted:
         adapted.pop("cache_prompt")
+    elif "parallel_tool_calls" in text and "parallel_tool_calls" in adapted:
+        adapted.pop("parallel_tool_calls")
     elif ("reasoning_content" in text or "reasoning content" in text) and "tools" in adapted:
         # DeepSeek requires prior thinking to be sent back with native tools; the
         # prompted path is the safe fallback when that history is not available.
@@ -138,15 +212,26 @@ def adapt_payload(payload: dict, error: UpstreamError) -> dict | None:
 
 
 def build_payload(model: str, request, local: bool) -> dict:
+    options = request.options
+    capabilities = options.get("endpoint_capabilities")
+    capabilities = capabilities if isinstance(capabilities, dict) else {}
+    deepseek = is_deepseek(model, options)
+    tools, _ = native_tools(options.get("tools"))
+    use_tools = bool(tools and capabilities.get("tools", True))
+    # DeepSeek's Chat Completions API documents max_tokens only; keep that
+    # field even for endpoints saved before the profile was corrected.
+    token_field = ("max_tokens" if deepseek or capabilities.get("max_tokens_parameter", True)
+                   else "max_completion_tokens")
+    messages = (_deepseek_messages(request.messages, use_tools) if deepseek
+                else _without_reasoning(request.messages))
     payload = {
-        "model": model, "messages": request.messages, "temperature": request.temperature,
-        "top_p": request.top_p, "max_tokens": request.max_tokens, "stream": True,
+        "model": model, "messages": messages, "temperature": request.temperature,
+        "top_p": request.top_p, token_field: request.max_tokens, "stream": True,
         "stream_options": {"include_usage": True},
     }
     if local and request.top_k:
         payload["top_k"] = request.top_k  # not part of the OpenAI API; local servers accept it
-    options = request.options
-    if options.get("seed") not in (None, ""):
+    if not deepseek and options.get("seed") not in (None, ""):
         try:
             payload["seed"] = int(options["seed"])
         except (TypeError, ValueError):
@@ -154,27 +239,35 @@ def build_payload(model: str, request, local: bool) -> dict:
     stops = options.get("stop")
     if isinstance(stops, list) and stops:
         payload["stop"] = [str(item) for item in stops[:4]]
-    effort = options.get("reasoning_effort")
-    if effort in {"minimal", "low", "medium", "high", "max"}:
-        # Reasoning endpoints (DeepSeek, o-series) honour this; adapt_payload drops it
-        # automatically when a provider rejects the parameter.
-        payload["reasoning_effort"] = effort
-    if options.get("prompt_cache"):
+    response_format = options.get("response_format")
+    if isinstance(response_format, str):
+        response_format = {"type": response_format}
+    if isinstance(response_format, dict) and response_format.get("type") in {"text", "json_object"}:
+        payload["response_format"] = {"type": response_format["type"]}
+    elif options.get("json_mode"):
+        payload["response_format"] = {"type": "json_object"}
+    if deepseek:
+        _deepseek_reasoning_options(options, payload)
+    else:
+        effort = str(options.get("reasoning_effort") or options.get("effort") or "").strip().lower()
+        if effort in {"minimal", "low", "medium", "high", "xhigh", "max"}:
+            # Reasoning endpoints honour this; adapt_payload drops it when rejected.
+            payload["reasoning_effort"] = effort
+    if options.get("prompt_cache") and not deepseek:
         provider = str(options.get("provider") or "").strip().lower()
+        cache_key_allowed = capabilities.get("prompt_cache_key", provider == "openai")
         if local:
             # llama.cpp keeps the longest matching prefix hot across requests.
             payload["cache_prompt"] = True
-        elif provider == "openai":
+        if cache_key_allowed and not local:
             key = str(options.get("prompt_cache_key") or "").strip()
             if key:
                 payload["prompt_cache_key"] = key[:64]
-        # Other compatible providers cache prefixes automatically; sending an
-        # OpenAI-only routing field can make a strict server reject the request.
-    tools, _ = native_tools(options.get("tools"))
-    if tools and options.get("provider") != "deepseek":
-        # DeepSeek requires prior reasoning to be replayed when native tools are sent;
-        # its DSML/text tool calls are parsed instead, so the text path is used.
+        # DeepSeek caches prefixes automatically; no cache key field is sent.
+    if use_tools:
         payload["tools"] = tools
+        if not deepseek and capabilities.get("parallel_tool_calls") is True:
+            payload["parallel_tool_calls"] = True
     return payload
 
 
@@ -272,6 +365,7 @@ def stream_chat(url: str, payload: dict, headers: dict, request, prompt_format: 
         raise UpstreamError("Endpoint rejected every parameter combination Studio tried")
     usage: dict = {}
     finish = None
+    refusal = ""
     slots: dict[int, dict] = {}
     id_slots: dict[str, int] = {}
     _, aliases = native_tools(request.options.get("tools"))
@@ -292,6 +386,7 @@ def stream_chat(url: str, payload: dict, headers: dict, request, prompt_format: 
             if thinking:
                 yield reasoning(thinking)
             text = _text(message.get("content"))
+            refusal = _text(message.get("refusal"))
             if text:
                 yield delta(text)
             for index, call in enumerate(message.get("tool_calls") or []):
@@ -334,6 +429,9 @@ def stream_chat(url: str, payload: dict, headers: dict, request, prompt_format: 
                     text = _text(part.get("content"))
                     if text:
                         yield delta(text)
+                    refusal_text = _text(part.get("refusal"))
+                    if refusal_text:
+                        refusal += refusal_text
                     for call in part.get("tool_calls") or []:
                         if not isinstance(call, dict):
                             continue
@@ -369,16 +467,24 @@ def stream_chat(url: str, payload: dict, headers: dict, request, prompt_format: 
     finally:
         response.close()
     truncated = finish in {"length", "max_tokens"}
+    blocked = finish in {"content_filter", "refusal"} or bool(refusal.strip())
     calls = canonical_calls([slots[index] for index in sorted(slots)], aliases)
-    if calls and finish != "cancelled" and not truncated:
-        # The loops already understand this canonical JSON; the text path and DSML
-        # remain available when an endpoint ignores or rejects native tools.
+    if calls and finish not in {"cancelled", "content_filter", "refusal"} and not truncated:
+        # The loops already understand this canonical JSON; the prompted JSON path
+        # remains available when an endpoint ignores or rejects native tools.
         yield delta(tool_calls_text(calls))
         finish = "tool_calls"
-    yield done(
-        usage=usage_counts(usage),
-        prompt_format=prompt_format, finish_reason=finish or "stop",
-    )
+    final: dict = {
+        "usage": usage_counts(usage),
+        "prompt_format": prompt_format, "finish_reason": finish or "stop",
+    }
+    if blocked:
+        detail = refusal.strip()
+        notice = "The model declined this request (content filter)."
+        if detail and detail not in notice:
+            notice = f"{notice} {detail}"[:400]
+        final["notice"] = notice
+    yield done(**final)
 
 
 def connection(gateway, entry: dict) -> tuple[str, str, dict, bool]:
@@ -408,8 +514,38 @@ def stream(gateway, entry, request):
     yield from stream_chat(url, build_payload(model, request, local), headers, request)
 
 
+def _model_metadata(item: dict) -> dict:
+    """Keep the provider fields endpoint suggestions understand."""
+    fields: dict = {}
+    output = model_output_tokens(item)
+    if output:
+        fields["max_output_tokens"] = output
+    if isinstance(item.get("name"), str) and item["name"].strip():
+        fields["name"] = item["name"].strip()
+    for key in ("max_tokens", "max_completion_tokens"):
+        value = positive_int(item.get(key))
+        if value:
+            fields[key] = value
+    for key in ("reasoning_effort", "default_reasoning_effort"):
+        value = item.get(key)
+        if isinstance(value, str) and value.strip():
+            fields["reasoning_effort"] = value.strip().lower()
+            break
+    effort_meta = item.get("effort")
+    if "reasoning_effort" not in fields and isinstance(effort_meta, dict):
+        value = effort_meta.get("default_level")
+        if isinstance(value, str) and value.strip():
+            fields["reasoning_effort"] = value.strip().lower()
+    if isinstance(item.get("capabilities"), dict):
+        fields["capabilities"] = item["capabilities"]
+    for key in ("supported_parameters", "architecture", "input_modalities", "modalities"):
+        if isinstance(item.get(key), (list, dict)):
+            fields[key] = item[key]
+    return fields
+
+
 def list_models(base_url: str, headers: dict, timeout: float = 15) -> list[dict]:
-    """Model ids offered by an OpenAI-compatible server (``GET /models``)."""
+    """Models offered by an OpenAI-compatible server (``GET /models``)."""
     with open_json(base_url.rstrip("/") + "/models", None, headers, timeout=timeout) as response:
         body = read_json(response)
     items = body.get("data") if isinstance(body, dict) else body
@@ -418,11 +554,15 @@ def list_models(base_url: str, headers: dict, timeout: float = 15) -> list[dict]
     models = []
     for item in items:
         model_id = item.get("id") if isinstance(item, dict) else item
-        if model_id:
-            models.append({
-                "id": str(model_id),
-                "context_length": model_context(item) if isinstance(item, dict) else None,
-            })
+        if not model_id:
+            continue
+        model = {
+            "id": str(model_id),
+            "context_length": model_context(item) if isinstance(item, dict) else None,
+        }
+        if isinstance(item, dict):
+            model.update(_model_metadata(item))
+        models.append(model)
     return sorted(models, key=lambda model: model["id"].lower())
 
 

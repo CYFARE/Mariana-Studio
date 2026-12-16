@@ -55,12 +55,15 @@ from .mission import (
     EDGE_KINDS, MEMBER_NODE_KINDS, NODE_STATUSES, SwarmGraph, SwarmTimeline, SwarmTodos,
     SwarmTrace, mission_report, mission_snapshot,
 )
-from .toolcalls import LENGTH_FINISH_REASONS, usable_text as _usable_text
+from .toolcalls import (
+    LENGTH_FINISH_REASONS, assistant_turn, usable_text as _usable_text,
+)
 from .tools import (
-    TOOL_ATTEMPTS, WRITE_ABILITY_TYPES, json_safe, nearest_tool_id,
+    TOOL_ATTEMPTS, WRITE_ABILITY_TYPES, format_tool_inputs, json_safe, nearest_tool_id,
     normalise_tool_arguments as _normalise_tool_arguments,
     resolve_tool_id, retryable_tool_failure, tool_failure_hint,
 )
+from .untrusted import system_tail
 
 STRATEGY_INFO = {
     "auto": "Choose the best shape for the task.",
@@ -75,18 +78,19 @@ MESSAGE_KINDS = ("message", "request", "response", "review", "feedback", "status
 # checks apply to the file-shaped subset below.
 WRITE_TOOLS = frozenset({
     "file.write", "file.edit", "file.delete", "shell.exec", "env.create", "env.run",
+    "script.run",
     "browser.act", "browser.screenshot", "browser.dom", "browser.eval",
-    "browser.context", "browser.session", "download.fetch",
+    "browser.context", "browser.session", "code.verify", "download.fetch",
 })
 FILE_WRITE_TOOLS = frozenset({"file.write", "file.edit", "file.delete", "download.fetch"})
 VERSIONED_WRITE_TOOLS = frozenset({"file.write", "file.edit"})
-SHELL_LIKE_TOOLS = frozenset({"shell.exec", "env.run"})
+SHELL_LIKE_TOOLS = frozenset({"shell.exec", "env.run", "script.run"})
 #: Ordered tools the coordinator can use to run an author-supplied check.
 VERIFICATION_TOOLS = ("shell.exec", "env.run", "code.verify")
 # Only these can change the project source; a screenshot or a created venv is a
 # side effect but does not require running the project's test suite again.
 SOURCE_WRITE_TOOLS = frozenset({"file.write", "file.edit", "file.delete",
-                                "shell.exec", "env.run"})
+                                "shell.exec", "env.run", "script.run"})
 RESULT_KEY_PREFIXES = ("result.",)
 SNAPSHOT_EVENTS = frozenset({
     "swarm_start", "swarm_plan", "swarm_leader", "swarm_round", "swarm_agent_start",
@@ -135,6 +139,8 @@ READ_TOOL_HINTS = {
     "file.inspect": "Read type-aware file metadata and a short preview.",
     "image.inspect": "Analyse an image, colour statistics and optional OCR.",
     "env.inspect": "Survey languages, manifests, checks, venvs and entry points.",
+    "system.inspect": "Survey host OS, CPU, memory, GPU, display, PATH tools and Flatpaks.",
+    "script.run": "Write and run a script in any installed language, with a virtualenv.",
     "code.outline": "List classes, functions, methods, types and imports with line numbers.",
     "code.verify": "Run project checks and return structured pass/fail failures.",
     "code.diagnostics": "Check Python syntax, JSON and optional pyflakes rules.",
@@ -155,7 +161,7 @@ READ_TOOL_HINTS = {
 # member scope in the tool arguments.
 CACHEABLE_TOOLS = frozenset({
     "file.read", "file.search", "file.tree", "file.list", "file.inspect",
-    "image.inspect", "env.inspect", "code.outline", "code.diagnostics",
+    "image.inspect", "env.inspect", "system.inspect", "code.outline", "code.diagnostics",
     "git.inspect", "csv.read", "skill.search", "skill.read", "web.search",
     "http.fetch", "news.headlines", "browser.fetch",
 })
@@ -173,6 +179,10 @@ HOT_REUSE_TOOLS = frozenset({
 })
 MAX_PARALLEL_READS = 16
 MAX_PLAN_READS = 32
+# Autonomous swarms lift the routine step/time ceilings while still checking
+# cancellation, limits and progress on every stage.
+AUTONOMOUS_MAX_STEPS = 100_000
+AUTONOMOUS_MAX_SECONDS = 7 * 24 * 3600.0
 # A leader may plan a large team, but model and tool calls are metered separately
 # so a single huge first wave does not collapse a local provider.  The defaults
 # leave room for a full 32-agent team to call the provider at once and for twice
@@ -521,7 +531,7 @@ def _json_object(text: str) -> dict | None:
     return None
 
 
-def _model_action(text: str) -> dict | None:
+def _model_action(text: str, known_tools: set[str] | None = None) -> dict | None:
     """The model's native DSML calls, or its JSON action.
 
     This is the same reader as the IDE, Solo chat and flow agents, so a member
@@ -532,7 +542,7 @@ def _model_action(text: str) -> dict | None:
     # module-level import would be circular; the call happens at run time.
     from .runtime import parse_model_action
 
-    action, _calls = parse_model_action(text)
+    action, _calls = parse_model_action(text, known_tools)
     return action
 
 
@@ -620,11 +630,22 @@ class SwarmLimits:
     max_context_chars: int = 400_000
     max_agent_context_chars: int = 96_000
     max_context_item_chars: int = 32_000
+    autonomous: bool = False
 
     @classmethod
     def from_mapping(cls, value, fallback: "SwarmLimits | None" = None) -> "SwarmLimits":
         base = fallback or cls()
         data = value if isinstance(value, dict) else {}
+
+        def flag_value(key: str, default: bool) -> bool:
+            value = data.get(key, default)
+            if isinstance(value, str):
+                return value.strip().lower() in {"1", "true", "yes", "on"}
+            return bool(value)
+
+        autonomous = flag_value("autonomous", base.autonomous)
+        steps_high = AUTONOMOUS_MAX_STEPS if autonomous else 24
+        seconds_high = AUTONOMOUS_MAX_SECONDS if autonomous else 3_600.0
 
         def number(key: str, default, low, high, cast):
             try:
@@ -637,9 +658,10 @@ class SwarmLimits:
 
         return cls(
             max_agents=number("max_agents", base.max_agents, 1, MAX_SWARM_AGENTS, int),
-            max_steps=number("max_steps", base.max_steps, 1, 24, int),
+            max_steps=number("max_steps", base.max_steps, 1, steps_high, int),
             max_rounds=number("max_rounds", base.max_rounds, 0, 4, int),
-            max_seconds=number("max_seconds", base.max_seconds, 1.0, 3_600.0, float),
+            max_seconds=number("max_seconds", base.max_seconds, 1.0, seconds_high, float),
+            autonomous=autonomous,
             max_messages=number("max_messages", base.max_messages, 0, 1_000, int),
             max_message_chars=number("max_message_chars", base.max_message_chars, 200, 20_000, int),
             max_memory_entries=number("max_memory_entries", base.max_memory_entries, 0, 1_000, int),
@@ -676,6 +698,7 @@ class SwarmLimits:
             "max_context_chars": self.max_context_chars,
             "max_agent_context_chars": self.max_agent_context_chars,
             "max_context_item_chars": self.max_context_item_chars,
+            "autonomous": self.autonomous,
         }
 
 
@@ -1365,7 +1388,9 @@ class SwarmCoordinator:
         self.goal = goal_text
         self.model = str(model)
         self.leader_model = str(leader_model or model)
-        self.system = _clean_text(system, 4_000)
+        # System prompts carry editable guidance, skill indexes, lessons and the
+        # code-owned untrusted-data rules; keep them whole up to a safe bound.
+        self.system = _clean_text(system, 24_000)
         self.tools = self._normalise_tools(tools or [])
         # Hot tool decisions are O(1): the id -> ability type map is fixed for
         # the run, while the previous linear scan ran for every tool operation.
@@ -1386,7 +1411,7 @@ class SwarmCoordinator:
         self.shared_memory = bool(shared_memory)
         self.reflection = bool(reflection)
         self.adaptive_effort = bool(adaptive_effort)
-        self.effort = effort if effort in {"low", "medium", "high"} else ""
+        self.effort = effort if effort in {"low", "medium", "high", "xhigh", "max"} else ""
         self.member_model = str(member_model or "").strip()[:200]
         member_effort = str(member_effort or "").strip().lower()
         self.member_effort = (member_effort if member_effort in
@@ -1540,6 +1565,9 @@ class SwarmCoordinator:
         # Loop termination state: graph convergence across rounds.
         self._convergence_stable = 0
         self._last_convergence = 0.0
+        self._started_monotonic = time.monotonic()
+        self._autonomous_last_progress = (0, 0, 0)
+        self._autonomous_rolls = 0
 
     # -- public API ------------------------------------------------------
     def run(self, agents=None, strategy: str = "auto", rounds: int = 0) -> dict:
@@ -1548,7 +1576,10 @@ class SwarmCoordinator:
             raise SwarmError(
                 "This swarm has already run; create a new SwarmCoordinator for another run")
         self.started = time.time()
-        self.deadline = time.monotonic() + self.limits.max_seconds
+        self._started_monotonic = time.monotonic()
+        self._autonomous_last_progress = (0, 0, 0)
+        self._autonomous_rolls = 0
+        self.deadline = self._started_monotonic + self.limits.max_seconds
         self.finish_reserve = _finish_reserve(self.limits.max_seconds)
         self.work_deadline = self.deadline - self.finish_reserve
         self.timed_out = False
@@ -1586,6 +1617,7 @@ class SwarmCoordinator:
             self.phase = "work"
             if self.strategy == "pipeline":
                 for member in self._pipeline_order():
+                    self._roll_autonomous_deadline()
                     if self.timed_out or time.monotonic() >= self.work_deadline:
                         self.timed_out = True
                         self.warnings.append(
@@ -1602,6 +1634,7 @@ class SwarmCoordinator:
             # Loop: reflection -> review -> revise -> convergence check.
             if self.strategy != "delegate":
                 for round_no in range(1, self._requested_rounds + 1):
+                    self._roll_autonomous_deadline()
                     if self.timed_out or time.monotonic() >= self.work_deadline:
                         self.timed_out = True
                         self._emit("swarm_round", swarm=self.id, round=round_no, phase="stop",
@@ -2311,6 +2344,10 @@ class SwarmCoordinator:
                     member["lead"] = renamed[member["lead"]]
         return members
 
+    def _model_action(self, text: str) -> dict | None:
+        """Parse a model turn against the tool ids granted to this swarm."""
+        return _model_action(text, set(self._tool_types))
+
     def _tool_type(self, tool_id: str) -> str:
         """The ability type behind a caller-named tool id, or an empty string."""
         return self._tool_types.get(tool_id, "")
@@ -2825,6 +2862,7 @@ class SwarmCoordinator:
         done: set[str] = set()
         wave = 0
         while remaining:
+            self._roll_autonomous_deadline()
             if self.timed_out or time.monotonic() >= self.work_deadline:
                 self.timed_out = True
                 self.warnings.append(
@@ -2856,6 +2894,7 @@ class SwarmCoordinator:
         selected = members if members is not None else list(self._members)
         if not selected:
             return
+        self._roll_autonomous_deadline()
         try:
             self._check_cancel()
         except SwarmTimeout:
@@ -2978,6 +3017,8 @@ class SwarmCoordinator:
                 finished.wait(timeout=0.05)
                 raise SwarmCancelled()
             if time.monotonic() > self.deadline and began:
+                if self._roll_autonomous_deadline(hard=True):
+                    continue
                 # A model or tool call that ignores the cancel token must not hold the
                 # coordinator open past its budget; the worker is a daemon thread.
                 finished.wait(timeout=0.05)
@@ -3020,6 +3061,7 @@ class SwarmCoordinator:
         iteration = 0
         while iteration < limit:
             iteration += 1
+            self._roll_autonomous_deadline()
             if time.monotonic() >= self.work_deadline:
                 self.timed_out = True
                 budget_note = "Work budget exhausted"
@@ -3032,13 +3074,14 @@ class SwarmCoordinator:
             self._emit("swarm_agent_step", swarm=self.id, agent=member.id,
                        iteration=iteration, phase=phase, round=self.round,
                        message=f"{member.label}: round {iteration}")
+            capture: dict = {}
             try:
                 reply, usage = self._complete(
                     self.model, messages, temperature=0.25 if phase == "work" else 0.15,
                     max_tokens=2_500, label=member.id, phase=phase, member=member,
                     iteration=iteration, with_tools=True,
                     effort=self._turn_effort(phase, iteration),
-                    empty_ok=True, deadline=self.work_deadline,
+                    empty_ok=True, deadline=self.work_deadline, capture=capture,
                 )
             except SwarmTimeout:
                 self.timed_out = True
@@ -3047,11 +3090,12 @@ class SwarmCoordinator:
                     f"{member.id} reached the work deadline; finishing with collected results.")
                 exhausted = True
                 break
+            member_reasoning = str(capture.get("reasoning") or "")
             member.steps = max(member.steps, iteration)
             for key in member.usage:
                 member.usage[key] += _int_value(usage.get(key), 0)
             self._add_usage(usage)
-            action = _model_action(reply)
+            action = self._model_action(reply)
             if action is None:
                 if not str(reply).strip():
                     if empty_finals < 2:
@@ -3074,7 +3118,8 @@ class SwarmCoordinator:
                         f"{member.id} returned repeated empty replies; asking for a final answer.")
                     exhausted = True
                     break
-                if self._check_open_plan(member, messages, reply, iteration, limit):
+                if self._check_open_plan(member, messages, reply, iteration, limit,
+                                          member_reasoning):
                     continue
                 body = _usable_text(reply)
                 if not body:
@@ -3093,7 +3138,7 @@ class SwarmCoordinator:
                 if empty_finals < 2:
                     empty_finals += 1
                     if reply.strip():
-                        messages.append({"role": "assistant", "content": reply[:12_000]})
+                        messages.append(assistant_turn(reply, member_reasoning, 12_000))
                     observation = self._member_observation(
                         member, phase, results, iteration, limit) if results else ""
                     messages.append({"role": "user", "content": (
@@ -3108,35 +3153,42 @@ class SwarmCoordinator:
                     continue
                 outcome = None
             if outcome is not None:
-                if self._check_open_plan(member, messages, reply, iteration, limit):
+                if self._check_open_plan(member, messages, reply, iteration, limit,
+                                          member_reasoning):
                     continue
                 self._finish_member(member, outcome, phase, ok=True)
                 exhausted = False
                 break
-            messages.append({"role": "assistant", "content": reply[:12_000]})
+            messages.append(assistant_turn(reply, member_reasoning, 12_000))
             messages.append({"role": "user",
                              "content": self._member_observation(
                                  member, phase, results, iteration, limit)})
             self._compact_messages(messages, member)
-            if (iteration >= limit and not extended and len(messages) > initial_messages
-                    and (limit <= 4 or self.limits.max_seconds >= 600)):
-                remaining = self.work_deadline - time.monotonic()
-                # A very small tool budget is clearly too small; on short runs a 6-8
-                # step budget already delays the final answer, so extend only when
-                # the run itself is long enough to absorb more research.
-                if remaining > 5.0:
-                    expanded = min(MAX_MEMBER_STEPS, limit + extension)
-                    if expanded > limit:
-                        extra = expanded - limit
-                        extended = True
-                        limit = expanded
-                        self.warnings.append(
-                            f"{member.id} was still working at its tool budget; its budget was "
-                            f"raised to {expanded} rounds ({extra} extra).")
-                        self._emit("swarm_agent_status", swarm=self.id, agent=member.id,
-                                   iteration=iteration, phase=phase, round=self.round,
-                                   message=f"{member.label} needs more research; tool budget "
-                                           f"extended to {expanded} rounds")
+            if iteration >= limit and len(messages) > initial_messages:
+                allow_extend = (self.limits.autonomous
+                                or (not extended
+                                    and (limit <= 4 or self.limits.max_seconds >= 600)))
+                if allow_extend:
+                    remaining = self.work_deadline - time.monotonic()
+                    # A very small tool budget is clearly too small; on short runs a 6-8
+                    # step budget already delays the final answer, so extend only when
+                    # the run itself is long enough to absorb more research.
+                    if self.limits.autonomous or remaining > 5.0:
+                        cap = (AUTONOMOUS_MAX_STEPS if self.limits.autonomous
+                               else MAX_MEMBER_STEPS)
+                        expanded = min(cap, limit + extension)
+                        if expanded > limit:
+                            extra = expanded - limit
+                            extended = True
+                            limit = expanded
+                            if len(self.warnings) < 40:
+                                self.warnings.append(
+                                    f"{member.id} was still working at its tool budget; its budget was "
+                                    f"raised to {expanded} rounds ({extra} extra).")
+                            self._emit("swarm_agent_status", swarm=self.id, agent=member.id,
+                                       iteration=iteration, phase=phase, round=self.round,
+                                       message=f"{member.label} needs more research; tool budget "
+                                               f"extended to {expanded} rounds")
         if exhausted:
             answer = self._member_wrap_up(member, phase, messages)
             if answer:
@@ -3167,7 +3219,7 @@ class SwarmCoordinator:
                                         phase, ok=False, error=budget_note)
 
     def _check_open_plan(self, member: SwarmMember, messages: list[dict], reply: str,
-                         iteration: int, limit: int) -> bool:
+                         iteration: int, limit: int, reasoning: str = "") -> bool:
         """Nudge a member once when it finishes with unfinished plan steps."""
         unfinished = self._unfinished_steps(member)
         if member.phase not in {"work", "revise"}:
@@ -3175,7 +3227,7 @@ class SwarmCoordinator:
         if self.reflection and unfinished and not member.reflected and iteration < limit:
             member.reflected = True
             if reply.strip():
-                messages.append({"role": "assistant", "content": reply[:12_000]})
+                messages.append(assistant_turn(reply, reasoning, 12_000))
             messages.append({"role": "user", "content": (
                 "You are about to finish, but these plan steps are still open:\n"
                 + "\n".join(f"- {step.get('text', '')}" for step in unfinished[:8])
@@ -3233,7 +3285,7 @@ class SwarmCoordinator:
         for key in member.usage:
             member.usage[key] += _int_value(usage.get(key), 0)
         self._add_usage(usage)
-        action = _model_action(reply)
+        action = self._model_action(reply)
         if isinstance(action, dict):
             for key in ("final", "answer", "result", "output", "text", "findings"):
                 value = action.get(key)
@@ -3275,7 +3327,7 @@ class SwarmCoordinator:
             for key in member.usage:
                 member.usage[key] += _int_value(repair_usage.get(key), 0)
             self._add_usage(repair_usage)
-            action = _model_action(repair)
+            action = self._model_action(repair)
             if isinstance(action, dict):
                 for key in ("final", "answer", "result", "output", "text", "findings"):
                     value = action.get(key)
@@ -4441,6 +4493,7 @@ class SwarmCoordinator:
 
     def _member_tool(self, member: SwarmMember, operation: dict,
                      duplicate_counts: dict[str, int], iteration: int) -> str:
+        self._roll_autonomous_deadline()
         if time.monotonic() >= self.work_deadline:
             self.timed_out = True
             return ("The work budget is over; do not call more tools. Report the findings "
@@ -4468,7 +4521,9 @@ class SwarmCoordinator:
                 f"Tool {tool_id!r} is not available to {member.id}.{hint} "
                 f"Use one of: {', '.join(member.tools) or 'none'}."
             )
-        arguments = _normalise_tool_arguments(tool_id, arguments)
+        tool_definition = next((tool for tool in self.tools if tool["id"] == tool_id), {})
+        arguments = _normalise_tool_arguments(
+            tool_id, arguments, tool_definition.get("params"))
         arguments = self._apply_expected_hash(member, tool_id, arguments)
         tool_type = self._tool_type(tool_id)
         write_tool = tool_id in WRITE_TOOLS or tool_type in WRITE_TOOLS
@@ -4481,8 +4536,9 @@ class SwarmCoordinator:
             elif not self.allow_write or member.read_only:
                 return f"Tool {tool_id} is read-only in this swarm; report what should change instead."
             elif shell_tool and member.writes and "*" not in member.writes:
-                return ("shell.exec cannot be limited to a write scope. Remove shell from this "
-                        "member, or leave its write scope empty if unrestricted shell access is intended.")
+                return (f"{tool_type} cannot be limited to a write scope. Remove "
+                        f"{tool_type} from this member, or leave its write scope empty if "
+                        "unrestricted shell access is intended.")
             if not shell_tool or not (self.allow_os_access and self.allow_write):
                 path = _relative_target(arguments.get("path") or arguments.get("command") or "")
                 unrestricted = not member.writes or "*" in member.writes
@@ -5198,16 +5254,18 @@ class SwarmCoordinator:
             self._emit("swarm_agent_step", swarm=self.id, agent=reviewer.id,
                        iteration=iteration, phase=phase, round=round_no,
                        message=f"{reviewer.label} reviews {target.label}")
+            capture: dict = {}
             reply, usage = self._complete(self.model, messages, temperature=0.1,
                                           max_tokens=1_500, label=reviewer.id, phase=phase,
                                           member=reviewer, iteration=iteration,
                                           with_tools=True, empty_ok=True,
                                           effort=self._turn_effort(phase, iteration),
-                                          deadline=self.work_deadline)
+                                          deadline=self.work_deadline, capture=capture)
+            reviewer_reasoning = str(capture.get("reasoning") or "")
             for key in reviewer.usage:
                 reviewer.usage[key] += _int_value(usage.get(key), 0)
             self._add_usage(usage)
-            action = _model_action(reply)
+            action = self._model_action(reply)
             if action is None:
                 self._record_fallback_review(reviewer, target, _usable_text(reply))
                 reviewer.status = "done"
@@ -5243,7 +5301,7 @@ class SwarmCoordinator:
                 self._record_fallback_review(reviewer, target, _string(action.get("review")))
                 reviewer.status = "done"
                 return
-            messages.append({"role": "assistant", "content": reply[:8_000]})
+            messages.append(assistant_turn(reply, reviewer_reasoning, 8_000))
             messages.append({"role": "user", "content": (
                 ("Results:\n" + "\n".join(results)[:6_000] + "\n\n" if results else "")
                 + "Review not recorded. Reply with exactly one JSON object: "
@@ -5302,13 +5360,16 @@ class SwarmCoordinator:
             "Do not rewrite the work unless a tool result is needed to verify a claim.",
             "Reply with only one JSON object:",
             *forms,
+            "Put tool input keys directly inside input; never wrap them in another "
+            "input or arguments object. Native tool calls pass the keys directly as "
+            "arguments.",
             "",
             "Available tools:",
             self._tool_lines(
                 reviewer, [tool for tool in reviewer.tools if tool not in WRITE_TOOLS]),
         ]
         if self.briefing:
-            system.extend(["", self.briefing[:4_000]])
+            system.extend(["", self.briefing])
         if self.success_criteria:
             system.extend(["", "Success criteria the work is judged against:",
                            *[f"- {item}" for item in self.success_criteria]])
@@ -5544,7 +5605,7 @@ class SwarmCoordinator:
         for key in member.usage:
             member.usage[key] += _int_value(usage.get(key), 0)
         self._add_usage(usage)
-        action = _model_action(reply) if reply else None
+        action = self._model_action(reply) if reply else None
         gap = ""
         evidence = ""
         if isinstance(action, dict):
@@ -5629,7 +5690,7 @@ class SwarmCoordinator:
                 reply, usage = self._complete(
                     self.leader_model, prompt, temperature=0.0, max_tokens=1_200,
                     label=f"group-{index + 1}", phase="synthesis", effort="low")
-                action = _model_action(reply) if reply else None
+                action = self._model_action(reply) if reply else None
                 if isinstance(action, dict):
                     for key in ("summary", "final", "report", "output"):
                         value = action.get(key)
@@ -5785,7 +5846,7 @@ class SwarmCoordinator:
             self.warnings.append(f"Leader synthesis failed: {failure}; member results are returned.")
             reply, usage = "", {}
         self._add_usage(usage)
-        action = _model_action(reply) if reply else None
+        action = self._model_action(reply) if reply else None
         if action is not None and "final" in action:
             final = _usable_text(_string(action["final"])).strip()
             summary = _clean_text(action.get("summary") or "", 1_200)
@@ -5900,9 +5961,8 @@ class SwarmCoordinator:
 
     def _leader_plan_prompt(self, explicit: list[dict], strategy: str, rounds: int) -> list[dict]:
         def input_keys(tool: dict) -> str:
-            keys = [str(field.get("key")) for field in tool.get("params") or []
-                    if isinstance(field, dict) and field.get("key")]
-            return ", ".join(keys) or "none"
+            return format_tool_inputs(
+                str(tool.get("type") or tool.get("id") or ""), tool.get("params"))
 
         tool_rows = "\n".join(
             f"- {tool['id']}: {tool.get('description') or ''} "
@@ -6063,7 +6123,7 @@ class SwarmCoordinator:
                 + f"Operator messages:\n{operator or '(none)'}\n\n"
                 f"Tasks supplied by the caller:\n{explicit_rows}\n\n"
                 f"Available tools:\n{tool_rows}\n\n"
-                + (f"Project briefing:\n{self.briefing[:4_000]}\n\n" if self.briefing else "")
+                + (f"Project briefing:\n{self.briefing}\n\n" if self.briefing else "")
                 + (f"Repository survey:\n{project_brief}\n\n" if project_brief else "")
                 + f"Verification commands that run after edits:\n{check_rows}\n\n"
                 + "Return the plan JSON only."
@@ -6133,6 +6193,10 @@ class SwarmCoordinator:
             "",
             "Reply with only one JSON object per turn, using any of these forms:",
             *forms,
+            "Put tool input keys directly inside input, for example "
+            '{"tool": "file.read", "input": {"path": "src/main.py"}}; never wrap them in '
+            "another input or arguments object. Native tool calls pass those keys directly "
+            "as arguments. Required keys are marked (required) in the tool list.",
             "Batch independent tool calls in one turn with the calls form: one turn is one "
             "step, so batching leaves more rounds for the actual research. Stop as soon as "
             "the observations answer the task.",
@@ -6150,7 +6214,7 @@ class SwarmCoordinator:
                 "members' traces with the trace search form. A trace is raw process, not a "
                 "verified fact: confirm anything you cite before treating it as evidence.")
         if self.briefing:
-            system.extend(["", self.briefing[:6_000]])
+            system.extend(["", self.briefing])
         if self.project:
             system.extend([
                 "", "Project survey (choose files and commands from it):",
@@ -6460,9 +6524,8 @@ class SwarmCoordinator:
         for tool_id in selected:
             tool = by_id.get(tool_id, {"id": tool_id, "description": READ_TOOL_HINTS.get(tool_id, "")})
             params = tool.get("params") if isinstance(tool.get("params"), list) else []
-            keys = ", ".join(
-                str(field.get("key")) for field in params
-                if isinstance(field, dict) and field.get("key")) or "none"
+            keys = format_tool_inputs(
+                str(tool.get("type") or tool_id), params)
             lines.append(f"- {tool_id}: {tool.get('description') or ''} Input keys: {keys}.")
         return "\n".join(lines)
 
@@ -6748,28 +6811,90 @@ class SwarmCoordinator:
             raise outcome["error"]
         return outcome.get("result")
 
+    def export_state(self) -> dict:
+        """Serialise the mission graph, todolist and timeline for durable storage."""
+        return {
+            "version": 1, "swarm_id": self.id, "goal": self.goal,
+            "graph": self._graph.export_state(),
+            "todos": self._todos.export_state(),
+            "timeline": self._timeline.export_state(),
+        }
+
+    def import_state(self, state) -> bool:
+        """Restore a previously exported mission ledger into this coordinator."""
+        if not isinstance(state, dict):
+            return False
+        # Validate every component in throwaway ledgers before touching the
+        # live mission, so a corrupt archive cannot partially replace it.
+        try:
+            if isinstance(state.get("graph"), dict):
+                SwarmGraph(max_nodes=self._graph.max_nodes,
+                           max_edges=self._graph.max_edges,
+                           max_anchors=self._graph.max_anchors).import_state(state["graph"])
+            if isinstance(state.get("todos"), dict):
+                SwarmTodos(limit=self._todos.limit).import_state(state["todos"])
+            if isinstance(state.get("timeline"), dict):
+                SwarmTimeline(limit=self._timeline.limit).import_state(state["timeline"])
+        except Exception:  # noqa: BLE001 - a corrupt archive must not kill a run
+            return False
+        previous = self.export_state()
+        previous_goal = self.goal
+        try:
+            if isinstance(state.get("graph"), dict):
+                self._graph.import_state(state["graph"])
+            if isinstance(state.get("todos"), dict):
+                self._todos.import_state(state["todos"])
+            if isinstance(state.get("timeline"), dict):
+                self._timeline.import_state(state["timeline"])
+            if state.get("goal"):
+                self.goal = _clean_text(state.get("goal"), 12_000) or self.goal
+        except Exception:  # noqa: BLE001 - a corrupt archive must not kill a run
+            # Restore every component so a failed import is atomic for callers.
+            try:
+                self._graph.import_state(previous["graph"])
+                self._todos.import_state(previous["todos"])
+                self._timeline.import_state(previous["timeline"])
+            except Exception:  # noqa: BLE001 - best effort repair
+                pass
+            self.goal = previous_goal
+            return False
+        return True
+
     def _complete(self, model: str, messages: list[dict], *, temperature: float,
                   max_tokens: int, label: str, phase: str,
                   member: SwarmMember | None = None, iteration: int = 0,
                   _allow_retry: bool = True, effort: str | None = None,
                   with_tools: bool = False, empty_ok: bool = False,
-                  deadline: float | None = None) -> tuple[str, dict]:
+                  deadline: float | None = None,
+                  capture: dict | None = None) -> tuple[str, dict]:
+        self._roll_autonomous_deadline()
+        if (self.limits.autonomous and deadline is not None
+                and deadline < self.work_deadline):
+            deadline = self.work_deadline
         self._check_cancel()
         if member is not None:
             if member.model:
                 model = member.model
             if member.effort:
                 effort = member.effort
+        fitted = self._fit_messages(
+            messages, self._prompt_budget(member, model, max_tokens))
+        prepared_messages = [
+            ({**item, "content": system_tail(item.get("content"))}
+             if item.get("role") == "system" else item)
+            for item in fitted
+        ]
         config = {
             "model": model,
-            "messages": self._fit_messages(
-                messages, self._prompt_budget(member, model, max_tokens)),
+            "messages": prepared_messages,
             "temperature": float(temperature),
             "top_p": 0.95,
             "max_tokens": int(max_tokens),
+            "telemetry_lane": "swarm-member" if member is not None else "swarm-leader",
         }
         if effort:
             config["reasoning_effort"] = effort
+            config["effort"] = effort
         if member is not None and member.fast:
             config["speed"] = "fast"
             config["fast"] = True
@@ -6809,6 +6934,7 @@ class SwarmCoordinator:
         reasoning_pending = ""
         reasoning_emitted = 0.0
         reasoning_noted = False
+        reasoning_parts: list[str] = []
 
         def emit_delta(text: str) -> None:
             """Publish every character, even when one burst exceeds the event cap."""
@@ -6851,6 +6977,8 @@ class SwarmCoordinator:
                                     pending, emitted = "", time.time()
                         elif kind == "reasoning":
                             text = str(event.get("text") or "")
+                            if text:
+                                reasoning_parts.append(text)
                             if member is not None and text:
                                 reasoning_pending += text
                                 if time.time() - reasoning_emitted >= 0.12:
@@ -6891,6 +7019,9 @@ class SwarmCoordinator:
         self._check_cancel()
         reply = str(result.get("reply") or "".join(parts))
         usage = dict(result.get("usage") or {}) if isinstance(result.get("usage"), dict) else {}
+        reasoning_text = str(result.get("reasoning") or "".join(reasoning_parts))
+        if capture is not None:
+            capture["reasoning"] = reasoning_text
         empty = not reply.strip() or reply.strip() in EMPTY_REPLIES
         finish = str(result.get("finish_reason") or "")
         completion = _int_value(usage.get("completion_tokens"), 0)
@@ -6912,8 +7043,9 @@ class SwarmCoordinator:
                         model, messages, temperature=temperature,
                         max_tokens=_retry_tokens(max_tokens), label=label,
                         phase=phase, member=member, iteration=iteration,
-                        _allow_retry=False, effort="low",
-                        with_tools=with_tools, empty_ok=empty_ok, deadline=limit)
+                        _allow_retry=False, effort=effort,
+                        with_tools=with_tools, empty_ok=empty_ok, deadline=limit,
+                        capture=capture)
                 except (SwarmCancelled, SwarmTimeout):
                     raise
                 except Exception as failure:  # noqa: BLE001 - keep usable partial text
@@ -7253,12 +7385,45 @@ class SwarmCoordinator:
             if member_id and path not in artifacts:
                 self._note_file_write(member_id, path)
 
+    def _progress_snapshot(self) -> tuple[int, int, int]:
+        return (len(self.changed_files),
+                sum(int(getattr(member, "steps", 0) or 0) for member in self._members),
+                sum(int(getattr(member, "tool_calls", 0) or 0) for member in self._members))
+
+    def _roll_autonomous_deadline(self, now: float | None = None,
+                                  hard: bool = False) -> bool:
+        """Extend an autonomous swarm's deadline while it is still progressing."""
+        if not self.limits.autonomous:
+            return False
+        current = time.monotonic() if now is None else float(now)
+        boundary = self.deadline if hard else self.work_deadline
+        if current < boundary:
+            return False
+        span = current - self._started_monotonic
+        if span >= AUTONOMOUS_MAX_SECONDS:
+            return False
+        snapshot = self._progress_snapshot()
+        if snapshot == self._autonomous_last_progress:
+            return False
+        self._autonomous_last_progress = snapshot
+        segment = max(1.0, float(self.limits.max_seconds))
+        bonus = min(segment, AUTONOMOUS_MAX_SECONDS - span)
+        if bonus <= 0:
+            return False
+        self.deadline += bonus
+        self.work_deadline += bonus
+        self._autonomous_rolls += 1
+        self._emit("swarm_round", swarm=self.id, round=self.round, phase="budget",
+                   message=(f"Autonomous mode extended the time budget by {bonus:.0f}s "
+                            f"to {self.deadline - self._started_monotonic:.0f}s total"))
+        return True
+
     def _check_cancel(self) -> None:
         if self.status in {"completed", "failed", "cancelled"}:
             raise SwarmCancelled("Swarm stopped")
         if self._is_cancelled():
             raise SwarmCancelled("Swarm cancelled")
-        if time.monotonic() > self.deadline:
+        if time.monotonic() > self.deadline and not self._roll_autonomous_deadline(hard=True):
             raise SwarmTimeout("Swarm time budget exhausted")
 
     def _check_stopped(self) -> None:

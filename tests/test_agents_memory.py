@@ -121,3 +121,24 @@ def test_key_and_text_indexes_recover_after_forget_and_consolidation():
     updated = memory.remember("a newer retry note", key="bound")
     assert updated["id"] == merged["id"]
     assert len(memory) == 1
+
+
+def test_load_skips_malformed_entries_and_coerces_bad_fields():
+    memory = AgentMemory()
+    memory.load([
+        {"id": "mem-ok", "text": "keep this", "layer": "episodic",
+         "created": "not-a-number", "accessed": None, "accesses": "many",
+         "anchors": "not-a-list"},
+        {"id": "mem-ok2", "text": "also keep", "layer": "semantic",
+         "created": 1234.0, "accesses": 2, "anchors": ["src/a.py"]},
+        "junk",
+        7,
+    ])
+    rows = {item["id"]: item for item in memory.snapshot()}
+    assert set(rows) == {"mem-ok", "mem-ok2"}
+    assert rows["mem-ok"]["accesses"] == 0 and rows["mem-ok"]["anchors"] == []
+    assert isinstance(rows["mem-ok"]["created"], float)
+    assert rows["mem-ok2"]["created"] == 1234.0
+    # A non-list container must not crash with a slice TypeError.
+    memory.load({"text": "not a list"})
+    assert memory.snapshot() == []

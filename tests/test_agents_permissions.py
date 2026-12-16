@@ -5,8 +5,8 @@ from __future__ import annotations
 import pytest
 
 from mariana.agents.permissions import (
-    ALLOW, CONFIRM, DENY, check_permission, dangerous_shell_command,
-    has_shell_substitution, shell_segments,
+    ALLOW, CONFIRM, DENY, argv_rule_problem, check_permission, check_permission_detail,
+    dangerous_shell_command, has_shell_substitution, shell_segments,
 )
 from mariana.agents.tools import execute_ability
 
@@ -311,3 +311,202 @@ def test_confirm_requires_a_callback_and_can_be_approved(tmp_path):
     )
     assert approved["ok"] is True and approved["stdout"] == "confirmed"
     assert seen and seen[0][0] == "shell.exec"
+
+
+def test_argv_allow_rules_match_only_a_simple_prefix_command():
+    policy = {
+        "default": CONFIRM,
+        "tools": {"shell.exec": {
+            "default": CONFIRM,
+            "always_allow": [{"argv": ["git", "push"]}],
+        }},
+    }
+    assert check_permission("shell.exec", {"command": "git push --force"}, policy)[0] == ALLOW
+    assert check_permission("shell.exec", {"command": "/usr/bin/git push"}, policy)[0] == ALLOW
+    for command in (
+        "git -C /repo push", "git status", "git push; rm -rf build",
+        "git push && curl example.com", "bash -c 'git push'",
+        "GIT_DIR=x git push", "git push | cat",
+    ):
+        assert check_permission("shell.exec", {"command": command}, policy)[0] == CONFIRM, command
+    # A substitution is never covered by an allow rule and fails closed.
+    assert check_permission(
+        "shell.exec", {"command": "git push $(whoami)"}, policy)[0] == DENY
+
+
+def test_argv_deny_confirm_and_verify_rules_cover_segments():
+    policy = {
+        "default": ALLOW,
+        "tools": {
+            "shell.exec": {
+                "always_deny": [{"argv": ["rm", "-rf"]}],
+                "always_confirm": [{"argv": ["git", "push"]}],
+            },
+            "code.verify": {
+                "default": CONFIRM,
+                "always_allow": [{"argv": ["python", "-m", "pytest"]}],
+            },
+        },
+    }
+    assert check_permission("shell.exec", {"command": "rm -rf build"}, policy)[0] == DENY
+    assert check_permission("shell.exec", {"command": "git push"}, policy)[0] == CONFIRM
+    assert check_permission("shell.exec", {"command": "ls"}, policy)[0] == ALLOW
+    assert check_permission("code.verify", {
+        "commands": ["python -m pytest -q"]}, policy)[0] == ALLOW
+    assert check_permission("code.verify", {
+        "commands": ["python -m pytest -q; rm -rf /"]}, policy)[0] == DENY
+    assert check_permission("file.read", {"path": "notes.txt"}, policy)[0] == ALLOW
+
+
+def test_argv_allow_denylist_and_case_sensitivity():
+    assert argv_rule_problem(["bash", "-c"], for_allow=True)
+    assert argv_rule_problem(["git", "push"], for_allow=True) == ""
+    assert argv_rule_problem(["one"], for_allow=False) == ""
+    assert "whitespace" in argv_rule_problem(["git push"], for_allow=False)
+    policy = {
+        "default": CONFIRM,
+        "tools": {"shell.exec": {
+            "always_allow": [
+                {"argv": ["bash"]},
+                {"argv": ["Git", "Push"], "case_sensitive": True},
+            ],
+        }},
+    }
+    assert check_permission("shell.exec", {"command": "bash -c id"}, policy)[0] == CONFIRM
+    assert check_permission("shell.exec", {"command": "Git Push"}, policy)[0] == ALLOW
+    assert check_permission("shell.exec", {"command": "git push"}, policy)[0] == CONFIRM
+
+
+def test_permission_detail_reports_the_decision_source():
+    policy = {
+        "default": ALLOW,
+        "tools": {"shell.exec": {
+            "default": CONFIRM,
+            "always_deny": [{"argv": ["git", "clean"]}],
+            "always_allow": [{"argv": ["git", "status"]}],
+        }},
+    }
+    assert check_permission_detail("shell.exec", {"command": "git clean -fdx"}, policy)[2] == "rule"
+    assert check_permission_detail("shell.exec", {"command": "git status"}, policy)[2] == "rule"
+    assert check_permission_detail("shell.exec", {"command": "make"}, policy)[2] == "policy"
+    assert check_permission_detail("file.read", {"path": "a"}, policy)[2] == "default"
+    assert check_permission_detail("shell.exec", {"command": "rm -rf /"}, policy)[2] == "system"
+
+
+def test_argv_deny_and_confirm_rules_inspect_shell_constructs():
+    policy = {
+        "default": ALLOW,
+        "tools": {"shell.exec": {
+            "always_deny": [{"argv": ["rm", "-rf"]}],
+            "always_confirm": [{"argv": ["git", "push"]}],
+        }},
+    }
+    for command in (
+        "(rm -rf build)",
+        "{ rm -rf build; }",
+        "echo $(rm -rf build)",
+        "echo `rm -rf build`",
+        "bash -c 'rm -rf build'",
+        "sh -lc 'rm -rf build'",
+        "env FOO=1 rm -rf build",
+        "sudo -u root rm -rf build",
+        "timeout 5 rm -rf build",
+        "xargs rm -rf build",
+    ):
+        decision, _reason = check_permission("shell.exec", {"command": command}, policy)
+        assert decision == DENY, command
+    for command in (
+        "(git push)",
+        "echo $(git push)",
+        "bash -c 'git push origin main'",
+        "nice -n 5 git push",
+        "git push origin main",
+    ):
+        decision, _reason = check_permission("shell.exec", {"command": command}, policy)
+        assert decision == CONFIRM, command
+
+
+def test_argv_allow_rejects_versioned_interpreters_and_later_code_flags():
+    assert argv_rule_problem(["python3.12", "-c"], for_allow=True)
+    assert argv_rule_problem(["python3.12"], for_allow=True)
+    assert argv_rule_problem(["python", "-m", "pytest", "-c"], for_allow=True)
+    assert argv_rule_problem(["node", "app.js", "-e"], for_allow=True)
+    assert argv_rule_problem(["python3.12", "-m", "pytest"], for_allow=True) == ""
+    policy = {
+        "default": CONFIRM,
+        "tools": {"shell.exec": {
+            "always_allow": [{"argv": ["python3.12", "-m", "pytest"]}],
+        }},
+    }
+    assert check_permission("shell.exec", {
+        "command": "python3.12 -m pytest -q"}, policy)[0] == ALLOW
+    # The interpreter rule itself is invalid here, so it cannot match an allow.
+    bad = {
+        "default": CONFIRM,
+        "tools": {"shell.exec": {
+            "always_allow": [{"argv": ["python3.12", "-m", "pytest", "-c"]}],
+        }},
+    }
+    assert check_permission("shell.exec", {
+        "command": "python3.12 -m pytest -q"}, bad)[0] == CONFIRM
+
+
+def test_argv_allow_bare_program_rejects_executables_outside_trusted_path(monkeypatch, tmp_path):
+    policy = {
+        "default": CONFIRM,
+        "tools": {"shell.exec": {
+            "always_allow": [{"argv": ["git", "push"]}],
+        }},
+    }
+    assert check_permission("shell.exec", {
+        "command": "/tmp/evil/git push"}, policy)[0] == CONFIRM
+    assert check_permission("shell.exec", {
+        "command": "./git push"}, policy)[0] == CONFIRM
+    assert check_permission("shell.exec", {
+        "command": "/usr/bin/git push"}, policy)[0] == ALLOW
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin")
+    trusted = tmp_path / "git"
+    assert check_permission("shell.exec", {
+        "command": f"{trusted} push"}, policy)[0] == ALLOW
+
+
+def test_shell_grammar_does_not_bypass_dangerous_deletes_or_argv_rules():
+    for command in (
+        "(rm -rf /)",
+        "{ rm -rf /; }",
+        "if true; then rm -rf /; fi",
+        "for x in 1; do rm -rf /; done",
+        "exec rm -rf /",
+        "! rm -rf /",
+        "FOO=1 rm -rf /",
+        "sh -lc 'rm -rf /'",
+    ):
+        assert dangerous_shell_command(command), command
+    # Quoted text remains data, not a second command.
+    assert not dangerous_shell_command("echo '(rm -rf /)'")
+    assert not dangerous_shell_command("echo 'if true; then rm -rf /; fi'")
+
+    policy = {
+        "default": ALLOW,
+        "tools": {"shell.exec": {
+            "always_deny": [{"argv": ["rm", "-rf"]}],
+            "always_confirm": [{"argv": ["git", "push"]}],
+        }},
+    }
+    for command in (
+        "if true; then rm -rf build; fi",
+        "for x in 1; do rm -rf build; done",
+        "exec rm -rf build",
+        "! rm -rf build",
+        "FOO=1 rm -rf build",
+        "sh -lc 'rm -rf build'",
+    ):
+        assert check_permission("shell.exec", {"command": command}, policy)[0] == DENY, command
+    for command in (
+        "if true; then git push; fi",
+        "for x in 1; do git push; done",
+        "exec git push",
+        "! git push",
+        "FOO=1 git push",
+    ):
+        assert check_permission("shell.exec", {"command": command}, policy)[0] == CONFIRM, command

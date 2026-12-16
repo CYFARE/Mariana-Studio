@@ -114,7 +114,10 @@ def test_code_login_builds_pkce_exchanges_the_code_and_stores_a_private_token(tm
         assert call["payload"]["state"] == query["state"][0]
 
         document = json.loads(auth.path.read_text(encoding="utf-8"))
-        assert document["providers"]["claude"]["refresh_token"] == "refresh-1"
+        stored = document["providers"]["claude"]["refresh_token"]
+        assert stored.startswith("enc:v1:")
+        assert "refresh-1" not in auth.path.read_text(encoding="utf-8")
+        assert auth._credentials("claude")["refresh_token"] == "refresh-1"
         assert oct(os.stat(auth.path).st_mode & 0o777) == "0o600"
         public = json.dumps(auth.public())
         assert "access-1" not in public and "refresh-1" not in public

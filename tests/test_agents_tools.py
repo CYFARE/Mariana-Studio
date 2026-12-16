@@ -32,11 +32,14 @@ from mariana.agents.tools import (
     _guarded_connection,
     _private_address,
     execute_ability,
+    format_tool_inputs,
     json_safe,
     missing_required_arguments,
     normalise_tool_arguments,
     resolve_tool_id,
     tool_failure_hint,
+    vision_configuration,
+    visual_environment,
 )
 from tests.helpers import mock_provider, serving
 
@@ -506,6 +509,47 @@ def test_git_search_caps_a_broad_result_without_buffering_it(tmp_path):
                                            "max_results": 5})
     assert found["engine"] == "git" and len(found["matches"]) == 5
     assert found["truncated"] is True
+
+
+@pytest.mark.skipif(not shutil.which("git"), reason="git is not installed")
+def test_git_search_and_inspect_never_leak_denied_paths(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "private").mkdir()
+    (project / "public").mkdir()
+    (project / "private" / "secret.txt").write_text("TOP_SECRET_TOKEN\n", encoding="utf-8")
+    (project / "public" / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    deny = [project / "private"]
+    ability = {"id": "search", "type": "file.search", "config": {}}
+    found = execute_ability(ability, {"query": "TOP_SECRET_TOKEN"},
+                            {"agent": {"id": "test"}}, tmp_path,
+                            files_root=project, deny=deny)
+    assert found["matches"] == []
+
+    git = shutil.which("git")
+    subprocess.run([git, "init", "-q"], cwd=project, check=True)
+    subprocess.run([git, "config", "user.email", "test@example.com"], cwd=project, check=True)
+    subprocess.run([git, "config", "user.name", "Test"], cwd=project, check=True)
+    subprocess.run([git, "add", "private/secret.txt", "public/main.py"],
+                   cwd=project, check=True)
+    subprocess.run([git, "commit", "-qm", "seed"], cwd=project, check=True)
+    (project / "private" / "secret.txt").write_text("TOP_SECRET_TOKEN changed\n",
+                                                       encoding="utf-8")
+    (project / "public" / "main.py").write_text("print('changed')\n", encoding="utf-8")
+
+    inspect = {"id": "git", "type": "git.inspect", "config": {}}
+    status = execute_ability(inspect, {"action": "status"}, {"agent": {"id": "test"}},
+                             tmp_path, files_root=project, deny=deny)
+    assert status["files"] and all(not item["path"].startswith("private")
+                                  for item in status["files"])
+    diff = execute_ability(inspect, {"action": "diff"}, {"agent": {"id": "test"}},
+                           tmp_path, files_root=project, deny=deny)
+    assert "TOP_SECRET_TOKEN" not in diff["diff"]
+    assert "public/main.py" in diff["diff"]
+    with pytest.raises(ToolError, match="private"):
+        execute_ability(inspect, {"action": "diff", "path": "private/secret.txt"},
+                        {"agent": {"id": "test"}}, tmp_path,
+                        files_root=project, deny=deny)
 
 
 @pytest.mark.skipif(not shutil.which("git"), reason="git is not installed")
@@ -1585,6 +1629,52 @@ def test_tool_arguments_accept_bare_strings_and_alias_spellings():
     assert resolve_tool_id("file.orphan", ["file.read", "file.search"]) == ""
 
 
+def test_nested_input_wrappers_are_unwrapped_without_losing_real_params():
+    assert normalise_tool_arguments(
+        "file.read", {"input": {"path": "massextract/gui.py"}},
+    ) == {"path": "massextract/gui.py"}
+    assert normalise_tool_arguments(
+        "file.read", {"input": {"input": {"path": "a.py"}}},
+    ) == {"path": "a.py"}
+    assert normalise_tool_arguments(
+        "file.read", {"arguments": '{"filePath": "src/app.py", "startLine": "2"}'},
+    ) == {"path": "src/app.py", "start_line": 2}
+    assert normalise_tool_arguments(
+        "file.write", {"input": {"path": "a.txt", "content": "hi"}},
+    ) == {"path": "a.txt", "content": "hi"}
+    assert normalise_tool_arguments(
+        "file.read", {"input": {"path": "a.py"}, "start_line": "3"},
+    ) == {"path": "a.py", "start_line": 3}
+    # A real free-form params key and an external tool's declared input param
+    # keep their values instead of being mistaken for wrappers.
+    assert normalise_tool_arguments(
+        "sqlite.query", {"path": "db.sqlite", "sql": "select 1", "params": [1]},
+    ) == {"path": "db.sqlite", "sql": "select 1", "params": [1]}
+    assert normalise_tool_arguments(
+        "math.eval", {"input": {"expression": "1 + 1"}},
+    ) == {"expression": "1 + 1"}
+    assert normalise_tool_arguments(
+        "http.fetch", {"url": "https://x", "payload": {"a": 1}},
+    ) == {"url": "https://x", "body": {"a": 1}}
+    assert normalise_tool_arguments(
+        "custom:echo", {"input": {"nested": 1}}, [{"key": "input", "type": "json"}],
+    ) == {"input": {"nested": 1}}
+
+
+def test_tool_input_reference_marks_required_and_capability_keys():
+    assert format_tool_inputs("file.read") == (
+        "path (required), start_line, end_line, max_chars, symbol, ranges")
+    assert format_tool_inputs("file.write") == (
+        "path (required), content (required), expected_sha256")
+    assert format_tool_inputs(
+        "spill.read", [{"key": "spill_id"}, {"key": "offset"}],
+    ) == "spill_id (required), offset"
+    assert format_tool_inputs("unknown.tool", [], "none") == "none"
+    hint = tool_failure_hint(
+        "file.read", "file.read is missing path. Required input keys: path")
+    assert "directly inside input" in hint
+
+
 def test_missing_required_tool_arguments_are_reported_by_canonical_key():
     assert missing_required_arguments("file.search", {}) == ["query"]
     assert missing_required_arguments(
@@ -2327,3 +2417,303 @@ def test_directory_entry_walks_keep_sorted_tree_list_and_search_output(tmp_path)
     found = run(tmp_path, "file.search", {"query": "value", "regex": False})
     assert [item["path"] for item in found["matches"]] == [
         "a.py", "b.py", "sub/a.py", "sub/c.py"]
+
+
+def test_nested_scalar_argument_wrappers_are_unwrapped():
+    assert normalise_tool_arguments(
+        "shell.exec", {"command": {"input": {"command": "echo hi"}}},
+    ) == {"command": "echo hi"}
+    assert normalise_tool_arguments(
+        "file.read", {"path": {"input": {"path": "src/app.py"}}},
+    ) == {"path": "src/app.py"}
+    assert normalise_tool_arguments(
+        "file.read", {"path": {"value": "src/app.py"}},
+    ) == {"path": "src/app.py"}
+
+
+def test_failure_hints_name_configuration_regex_and_schema_causes():
+    config = tool_failure_hint(
+        "vision.analyze", "vision.analyze needs an endpoint; not configured")
+    assert "configure" in config and "directly inside input" not in config
+    regex = tool_failure_hint("file.search", "missing ), unterminated subpattern")
+    assert "App\\(" in regex and "regex=false" in regex
+    schema = tool_failure_hint("file.read", "file.read is missing path")
+    assert "directly inside input" in schema and "shell.exec" in schema
+
+
+def test_vision_configuration_and_visual_environment_stay_secret_free(tmp_path, monkeypatch):
+    monkeypatch.delenv("MARIANA_VISION_ENDPOINT", raising=False)
+    monkeypatch.delenv("MARIANA_VISION_MODEL", raising=False)
+    monkeypatch.setenv("MARIANA_VISION_KEY_ENV", "TEST_VISION_SECRET")
+    monkeypatch.setenv("TEST_VISION_SECRET", "sk-should-not-leak")
+    unconfigured = vision_configuration()
+    assert unconfigured["configured"] is False
+    monkeypatch.setenv("MARIANA_VISION_ENDPOINT", "https://vision.invalid/v1")
+    monkeypatch.setenv("MARIANA_VISION_MODEL", "vision-test")
+    configured = vision_configuration()
+    assert configured["configured"] is True
+    assert configured["model"] == "vision-test" and configured["has_api_key"] is True
+    assert "sk-should-not-leak" not in json.dumps(configured)
+    visual = visual_environment()
+    assert {"display", "screenshot", "image_analysis", "vision"} <= set(visual)
+    assert visual["screenshot"]["ability"] == "screen.capture"
+    assert visual["vision"]["configured"] is True
+    assert "sk-should-not-leak" not in json.dumps(visual)
+    inspected = run(tmp_path, "env.inspect", {})
+    assert inspected["visual"]["vision"]["configured"] is True
+    assert "sk-should-not-leak" not in json.dumps(inspected)
+
+
+def test_file_read_supports_symbols_ranges_and_larger_budgets(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    source = ("import os\n\nclass Box:\n    def open(self):\n        return True\n\n"
+              "def build(value):\n    return value\n")
+    (project / "mod.py").write_text(source, encoding="utf-8")
+    symbol = run(tmp_path, "file.read", {"path": "mod.py", "symbol": "build"})
+    assert symbol["start_line"] == 7 and symbol["end_line"] == 8
+    assert "def build" in symbol["content"] and "class Box" not in symbol["content"]
+    spans = run(tmp_path, "file.read", {"path": "mod.py", "ranges": [[1, 2], [6, 8]]})
+    assert [item["start_line"] for item in spans["ranges"]] == [1, 6]
+    assert "import os" in spans["content"] and "def build" in spans["content"]
+    assert "lines 1-2" in spans["content"] and "lines 6-8" in spans["content"]
+    with pytest.raises(ToolError, match="1 <= start_line"):
+        run(tmp_path, "file.read", {"path": "mod.py", "ranges": [[0, 2]]})
+    with pytest.raises(ToolError, match="ranges or symbol"):
+        run(tmp_path, "file.read", {"path": "mod.py", "symbol": "build",
+                                      "ranges": [[1, 2]]})
+    with pytest.raises(ToolError, match="No symbol matching"):
+        run(tmp_path, "file.read", {"path": "mod.py", "symbol": "missing_helper"})
+    long_source = "".join(f"line {index} " + "x" * 400 + "\n" for index in range(20))
+    (project / "long.txt").write_text(long_source, encoding="utf-8")
+    default = run(tmp_path, "file.read", {"path": "long.txt"})
+    assert default["truncated"] is True and default.get("next_start_line")
+    small = run(tmp_path, "file.read", {"path": "long.txt", "max_chars": 500})
+    assert small["truncated"] is True and len(small["content"]) <= 520
+    large = run(tmp_path, "file.read", {"path": "long.txt", "max_chars": 20000})
+    assert large["truncated"] is False and large["end_line"] == 20
+
+
+def test_file_search_reports_an_invalid_regex_and_falls_back(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "app.py").write_text("App(foo)\n", encoding="utf-8")
+    result = run(tmp_path, "file.search", {"query": "App("})
+    assert result["regex_fallback"] is True
+    assert "unterminated subpattern" in result["regex_error"]
+    assert "App\\(" in result["hint"]
+    assert [item["path"] for item in result["matches"]] == ["app.py"]
+
+
+def test_visual_environment_reports_session_specific_capture_methods(monkeypatch):
+    from mariana.agents import tools as tools_module
+
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+    available = {"grim": "/usr/bin/grim", "hyprctl": "/usr/bin/hyprctl"}
+    monkeypatch.setattr(tools_module.shutil, "which",
+                        lambda name: available.get(name))
+    visual = tools_module.visual_environment()
+    assert visual["session"] == "wayland"
+    assert visual["display"]["session"] == "wayland"
+    screenshot = visual["screenshot"]
+    assert "grim" in screenshot["methods"] and "grim-window" in screenshot["methods"]
+    assert screenshot["window_capture"] is True and screenshot["region_capture"] is True
+    assert screenshot["ability"] == "screen.capture" and screenshot["available"] is True
+
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.delenv("XDG_SESSION_TYPE", raising=False)
+    monkeypatch.setattr(tools_module.shutil, "which", lambda name: None)
+    monkeypatch.setattr(tools_module.importlib.util, "find_spec", lambda name: None)
+    headless = tools_module.visual_environment()
+    assert headless["session"] == "headless"
+    assert headless["screenshot"]["available"] is False
+    assert "No display session" in headless["screenshot"]["hint"]
+
+
+def test_script_run_writes_and_runs_python_and_other_languages(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    result = execute_ability(
+        {"id": "script", "type": "script.run", "config": {}},
+        {"path": "scripts/hello.py",
+         "content": "import sys\nprint('hi', *sys.argv[1:])\n",
+         "args": ["a", "b"]},
+        {"agent": {"id": "test"}}, tmp_path, files_root=project, os_access=True)
+    assert result["ok"] is True and result["language"] == "python"
+    assert result["path"] == "scripts/hello.py" and result["args"] == ["a", "b"]
+    assert result["stdout"] == "hi a b\n" and result["returncode"] == 0
+    assert result["created_venv"] is False and result["cwd"] == "."
+    assert (project / "scripts" / "hello.py").is_file()
+    again = execute_ability(
+        {"id": "script", "type": "script.run", "config": {}},
+        {"path": "scripts/hello.py", "args": "c"}, {"agent": {"id": "test"}},
+        tmp_path, files_root=project, os_access=True)
+    assert again["ok"] is True and again["stdout"] == "hi c\n"
+    if os.name != "nt":
+        shell = execute_ability(
+            {"id": "script", "type": "script.run", "config": {}},
+            {"path": "bin/hello.sh",
+             "content": "#!/bin/sh\nprintf 'shell:%s' \"$1\"\n", "args": "world"},
+            {"agent": {"id": "test"}}, tmp_path, files_root=project, os_access=True)
+        assert shell["ok"] is True and shell["language"] == "shell"
+        assert shell["stdout"] == "shell:world"
+
+
+def test_script_run_validates_access_paths_and_arguments(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    with pytest.raises(ToolError, match="OS access"):
+        execute_ability({"id": "script", "type": "script.run", "config": {}},
+                        {"path": "x.py"}, {"agent": {"id": "test"}}, tmp_path,
+                        files_root=project)
+    with pytest.raises(ToolError, match="Script not found"):
+        execute_ability({"id": "script", "type": "script.run", "config": {}},
+                        {"path": "missing.py"}, {"agent": {"id": "test"}}, tmp_path,
+                        files_root=project, os_access=True)
+    with pytest.raises(ToolError, match="inside the file sandbox"):
+        execute_ability({"id": "script", "type": "script.run", "config": {}},
+                        {"path": "../escape.py", "content": "print(1)"},
+                        {"agent": {"id": "test"}}, tmp_path,
+                        files_root=project, os_access=True)
+    with pytest.raises(ToolError, match="Unsupported script language"):
+        execute_ability({"id": "script", "type": "script.run", "config": {}},
+                        {"path": "x.py", "language": "brainfuck", "content": "print(1)"},
+                        {"agent": {"id": "test"}}, tmp_path,
+                        files_root=project, os_access=True)
+    dry = execute_ability(
+        {"id": "script", "type": "script.run", "config": {}},
+        {"path": "scripts/plan.py", "content": "print('never')", "args": ["--flag"]},
+        {"agent": {"id": "test"}}, tmp_path, files_root=project, os_access=True,
+        dry_run=True)
+    assert dry["dry_run"] is True and dry["ok"] is True
+    assert dry["language"] == "python" and dry["written"] is True
+    assert not (project / "scripts" / "plan.py").exists()
+
+
+def test_script_run_reuses_a_project_virtualenv_and_validates_packages(tmp_path):
+    project = tmp_path / "project"
+    scripts = project / ".venv" / "bin"
+    scripts.mkdir(parents=True)
+    (project / ".venv" / "pyvenv.cfg").write_text("version = 3.14.0\n", encoding="utf-8")
+    fake = scripts / "python"
+    fake.write_text(
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'Python 3.14.0'; exit 0; fi\n"
+        "printf 'venv:%s' \"$VIRTUAL_ENV\"\n", encoding="utf-8")
+    fake.chmod(0o755)
+    result = execute_ability(
+        {"id": "script", "type": "script.run", "config": {}},
+        {"path": "which_env.py", "content": "print('ok')\n"},
+        {"agent": {"id": "test"}}, tmp_path, files_root=project, os_access=True)
+    assert result["ok"] is True and result["venv"] == ".venv"
+    assert result["created_venv"] is False
+    assert "venv:" in result["stdout"] and ".venv" in result["stdout"]
+
+    with pytest.raises(ToolError, match="Invalid package requirement"):
+        execute_ability(
+            {"id": "script", "type": "script.run", "config": {}},
+            {"path": "which_env.py", "content": "print('ok')\n",
+             "packages": ["--upgrade"]},
+            {"agent": {"id": "test"}}, tmp_path, files_root=project, os_access=True)
+    (project / "requirements.txt").write_text("pytest\n", encoding="utf-8")
+    with pytest.raises(ToolError, match="needs a virtual environment"):
+        execute_ability(
+            {"id": "script", "type": "script.run", "config": {}},
+            {"path": "plain.py", "content": "print('ok')\n", "venv": "none",
+             "requirements": "requirements.txt"},
+            {"agent": {"id": "test"}}, tmp_path, files_root=project, os_access=True)
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    planned = execute_ability(
+        {"id": "script", "type": "script.run", "config": {}},
+        {"path": "new.py", "content": "print('ok')\n", "create_venv": True},
+        {"agent": {"id": "test"}}, tmp_path, files_root=fresh, os_access=True,
+        dry_run=True)
+    assert planned["create_venv"] is True and planned["venv"] == ".venv"
+
+
+def test_script_run_infers_languages_from_extension_and_shebang(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    node = execute_ability(
+        {"id": "script", "type": "script.run", "config": {}},
+        {"path": "tool.mjs", "content": "console.log('hi');", "language": "auto"},
+        {"agent": {"id": "test"}}, tmp_path, files_root=project, os_access=True,
+        dry_run=True)
+    assert node["language"] == "node" and node["dry_run"] is True
+    ps = execute_ability(
+        {"id": "script", "type": "script.run", "config": {}},
+        {"path": "tool.ps1", "content": "Write-Output hi"},
+        {"agent": {"id": "test"}}, tmp_path, files_root=project, os_access=True,
+        dry_run=True)
+    assert ps["language"] == "powershell"
+    shebang = execute_ability(
+        {"id": "script", "type": "script.run", "config": {}},
+        {"path": "runme", "content": "#!/usr/bin/env python3\nprint('ok')\n"},
+        {"agent": {"id": "test"}}, tmp_path, files_root=project, os_access=True,
+        dry_run=True)
+    assert shebang["language"] == "python"
+
+
+def test_system_abilities_declare_their_required_inputs():
+    assert missing_required_arguments("script.run", {}) == ["path"]
+    assert missing_required_arguments("system.inspect", {}) == []
+
+
+def test_system_inspect_reports_and_searches_the_host_inventory(tmp_path, monkeypatch):
+    from mariana import system_inventory
+
+    system_inventory.clear_cache()
+    fake = {
+        "system": {"os": {"system": "Linux", "release": "6.8", "pretty": "TestOS 1"},
+                   "architecture": "x86_64",
+                   "cpu": {"model": "Test CPU", "logical_cores": 4, "physical_cores": 2},
+                   "memory": {"total_bytes": 8 * 1024 ** 3, "available_bytes": 4 * 1024 ** 3},
+                   "gpus": {"gpus": [], "source": "none"}},
+        "display": {"session": "x11", "x11": True, "wayland": False},
+        "tools": {"tools": {"python3": ["/usr/bin/python3"],
+                            "custom-tool": ["/opt/tools/custom-tool"]},
+                  "count": 2, "path_dirs": ["/usr/bin"], "extra_dirs": [],
+                  "truncated": False},
+        "flatpaks": {"available": True, "apps": [{"id": "org.example.App", "name": "Example"}],
+                     "count": 1, "truncated": False, "note": ""},
+    }
+    monkeypatch.setattr(system_inventory, "_host_scan",
+                        lambda include_flatpaks=True, refresh=False, ttl=None: fake)
+    project = tmp_path / "project"
+    project.mkdir()
+    try:
+        overview = execute_ability(
+            {"id": "sys", "type": "system.inspect", "config": {}}, {},
+            {"agent": {"id": "test"}}, tmp_path, files_root=project)
+        assert overview["system"]["os"]["pretty"] == "TestOS 1"
+        assert overview["display"]["session"] == "x11"
+        assert "python3" in overview["notable_tools"]
+        assert overview["flatpak"]["count"] == 1
+        found = execute_ability(
+            {"id": "sys", "type": "system.inspect", "config": {}},
+            {"section": "tools", "query": "custom"}, {"agent": {"id": "test"}},
+            tmp_path, files_root=project)
+        assert [item["name"] for item in found["tools"]["matches"]] == ["custom-tool"]
+        assert found["tools"]["matches"][0]["paths"] == ["/opt/tools/custom-tool"]
+        flatpaks = execute_ability(
+            {"id": "sys", "type": "system.inspect", "config": {}},
+            {"section": "flatpaks"}, {"agent": {"id": "test"}}, tmp_path,
+            files_root=project)
+        assert flatpaks["flatpaks"]["apps"][0]["id"] == "org.example.App"
+        with pytest.raises(ToolError, match="section must be one of"):
+            execute_ability(
+                {"id": "sys", "type": "system.inspect", "config": {}},
+                {"section": "secrets"}, {"agent": {"id": "test"}}, tmp_path,
+                files_root=project)
+        assert (tmp_path / "agent-workspace" / "system-inventory.json").is_file()
+        inspected = execute_ability(
+            {"id": "env", "type": "env.inspect", "config": {}},
+            {}, {"agent": {"id": "test"}}, tmp_path, files_root=project)
+        assert inspected["system"]["ability"] == "system.inspect"
+        assert "TestOS 1" in inspected["system"]["summary"]
+        assert inspected["system"]["tool_count"] == 2
+    finally:
+        system_inventory.clear_cache()

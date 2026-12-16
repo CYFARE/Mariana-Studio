@@ -18,4 +18,10 @@
   var theme = mode === "system" ? (media && media.matches ? "dark" : "light") : mode;
   document.documentElement.dataset.theme = theme;
   document.documentElement.dataset.themeMode = mode;
+  var colors = {
+    light: "#f3f4f6", dark: "#282c33", midnight: "#282c33",
+    paper: "#f4f0e7", forest: "#edf2ec", rose: "#f7eff1"
+  };
+  var meta = document.getElementById ? document.getElementById("app-theme-color") : null;
+  if (meta) meta.setAttribute("content", colors[theme] || colors.light);
 })();

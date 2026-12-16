@@ -15,14 +15,16 @@ from .aml import (ABILITY_TYPES, HUMAN_KINDS, MAX_SWARM_AGENTS, render_data,
 from .schema import schema_errors, validate_value
 from .swarm import SwarmCoordinator, SwarmError, SwarmLimits, snapshot_due
 from .toolcalls import (
-    clean_tool_text, clean_tool_value, extract_action_span, extract_tool_call_batch,
-    has_tool_markup, json_action_outranks_markup, parse_dsml_action, usable_text,
+    assistant_turn, clean_tool_id, clean_tool_text, clean_tool_value,
+    extract_action_span, extract_tool_call_batch, has_tool_markup,
+    json_action_outranks_markup, parse_dsml_action, usable_text,
 )
 from .tools import (
-    TOOL_ATTEMPTS, WRITE_ABILITY_TYPES, execute_ability, json_safe,
+    TOOL_ATTEMPTS, WRITE_ABILITY_TYPES, execute_ability, format_tool_inputs, json_safe,
     missing_required_arguments, missing_required_message, nearest_tool_id,
     normalise_tool_arguments, resolve_tool_id, retryable_tool_failure, tool_failure_hint,
 )
+from .untrusted import new_envelope, system_tail
 from ..workspace import ensure_workspace
 
 MAX_AGENT_ITERATIONS = 40
@@ -35,6 +37,10 @@ OBSERVATION_MESSAGE_CHARS = 18_000
 # overflow a small model long before the loop ends, so older rounds are replaced
 # by a compact ledger.  The newest rounds and the goal always stay verbatim.
 AGENT_CONTEXT_CHARS = 24_000
+# Autonomous AML agents extend their own iteration/step/time budgets while they
+# are still producing successful work; these are the hard backstops.
+AUTONOMOUS_MAX_AGENT_ITERATIONS = 100_000
+AUTONOMOUS_MAX_SECONDS = 7 * 24 * 3600.0
 COMPACTED_AGENT_PREFIX = "Earlier tool rounds were compacted to stay inside the context window."
 EMPTY_REPLIES = frozenset({"", "(No readable text generated)"})
 FINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
@@ -102,6 +108,7 @@ class LiveRun:
         self._seq = 0
         self._max_output = int(agent.get("settings", {}).get("max_output_chars", 60000))
         settings = agent.get("settings") or {}
+        self.autonomous = settings.get("autonomous") is True
         try:
             self.timeout = max(1.0, float(settings.get("timeout", 120)))
         except (TypeError, ValueError):
@@ -189,6 +196,7 @@ class LiveRun:
                 "paused": self.paused,
                 "debug": self.debug,
                 "dry_run": self.dry_run,
+                "autonomous": self.autonomous,
                 "breakpoints": sorted(self.breakpoints),
                 "steps": self.steps,
                 "nodes": dict(self.nodes),
@@ -692,9 +700,13 @@ def _run_node(node, data, context, run, agent, gateway, root,
             raw_input = context.get("last")
         run.event("node_input", node=node["id"], input=json_safe(raw_input, 4000))
         run.check_limits(run.timeout)
+        if getattr(run, "autonomous", False) and ability.get("type") == "ask_user":
+            return _autonomous_ask_user(raw_input if isinstance(raw_input, dict) else {})
         result = execute_ability(ability, raw_input, context, root, run.dry_run,
                                  cancelled=run.stop, os_access=os_access,
-                                 permissions=run.permissions)
+                                 permissions=run.permissions,
+                                 confirm=(_autonomous_confirm(run, node["id"])
+                                          if getattr(run, "autonomous", False) else None))
         run.check_limits(run.timeout)
         if (isinstance(result, dict) and result.get("ok") is False
                 and result.get("permission") in {"deny", "confirm"}):
@@ -733,7 +745,9 @@ def _run_node(node, data, context, run, agent, gateway, root,
         }
         return execute_ability(ability, params, context, root, run.dry_run,
                                cancelled=run.stop, os_access=os_access,
-                               permissions=run.permissions)
+                               permissions=run.permissions,
+                               confirm=(_autonomous_confirm(run, node["id"])
+                                        if getattr(run, "autonomous", False) else None))
     if node_type == "subagent":
         if invoke_child is None:
             raise ValueError("Child agents are unavailable in this runtime")
@@ -801,13 +815,19 @@ def _chat(gateway, agent: dict, model: str, messages: list[dict], data: dict,
           node_id: str | None = None, iteration: int = 0) -> dict:
     settings = agent.get("model_settings") or {}
     temperature = data.get("temperature")
+    prepared_messages = [
+        ({**item, "content": system_tail(item.get("content"))}
+         if item.get("role") == "system" else item)
+        for item in messages
+    ]
     config = {
         "model": model,
-        "messages": messages,
+        "messages": prepared_messages,
         "temperature": float(default_temperature if temperature in (None, "") else temperature),
         "top_p": float(settings.get("top_p", 0.95)),
         "max_tokens": int(data.get("max_tokens") or default_tokens),
         "device": settings.get("device", "auto"),
+        "telemetry_lane": "agent-flow",
     }
     if tools:
         # Native function calling where supported; the prompt and DSML parser stay
@@ -957,14 +977,38 @@ def _run_llm(node, data, context, run, agent, gateway):
     return output
 
 
-def _tool_instructions(system: str, tools: list[dict]) -> str:
+def _autonomous_ask_user(params: dict) -> dict:
+    """A non-blocking answer shape for an ask_user ability in autonomous mode."""
+    options = params.get("options") if isinstance(params, dict) else []
+    offered = "; ".join(str(item) for item in (options or [])[:8]) \
+        if isinstance(options, list) else ""
+    return {
+        "ok": True, "autonomous": True, "selected": "",
+        "note": ("Autonomous mode is enabled and no user is available to answer. "
+                 "Do not ask again; choose the safest reasonable option yourself, "
+                 "record the assumption in your summary, and continue."
+                 + (f" Options offered: {offered}." if offered else "")),
+    }
+
+
+def _autonomous_confirm(run: LiveRun, node_id: str = "", iteration: int = 0):
+    """Approve a confirm-gated ability for an autonomous run and log the decision."""
+    def confirm(tool_type: str, params: dict, reason: str = "") -> bool:
+        run.event("log", node=node_id or None, iteration=iteration, level="info",
+                  message=(f"Autonomous mode approved {tool_type}"
+                           + (f" ({reason})" if reason else "")))
+        return True
+    return confirm
+
+
+def _tool_instructions(system: str, tools: list[dict], autonomous: bool = False) -> str:
     """The system prompt that teaches any chat model the JSON tool protocol."""
     lines = [system] if system else []
     if tools:
         lines.append("You can use tools to complete the task. Available tools:")
         for tool in tools:
             meta = ABILITY_TYPES.get(tool["type"], {})
-            keys = ", ".join(field["key"] for field in meta.get("params", [])) or "none"
+            keys = format_tool_inputs(tool["type"], tool.get("params") or meta.get("params", []))
             lines.append(
                 f"- {tool['id']} ({tool['type']}): {meta.get('description', '')} "
                 f"Input keys: {keys}."
@@ -974,13 +1018,23 @@ def _tool_instructions(system: str, tools: list[dict]) -> str:
             '{"tool": "<tool id>", "input": {<input keys>}}\n'
             '{"calls": [{"tool": "<tool id>", "input": {...}}, ...]}\n'
             '{"plan": [{"text": "<step>", "status": "pending|active|done"}]}\n'
+            "Put the input keys directly inside input; never wrap them in another "
+            "input or arguments object. Native tool calls pass the same keys directly "
+            "as arguments. Required keys are marked (required).\n"
+            'Example: {"tool": "file.read", "input": {"path": "src/main.py"}}\n'
             "You will receive the result of each tool and may then call another tool. "
             "Use a plan when the task has several steps, and keep it current."
         )
     else:
         lines.append("No tools are available for this task.")
     lines.append('When you have the answer, reply with ONLY:\n{"final": "<your complete answer>"}')
-    return "\n\n".join(lines)
+    if autonomous:
+        lines.append(
+            "Autonomous mode is ON: do not ask the user for input or wait for approval. "
+            "Make safe assumptions, use the tools to keep making concrete progress, "
+            "avoid repeating identical calls, and finish with the final answer only "
+            "when the task is complete and verified.")
+    return system_tail("\n\n".join(lines))
 
 
 def normalize_plan(value) -> list[dict]:
@@ -989,7 +1043,7 @@ def normalize_plan(value) -> list[dict]:
         if any(key in value for key in ("text", "title")):
             value = [value]
         else:
-            for key in ("todos", "steps", "plan", "items", "tasks"):
+            for key in ("todos", "steps", "plan", "items", "tasks", "list"):
                 if key in value:
                     value = value[key]
                     break
@@ -1028,8 +1082,8 @@ def _action_tool_id(action: dict) -> str:
     if not isinstance(action, dict):
         return ""
     function = action.get("function") if isinstance(action.get("function"), dict) else {}
-    return clean_tool_text(function.get("name") or action.get("tool") or action.get("name")
-                           or "").strip()
+    return clean_tool_id(function.get("name") or action.get("tool") or action.get("name")
+                         or "")
 
 
 def _normalise_call(call: dict) -> dict | None:
@@ -1041,11 +1095,20 @@ def _normalise_call(call: dict) -> dict | None:
     arguments = function.get("arguments")
     if arguments is None:
         arguments = call.get("input", call.get("arguments", call.get("args")))
-    if arguments is None and tool_id.lower() in (_ENVELOPE_CALLS | _ENVELOPE_PLANS | {"final"}):
+    if arguments is None:
         # Protocol envelopes occasionally put their payload beside the tool
-        # name instead of under ``input``; keep it so the repair can see it.
+        # name, and some models flatten input keys beside the tool name
+        # (``{"tool": "file.read", "path": "a.py"}``) instead of nesting
+        # them under ``input``.  Keep them so the call does not arrive empty,
+        # stripping only keys consumed by the envelope/id and provider wrapper.
+        consumed = {"function"}
+        if not function.get("name"):
+            if call.get("tool"):
+                consumed.add("tool")
+            elif call.get("name"):
+                consumed.add("name")
         arguments = {key: value for key, value in call.items()
-                     if key not in {"tool", "name", "function", "id", "type"}}
+                     if key not in consumed} or None
     if isinstance(arguments, str):
         text = clean_tool_text(arguments).strip()
         if text[:1] in {"{", "["}:
@@ -1057,20 +1120,51 @@ def _normalise_call(call: dict) -> dict | None:
 
 
 def _envelope_calls(action: dict, depth: int = 0) -> list[dict] | None:
-    """The calls inside ``{"tool": "calls", ...}``, or ``None`` for a real tool."""
-    if _action_tool_id(action).lower() not in _ENVELOPE_CALLS:
+    """The calls inside ``{"tool": "calls", ...}``, or ``None`` for a real tool.
+
+    Envelope nesting varies: the batch can sit under ``input``, under another
+    ``input``/``calls`` object, or beside the tool name.  Every layer is
+    unwrapped so no literal tool named ``calls`` reaches the executor.
+    """
+    if not isinstance(action, dict) or depth > 5:
         return None
-    payload = action.get("input", action.get("arguments", action.get("args")))
-    if isinstance(payload, str) and payload.strip()[:1] in {"{", "["}:
-        try:
-            payload = json.loads(payload)
-        except (TypeError, ValueError):
-            pass
-    if isinstance(payload, dict):
-        nested = payload.get("calls", payload.get("tools", payload.get("tool_calls")))
+    tool_id = _action_tool_id(action).lower()
+    if tool_id in _ENVELOPE_CALLS:
+        payload = action.get("input", action.get("arguments", action.get("args")))
+        if payload is None:
+            payload = {key: action[key] for key in
+                       ("calls", "tools", "tool_calls", "input") if key in action}
+            payload = payload or None
+    elif not tool_id:
+        payload = action
+    else:
+        return None
+    return _calls_from_envelope_payload(payload, depth)
+
+
+def _calls_from_envelope_payload(payload, depth: int) -> list[dict] | None:
+    """Expand a calls envelope payload of nested objects and lists into calls."""
+    if depth > 6:
+        return None
+    for _ in range(6):
+        if isinstance(payload, str):
+            text = clean_tool_text(payload).strip()
+            if text[:1] not in {"[", "{"}:
+                return None
+            try:
+                payload = json.loads(text)
+            except (TypeError, ValueError):
+                return None
+        if not isinstance(payload, dict) or _action_tool_id(payload):
+            break
+        nested = None
+        for key in ("calls", "tools", "tool_calls", "input", "arguments", "args"):
+            if key in payload:
+                nested = payload[key]
+                break
         if nested is None:
-            nested = payload.get("input")
-        payload = nested if nested is not None else payload
+            break
+        payload = nested
     if isinstance(payload, dict):
         payload = [payload]
     if not isinstance(payload, (list, tuple)):
@@ -1079,13 +1173,20 @@ def _envelope_calls(action: dict, depth: int = 0) -> list[dict] | None:
     for item in list(payload)[:8]:
         if not isinstance(item, dict):
             continue
-        nested_calls = _envelope_calls(item, depth + 1) if depth < 2 else None
-        if nested_calls is not None:
-            calls.extend(nested_calls)
-        else:
-            call = _normalise_call(item)
-            if call is not None:
-                calls.append(call)
+        item_name = _action_tool_id(item).lower()
+        if item_name in _ENVELOPE_CALLS or not item_name:
+            # A generic envelope that expands to nothing is not a real tool.
+            nested_calls = _envelope_calls(item, depth + 1)
+            if nested_calls:
+                calls.extend(nested_calls)
+                if len(calls) >= 8:
+                    break
+            continue
+        call = _normalise_call(item)
+        if call is not None:
+            calls.append(call)
+        if len(calls) >= 8:
+            break
     return calls[:8] if calls else None
 
 
@@ -1117,7 +1218,7 @@ def _envelope_plan(action: dict) -> list | None:
             return [{"text": text, "status": "pending"}]
         if not isinstance(value, dict):
             return None
-        for key in ("plan", "steps", "todos", "items", "tasks", "input"):
+        for key in ("plan", "steps", "todos", "items", "tasks", "list", "input"):
             if key in value:
                 value = value[key]
                 break
@@ -1254,7 +1355,8 @@ def _normalise_action(action: dict,
             if nested_calls:
                 repaired.extend(nested_calls)
                 repaired_envelope = True
-                continue
+            # A generic envelope that expanded to nothing is not a tool.
+            continue
         repaired.append(call)
     if plan is not None:
         action = {**action, "plan": normalize_plan(plan)}
@@ -1402,6 +1504,7 @@ def _compact_agent_messages(messages: list[dict], budget: int | None = None) -> 
 def _run_agent(node, data, context, run, agent, gateway, root, abilities,
                os_access: bool = False):
     """An LLM that chooses abilities itself: reason, call a tool, observe, repeat."""
+    autonomous = bool(getattr(run, "autonomous", False))
     goal = render_data(data.get("goal", ""), context)
     if goal in (None, "", {}):
         goal = context.get("last")
@@ -1411,7 +1514,9 @@ def _run_agent(node, data, context, run, agent, gateway, root, abilities,
     tools = [abilities[item] for item in chosen
              if item in abilities and abilities[item].get("enabled", True)]
     allowed = {tool["id"]: tool for tool in tools}
-    limit = max(1, min(MAX_AGENT_ITERATIONS, int(data.get("max_iterations", 6) or 6)))
+    requested_iterations = max(1, int(data.get("max_iterations", 6) or 6))
+    limit = max(1, min(AUTONOMOUS_MAX_AGENT_ITERATIONS if autonomous
+                       else MAX_AGENT_ITERATIONS, requested_iterations))
     run.event("node_input", node=node["id"], input=goal_text[:4000])
     usage = {"prompt_tokens": 0, "completion_tokens": 0}
     if run.dry_run:
@@ -1421,13 +1526,38 @@ def _run_agent(node, data, context, run, agent, gateway, root, abilities,
     models = _model_candidates(data, agent, gateway)
     model_index = 0
     model = models[0]
-    messages = [{"role": "system", "content": _tool_instructions(system, tools)},
+    messages = [{"role": "system",
+                 "content": _tool_instructions(system, tools, autonomous)},
                 {"role": "user", "content": goal_text}]
     steps: list[dict] = []
     duplicate_counts: dict[str, int] = {}
     format_repairs = 0
+    repairs_allowed = (MAX_ACTION_REPAIRS * 4 if autonomous
+                       else MAX_ACTION_REPAIRS)
     reply = ""
-    for iteration in range(1, limit + 1):
+    iteration = 0
+    while True:
+        if iteration >= limit:
+            recent = steps[-12:]
+            progressed = any(not item.get("error") for item in recent)
+            repeated = bool(duplicate_counts) and max(duplicate_counts.values()) >= 3
+            if (autonomous and progressed and not repeated
+                    and limit < AUTONOMOUS_MAX_AGENT_ITERATIONS):
+                added = min(AUTONOMOUS_MAX_AGENT_ITERATIONS - limit,
+                            max(6, requested_iterations))
+                limit += added
+                messages.append({"role": "user", "content": (
+                    "The iteration limit was extended automatically because this "
+                    "autonomous run is still making progress. Continue from the newest "
+                    "tool results; do not repeat completed work or restart the survey. "
+                    'Reply with {"final": "..."} only when the task is complete.'
+                )})
+                run.event("log", node=node["id"], iteration=iteration, level="info",
+                          message=(f"Extended autonomous agent limit to {limit} "
+                                   "tool rounds; continuing automatically"))
+            else:
+                break
+        iteration += 1
         _compact_agent_messages(messages)
         run.check_limits(run.timeout)
         result, model_index, model = _chat_with_fallback(
@@ -1442,16 +1572,17 @@ def _run_agent(node, data, context, run, agent, gateway, root, abilities,
         if action is None:
             empty_reply = (not str(reply).strip()
                            or str(reply).strip() in EMPTY_REPLIES)
-            if format_repairs < MAX_ACTION_REPAIRS and (empty_reply or _looks_like_action(reply)):
+            if format_repairs < repairs_allowed and (empty_reply or _looks_like_action(reply)):
                 format_repairs += 1
                 if reply.strip():
-                    messages.append({"role": "assistant", "content": reply[:12_000]})
+                    messages.append(assistant_turn(reply, result.get("reasoning") or "", 12_000))
                 messages.append({"role": "user", "content": (
                     'Your reply was empty. Reply with {"final": "<answer>"} or call a tool.'
                     if empty_reply else
                     "That reply was not a valid action. Reply with only one JSON object: "
-                    '{"tool": ...}, {"calls": [...]}, {"plan": [...]} or '
-                    '{"final": "..."}.'
+                    '{"tool": ..., "input": {...}}, {"calls": [...]}, {"plan": [...]} '
+                    'or {"final": "..."}. Put input keys directly inside input; never '
+                    "wrap them in another input or arguments object."
                 )})
                 run.event("log", node=node["id"], level="warning", iteration=iteration,
                           message=("The model returned an empty reply; asking for an answer"
@@ -1478,9 +1609,9 @@ def _run_agent(node, data, context, run, agent, gateway, root, abilities,
                 text = usable_text(_string(final))
                 if str(final).strip() in EMPTY_REPLIES:
                     text = ""
-                if not text and format_repairs < MAX_ACTION_REPAIRS:
+                if not text and format_repairs < repairs_allowed:
                     format_repairs += 1
-                    messages.append({"role": "assistant", "content": reply[:12_000]})
+                    messages.append(assistant_turn(reply, result.get("reasoning") or "", 12_000))
                     messages.append({"role": "user", "content": (
                         'Your final answer was empty. Reply with {"final": "<summary>"} '
                         "describing the result, or continue with a tool call."
@@ -1491,19 +1622,20 @@ def _run_agent(node, data, context, run, agent, gateway, root, abilities,
                 return {"text": text, "iterations": iteration, "steps": steps, "model": model,
                         "usage": usage, "exhausted": False}
             if plan is not None:
-                messages.append({"role": "assistant", "content": reply})
+                messages.append(assistant_turn(reply, result.get("reasoning") or ""))
                 messages.append({"role": "user", "content": (
                     "Plan recorded. Continue with a tool call, update the plan, "
                     "or reply with the final answer."
                 )})
                 continue
-            if format_repairs < MAX_ACTION_REPAIRS:
+            if format_repairs < repairs_allowed:
                 format_repairs += 1
-                messages.append({"role": "assistant", "content": reply[:12_000]})
+                messages.append(assistant_turn(reply, result.get("reasoning") or "", 12_000))
                 messages.append({"role": "user", "content": (
                     "That JSON object did not contain a tool call, a plan, or a final "
-                    'answer. Reply with {"tool": ...}, {"calls": [...]}, '
-                    '{"plan": [...]} or {"final": "..."} only.'
+                    'answer. Reply with {"tool": ..., "input": {...}}, {"calls": [...]}, '
+                    '{"plan": [...]} or {"final": "..."} only. Put input keys directly '
+                    "inside input; never wrap them in another input or arguments object."
                 )})
                 run.event("log", node=node["id"], level="warning", iteration=iteration,
                           message="The model's JSON action was empty; asking for a usable action")
@@ -1521,7 +1653,8 @@ def _run_agent(node, data, context, run, agent, gateway, root, abilities,
             resolved = resolve_tool_id(tool_id, allowed)
             if resolved:
                 tool_id = resolved
-            tool_input = normalise_tool_arguments(tool_id, tool_input)
+            tool_input = normalise_tool_arguments(
+                tool_id, tool_input, (allowed.get(tool_id) or {}).get("params"))
             run.event("tool_call", node=node["id"], iteration=iteration, index=index,
                       ability=tool_id, input=json_safe(tool_input, 4000),
                       message=f"Calling {tool_id}")
@@ -1546,11 +1679,20 @@ def _run_agent(node, data, context, run, agent, gateway, root, abilities,
                         tool_id, tool_input, allowed[tool_id].get("config"))
                     if missing:
                         raise ValueError(missing_required_message(tool_id, missing))
+                    if autonomous and (
+                            tool_id == "ask_user"
+                            or (allowed.get(tool_id) or {}).get("type") == "ask_user"):
+                        observation = _autonomous_ask_user(
+                            tool_input if isinstance(tool_input, dict) else {})
+                        succeeded = True
+                        break
                     tool = allowed[tool_id]
-                    observation = execute_ability(tool, tool_input, context, root,
-                                                  run.dry_run, cancelled=run.stop,
-                                                  os_access=os_access,
-                                                  permissions=run.permissions)
+                    observation = execute_ability(
+                        tool, tool_input, context, root, run.dry_run,
+                        cancelled=run.stop, os_access=os_access,
+                        permissions=run.permissions,
+                        confirm=(_autonomous_confirm(run, node["id"], iteration)
+                                 if autonomous else None))
                     run.check_limits(run.timeout)
                     succeeded = not (isinstance(observation, dict) and (
                         observation.get("ok") is False
@@ -1602,14 +1744,17 @@ def _run_agent(node, data, context, run, agent, gateway, root, abilities,
                       ability=tool_id, ok=succeeded, attempts=attempts,
                       output=json_safe(observation, 4000),
                       message=f"{tool_id} {'returned' if succeeded else 'failed'}")
-        messages.append({"role": "assistant", "content": reply})
+        messages.append(assistant_turn(reply, result.get("reasoning") or ""))
+        envelope = new_envelope()
         if len(observations) == 1:
             tool_id = observations[0]["tool"]
-            rendered = _observation_json(observations[0]["result"], OBSERVATION_CHARS)
-            content = (f"Tool result for {tool_id}:\n{rendered}\n\n"
+            rendered = _observation_json(observations[0]["result"],
+                                         OBSERVATION_CHARS - 160)
+            framed = envelope.wrap(f"tool:{tool_id}", rendered)
+            content = (f"Tool result for {tool_id}:\n{framed}\n\n"
                        "Use another tool, or reply with the final answer.")
         else:
-            per_result = max(600, (OBSERVATION_MESSAGE_CHARS - 300)
+            per_result = max(600, (OBSERVATION_MESSAGE_CHARS - 700)
                              // max(1, len(observations)))
             blocks = []
             for item in observations:
@@ -1617,7 +1762,8 @@ def _run_agent(node, data, context, run, agent, gateway, root, abilities,
                                              min(OBSERVATION_CHARS, per_result))
                 status = "returned" if item["ok"] else "failed"
                 blocks.append(f"{item['tool']} {status}:\n{rendered}")
-            content = ("Tool results:\n\n" + "\n\n".join(blocks) +
+            framed = envelope.wrap("tool_results", "\n\n".join(blocks))
+            content = ("Tool results:\n\n" + framed +
                        "\n\nUse another tool, or reply with the final answer.")
         messages.append({"role": "user", "content": content})
     summary = f"Stopped after {limit} tool rounds without a final answer."
@@ -1665,7 +1811,7 @@ def _run_swarm_node(node, data, context, run, agent, gateway, root, abilities,
              if ability_id in abilities and abilities[ability_id].get("enabled", True)]
     if not allow_write:
         tools = [tool for tool in tools
-                 if tool.get("type") not in {"file.write", "file.edit", "file.delete", "shell.exec"}]
+                 if tool.get("type") not in WRITE_ABILITY_TYPES]
     specs = _render_swarm_agents(data.get("agents"), context)
     requested_delegate = data.get("delegate")
     if requested_delegate in (None, ""):
@@ -1679,6 +1825,7 @@ def _run_swarm_node(node, data, context, run, agent, gateway, root, abilities,
     leader_model = str(data.get("leader_model") or "").strip() or model
     limits = SwarmLimits.from_mapping({
         **{key: policy.get(key) for key in policy},
+        "autonomous": bool(getattr(run, "autonomous", False)),
         "max_agents": max_agents,
         "max_steps": max_steps,
         "max_rounds": int(policy.get("max_rounds", 2)),
@@ -1810,9 +1957,14 @@ def _swarm_ability(abilities: dict, member: dict, tool_id: str, arguments: dict,
     if not ability.get("enabled", True):
         raise ValueError(f"Ability {tool_id} is disabled")
     run.check_limits(run.timeout)
+    if getattr(run, "autonomous", False) and ability.get("type") == "ask_user":
+        return _autonomous_ask_user(arguments if isinstance(arguments, dict) else {}), True
     observation = execute_ability(ability, arguments, context, root, run.dry_run,
                                   cancelled=run.stop, os_access=os_access,
-                                  permissions=run.permissions)
+                                  permissions=run.permissions,
+                                  confirm=(_autonomous_confirm(run)
+                                           if getattr(run, "autonomous", False)
+                                           else None))
     run.check_limits(run.timeout)
     failed = isinstance(observation, dict) and (
         observation.get("ok") is False or bool(observation.get("error")))
@@ -1847,6 +1999,11 @@ def _run_human(node, data, context, run):
     fallback = True if kind == "approve" else (choices[0] if choices else "")
     if run.dry_run:
         value, dry_run, timed_out = normalize_answer(spec, default if has_default else fallback), True, False
+    elif getattr(run, "autonomous", False):
+        dry_run, timed_out = False, False
+        value = normalize_answer(spec, default if has_default else fallback)
+        run.event("log", node=node["id"], level="info",
+                  message=("Autonomous mode resolved the human node without waiting"))
     else:
         dry_run = False
         value, timed_out = run.request_input(node["id"], spec, float(data.get("timeout", 3600) or 0))
@@ -1860,6 +2017,8 @@ def _run_human(node, data, context, run):
         output["approved"] = bool(value)
     if dry_run:
         output["dry_run"] = True
+    if getattr(run, "autonomous", False):
+        output["autonomous"] = True
     return output
 
 

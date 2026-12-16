@@ -40,9 +40,11 @@ See [`whitepapers/`](whitepapers/) for the index and citation details.
 | [low-vram-finetuning.md](low-vram-finetuning.md) | QLoRA/DoRA, fp16, auto batch/context sizing and large-dataset caps for fine-tuning on 6-8 GB GPUs. |
 | [resource-safety.md](resource-safety.md) | RAM/VRAM preflight, CPU-only tests, OOM handling, canvas pixel budgets and the diagnostics for a desktop freeze. |
 | [agentic.md](agentic.md) | Studio Agents workspace, AML/AMP quick loop, and security. |
+| [agent-operations.md](agent-operations.md) | Untrusted-data framing, observation spill, traffic capture, shells, side questions, approvals, failover/telemetry, lessons, notifications, custom tools, mission archives and the external MCP server. |
 | [fast-transfers.md](fast-transfers.md) | `download.fetch`: parallel range downloads, resume manifests, checksum verification, and help-derived Linux/Windows native tool commands. |
 | [ide.md](ide.md) | The coding workspace and its `/api/ide` protocol. |
 | [workbench.md](workbench.md) | The Studio-wide terminal, browser and assistant dock, floating and collapsible panels, page capture, downloads and skill drafting. |
+| [remote.md](remote.md) | Remote servers and folders over SSH, SFTP, SCP, FTP and FTPS: encrypted connections, mirrored IDE workspaces, sync/conflict handling, remote tools and API routes. |
 | [settings.md](settings.md) | The unified settings document, sections, validation, redaction and API. |
 | [access-control.md](access-control.md) | Optional sign-in gate, default admin account, account and role management, non-expiring sessions, the lock screen, enforcement and recovery. |
 | [integrations.md](integrations.md) | MCP servers and ACP agents: configuration, lifecycle, IDE tools, routes and the Mariana ACP agent. |

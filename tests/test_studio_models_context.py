@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from mariana.studio.models.context import entry_context, model_context, positive_int
+from mariana.studio.models.context import (
+    entry_context, model_context, model_output_tokens, positive_int,
+)
 
 
 def test_positive_int_ignores_bools_and_non_numbers():
@@ -23,6 +25,23 @@ def test_model_context_reads_the_widest_field_a_provider_reports():
     assert model_context({"id": "e", "parameters": "num_ctx 16384\ntemperature 0.7"}) == 16384
     assert model_context({"id": "f"}) is None
     assert model_context(None) is None
+
+
+def test_model_output_tokens_reads_top_level_and_nested_limits():
+    assert model_output_tokens({"id": "a", "max_output_tokens": 32768}) == 32768
+    assert model_output_tokens({"id": "b", "max_completion_tokens": "65536"}) == 65536
+    assert model_output_tokens({
+        "id": "c", "max_tokens": 8192,
+        "top_provider": {"max_completion_tokens": 16384},
+    }) == 16384
+    assert model_output_tokens({
+        "id": "d", "limits": {"max_tokens": 4096},
+    }) == 4096
+    assert model_output_tokens({"id": "e", "capabilities": {"max_output_tokens": 2048}}) == 2048
+    assert model_output_tokens({"id": "f", "max_output": 1024}) == 1024
+    assert model_output_tokens({"id": "g", "max_output_tokens": 0}) == 0
+    assert model_output_tokens({"id": "h", "max_output_tokens": True}) == 0
+    assert model_output_tokens(None) == 0
 
 
 def test_entry_context_combines_catalog_detail_and_capabilities():

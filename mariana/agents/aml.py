@@ -1,4 +1,4 @@
-"""Agent Management Language (AML) v1.22.
+"""Agent Management Language (AML) v1.25.
 
 AML is a portable JSON (or YAML, when PyYAML is available) document that
 describes an agent as a directed flowchart plus abilities, schedules and run
@@ -23,10 +23,12 @@ from datetime import datetime, timedelta
 from .schema import schema_errors, validate_value
 from .web_search import search_source_options
 
-AML_VERSION = "1.22"
+AML_VERSION = "1.25"
 SUPPORTED_VERSIONS = ("1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7", "1.8",
                       "1.9", "1.10", "1.11", "1.12", "1.13", "1.14", "1.15", "1.16", "1.17",
-                      "1.18", "1.19", "1.20", "1.21", "1.22")
+                      "1.18", "1.19", "1.20", "1.21", "1.22", "1.23", "1.24", "1.25")
+AUTONOMOUS_MAX_ITERATIONS = 100_000
+AUTONOMOUS_MAX_SECONDS = 7 * 24 * 3600
 # The leader may plan a large team, but the runtime still governs how many model
 # and tool calls run at once.  Sixty-four keeps the thread and memory footprint
 # bounded on a laptop while covering broad repository-wide audits.
@@ -700,6 +702,69 @@ ABILITY_TYPES = {
              "help": "Off by default so pipes and substitutions are not interpreted."},
         ],
     },
+    "system.inspect": {
+        "label": "Inspect the host system", "icon": "🖥",
+        "description": ("Survey the host: OS and kernel, CPU, memory, GPUs, display session, "
+                        "installed executables on PATH (including Flatpak exports) and "
+                        "installed Flatpak applications. Search executable names or paths "
+                        "with query before assuming a tool is missing."),
+        "danger": False,
+        "config": {"section": "overview", "query": "", "limit": 100, "refresh": False},
+        "params": [
+            {"key": "section", "label": "Section", "type": "select",
+             "options": [["overview", "Overview"], ["system", "System information"],
+                         ["tools", "Executable tools"], ["flatpaks", "Flatpak apps"],
+                         ["all", "Everything"]]},
+            {"key": "query", "label": "Search", "type": "text",
+             "help": "Substring matched against executable names and paths, or Flatpak "
+                     "ids, names and versions."},
+            {"key": "limit", "label": "Results", "type": "number", "min": 1, "max": 500},
+            {"key": "refresh", "label": "Rescan the host", "type": "boolean"},
+        ],
+    },
+    "script.run": {
+        "label": "Write and run a script", "icon": "📜",
+        "description": ("Write (optional) and run a script in any common language, Python "
+                        "by default, inferred from content, shebang or extension. Python "
+                        "scripts reuse a project virtual environment, can create one on "
+                        "demand and can install requirements or validated package specs "
+                        "first. The script is invoked directly as argv, never through a "
+                        "shell. Requires OS access."),
+        "danger": True,
+        "config": {"path": "", "language": "auto", "args": [],
+                   "cwd": "", "venv": "", "create_venv": False, "requirements": "",
+                   "packages": [], "timeout": 120},
+        "params": [
+            {"key": "path", "label": "Script path", "type": "template", "rows": 1,
+             "help": "Relative to the sandbox, for example scripts/report.py."},
+            {"key": "content", "label": "Script source", "type": "template", "rows": 4,
+             "help": "Optional. When given, the file is written atomically before it runs."},
+            {"key": "language", "label": "Language", "type": "select",
+             "options": [["auto", "Detect from extension or shebang"],
+                         ["python", "Python"], ["shell", "Shell (bash/sh)"],
+                         ["powershell", "PowerShell"], ["batch", "Windows batch"],
+                         ["node", "Node.js"], ["typescript", "TypeScript (deno/bun)"],
+                         ["ruby", "Ruby"], ["perl", "Perl"], ["php", "PHP"],
+                         ["lua", "Lua"], ["r", "R"], ["julia", "Julia"],
+                         ["go", "Go"], ["groovy", "Groovy"], ["tcl", "Tcl"]]},
+            {"key": "args", "label": "Arguments", "type": "json",
+             "help": "JSON list of arguments or a quoted command-line string."},
+            {"key": "cwd", "label": "Working folder", "type": "text",
+             "help": "Relative to the sandbox; empty uses the sandbox root."},
+            {"key": "venv", "label": "Virtual environment", "type": "text",
+             "help": "Python only: 'auto' or empty detects .venv/venv/env; a relative "
+                     "path reuses or creates that environment."},
+            {"key": "create_venv", "label": "Create the virtual environment",
+             "type": "boolean",
+             "help": "Create .venv (or the venv path) when it does not exist yet."},
+            {"key": "requirements", "label": "Requirements file", "type": "text",
+             "help": "Sandbox-relative requirements.txt installed into the Python venv."},
+            {"key": "packages", "label": "Packages", "type": "json",
+             "help": "JSON list of pip requirement specs installed before the script runs."},
+            {"key": "timeout", "label": "Timeout (seconds)", "type": "number",
+             "min": 1, "max": 600, "step": 1},
+        ],
+    },
     "file.inspect": {
         "label": "Inspect a file", "icon": "🔍",
         "description": ("Type-aware metadata for any file: MIME, kind, language, "
@@ -728,6 +793,13 @@ ABILITY_TYPES = {
              "min": 1, "max": 1000000, "step": 1,
              "help": "Defaults to 200 lines or about 3,600 characters; the result "
                      "reports next_start_line when more remain."},
+            {"key": "max_chars", "label": "Character budget", "type": "number",
+             "min": 200, "max": 20000, "step": 200,
+             "help": "Raise the per-call budget up to 20,000 characters for one long span."},
+            {"key": "symbol", "label": "Symbol name", "type": "text",
+             "help": "Read the whole function or class with this name from the outline."},
+            {"key": "ranges", "label": "Line ranges", "type": "json",
+             "help": "Several disjoint spans as [[start_line, end_line], ...]."},
         ],
     },
     "file.write": {
@@ -932,13 +1004,14 @@ ABILITY_TYPES = {
     },
     "ask_user": {
         "label": "Ask the user", "icon": "?",
-        "description": ("Ask the user a short decision question with two or more "
-                        "options, an optional free-text answer, or both."),
+        "description": ("Ask the user a short decision question with 2 to 4 concrete "
+                        "options and an optional free-text answer, for an ambiguous, "
+                        "subjective or visual brief instead of guessing."),
         "danger": False, "config": {"timeout": 300},
         "params": [
             {"key": "question", "label": "Question", "type": "template", "rows": 2},
             {"key": "options", "label": "Options", "type": "json", "rows": 3,
-             "help": "A JSON list of labels. Provide at least two unless free text is allowed."},
+             "help": "A JSON list of 2 to 4 concrete labels unless free text is allowed."},
             {"key": "allow_free_text", "label": "Allow a free-text answer", "type": "boolean"},
             {"key": "timeout", "label": "Wait at most (seconds)", "type": "number",
              "min": 1, "max": 3600, "step": 1},
@@ -979,6 +1052,7 @@ DEFAULT_SETTINGS = {
     "timeout": 120,
     "on_error": "stop",
     "max_output_chars": 60000,
+    "autonomous": False,
 }
 
 DEFAULT_SWARM = {
@@ -1045,7 +1119,8 @@ def normalize_agent(document: dict) -> dict:
     agent_id = slugify(document.get("id") or name)
     abilities = []
     seen_abilities = set()
-    for index, item in enumerate(document.get("abilities") or []):
+    raw_abilities = document.get("abilities")
+    for index, item in enumerate(raw_abilities if isinstance(raw_abilities, list) else []):
         if not isinstance(item, dict):
             continue
         ability_type = str(item.get("type") or "").strip()
@@ -1066,7 +1141,8 @@ def normalize_agent(document: dict) -> dict:
         })
     nodes = []
     node_ids = set()
-    for index, item in enumerate(document.get("nodes") or []):
+    raw_nodes = document.get("nodes")
+    for index, item in enumerate(raw_nodes if isinstance(raw_nodes, list) else []):
         if not isinstance(item, dict):
             continue
         node_type = str(item.get("type") or "").strip()
@@ -1087,7 +1163,8 @@ def normalize_agent(document: dict) -> dict:
         })
     edges = []
     seen_edges = set()
-    for item in document.get("edges") or []:
+    raw_edges = document.get("edges")
+    for item in raw_edges if isinstance(raw_edges, list) else []:
         if not isinstance(item, dict):
             continue
         source, target = str(item.get("from") or ""), str(item.get("to") or "")
@@ -1137,6 +1214,7 @@ def normalize_agent(document: dict) -> dict:
             "timeout": int(_number(settings.get("timeout"), 120.0)),
             "on_error": str(settings.get("on_error") or "stop"),
             "max_output_chars": int(_number(settings.get("max_output_chars"), 60000.0)),
+            "autonomous": settings.get("autonomous") is True,
         },
         "abilities": abilities,
         "nodes": nodes,
@@ -1221,7 +1299,8 @@ def validate_agent(document: dict, known_agent_ids: set[str] | None = None) -> d
                 continue
             if child_key and child_key in item and not isinstance(item[child_key], dict):
                 error(f"{section}[{index}].{child_key} must be an object", field=section)
-    for index, item in enumerate(document.get("abilities") or []):
+    raw_abilities = document.get("abilities")
+    for index, item in enumerate(raw_abilities if isinstance(raw_abilities, list) else []):
         if isinstance(item, dict) and "enabled" in item and not isinstance(item["enabled"], bool):
             error(f"abilities[{index}].enabled must be true or false", field="abilities")
     raw_schedule = document.get("schedule")
@@ -1257,6 +1336,10 @@ def validate_agent(document: dict, known_agent_ids: set[str] | None = None) -> d
         else:
             for issue in schema_errors(raw_input_schema):
                 error(f"input_schema: {issue}", field="input_schema")
+    raw_settings = document.get("settings")
+    if isinstance(raw_settings, dict) and "autonomous" in raw_settings \
+            and not isinstance(raw_settings["autonomous"], bool):
+        error("settings.autonomous must be true or false", field="settings")
     raw_vars = document.get("vars")
     if raw_vars is not None and not isinstance(raw_vars, dict):
         error("vars must be a JSON object", field="vars")
@@ -1271,10 +1354,13 @@ def validate_agent(document: dict, known_agent_ids: set[str] | None = None) -> d
         error("Agent name is required")
     if agent["settings"]["on_error"] not in {"stop", "continue"}:
         error("settings.on_error must be stop or continue")
-    if not 1 <= agent["settings"]["max_steps"] <= 1000:
-        error("settings.max_steps must be between 1 and 1000")
-    if not 1 <= agent["settings"]["timeout"] <= 3600:
-        error("settings.timeout must be between 1 and 3600 seconds")
+    autonomous = agent["settings"].get("autonomous") is True
+    steps_high = AUTONOMOUS_MAX_ITERATIONS if autonomous else 1000
+    timeout_high = AUTONOMOUS_MAX_SECONDS if autonomous else 3600
+    if not 1 <= agent["settings"]["max_steps"] <= steps_high:
+        error(f"settings.max_steps must be between 1 and {steps_high}")
+    if not 1 <= agent["settings"]["timeout"] <= timeout_high:
+        error(f"settings.timeout must be between 1 and {timeout_high} seconds")
     if not 1000 <= agent["settings"]["max_output_chars"] <= 1_000_000:
         error("settings.max_output_chars must be between 1000 and 1000000")
     raw_swarm = document.get("swarm")
@@ -1394,9 +1480,11 @@ def validate_agent(document: dict, known_agent_ids: set[str] | None = None) -> d
             except (TypeError, ValueError):
                 error(f"Human node {node_id} timeout must be a number", node=node_id, field="timeout")
         if node_type == "agent":
+            iterations_high = AUTONOMOUS_MAX_ITERATIONS if autonomous else 40
             try:
-                if not 1 <= int(data.get("max_iterations", 6)) <= 40:
-                    error(f"AI agent node {node_id} max_iterations must be between 1 and 40",
+                if not 1 <= int(data.get("max_iterations", 6)) <= iterations_high:
+                    error(f"AI agent node {node_id} max_iterations must be between "
+                          f"1 and {iterations_high}",
                           node=node_id, field="max_iterations")
             except (TypeError, ValueError, OverflowError):
                 error(f"AI agent node {node_id} max_iterations must be a number",
@@ -1599,7 +1687,7 @@ def _validate_swarm_node(node: dict, data: dict, ability_types: dict[str, str], 
                            if isinstance(ability_id, str)
                            and ability_types.get(ability_id) in
                            {"file.write", "file.edit", "file.delete", "shell.exec",
-                            "env.create", "env.run", "browser.act",
+                            "env.create", "env.run", "script.run", "browser.act",
                             "browser.screenshot", "browser.dom", "browser.eval",
                             "browser.context", "browser.session", "download.fetch"}}
         if not write_abilities:

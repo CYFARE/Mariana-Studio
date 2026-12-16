@@ -74,17 +74,6 @@ body[data-view="ide"] #ide-view.fill {
   grid-template-columns: 0 var(--ide-split) minmax(0, 1fr); }
 .ide-body.stacked.panes-swapped.no-agent {
   grid-template-rows: minmax(0, 1fr) var(--ide-split) 0; }
-/* Focus mode hides both side panes without collapsing them, so their widths,
-   scroll positions and rendered content return exactly as they were. */
-body.ide-focus .ide-body,
-body.ide-focus .ide-body.stacked {
-  grid-template-columns: minmax(0, 1fr) !important;
-  grid-template-rows: minmax(0, 1fr) !important;
-  grid-template-areas: "editor" !important; }
-body.ide-focus #ide-sidebar,
-body.ide-focus #ide-agent,
-body.ide-focus #ide-split-sidebar,
-body.ide-focus #ide-split-agent { display: none !important; }
 
 /* Draggable dividers stay mounted while a pane is folded, so the pane can be
    pulled or tabbed back open without hunting for a toolbar button. */
@@ -709,6 +698,17 @@ body.pane-resizing-y, body.pane-resizing-y * { cursor: row-resize !important; us
 .ide-plan-list { display: flex; flex-direction: column; gap: 1px; margin-top: 2px; }
 .ide-transcript-wrap { position: relative; display: flex; flex-direction: column; flex: 1;
   min-height: 0; }
+.ide-run-strip { position: sticky; top: 0; z-index: 3; display: flex; align-items: center;
+  flex: none; flex-wrap: wrap; gap: var(--space-2); min-height: 26px; padding: 2px var(--space-2);
+  font-size: var(--text-xs); color: var(--muted); background: var(--panel-soft);
+  border-bottom: 1px solid var(--border); }
+.ide-run-strip.hidden { display: none; }
+.ide-run-strip-item { display: inline-flex; align-items: center; gap: 4px; min-width: 0;
+  white-space: nowrap; }
+.ide-run-strip-label { color: var(--muted); }
+.ide-run-strip-steps { color: var(--text); font-weight: 600; }
+.ide-run-strip-tool { flex: 0 1 auto; max-width: 26ch; color: var(--accent); }
+.ide-run-strip-action { min-height: 22px; padding: 1px 6px; font-size: var(--text-xs); }
 .ide-transcript { display: flex; flex-direction: column; gap: var(--space-2); flex: 1;
   min-height: 0; overflow: auto; padding: var(--space-2); contain: layout paint; }
 .ide-transcript:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--accent-border); }
@@ -755,6 +755,15 @@ body.pane-resizing-y, body.pane-resizing-y * { cursor: row-resize !important; us
 .ide-notice-summary .ide-chevron { display: inline-flex; color: var(--muted); transition: transform .15s; }
 .ide-entry.notice.consolidation[open] .ide-notice-summary .ide-chevron { transform: rotate(90deg); }
 .ide-notice-body { padding: 2px 6px 4px 26px; color: var(--muted); font-size: var(--text-xs); }
+.ide-entry.notice.budget, .ide-entry.notice.auto-continue { display: block; align-items: flex-start;
+  background: var(--panel-soft); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.ide-notice-actions { padding: 2px 6px 6px 26px; gap: var(--space-1); }
+.ide-recap { margin: 2px 6px 6px 26px; font-size: var(--text-xs); }
+.ide-recap summary { cursor: pointer; color: var(--muted); }
+.ide-recap-text { max-height: 240px; margin: 4px 0 0; padding: var(--space-2);
+  overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--log-text);
+  background: var(--log-bg); border-radius: var(--radius-sm); font-family: var(--font-mono);
+  font-size: var(--text-xs); }
 .ide-thread-markdown { max-height: 60vh; margin: 0; padding: var(--space-2); overflow: auto;
   white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-mono);
   font-size: var(--text-xs); line-height: 1.55; color: var(--log-text);
@@ -947,6 +956,11 @@ body.pane-resizing-y, body.pane-resizing-y * { cursor: row-resize !important; us
 .ide-tool-note { font-size: var(--text-xs); color: var(--success); }
 .ide-tool-note.warning { color: var(--warning); }
 .ide-tool-io summary { cursor: pointer; color: var(--muted); }
+.ide-tool-image-button { display: inline-flex; align-items: center; max-width: 100%; padding: 0;
+  overflow: hidden; background: var(--panel-soft); border: 1px solid var(--border);
+  border-radius: var(--radius-sm); cursor: zoom-in; }
+.ide-tool-image-button:hover, .ide-tool-image-button:focus-visible { border-color: var(--accent-border); }
+.ide-tool-image { display: block; max-width: 100%; max-height: 260px; object-fit: contain; }
 .ide-tool-code { tab-size: 4; font-family: var(--font-mono); }
 .ide-tool-io pre { max-height: 220px; margin-top: 4px; padding: var(--space-2); overflow: auto;
   white-space: pre-wrap; overflow-wrap: anywhere; color: var(--log-text);
@@ -1136,6 +1150,8 @@ body.pane-resizing-y, body.pane-resizing-y * { cursor: row-resize !important; us
 .ide-queue-actions .button { min-height: 24px; padding: 1px 6px; font-size: var(--text-xs); }
 .ide-queue-steer.active { color: var(--accent); background: var(--accent-soft); }
 .ide-attachments { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.ide-vision-note { flex: 1 1 100%; margin: 0; padding: 2px 0; color: var(--warning);
+  font-size: var(--text-xs); line-height: 1.4; }
 .ide-attachment { position: relative; width: 58px; height: 58px; overflow: hidden;
   border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel-soft); }
 .ide-attachment.image img { width: 100%; height: 100%; object-fit: cover; display: block; }

@@ -68,6 +68,74 @@ def test_marketplace_requires_a_review_then_installs_and_prompts(tmp_path):
     assert store.list()["installed"] == []
 
 
+def test_companion_references_and_scripts_are_listed_and_read_safely(tmp_path):
+    gateway = FakeGateway([safe_review()])
+    store = SkillStore(tmp_path, gateway)
+    store.review("code-review")
+    store.install("code-review")
+    folder = tmp_path / "agent-workspace" / "skills" / "code-review"
+    (folder / "references").mkdir()
+    (folder / "scripts").mkdir()
+    (folder / "references" / "guide.md").write_text(
+        "Run the focused tests first.\n", encoding="utf-8")
+    (folder / "scripts" / "check.py").write_text(
+        "print('check')\n", encoding="utf-8")
+
+    page = store.read_skill("code-review")
+    listed = {item["path"]: item for item in page["files"]}
+    assert listed["references/guide.md"]["kind"] == "reference"
+    assert listed["scripts/check.py"]["kind"] == "script"
+    assert "never executed" in page["hint"]
+
+    reference = store.read_skill("code-review", file="references/guide.md")
+    assert reference["kind"] == "reference"
+    assert "focused tests" in reference["content"]
+    script = store.read_skill("code-review", file="scripts/check.py")
+    assert script["kind"] == "script" and "print('check')" in script["content"]
+
+    for bad in ("../SKILL.md", "/etc/passwd", "assets/logo.png", "references/../../x"):
+        with pytest.raises(ValueError):
+            store.read_skill("code-review", file=bad)
+
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+    try:
+        (folder / "references" / "link.txt").symlink_to(outside)
+    except (OSError, NotImplementedError):
+        pass
+    else:
+        assert "references/link.txt" not in {
+            item["path"] for item in store.read_skill("code-review")["files"]}
+        with pytest.raises(ValueError, match="symlink"):
+            store.read_skill("code-review", file="references/link.txt")
+
+
+def test_ide_skill_read_exposes_bundled_files_as_data(tmp_path):
+    from mariana.studio.ide import IdeService
+    from tests.test_studio_ide import ScriptedGateway
+
+    service = IdeService(tmp_path / "studio", ScriptedGateway([]), skills_roots=[])
+    try:
+        workspace = service.create_workspace("Demo", template="empty")
+        root = (service.workspace_path(workspace["id"])
+                / ".agents" / "skills" / "release")
+        (root / "references").mkdir(parents=True)
+        (root / "SKILL.md").write_text(
+            "---\nname: Release\ndescription: Ship safely\n---\nBody.\n", encoding="utf-8")
+        (root / "references" / "steps.md").write_text(
+            "Tag, verify and publish.\n", encoding="utf-8")
+        page = service.read_skill(workspace["id"], "release")
+        assert [item["path"] for item in page["files"]] == ["references/steps.md"]
+        bundled = service.read_skill(
+            workspace["id"], "release", file="references/steps.md")
+        assert "verify and publish" in bundled["content"]
+        assert bundled["kind"] == "reference"
+        with pytest.raises(Exception):
+            service.read_skill(workspace["id"], "release", file="../outside")
+    finally:
+        service.close()
+
+
 def test_a_dangerous_review_cannot_be_loaded_and_changed_text_needs_a_new_review(tmp_path):
     gateway = FakeGateway([safe_review()])
     store = SkillStore(tmp_path, gateway)

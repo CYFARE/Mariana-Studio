@@ -12,6 +12,7 @@ import csv
 import difflib
 import hashlib
 import http.client
+import importlib.util
 import io
 import ipaddress
 import json
@@ -46,6 +47,7 @@ from pathlib import Path
 
 from .aml import ABILITY_TYPES, evaluate_expression
 from .hotcache import HOT_CACHE, read_cached, read_text_cached
+from .envguard import sanitize_environment
 from .permissions import CONFIRM, DENY, check_permission
 from .. import browser_runtime
 from ..workspace import ensure_workspace
@@ -72,6 +74,8 @@ MAX_READ_SCAN_BYTES = 64 * 1024 * 1024
 MAX_READ_STREAM_BYTES = 8 * 1024 * 1024
 READ_CHUNK_LINES = 200
 READ_CHUNK_CHARS = 3_600
+MAX_READ_CHUNK_CHARS = 20_000
+MAX_READ_RANGES = 12
 MAX_DIAGNOSTIC_FILES = 200
 MAX_DIAGNOSTIC_ISSUES = 1000
 # A file that did not change cannot produce different issues.  Keep a bounded
@@ -115,7 +119,62 @@ BROWSER_SESSION_ACTIONS = frozenset({
     "set_storage", "remove_storage", "clear_storage", "save", "list", "restore",
     "delete", "clear",
 })
+# Scripting: agents can write a script in any common language and run it with
+# the interpreter already installed on the host, or with a project virtualenv.
+MAX_SCRIPT_SOURCE_BYTES = 200_000
+MAX_SCRIPT_PACKAGES = 30
+_SCRIPT_EXTENSION_LANGUAGES = {
+    ".py": "python", ".pyw": "python",
+    ".sh": "shell", ".bash": "shell", ".zsh": "shell", ".ksh": "shell",
+    ".fish": "fish", ".ps1": "powershell", ".psm1": "powershell",
+    ".bat": "batch", ".cmd": "batch",
+    ".js": "node", ".mjs": "node", ".cjs": "node",
+    ".ts": "typescript", ".mts": "typescript", ".cts": "typescript", ".tsx": "typescript",
+    ".rb": "ruby", ".rake": "ruby", ".pl": "perl", ".pm": "perl", ".php": "php",
+    ".lua": "lua", ".r": "r", ".jl": "julia", ".go": "go", ".groovy": "groovy",
+    ".tcl": "tcl",
+}
+_SCRIPT_LANGUAGE_ALIASES = {
+    "py": "python", "python": "python", "python3": "python", "python2": "python",
+    "sh": "shell", "bash": "shell", "shell": "shell", "zsh": "shell", "ksh": "shell",
+    "fish": "fish", "ps1": "powershell", "powershell": "powershell", "pwsh": "powershell",
+    "bat": "batch", "cmd": "batch", "batch": "batch",
+    "js": "node", "javascript": "node", "node": "node", "nodejs": "node",
+    "ts": "typescript", "typescript": "typescript", "deno": "typescript",
+    "bun": "typescript", "rb": "ruby", "ruby": "ruby", "pl": "perl", "perl": "perl",
+    "php": "php", "lua": "lua", "r": "r", "julia": "julia", "jl": "julia",
+    "go": "go", "golang": "go", "groovy": "groovy", "tcl": "tcl",
+}
+_PACKAGE_SPEC = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9._,-]+\])?"
+    r"(?:\s*(?:===|==|>=|<=|!=|~=|>|<)\s*[A-Za-z0-9._*+!-]+"
+    r"(?:\s*,\s*(?:===|==|>=|<=|!=|~=|>|<)\s*[A-Za-z0-9._*+!-]+)*)?$")
 
+
+def _script_language_from_shebang(source: str) -> str:
+    """The canonical script language implied by a ``#!`` line, if any."""
+    first = source.splitlines()[0].strip() if source else ""
+    if not first.startswith("#!"):
+        return ""
+    try:
+        tokens = shlex.split(first[2:].strip())
+    except ValueError:
+        return ""
+    if not tokens:
+        return ""
+    candidate = tokens[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if candidate == "env":
+        rest = [token for token in tokens[1:] if not token.startswith("-")]
+        if not rest:
+            return ""
+        candidate = rest[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if candidate.startswith("python"):
+        return "python"
+    if candidate in {"node", "nodejs"}:
+        return "node"
+    if candidate in {"deno", "bun"}:
+        return "typescript"
+    return _SCRIPT_LANGUAGE_ALIASES.get(candidate, "")
 
 
 class ToolError(ValueError):
@@ -126,6 +185,7 @@ class ToolError(ValueError):
 # a write may still have applied the change, and repeating it could duplicate it.
 WRITE_ABILITY_TYPES = frozenset({
     "file.write", "file.edit", "file.delete", "shell.exec", "env.create", "env.run",
+    "script.run",
     "browser.act", "browser.screenshot", "browser.dom", "browser.eval",
     "browser.context", "browser.session", "code.verify", "download.fetch",
 })
@@ -174,8 +234,21 @@ def tool_failure_hint(tool_id: str, error) -> str:
                 "failure instead of repeating the same call.")
     if "unknown" in text and "tool" in text:
         return "Use one of the available tool ids exactly as listed."
-    if "needs" in text or "required" in text or "invalid" in text or "must be" in text:
-        return "Provide the required input keys, then retry the call."
+    if ("ability config" in text or "not configured" in text
+            or "mariana_vision" in text or "configured endpoint" in text
+            or ("needs an endpoint" in text)):
+        return ("This ability has no configuration for the current runtime. Do not retry it; "
+                "tell the user which setting or endpoint to configure, or use another tool.")
+    if any(token in text for token in (
+            "regular expression", "regex", "subpattern", "unbalanced parenthesis",
+            "nothing to repeat", "bad character range")):
+        return ("Fix the regular expression (for example escape a literal parenthesis as "
+                "`App\\(`) or pass regex=false to search literally, then retry.")
+    if ("is missing" in text or "needs" in text or "required" in text
+            or "invalid" in text or "must be" in text):
+        return ("Pass the tool's own keys directly inside input (for example "
+                "{\"tool\": \"shell.exec\", \"input\": {\"command\": \"...\"}}); "
+                "do not nest them under another input or arguments wrapper.")
     if retryable_tool_failure(text):
         return "The endpoint did not answer reliably; retry once, or use another source."
     return "Change the input or approach instead of repeating the same call."
@@ -366,6 +439,24 @@ _TOOL_ALIASES = {
         "timeout": {"timeout", "timeout_seconds", "seconds"},
         "shell": {"shell", "use_shell", "useshell"},
     },
+    "system.inspect": {
+        "section": {"section", "view", "scope", "part"},
+        "query": {"query", "search", "name", "filter"},
+        "limit": {"limit", "count", "max"},
+        "refresh": {"refresh", "rescan"},
+    },
+    "script.run": {
+        "path": {*_PATH_ALIASES, "script", "file", "script_path"},
+        "content": {"content", "code", "source", "script_content"},
+        "language": {"language", "lang", "interpreter"},
+        "args": {"args", "arguments"},
+        "cwd": {"cwd", "workdir", "working_dir"},
+        "venv": {"venv", "virtualenv", "env_path", "environment"},
+        "create_venv": {"create_venv", "createvenv", "make_venv"},
+        "requirements": {"requirements", "requirements_file"},
+        "packages": {"packages", "install", "dependencies"},
+        "timeout": {"timeout", "timeout_seconds", "seconds"},
+    },
     "code.outline": {
         "path": _PATH_ALIASES,
         "max_symbols": {"max_symbols", "maxsymbols", "limit", "count", "max"},
@@ -404,6 +495,10 @@ _TOOL_ALIASES = {
                        "first_line", "begin", "offset"},
         "end_line": {"end", "endline", "end_line", "to", "lastline", "last_line", "stop"},
         "limit": {"limit", "count", "lines", "num_lines"},
+        "max_chars": {"max_chars", "maxchars", "maxlength", "max_length", "chars"},
+        "symbol": {"symbol", "symbol_name", "symbolname", "definition", "function",
+                   "method", "class_name"},
+        "ranges": {"ranges", "spans", "slices", "line_ranges"},
     },
 
     "file.delete": {"path": _PATH_ALIASES},
@@ -508,6 +603,7 @@ _TOOL_PRIMARY_ARGUMENT = {
     "math.eval": "expression", "skill.read": "name", "file.inspect": "path",
     "image.inspect": "path", "vision.analyze": "path",
     "env.inspect": "path", "env.create": "path", "env.run": "command",
+    "script.run": "path", "system.inspect": "section",
     "agent.swarm": "task", "ask_user": "question",
     "agent.delegate": "task",
     "go_to_definition": "symbol", "find_references": "symbol",
@@ -531,10 +627,30 @@ _REQUIRED_TOOL_INPUTS = {
     "csv.read": ("path",), "skill.read": ("name",), "file.inspect": ("path",),
     "image.inspect": ("path",), "vision.analyze": ("path", "question"),
     "env.run": ("command",),
+    "script.run": ("path",),
     "ask_user": ("question",),
     "agent.delegate": ("task",),
     "go_to_definition": ("symbol",), "find_references": ("symbol",),
     "get_code_actions": ("path",), "apply_code_action": ("path", "action"),
+}
+# Service tools are not AML abilities, so execute_ability is not their entry
+# point; their executors keep their own validation messages.  These keys are still
+# marked required in model prompts so a call is framed correctly the first time.
+_PROMPT_REQUIRED_INPUTS = {
+    "skill.search": ("query",),
+    "spill.read": ("spill_id",),
+    "traffic.search": ("query",),
+    "traffic.get": ("id",),
+    "traffic.replay": ("id",),
+    "remote.read": ("connection_id", "path"),
+    "remote.search": ("connection_id", "query"),
+    "remote.write": ("connection_id", "path", "content"),
+    "remote.exec": ("connection_id", "command"),
+    "shell.send": ("session_id",),
+    "shell.read": ("session_id",),
+    "shell.close": ("session_id",),
+    "mission.expand": ("target",),
+    "mission.restore": ("node_id",),
 }
 # Empty is a meaningful value for these keys: an empty file is intentional, and
 # an empty replacement deletes the matched block.  The key must still be present.
@@ -551,15 +667,65 @@ _TOOL_FLAG_ARGUMENTS = frozenset({
     "include_summary", "write", "memory", "ipc", "translate", "allow_free_text",
     "ocr", "full_page", "include_links", "include_forms", "include_aria",
     "install", "upgrade_pip", "shell", "screenshot", "fail_fast",
-    "all", "offline", "http_only", "secure",
+    "all", "offline", "http_only", "secure", "enter",
 })
 _TOOL_LIST_ARGUMENTS = frozenset({"tasks", "agents", "tools", "writes", "headers", "params",
-                                  "options", "actions", "commands"})
+                                  "options", "actions", "commands", "ranges"})
 _STRIPPED_STRING_ARGUMENTS = frozenset({
     "path", "query", "include", "pattern", "command", "url", "sql", "expression",
     "name", "action", "question", "endpoint", "model", "api_key_env", "venv",
-    "kind", "screenshot_path", "expected_sha256", "cwd",
+    "kind", "screenshot_path", "expected_sha256", "cwd", "symbol", "window",
 })
+
+# Keys whose value is always a single scalar.  When a model nests a wrapper
+# ({"command": {"input": {"command": "ls"}}}) under one of these, unwrap it.
+_SCALAR_TOOL_ARGUMENTS = frozenset({
+    "command", "path", "query", "url", "name", "expression", "sql", "question",
+    "cwd", "symbol", "window",
+})
+
+
+def _unwrap_nested_argument(tool_id: str, result: dict) -> dict:
+    """Unwrap a wrapper dict nested inside a single scalar argument.
+
+    A model that misreads the action envelope sometimes sends
+    ``{"command": {"input": {"command": "ls"}}}``.  The outer key was right
+    but the value is another copy of the envelope; running ``str(dict)`` as a
+    shell command would execute a Python repr.  Only scalar keys are touched
+    and only when the inner object clearly repeats the same key or one of the
+    input wrappers.
+    """
+    for _pass in range(3):
+        changed = False
+        for key in list(result):
+            if key not in _SCALAR_TOOL_ARGUMENTS:
+                continue
+            inner = result.get(key)
+            for _depth in range(3):
+                if not isinstance(inner, dict):
+                    break
+                if key in inner and len(inner) == 1:
+                    inner = inner[key]
+                    continue
+                wrappers = [name for name in _INPUT_WRAPPER_KEYS if name in inner]
+                if len(inner) == 1 and wrappers:
+                    inner = inner[wrappers[0]]
+                    continue
+                if len(inner) == 1:
+                    only_key, only = next(iter(inner.items()))
+                    if isinstance(only, dict):
+                        inner = only
+                        continue
+                    if only_key in {"value", "text", "string"} and isinstance(only, str):
+                        inner = only
+                        continue
+                break
+            if isinstance(inner, str) and result.get(key) is not inner:
+                result[key] = inner
+                changed = True
+        if not changed:
+            break
+    return result
 
 
 def _lexical_path(value) -> str:
@@ -599,6 +765,188 @@ def _seconds_argument(value, default: float, maximum: float, label: str) -> floa
     if not math.isfinite(seconds):
         raise ToolError(f"{label} must be a finite number of seconds")
     return max(1.0, min(maximum, seconds))
+
+
+def _read_budget(value) -> int:
+    """Per-call character budget for file.read (default 3,600, up to 20,000)."""
+    if value in (None, ""):
+        return READ_CHUNK_CHARS
+    try:
+        budget = int(float(clean_tool_text(str(value)).strip()))
+    except (TypeError, ValueError, OverflowError):
+        return READ_CHUNK_CHARS
+    return max(200, min(MAX_READ_CHUNK_CHARS, budget))
+
+
+def _read_spans(value) -> list[tuple[int, int]]:
+    """Normalised (start, end) pairs from a file.read ranges argument."""
+    if value in (None, "", []):
+        return []
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError) as error:
+            raise ToolError(
+                "file.read ranges must be a list of [start_line, end_line] pairs") from error
+    if isinstance(value, dict):
+        value = value.get("ranges") or []
+    if not isinstance(value, list) or not value:
+        raise ToolError("file.read ranges must be a list of [start_line, end_line] pairs")
+    if len(value) > MAX_READ_RANGES:
+        raise ToolError(f"file.read accepts at most {MAX_READ_RANGES} ranges")
+    spans: list[tuple[int, int]] = []
+    for item in value:
+        if isinstance(item, dict):
+            raw_start = item.get("start_line", item.get("start", 1))
+            raw_end = item.get("end_line", item.get("end", raw_start))
+        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+            raw_start, raw_end = item[0], item[1]
+        else:
+            raise ToolError("Each file.read range must be [start_line, end_line]")
+        try:
+            start = int(raw_start)
+            end = int(raw_end)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ToolError("file.read range lines must be integers") from error
+        if start < 1 or end < start:
+            raise ToolError("file.read ranges need 1 <= start_line <= end_line")
+        spans.append((start, end))
+    return spans
+
+
+def vision_configuration(config=None) -> dict:
+    """Whether vision.analyze has an endpoint and model, without exposing keys."""
+    cfg = config if isinstance(config, dict) else {}
+    endpoint = str(cfg.get("endpoint") or os.environ.get(
+        "MARIANA_VISION_ENDPOINT", "")).strip()
+    model = str(cfg.get("model") or os.environ.get(
+        "MARIANA_VISION_MODEL", "")).strip()
+    key_env = str(cfg.get("api_key_env") or os.environ.get(
+        "MARIANA_VISION_KEY_ENV", "OPENAI_API_KEY")).strip()
+    return {
+        "configured": bool(endpoint and model),
+        "model": model,
+        "has_api_key": bool(key_env and os.environ.get(key_env)),
+        "key_env": key_env,
+    }
+
+
+def visual_environment() -> dict:
+    """Cheap, secret-free probe of how an agent can see pixels on this host."""
+    import platform
+
+    capture_names = ("import", "magick", "xwd", "grim", "wayshot", "gnome-screenshot",
+                     "spectacle", "scrot", "maim", "flameshot", "screencapture")
+    helper_names = ("xprop", "xdotool", "wmctrl", "hyprctl", "swaymsg", "i3-msg",
+                    "kdotool", "slurp", "gdbus", "osascript", "powershell", "pwsh",
+                    "convert", "tesseract")
+    tools = {name: bool(shutil.which(name)) for name in (*capture_names, *helper_names)}
+    pillow = importlib.util.find_spec("PIL") is not None
+    vision = vision_configuration()
+    system = platform.system()
+    x11 = bool(os.environ.get("DISPLAY"))
+    wayland = bool(os.environ.get("WAYLAND_DISPLAY")) or str(
+        os.environ.get("XDG_SESSION_TYPE") or "").strip().lower() == "wayland"
+    if system == "Darwin":
+        session = "macos"
+    elif system == "Windows":
+        session = "windows"
+    elif wayland:
+        session = "wayland"
+    elif x11:
+        session = "x11"
+    else:
+        session = "headless"
+    capture_tools = [name for name in capture_names if tools.get(name)]
+    methods: list[str] = []
+    window_capture = False
+    region_capture = False
+    if system == "Darwin":
+        if tools.get("screencapture"):
+            methods += ["screencapture", "screencapture-window", "screencapture-region"]
+            window_capture = region_capture = True
+    elif system == "Windows":
+        if pillow:
+            methods += ["pillow", "pillow-window", "pillow-region"]
+            window_capture = region_capture = True
+        if tools.get("powershell") or tools.get("pwsh"):
+            methods.append("powershell")
+            region_capture = True
+    elif session == "wayland":
+        geometry_helpers = bool(
+            tools.get("hyprctl") or tools.get("swaymsg") or tools.get("i3-msg")
+            or tools.get("kdotool"))
+        if tools.get("grim"):
+            methods.append("grim")
+            region_capture = True
+            if geometry_helpers:
+                methods.append("grim-window")
+                window_capture = True
+        if tools.get("wayshot"):
+            methods.append("wayshot")
+        if tools.get("gnome-screenshot"):
+            methods += ["gnome-screenshot", "gnome-screenshot-window"]
+            window_capture = True
+        if tools.get("spectacle"):
+            methods += ["spectacle", "spectacle-window", "spectacle-region"]
+            window_capture = region_capture = True
+        if x11 and (tools.get("import") or tools.get("magick")):
+            methods += ["import-root", "import-window"]
+            window_capture = True
+        if tools.get("gdbus"):
+            methods.append("portal")
+    elif session == "x11":
+        if tools.get("import") or tools.get("magick"):
+            methods += ["import-root", "import-window", "import-region"]
+            window_capture = region_capture = True
+        if tools.get("scrot"):
+            methods += ["scrot", "scrot-active", "scrot-region"]
+            window_capture = region_capture = True
+        if tools.get("maim"):
+            methods += ["maim", "maim-window", "maim-region"]
+            window_capture = region_capture = True
+        if tools.get("gnome-screenshot"):
+            methods += ["gnome-screenshot", "gnome-screenshot-window"]
+            window_capture = True
+        if tools.get("spectacle"):
+            methods += ["spectacle", "spectacle-window", "spectacle-region"]
+            window_capture = region_capture = True
+        if tools.get("xwd") and (tools.get("convert") or tools.get("magick")):
+            methods.append("xwd")
+    if pillow and session != "headless":
+        methods.append("pillow")
+    methods = list(dict.fromkeys(methods))
+    available = bool(methods)
+    hint = ""
+    if session == "headless":
+        hint = ("No display session (DISPLAY and WAYLAND_DISPLAY are unset); use "
+                "browser.screenshot for web pages or run inside a graphical session.")
+    elif system == "Darwin" and not available:
+        hint = "Install the Xcode command line tools for screencapture or install Pillow."
+    elif not available:
+        hint = ("Install ImageMagick (import), scrot, maim or grim/gnome-screenshot/"
+                "spectacle, or Pillow for screen capture.")
+    return {
+        "platform": system,
+        "session": session,
+        "display": {"x11": x11, "wayland": wayland, "session": session},
+        "screenshot": {
+            "tools": capture_tools,
+            "pillow": pillow,
+            "available": available,
+            "methods": methods,
+            "window_capture": window_capture,
+            "region_capture": region_capture,
+            "ability": "screen.capture",
+            "hint": hint,
+        },
+        "image_analysis": {"pillow": pillow, "ocr": tools.get("tesseract", False)},
+        "vision": {
+            "configured": vision["configured"],
+            "model": vision["model"],
+            "has_api_key": vision["has_api_key"],
+        },
+    }
 
 
 def _capture_stream(stream, captured: list,
@@ -656,13 +1004,94 @@ def _bounded_output(text: str, limit: int = MAX_OUTPUT_CHARS):
     return value[:head] + marker + (value[-tail:] if tail else ""), True
 
 
-def normalise_tool_arguments(tool_id: str, arguments) -> dict:
+_INPUT_WRAPPER_KEYS = ("input", "arguments", "args", "parameters", "payload")
+
+
+def _wrapped_input_object(value) -> dict | None:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        text = clean_tool_text(value).strip()
+        if text[:1] in {"{", "["}:
+            try:
+                parsed = json.loads(text)
+            except (TypeError, ValueError):
+                return None
+            if isinstance(parsed, dict):
+                return parsed
+    return None
+
+
+def _explicit_tool_keys(tool_id: str, params=None) -> set[str]:
+    keys: set[str] = set()
+    for field in params if isinstance(params, list) else []:
+        if isinstance(field, dict) and field.get("key"):
+            keys.add(str(field["key"]))
+    meta = ABILITY_TYPES.get(tool_id)
+    if isinstance(meta, dict):
+        for field in meta.get("params", []) or []:
+            if isinstance(field, dict) and field.get("key"):
+                keys.add(str(field["key"]))
+    keys.update(_REQUIRED_TOOL_INPUTS.get(tool_id, ()))
+    return keys
+
+
+def _declared_tool_keys(tool_id: str, params=None) -> set[str]:
+    keys = _explicit_tool_keys(tool_id, params)
+    for canonical, spellings in _TOOL_ALIASES.get(tool_id, {}).items():
+        keys.add(canonical)
+        keys.update(str(item) for item in spellings)
+    primary = _TOOL_PRIMARY_ARGUMENT.get(tool_id)
+    if primary:
+        keys.add(primary)
+    return keys
+
+
+def _unwrap_input_wrappers(tool_id: str, result: dict, params=None) -> dict:
+    """Unwrap arguments a model or provider nested under input/arguments.
+
+    Native tool calls and some prompted replies wrap the real keys in one more
+    ``{"input": {...}}`` object (or ``arguments``/``args``/``parameters``).
+    Unwrap only when the wrapper is not a real parameter of the tool, so a
+    legitimate free-form ``params`` key or an external tool's own ``input``
+    parameter keeps its value.
+    """
+    explicit = _explicit_tool_keys(tool_id, params)
+    declared = _declared_tool_keys(tool_id, params)
+    known = set(declared)
+    for _ in range(3):
+        changed = False
+        for key in _INPUT_WRAPPER_KEYS:
+            if key not in result or key in explicit:
+                continue
+            inner = _wrapped_input_object(result.get(key))
+            if inner is None:
+                continue
+            shared = bool(set(inner) & known)
+            # A wrapper spelling that is also an alias (http.fetch payload ->
+            # body, sqlite.query parameters -> params) is only a wrapper when
+            # its inner object contains a key the tool actually understands.
+            if key in declared and not shared:
+                continue
+            outer = {name: value for name, value in result.items() if name != key}
+            if outer and known and not shared:
+                continue
+            result = {**inner, **outer}
+            changed = True
+            break
+        if not changed:
+            break
+    return result
+
+
+def normalise_tool_arguments(tool_id: str, arguments, params=None) -> dict:
     """Map the argument spellings models use onto the ability's real keys.
 
-    A missing ``file_path`` or a camelCase ``startLine`` is a model habit, not a
-    tool failure.  Normalising here also lets the read cache deduplicate calls
-    that were semantically identical but spelled differently, and makes the IDE,
-    the flow runtime and the swarm behave the same way.
+    A missing ``file_path``, a camelCase ``startLine`` or an extra ``input``
+    wrapper around the real keys is a model habit, not a tool failure.
+    Normalising here also lets the read cache deduplicate calls that were
+    semantically identical but spelled differently, and makes the IDE, the flow
+    runtime and the swarm behave the same way.
     """
     if isinstance(arguments, str):
         text = clean_tool_text(arguments).strip()
@@ -680,6 +1109,8 @@ def normalise_tool_arguments(tool_id: str, arguments) -> dict:
     if not isinstance(arguments, dict):
         arguments = {"input": arguments}
     result = clean_tool_value(dict(arguments))
+    result = _unwrap_input_wrappers(tool_id, result, params)
+    result = _unwrap_nested_argument(tool_id, result)
     key_lookup = {re.sub(r"[-_\s]", "", str(key)).lower(): key for key in result}
     for canonical, spellings in _TOOL_ALIASES.get(tool_id, {}).items():
         if canonical in result:
@@ -727,6 +1158,11 @@ def normalise_tool_arguments(tool_id: str, arguments) -> dict:
                 result[key] = True
             elif text in {"0", "false", "no", "off"}:
                 result[key] = False
+    if tool_id == "file.read" and "ranges" in result and isinstance(result["ranges"], str):
+        try:
+            result["ranges"] = json.loads(result["ranges"])
+        except (TypeError, ValueError):
+            pass
     if tool_id == "file.read" and "limit" in result and "end_line" not in result:
         start = result.get("start_line", 1)
         if not isinstance(start, int) or start < 1:
@@ -775,6 +1211,32 @@ def required_arguments(tool_id: str) -> tuple[str, ...]:
     return _REQUIRED_TOOL_INPUTS.get(tool_id, ())
 
 
+def format_tool_inputs(tool_id: str, params=None, fallback: str = "") -> str:
+    """Model-facing input keys with required keys marked ``(required)``."""
+    keys: list[str] = []
+    for field in params if isinstance(params, list) else []:
+        if isinstance(field, dict):
+            key = str(field.get("key") or "").strip()
+            if key and key not in keys:
+                keys.append(key)
+    if not keys:
+        meta = ABILITY_TYPES.get(tool_id) or {}
+        for field in meta.get("params", []) or []:
+            if isinstance(field, dict):
+                key = str(field.get("key") or "").strip()
+                if key and key not in keys:
+                    keys.append(key)
+    if not keys:
+        return fallback or "none"
+    required = set(required_arguments(tool_id))
+    required.update(_PROMPT_REQUIRED_INPUTS.get(tool_id, ()))
+    for field in params if isinstance(params, list) else []:
+        if (isinstance(field, dict) and field.get("required") is True
+                and field.get("key")):
+            required.add(str(field["key"]))
+    return ", ".join(f"{key} (required)" if key in required else key for key in keys)
+
+
 def describe_abilities() -> dict:
     return ABILITY_TYPES
 
@@ -783,7 +1245,9 @@ def execute_ability(ability: dict, node_input, context: dict, root: Path,
                     dry_run: bool = False, files_root: Path | None = None,
                     cancelled=None, deny: list[str | Path] | None = None,
                     os_access: bool = False, permissions: dict | None = None,
-                    confirm=None, on_output=None, browser=None) -> dict:
+                    confirm=None, on_output=None, browser=None,
+                    env_allow=None, network_allow=None, network_deny=None,
+                    on_http=None, memory_mb: int = 0, cpu_seconds: int = 0) -> dict:
     """Run one granted ability.
 
     ``root`` is the Studio root; files, memory and the shell are confined to
@@ -819,14 +1283,27 @@ def execute_ability(ability: dict, node_input, context: dict, root: Path,
             primary = _TOOL_PRIMARY_ARGUMENT.get(ability_type)
             if primary:
                 params.setdefault(primary, node_input)
+    configured = ability.get("config") or {}
     if ability_type in {"http.fetch", "news.headlines", "web.search", "browser.fetch", "browser.act",
                        "browser.screenshot", "browser.dom", "browser.eval",
                        "browser.context", "browser.session", "vision.analyze",
                        "download.fetch"}:
         # Network reach is an author decision, never something a model can widen per call.
         params["allow_private"] = (
-            _truthy((ability.get("config") or {}).get("allow_private"), False) or os_access
+            _truthy(configured.get("allow_private"), False) or os_access
         )
+        # Host policies come from the server/workspace policy, never model input.
+        for key, value in (("network_allow", network_allow), ("network_deny", network_deny)):
+            source = value if value is not None else configured.get(key)
+            if source:
+                params[key] = [str(item) for item in source][:128]
+            else:
+                params.pop(key, None)
+    env_source = env_allow if env_allow is not None else configured.get("env_allow")
+    if env_source:
+        params["env_allow"] = [str(item) for item in env_source][:128]
+    else:
+        params.pop("env_allow", None)
     missing = missing_required_arguments(ability_type, params)
     if (missing and browser is not None
             and ability_type in {"browser.fetch", "browser.act", "browser.screenshot"}):
@@ -867,9 +1344,20 @@ def execute_ability(ability: dict, node_input, context: dict, root: Path,
                           else reason or "The user denied this tool call."),
                 "permission": CONFIRM,
             }
+    try:
+        limit_memory = max(0, min(1_048_576, int(
+            memory_mb or configured.get("memory_mb") or 0)))
+        limit_cpu = max(0, min(86_400, int(
+            cpu_seconds or configured.get("cpu_seconds") or 0)))
+    except (TypeError, ValueError):
+        limit_memory, limit_cpu = 0, 0
     runner = _AbilityRunner(root, dry_run, files_root=files_root, cancelled=cancelled,
                             deny=deny, os_access=os_access, on_output=on_output,
-                            browser=browser)
+                            browser=browser, env_allow=params.get("env_allow"),
+                            network_allow=params.get("network_allow"),
+                            network_deny=params.get("network_deny"),
+                            on_http=on_http, memory_mb=limit_memory,
+                            cpu_seconds=limit_cpu)
     result = getattr(runner, ability_type.replace(".", "_"))(params, context)
     result.setdefault("ability", ability.get("id"))
     result.setdefault("type", ability_type)
@@ -1159,7 +1647,10 @@ def _guarded_connection(base, allow_private: bool):
 class _AbilityRunner:
     def __init__(self, root: Path, dry_run: bool, files_root: Path | None = None,
                  cancelled=None, deny: list[str | Path] | None = None,
-                 os_access: bool = False, on_output=None, browser=None):
+                 os_access: bool = False, on_output=None, browser=None,
+                 env_allow=None, network_allow=None, network_deny=None, on_http=None,
+                 memory_mb: int = 0, cpu_seconds: int = 0):
+        self.project_root = Path(root).resolve()  # <root> (Studio project root)
         self.root = ensure_workspace(root)  # <root>/agent-workspace
         self.files = (Path(files_root).resolve() if files_root
                       else self.root / "files")
@@ -1170,12 +1661,65 @@ class _AbilityRunner:
         self.os_access = bool(os_access)
         self.on_output = on_output
         self.browser = browser
+        self.env_allow = [str(item) for item in (env_allow or []) if str(item).strip()][:128]
+        self.network_allow = [str(item).lower().strip() for item in (network_allow or [])
+                              if str(item).strip()][:128]
+        self.network_deny = [str(item).lower().strip() for item in (network_deny or [])
+                             if str(item).strip()][:128]
+        self.on_http = on_http
+        self.memory_mb = max(0, int(memory_mb or 0))
+        self.cpu_seconds = max(0, int(cpu_seconds or 0))
+
+    def _resource_preexec(self):
+        """Apply configured POSIX CPU/memory limits to one child process."""
+        if os.name != "posix" or (not self.memory_mb and not self.cpu_seconds):
+            return None
+        memory = self.memory_mb
+        cpu = self.cpu_seconds
+
+        def apply_limits() -> None:
+            try:
+                import resource
+            except ImportError:  # pragma: no cover - platform without resource
+                return
+            if cpu and hasattr(resource, "RLIMIT_CPU"):
+                try:
+                    resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
+                except (ValueError, OSError):
+                    pass
+            if memory and hasattr(resource, "RLIMIT_AS"):
+                limit = memory * 1024 * 1024
+                try:
+                    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+                except (ValueError, OSError):
+                    pass
+
+        return apply_limits
+
+    def _emit_http(self, method: str, url: str, status: int, headers, body,
+                   started: float) -> None:
+        """Report one completed HTTP exchange to an optional capture callback."""
+        if self.on_http is None:
+            return
+        try:
+            self.on_http({
+                "method": str(method or "GET").upper()[:16],
+                "url": str(url or "")[:4_000],
+                "status": int(status or 0),
+                "headers": headers if isinstance(headers, (dict, list)) else {},
+                "body": body if isinstance(body, (str, bytes)) else "",
+                "duration_ms": max(0.0, (time.monotonic() - started) * 1000.0),
+            })
+        except Exception:  # noqa: BLE001 - capture must never affect the request
+            pass
 
     def _panel_guard(self, allow_private: bool):
-        """The URL check for private-address access, shared with the panel."""
-        if allow_private:
-            return None
-        return lambda target: self._validate_public_url(target, False)
+        """The URL check for private-address access, shared with the panel.
+
+        The network allow/deny policy applies even when private addresses are
+        permitted, so this validator always stays installed.
+        """
+        return lambda target: self._validate_public_url(target, bool(allow_private))
 
     def _denied(self, path: Path) -> bool:
         for private in self.deny:
@@ -1389,6 +1933,7 @@ class _AbilityRunner:
         timeout = _seconds_argument(params.get("timeout"), 15.0, 30.0, "http.fetch timeout")
         allow_private = _truthy(params.get("allow_private"), False)
         self._validate_public_url(url, allow_private, resolve=not self.dry_run)
+        started = time.monotonic()
         if self.dry_run:
             extract_text = str(params.get("extract") or "raw").lower() == "text"
             result = {
@@ -1425,6 +1970,11 @@ class _AbilityRunner:
                 content_type = response.headers.get("Content-Type", "")
         except urllib.error.HTTPError as error:
             body_text = error.read(MAX_HTTP_BYTES).decode("utf-8", errors="replace")
+            try:
+                error_headers = dict(error.headers.items()) if error.headers else {}
+            except (AttributeError, TypeError):
+                error_headers = {}
+            self._emit_http(method, url, error.code, error_headers, body_text, started)
             return {
                 "ok": False, "status": error.code, "url": url,
                 "body": body_text[:MAX_OUTPUT_CHARS], "error": f"HTTP {error.code}",
@@ -1435,6 +1985,7 @@ class _AbilityRunner:
             raise ToolError("HTTP request timed out") from error
         truncated = len(raw) > MAX_HTTP_BYTES
         text = raw[:MAX_HTTP_BYTES].decode("utf-8", errors="replace")
+        self._emit_http(method, url, status, response_headers, text, started)
         result = {
             "ok": 200 <= status < 400, "status": status, "url": url,
             "headers": response_headers, "body": text, "truncated": truncated,
@@ -1692,6 +2243,7 @@ class _AbilityRunner:
                      "--dump-dom", url],
                     capture_output=True, text=True, encoding="utf-8",
                     errors="replace", timeout=timeout, stdin=subprocess.DEVNULL,
+                    env=self._shell_environment(),
                 )
             except (OSError, subprocess.TimeoutExpired) as failure:
                 raise ToolError(f"Headless browser failed: {failure}") from failure
@@ -1755,14 +2307,11 @@ class _AbilityRunner:
         can fetch ``http://169.254.169.254/`` after load.  A Playwright route
         handler sees each request before it leaves the browser.
         """
-        if allow_private:
-            return
-
         def handler(route):
             url = str(getattr(route.request, "url", "") or "")
             if url.startswith(("http://", "https://")):
                 try:
-                    self._validate_public_url(url, False)
+                    self._validate_public_url(url, bool(allow_private))
                 except ToolError:
                     route.abort()
                     return
@@ -2007,8 +2556,14 @@ class _AbilityRunner:
             result.update(coding.analyze_image(path, ocr=_truthy(params.get("ocr"), False)))
         except OSError as failure:
             result["error"] = f"Screenshot saved but could not be analysed: {failure}"
-        result.setdefault("hint", ("Use image.inspect for local analysis, or vision.analyze "
-                                   "with a multimodal endpoint to ask a question about it."))
+        vision = vision_configuration()
+        if vision["configured"]:
+            hint = ("Use image.inspect for local analysis, or vision.analyze to ask a "
+                    "question about it.")
+        else:
+            hint = ("Use image.inspect for local analysis; no vision endpoint is "
+                    "configured on this server.")
+        result.setdefault("hint", hint)
         return result
 
     def browser_act(self, params: dict, context: dict) -> dict:
@@ -2259,6 +2814,7 @@ class _AbilityRunner:
                  f"--screenshot={path}", f"--window-size={width},{height}", url],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
                 timeout=timeout, stdin=subprocess.DEVNULL,
+                env=self._shell_environment(),
             )
         except (OSError, subprocess.TimeoutExpired) as failure:
             raise ToolError(f"Headless browser failed: {failure}") from failure
@@ -2525,6 +3081,7 @@ class _AbilityRunner:
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
             raise ToolError("URL must be a full http(s) URL")
         host = parsed.hostname.lower().rstrip(".")
+        self._check_network_policy(host, port)
         if host in PRIVATE_BLOCKLIST:
             raise ToolError("Cloud metadata addresses are always blocked")
         try:
@@ -2549,9 +3106,40 @@ class _AbilityRunner:
                     "Private addresses are blocked; set allow_private on this ability to opt in"
                 )
 
+    @staticmethod
+    def _host_pattern_match(host: str, pattern: str) -> bool:
+        host = str(host or "").lower().rstrip(".")
+        pattern = str(pattern or "").lower().strip().rstrip(".")
+        if not host or not pattern:
+            return False
+        if pattern.startswith("*."):
+            suffix = pattern[1:]
+            return host.endswith(suffix) and len(host) > len(suffix)
+        return host == pattern
+
+    def _check_network_policy(self, host: str, port: int) -> None:
+        """Enforce the workspace's host allow/deny lists before any fetch."""
+        if not self.network_allow and not self.network_deny:
+            return
+        for pattern in self.network_deny:
+            host_pattern, _, port_pattern = pattern.partition(":")
+            if self._host_pattern_match(host, host_pattern) and (
+                    not port_pattern or str(port) == port_pattern):
+                raise ToolError(f"Network policy blocks host {host}")
+        if self.network_allow:
+            for pattern in self.network_allow:
+                host_pattern, _, port_pattern = pattern.partition(":")
+                if self._host_pattern_match(host, host_pattern) and (
+                        not port_pattern or str(port) == port_pattern):
+                    return
+            raise ToolError(
+                f"Network policy allows only: {', '.join(self.network_allow[:8])}")
+
     def _stream_read(self, path: Path, relative: str, start: int, end: int,
-                     encoding: str = "utf-8") -> dict:
+                     encoding: str = "utf-8",
+                     budget: int = READ_CHUNK_CHARS) -> dict:
         """Read a large file line by line, never loading it into memory."""
+        budget = max(200, min(MAX_READ_CHUNK_CHARS, int(budget or READ_CHUNK_CHARS)))
         selected: list[str] = []
         used = 0
         midline = False
@@ -2566,19 +3154,19 @@ class _AbilityRunner:
                     if number > end:
                         has_more = True
                         break
-                    if not selected and len(line) > READ_CHUNK_CHARS:
-                        selected.append(line[:READ_CHUNK_CHARS])
+                    if not selected and len(line) > budget:
+                        selected.append(line[:budget])
                         midline = True
                         has_more = True
                         included_end = number
                         break
-                    if selected and used + len(line) > READ_CHUNK_CHARS:
+                    if selected and used + len(line) > budget:
                         has_more = True
                         break
                     selected.append(line)
                     used += len(line)
                     included_end = number
-                    if used >= READ_CHUNK_CHARS:
+                    if used >= budget:
                         has_more = True
                         break
         except OSError as error:
@@ -2605,6 +3193,79 @@ class _AbilityRunner:
                 "the rest instead of re-reading the same line."
             )
         return result
+
+    @staticmethod
+    def _ranges_result(relative: str, chunks: list[dict], size: int,
+                       digest: str | None, total_lines: int | None,
+                       truncated: bool) -> dict:
+        parts = []
+        multi = len(chunks) > 1
+        for chunk in chunks:
+            body = chunk["content"]
+            if multi:
+                body = (f"--- {relative} lines {chunk['start_line']}-{chunk['end_line']} ---\n"
+                        + body)
+            parts.append(body)
+        first = chunks[0] if chunks else {"start_line": 1, "end_line": 0}
+        last = chunks[-1] if chunks else first
+        result = {
+            "path": relative, "content": "".join(parts),
+            "start_line": first["start_line"], "end_line": last["end_line"],
+            "total_lines": total_lines,
+            "ranges": [{"start_line": item["start_line"], "end_line": item["end_line"]}
+                       for item in chunks],
+            "truncated": truncated, "bytes": size, "sha256": digest,
+        }
+        if any(item.get("midline") for item in chunks):
+            result["content_cut_midline"] = True
+            result["hint"] = ("A requested line is longer than the read budget; use "
+                              "file.search to inspect the rest of that line.")
+        elif truncated:
+            result["hint"] = ("Some ranges reached the end of the file or the read budget; "
+                              "request a narrower range or pass a larger max_chars.")
+        return result
+
+    def _stream_read_ranges(self, path: Path, relative: str, spans, encoding: str,
+                            budget: int, size: int) -> dict:
+        """Read several line spans from a large file in one pass."""
+        codec = "utf-16" if encoding in {"utf-16-le", "utf-16-be"} else encoding
+        max_end = max(end for _start, end in spans)
+        collected: dict[int, list[str]] = {index: [] for index in range(len(spans))}
+        used = 0
+        truncated = False
+        try:
+            with path.open("r", encoding=codec, errors="replace", newline="") as handle:
+                for number, line in enumerate(handle, 1):
+                    if number > max_end:
+                        break
+                    for index, (start, end) in enumerate(spans):
+                        if not (start <= number <= end):
+                            continue
+                        if used + len(line) > budget:
+                            truncated = True
+                            break
+                        collected[index].append(line)
+                        used += len(line)
+                    if truncated:
+                        break
+        except OSError as error:
+            raise ToolError(f"Cannot read {relative}: {error}") from error
+        chunks = []
+        for index, (start, end) in enumerate(spans):
+            lines_out = collected[index]
+            if lines_out and lines_out[0].startswith("\ufeff"):
+                lines_out[0] = lines_out[0][1:]
+            if not lines_out:
+                chunks.append({"start_line": start, "end_line": start,
+                               "content": "", "clipped": True})
+                continue
+            actual_end = start + len(lines_out) - 1
+            chunks.append({"start_line": start, "end_line": actual_end,
+                           "content": "".join(lines_out),
+                           "clipped": actual_end < end})
+        return self._ranges_result(
+            relative, chunks, size, None, None,
+            truncated or any(chunk.get("clipped") for chunk in chunks))
 
     def file_read(self, params: dict, context: dict) -> dict:
         path = self._sandbox_path(str(params.get("path") or params.get("input") or ""))
@@ -2644,6 +3305,7 @@ class _AbilityRunner:
                     sample = handle.read(65_536)
                 result.update(coding.image_dimensions(sample, info["mime"]))
             return result
+        budget = _read_budget(params.get("max_chars"))
         try:
             start = max(1, int(params.get("start_line") or 1))
         except (TypeError, ValueError, OverflowError):
@@ -2652,6 +3314,28 @@ class _AbilityRunner:
             end = int(params.get("end_line") or start + READ_CHUNK_LINES - 1)
         except (TypeError, ValueError, OverflowError):
             end = start + READ_CHUNK_LINES - 1
+        symbol = str(params.get("symbol") or "").strip()
+        ranges = _read_spans(params.get("ranges"))
+        if symbol and ranges:
+            raise ToolError("file.read accepts ranges or symbol, not both")
+        if symbol:
+            outlined = coding.outline_file(path)
+            if not outlined.get("ok"):
+                raise ToolError(outlined.get("error") or f"Cannot outline {relative}")
+            symbols = [item for item in outlined.get("symbols") or []
+                       if isinstance(item, dict)]
+            wanted = symbol.lower()
+            exact = [item for item in symbols
+                     if str(item.get("name") or "").lower() == wanted]
+            loose = [item for item in symbols
+                     if wanted in str(item.get("name") or "").lower()]
+            match = (exact or loose or [None])[0]
+            if match is None:
+                names = ", ".join(str(item.get("name")) for item in symbols[:12]) or "none"
+                raise ToolError(
+                    f"No symbol matching {symbol!r} in {relative}; available symbols: {names}")
+            start = max(1, int(match.get("line") or 1))
+            end = max(start, int(match.get("end_line") or (start + READ_CHUNK_LINES - 1)))
         end = max(start, end)
         file_encoding = "utf-8"
         if bom_encoding == "utf-8-sig":
@@ -2659,7 +3343,11 @@ class _AbilityRunner:
         elif bom_encoding.startswith("utf-16"):
             file_encoding = "utf-16"
         if size > MAX_READ_STREAM_BYTES:
-            return self._stream_read(path, relative, start, end, encoding=file_encoding)
+            if ranges:
+                return self._stream_read_ranges(path, relative, ranges, file_encoding,
+                                                budget, size)
+            return self._stream_read(path, relative, start, end, encoding=file_encoding,
+                                     budget=budget)
         codec = (("utf-16" if bom_encoding.startswith("utf-16") else bom_encoding)
                  if bom_encoding else "utf-8")
         decoded, _ = read_text_cached(
@@ -2667,13 +3355,60 @@ class _AbilityRunner:
             accept=lambda value: (b"\x00" not in value[:4096]
                                   or bool(coding.text_encoding(value[:4]))))
         if decoded is None:
-            return self._stream_read(path, relative, start, end, encoding=file_encoding)
+            if ranges:
+                return self._stream_read_ranges(path, relative, ranges, file_encoding,
+                                                budget, size)
+            return self._stream_read(path, relative, start, end, encoding=file_encoding,
+                                     budget=budget)
         total = decoded.total_lines
         digest = decoded.sha256
         if total == 0:
             return {"path": relative, "content": "", "start_line": 1,
                     "end_line": 0, "total_lines": 0, "truncated": False,
                     "bytes": size, "sha256": digest}
+        if ranges:
+            chunks = []
+            remaining = budget
+            truncated = False
+            for index, (span_start, span_end) in enumerate(ranges):
+                if span_start > total:
+                    chunks.append({"start_line": span_start, "end_line": total,
+                                   "content": "", "clipped": True})
+                    truncated = True
+                    continue
+                s = max(1, min(span_start, total))
+                e = max(s, min(total, span_end))
+                lines_out: list[str] = []
+                used = 0
+                midline = False
+                for line_no in range(s - 1, e):
+                    line = decoded.line(line_no + 1)
+                    if not lines_out and len(line) > remaining:
+                        lines_out.append(line[:remaining])
+                        midline = True
+                        break
+                    if lines_out and used + len(line) > remaining:
+                        break
+                    lines_out.append(line)
+                    used += len(line)
+                    if used >= remaining:
+                        break
+                body = "".join(lines_out)
+                remaining = max(0, remaining - len(body))
+                actual_end = s + len(lines_out) - 1 if lines_out else s
+                if midline:
+                    actual_end = s
+                clipped = actual_end < e
+                if clipped or midline:
+                    truncated = True
+                chunks.append({"start_line": s, "end_line": actual_end,
+                               "content": body, "midline": midline,
+                               "clipped": clipped})
+                if remaining <= 0:
+                    if index < len(ranges) - 1:
+                        truncated = True
+                    break
+            return self._ranges_result(relative, chunks, size, digest, total, truncated)
         if start > total:
             return {"path": relative, "content": "", "start_line": start,
                     "end_line": total, "total_lines": total, "truncated": False,
@@ -2687,17 +3422,17 @@ class _AbilityRunner:
         midline = False
         for index in range(start - 1, end):
             line = decoded.line(index + 1)
-            if not selected and len(line) > READ_CHUNK_CHARS:
+            if not selected and len(line) > budget:
                 # One generated line can exceed the whole read budget.  Return its
                 # prefix and say so, instead of pretending the rest was delivered.
-                selected.append(line[:READ_CHUNK_CHARS])
+                selected.append(line[:budget])
                 midline = True
                 break
-            if selected and used + len(line) > READ_CHUNK_CHARS:
+            if selected and used + len(line) > budget:
                 break
             selected.append(line)
             used += len(line)
-            if used >= READ_CHUNK_CHARS:
+            if used >= budget:
                 break
         body = "".join(selected)
         included_end = start + len(selected) - 1 if selected else start
@@ -2777,8 +3512,15 @@ class _AbilityRunner:
             raise ToolError(f"Cannot read {self._relative(path)}: {failure}") from failure
         result["path"] = self._relative(path)
         result["kind"] = "image"
-        result.setdefault("hint", "Ask vision.analyze about it when a multimodal endpoint "
-                                  "is configured, or use the local analysis above.")
+        vision = vision_configuration()
+        if vision["configured"]:
+            hint = ("Ask vision.analyze about it; a vision endpoint is configured"
+                    + (f" ({vision['model']})" if vision.get("model") else "") + ".")
+        else:
+            hint = ("No vision endpoint is configured (set MARIANA_VISION_ENDPOINT and "
+                    "MARIANA_VISION_MODEL or configure the ability); use this local "
+                    "analysis or attach the image to the conversation.")
+        result.setdefault("hint", hint)
         return result
 
     def _check_expected_hash(self, path: Path, expected, data: bytes | None = None) -> None:
@@ -2990,6 +3732,48 @@ class _AbilityRunner:
             "sha256": hashlib.sha256(encoded).hexdigest(),
         }
 
+    def _excluded_git_path(self, relative) -> bool:
+        """Whether a Git-reported path is ignored or denied by workspace policy."""
+        value = str(relative or "").replace("\\", "/").strip()
+        if not value:
+            return False
+        if any(part in IGNORED_DIRS for part in value.split("/")):
+            return True
+        if not self.deny:
+            return False
+        try:
+            return self._denied(self.files / value)
+        except (OSError, ValueError):
+            return True
+
+    def _filter_git_diff(self, output: str) -> str:
+        """Drop diff blocks whose file is hidden by ignores or a deny rule."""
+        if not output:
+            return output
+        kept: list[str] = []
+        block: list[str] = []
+        hidden = False
+
+        def flush() -> None:
+            nonlocal block, hidden
+            if block and not hidden:
+                kept.extend(block)
+            block = []
+            hidden = False
+
+        for line in output.splitlines(keepends=True):
+            if line.startswith("diff --git "):
+                flush()
+                block = [line]
+                match = re.match(r"diff --git a/(.*?) b/(.*?)\s*$", line)
+                if match:
+                    hidden = any(self._excluded_git_path(path)
+                                 for path in match.groups())
+                continue
+            block.append(line)
+        flush()
+        return "".join(kept)
+
     def _git_grep(self, query: str, use_regex: bool, case_sensitive: bool,
                   include: str, limit: int) -> dict | None:
         """Search a Git work tree with git grep, or return ``None`` to fall back."""
@@ -3032,11 +3816,17 @@ class _AbilityRunner:
                 if len(parts) < 3:
                     continue
                 path, number, text = parts
+                relative_path = path.replace("\\", "/")
+                if self._excluded_git_path(relative_path):
+                    continue
                 try:
                     line_number = int(number)
                 except ValueError:
                     continue
-                matches.append({"path": path.replace("\\", "/"), "line": line_number,
+                if len(matches) >= limit:
+                    truncated = True
+                    break
+                matches.append({"path": relative_path, "line": line_number,
                                 "text": text.strip()[:300]})
             if truncated:
                 # The requested result count is already reached; stopping git now
@@ -3074,13 +3864,17 @@ class _AbilityRunner:
         if len(query) > 300:
             raise ToolError("Search query is limited to 300 characters")
         regex_fallback = False
+        regex_error = ""
         if use_regex:
             try:
                 pattern = re.compile(query, flags)
-            except re.error:
+            except re.error as failure:
                 # Models frequently send a literal snippet such as "strlen(".
-                # Falling back to a literal search is more useful than failing.
+                # Falling back to a literal search is more useful than failing,
+                # but the result must say why so an intended pattern is not
+                # mistaken for zero matches.
                 regex_fallback = True
+                regex_error = str(failure)
                 use_regex = False
                 pattern = None
             if use_regex:
@@ -3103,9 +3897,11 @@ class _AbilityRunner:
                 if not use_regex or _git_regex_compatible(query) else None)
         if fast is not None:
             if regex_fallback:
-                fast.update({"regex_fallback": True,
-                             "hint": "The query was not a valid regular expression; "
-                                     "it was searched as literal text."})
+                fast.update({"regex_fallback": True, "regex_error": regex_error,
+                             "hint": ("The query was not a valid regular expression "
+                                      f"({regex_error}); it was searched as literal text. "
+                                      "Fix the pattern (escape a literal parenthesis as "
+                                      "App\\( ) or pass regex=false to search literally.")})
             return fast
         matches, scanned, truncated = [], 0, False
         visited = 0
@@ -3147,9 +3943,11 @@ class _AbilityRunner:
         result = {"query": query, "matches": matches, "files_scanned": scanned,
                   "truncated": truncated, "engine": "python"}
         if regex_fallback:
-            result.update({"regex_fallback": True,
-                           "hint": "The query was not a valid regular expression; "
-                                   "it was searched as literal text."})
+            result.update({"regex_fallback": True, "regex_error": regex_error,
+                           "hint": ("The query was not a valid regular expression "
+                                    f"({regex_error}); it was searched as literal text. "
+                                    "Fix the pattern (escape a literal parenthesis as "
+                                    "App\\( ) or pass regex=false to search literally.")})
         return result
 
     def file_tree(self, params: dict, context: dict) -> dict:
@@ -3557,6 +4355,10 @@ class _AbilityRunner:
         relative_filter = ""
         if path_filter and path_filter not in {".", "./"}:
             relative_filter = self._sandbox_path(path_filter).relative_to(self.files).as_posix()
+            if self._excluded_git_path(relative_filter):
+                return {"action": action, "repository": True, "git": True,
+                        "clean": True, "files": [], "truncated": False,
+                        "hint": "That path is hidden by the workspace policy."}
         if action == "status":
             arguments += ["status", "--porcelain=v1", "-b"]
         elif action == "diff":
@@ -3594,6 +4396,8 @@ class _AbilityRunner:
                         "hint": "The repository has no commits yet."}
             raise ToolError(f"Git {action} failed: {detail or 'unknown error'}")
         output = completed.stdout
+        if action == "diff":
+            output = self._filter_git_diff(output)
         truncated = len(output) > max_chars
         output = output[:max_chars].rstrip()
         if truncated:
@@ -3605,7 +4409,9 @@ class _AbilityRunner:
                 if line.startswith("## "):
                     branch = line[3:].strip()
                 elif len(line) >= 3 and line[:2].strip():
-                    files.append({"status": line[:2].strip(), "path": line[3:].strip()})
+                    path = line[3:].strip()
+                    if not self._excluded_git_path(path):
+                        files.append({"status": line[:2].strip(), "path": path})
             return {"action": "status", "repository": True, "branch": branch,
                     "files": files, "clean": not files, "truncated": truncated}
         if action == "diff":
@@ -3745,20 +4551,17 @@ class _AbilityRunner:
             "in an AML flow."
         )
 
-    @staticmethod
-    def _shell_environment() -> dict[str, str]:
-        """Environment for a shell child, without fragile interpreter-lane flags.
+    def _shell_environment(self) -> dict[str, str]:
+        """Environment for a shell child, without fragile flags or server secrets.
 
         Studio may run in the free-threaded lane and export ``PYTHON_GIL=0``.
         A shell command can invoke any interpreter, including a regular GIL
         build, where that variable is fatal during pre-initialisation
-        (``config_read_gil: Disabling the GIL is not supported by this
-        build``).  Drop anything except an explicit ``1``: a free-threaded
-        interpreter already defaults to its supported mode, ``1`` keeps a
-        deliberate GIL opt-in, and CPython rejects any other spelling before
-        user code runs.
+        (``config_read_gil: Disabling the GIL is not supported for this
+        build``).  Drop anything except an explicit ``1``; provider keys and
+        Studio tokens are scrubbed by :mod:`agents.envguard`.
         """
-        environment = os.environ.copy()
+        environment = sanitize_environment(os.environ, keep=self.env_allow)
         # A project script that prints progress must flush each line even when
         # its stdout is a pipe; otherwise a long command looks silent until it
         # exits and can hit its timeout with no output. Studio's job runner sets
@@ -3813,6 +4616,24 @@ class _AbilityRunner:
         environment["PATH"] = os.pathsep.join(entries)
         return environment
 
+    def system_inspect(self, params: dict, context: dict) -> dict:
+        """Survey the host system, executable tools and Flatpak applications."""
+        from .. import system_inventory
+
+        section = str(params.get("section") or "overview").strip().lower()
+        query = str(params.get("query") or "").strip()[:200]
+        try:
+            limit = max(1, min(500, int(params.get("limit") or 100)))
+        except (TypeError, ValueError, OverflowError):
+            limit = 100
+        try:
+            return system_inventory.query_inventory(
+                self.project_root, section=section, query=query, limit=limit,
+                refresh=_truthy(params.get("refresh"), False),
+            )
+        except ValueError as failure:
+            raise ToolError(str(failure)) from failure
+
     def env_inspect(self, params: dict, context: dict) -> dict:
         """Survey the project's languages, manifests, checks, venvs and entry points."""
         target = self.files
@@ -3860,6 +4681,17 @@ class _AbilityRunner:
             scan["files_truncated"] = total_files - len(scan["files"])
         if total_tests > len(scan["tests"]):
             scan["tests_truncated"] = total_tests - len(scan["tests"])
+        scan["visual"] = visual_environment()
+        try:
+            from .. import system_inventory
+            scan["system"] = {
+                "summary": system_inventory.prompt_summary(self.project_root, max_chars=600),
+                "tool_count": len(system_inventory.load_inventory(self.project_root)
+                                  .get("tools", {}).get("tools", {})),
+                "ability": "system.inspect",
+            }
+        except Exception:  # noqa: BLE001 - a host probe must not break env.inspect
+            pass
         return scan
 
     def env_create(self, params: dict, context: dict) -> dict:
@@ -4046,6 +4878,362 @@ class _AbilityRunner:
                   "stdout": stdout, "stderr": stderr,
                   "ok": outcome["ok"], "timed_out": outcome["timed_out"],
                   "timeout": timeout, **self._command_interpreter(environment)}
+        if requested_timeout is not None and requested_timeout > timeout + 0.001:
+            result["timeout_requested"] = requested_timeout
+            result["timeout_clamped"] = True
+        if outcome.get("error"):
+            result["error"] = outcome["error"]
+        if stdout_truncated:
+            result["stdout_truncated"] = True
+        if stderr_truncated:
+            result["stderr_truncated"] = True
+        return result
+
+    def _script_language(self, explicit: str, path: Path,
+                         sources: list[str]) -> str:
+        """Resolve the script language from the argument, extension or shebang."""
+        requested = str(explicit or "auto").strip().lower()
+        if requested and requested not in {"auto", "detect"}:
+            language = _SCRIPT_LANGUAGE_ALIASES.get(requested, "")
+            if not language:
+                raise ToolError(
+                    f"Unsupported script language {requested!r}; use python, shell, "
+                    "powershell, batch, node, typescript/deno, ruby, perl, php, lua, r, "
+                    "julia, go, groovy or tcl")
+            return language
+        language = _SCRIPT_EXTENSION_LANGUAGES.get(path.suffix.lower(), "")
+        if language:
+            return language
+        for source in sources:
+            detected = _script_language_from_shebang(source)
+            if detected:
+                return detected
+        return "python"
+
+    @staticmethod
+    def _script_binary(names: tuple[str, ...]) -> str:
+        for name in names:
+            found = shutil.which(name)
+            if found:
+                return found
+        return ""
+
+    def _script_command(self, language: str, script: Path, args: list[str],
+                        venv_python: Path | None = None) -> tuple[list[str], str]:
+        """Build the direct argv for one script; no shell is ever involved."""
+        if language == "python":
+            if venv_python is not None:
+                interpreter = str(venv_python)
+            else:
+                try:
+                    interpreter, _name = self._python_interpreter("")
+                except ToolError:
+                    interpreter = sys.executable
+            return [interpreter, str(script), *args], interpreter
+        if language in {"shell", "fish"}:
+            names = ("fish",) if language == "fish" else ("bash", "sh")
+            binary = self._script_binary(names)
+            if not binary and language == "shell" and os.name != "nt":
+                for fallback in ("/bin/sh", "/usr/bin/sh"):
+                    if os.path.isfile(fallback) and os.access(fallback, os.X_OK):
+                        binary = fallback
+                        break
+            if not binary:
+                raise ToolError(
+                    f"No {'fish' if language == 'fish' else 'bash or sh'} interpreter was "
+                    "found on PATH; install it or write the script in Python.")
+            return [binary, str(script), *args], binary
+        if language == "powershell":
+            binary = self._script_binary(("pwsh", "powershell", "powershell.exe"))
+            if not binary:
+                raise ToolError(
+                    "PowerShell was not found on PATH; install PowerShell 7 (pwsh) or "
+                    "write the script in Python.")
+            return [binary, "-NoProfile", "-File", str(script), *args], binary
+        if language == "batch":
+            if os.name != "nt":
+                raise ToolError(
+                    "Windows batch scripts (.bat/.cmd) run only on Windows; write a "
+                    "shell or Python script instead.")
+            binary = (os.environ.get("COMSPEC")
+                      or self._script_binary(("cmd", "cmd.exe")) or "cmd.exe")
+            return [binary, "/c", str(script), *args], binary
+        if language == "node":
+            binary = self._script_binary(("node", "node.exe"))
+            if not binary:
+                raise ToolError(
+                    "Node.js was not found on PATH; install Node.js or write the script "
+                    "in Python.")
+            return [binary, str(script), *args], binary
+        if language == "typescript":
+            bun = self._script_binary(("bun", "bun.exe"))
+            if bun:
+                return [bun, "run", str(script), *args], bun
+            deno = self._script_binary(("deno", "deno.exe"))
+            if deno:
+                return [deno, "run", "--allow-all", str(script), *args], deno
+            raise ToolError(
+                "TypeScript scripts need deno or bun on PATH; install one or use a "
+                "JavaScript or Python script.")
+        if language == "go":
+            binary = self._script_binary(("go", "go.exe"))
+            if not binary:
+                raise ToolError("Go was not found on PATH; install Go or write the script in Python.")
+            return [binary, "run", str(script), *args], binary
+        simple = {
+            "ruby": ("ruby", "ruby.exe"), "perl": ("perl", "perl.exe"),
+            "php": ("php", "php.exe"), "lua": ("lua", "luajit", "lua.exe"),
+            "r": ("Rscript", "Rscript.exe"), "julia": ("julia", "julia.exe"),
+            "groovy": ("groovy", "groovy.exe"), "tcl": ("tclsh", "tclsh.exe"),
+        }
+        names = simple.get(language)
+        if names:
+            binary = self._script_binary(names)
+            if binary:
+                return [binary, str(script), *args], binary
+        label = {"r": "R (Rscript)", "julia": "Julia", "tcl": "Tcl (tclsh)"}.get(
+            language, language)
+        raise ToolError(
+            f"No {label} interpreter was found on PATH; install it or write the script "
+            f"in Python (available as {sys.executable}).")
+
+    def script_run(self, params: dict, context: dict) -> dict:
+        """Write (optionally) and run a script with an interpreter or project venv."""
+        if not self.os_access and os.environ.get("MARIANA_AGENT_ALLOW_SHELL") != "1":
+            raise ToolError("script.run runs a local script and requires OS access. Enable "
+                            "allow_os_access or MARIANA_AGENT_ALLOW_SHELL=1.")
+        raw_path = str(params.get("path") or "").strip()
+        if not raw_path:
+            raise ToolError("script.run needs a script path inside the workspace, for "
+                            "example scripts/report.py")
+        content = params.get("content")
+        if content is not None and not isinstance(content, str):
+            content = json.dumps(content, indent=2, ensure_ascii=False, default=str)
+        if content is not None and len(content.encode("utf-8")) > MAX_SCRIPT_SOURCE_BYTES:
+            raise ToolError(f"Script source exceeds the {MAX_SCRIPT_SOURCE_BYTES:,}-byte limit")
+        path = self._sandbox_path(raw_path, for_write=content is not None)
+        if path.is_dir():
+            raise ToolError(f"Script path is a directory: {self._relative(path)}; choose a file name")
+        if content is None and not path.is_file():
+            raise ToolError(
+                f"Script not found: {self._relative(path)}. Pass content to create it or "
+                "write it with file.write first.")
+        sources = [content] if content is not None else []
+        if not sources and path.is_file():
+            try:
+                with path.open("r", encoding="utf-8", errors="replace") as handle:
+                    sources = [handle.read(4096)]
+            except OSError:
+                sources = []
+        language = self._script_language(str(params.get("language") or "auto"), path, sources)
+
+        raw_args = params.get("args")
+        if raw_args in (None, ""):
+            args: list[str] = []
+        elif isinstance(raw_args, (list, tuple)):
+            args = [str(item) for item in raw_args][:200]
+        elif isinstance(raw_args, str):
+            try:
+                args = shlex.split(raw_args)[:200]
+            except ValueError as failure:
+                raise ToolError(
+                    f"Arguments cannot be split into values: {failure}; quote values or "
+                    "pass a JSON list") from failure
+        else:
+            raise ToolError("script.run args must be a JSON list or a quoted string")
+        if any("\x00" in item for item in args) or sum(len(item) for item in args) > 20_000:
+            raise ToolError("script.run arguments are limited to 20,000 characters")
+
+        raw_cwd = str(params.get("cwd") or "").strip()
+        cwd = self.files if raw_cwd in {"", ".", "./"} else self._sandbox_path(raw_cwd)
+        if not cwd.is_dir():
+            raise ToolError(f"Working folder not found: {self._relative(cwd)}")
+        timeout = _seconds_argument(params.get("timeout"), 120.0,
+                                    MAX_PROJECT_COMMAND_SECONDS, "script.run timeout")
+        requested_timeout = _requested_seconds(params.get("timeout"))
+
+        # Virtual environment selection: explicit path, auto-detect, or create.
+        venv_value = str(params.get("venv") or params.get("venv_path") or "").strip()
+        create_venv = _truthy(params.get("create_venv"), False)
+        disabled = venv_value.lower() in {"none", "off", "no"}
+        venv: Path | None = None
+        venv_target: Path | None = None
+        if language == "python" and not disabled:
+            if not venv_value or venv_value.lower() == "auto":
+                venv = self._detect_venv(self.files)
+                if venv is None and cwd != self.files:
+                    venv = self._detect_venv(cwd)
+                if venv is None and create_venv:
+                    venv_target = self.files / ".venv"
+            else:
+                candidate = self._sandbox_path(venv_value, for_write=create_venv)
+                if candidate.exists():
+                    if not candidate.is_dir():
+                        raise ToolError(f"{self._relative(candidate)} is a file, not a venv folder")
+                    venv = candidate
+                elif create_venv:
+                    venv_target = candidate
+                else:
+                    raise ToolError(
+                        f"Virtual environment not found: {self._relative(candidate)}; "
+                        "pass create_venv=true to create it or run env.create.")
+        elif create_venv and disabled:
+            raise ToolError("create_venv cannot be combined with a disabled venv; omit "
+                            "venv='none' to create .venv")
+        elif create_venv and language != "python":
+            raise ToolError("Virtual environments apply to Python scripts; use "
+                            "language='python' or omit create_venv")
+        if venv is not None and not (venv / "pyvenv.cfg").is_file() \
+                and self._venv_python(venv) is None:
+            raise ToolError(f"{self._relative(venv)} is not a Python virtual environment; "
+                            "recreate it or choose another folder")
+        if venv_target is not None and venv_target.exists():
+            if not venv_target.is_dir():
+                raise ToolError(f"{self._relative(venv_target)} is a file, not a venv folder")
+            if (venv_target / "pyvenv.cfg").is_file():
+                venv, venv_target = venv_target, None
+            elif any(venv_target.iterdir()):
+                raise ToolError(f"{self._relative(venv_target)} is not empty; choose "
+                                "another venv folder or remove it first")
+
+        requirements_raw = str(params.get("requirements") or "").strip()
+        requirement_path = None
+        if requirements_raw:
+            if language != "python":
+                raise ToolError("script.run requirements apply to Python scripts only")
+            requirement_path = self._sandbox_path(requirements_raw)
+            if not requirement_path.is_file():
+                raise ToolError(f"Requirements file not found: {self._relative(requirement_path)}")
+        raw_packages = params.get("packages")
+        packages: list[str] = []
+        if raw_packages not in (None, "", []):
+            if language != "python":
+                raise ToolError("script.run packages apply to Python scripts only")
+            if isinstance(raw_packages, str):
+                try:
+                    raw_packages = shlex.split(raw_packages)
+                except ValueError as failure:
+                    raise ToolError(f"packages cannot be parsed: {failure}") from failure
+            if not isinstance(raw_packages, (list, tuple)):
+                raise ToolError("script.run packages must be a JSON list of pip requirement specs")
+            for item in list(raw_packages)[:MAX_SCRIPT_PACKAGES]:
+                spec = str(item or "").strip()
+                if not spec or len(spec) > 120 or not _PACKAGE_SPEC.fullmatch(spec):
+                    raise ToolError(
+                        f"Invalid package requirement {spec!r}; use a package name with "
+                        "an optional version such as 'requests>=2.31'")
+                packages.append(spec)
+        installs = bool(requirement_path is not None or packages)
+        if installs and venv is None and venv_target is None:
+            raise ToolError(
+                "Installing requirements or packages needs a virtual environment; "
+                "pass venv='.venv' with create_venv=true (or run env.create first).")
+
+        if self.dry_run:
+            planned_venv = venv or venv_target
+            if language == "python":
+                placeholder = (planned_venv / ("Scripts/python.exe" if os.name == "nt"
+                                               else "bin/python")) if planned_venv \
+                    else None
+                try:
+                    argv, interpreter = self._script_command(language, path, args,
+                                                             placeholder)
+                except ToolError:
+                    argv, interpreter = ["python", str(path), *args], "python"
+            else:
+                try:
+                    argv, interpreter = self._script_command(language, path, args, None)
+                except ToolError:
+                    argv, interpreter = [language, str(path), *args], language
+            return {
+                "dry_run": True, "ok": True, "language": language,
+                "path": self._relative(path), "args": args,
+                "command": " ".join(shlex.quote(item) for item in argv),
+                "interpreter": interpreter,
+                "venv": self._relative(planned_venv) if planned_venv else "",
+                "create_venv": bool(venv_target),
+                "install": installs, "written": content is not None,
+                "timeout": timeout,
+                "note": "Script execution skipped in test mode",
+            }
+
+        commands: list[dict] = []
+        created_venv = False
+        if venv_target is not None:
+            base_python, base_name = self._python_interpreter("")
+            outcome = self._run_process(
+                [base_python, "-m", "venv", str(venv_target)], shell=False,
+                timeout=min(timeout, 180.0), cwd=cwd, env=self._shell_environment(),
+                on_output=self.on_output)
+            commands.append(self._command_record(
+                f"{base_name} -m venv {self._relative(venv_target)}", outcome))
+            if not outcome["ok"]:
+                return {"ok": False, "language": language, "path": self._relative(path),
+                        "venv": self._relative(venv_target),
+                        "error": outcome.get("error") or "venv creation failed",
+                        "commands": commands}
+            venv = venv_target
+            created_venv = True
+        venv_python = self._venv_python(venv) if venv is not None else None
+        if venv is not None and venv_python is None:
+            return {"ok": False, "language": language, "path": self._relative(path),
+                    "error": (f"The virtual environment at {self._relative(venv)} has no "
+                              "Python executable; recreate it."),
+                    "commands": commands}
+        environment = (self._venv_environment(venv) if venv is not None
+                       else self._project_environment())
+        if installs:
+            if venv_python is None:
+                raise ToolError(
+                    "Installing requirements or packages needs a virtual environment; "
+                    "pass venv='.venv' with create_venv=true (or run env.create first).")
+            pip_argv = [str(venv_python), "-m", "pip", "install",
+                        "--disable-pip-version-check", "--no-input"]
+            if requirement_path is not None:
+                pip_argv += ["-r", str(requirement_path)]
+            pip_argv += packages
+            pip_display = "pip install " + " ".join(
+                ([f"-r {self._relative(requirement_path)}"] if requirement_path is not None else [])
+                + packages)
+            outcome = self._run_process(
+                pip_argv, shell=False, timeout=timeout, cwd=cwd, env=environment,
+                on_output=self.on_output)
+            commands.append(self._command_record(pip_display, outcome))
+            if not outcome["ok"]:
+                return {"ok": False, "language": language, "path": self._relative(path),
+                        "venv": self._relative(venv),
+                        "error": (outcome.get("error") or "dependency installation failed"),
+                        "commands": commands}
+
+        if content is not None:
+            try:
+                _write_text_atomic(path, content)
+            except OSError as error:
+                raise ToolError(f"Cannot write {self._relative(path)}: {error}") from error
+
+        argv, interpreter = self._script_command(language, path, args, venv_python)
+        display = " ".join(shlex.quote(str(item)) for item in
+                           [interpreter, self._relative(path), *args])
+        started = time.monotonic()
+        outcome = self._run_process(argv, shell=False, timeout=timeout, cwd=cwd,
+                                    env=environment, on_output=self.on_output)
+        elapsed = round(time.monotonic() - started, 3)
+        HOT_CACHE.clear()
+        stdout, stdout_truncated = _bounded_output(outcome["stdout"])
+        stderr, stderr_truncated = _bounded_output(outcome["stderr"])
+        result = {
+            "ok": outcome["ok"], "language": language, "path": self._relative(path),
+            "command": display, "interpreter": interpreter, "args": args,
+            "cwd": self._relative(cwd),
+            "venv": self._relative(venv) if venv is not None else "",
+            "created_venv": created_venv, "returncode": outcome["returncode"],
+            "stdout": stdout, "stderr": stderr, "timed_out": outcome["timed_out"],
+            "timeout": timeout, "elapsed": elapsed,
+        }
+        if language == "python":
+            result.update(self._command_interpreter(environment))
+        if commands:
+            result["commands"] = commands
         if requested_timeout is not None and requested_timeout > timeout + 0.001:
             result["timeout_requested"] = requested_timeout
             result["timeout_clamped"] = True
@@ -4352,9 +5540,10 @@ class _AbilityRunner:
     @staticmethod
     def _python_version(python: Path) -> str:
         try:
-            completed = subprocess.run([str(python), "--version"], capture_output=True,
-                                       text=True, encoding="utf-8", errors="replace",
-                                       timeout=10)
+            completed = subprocess.run(
+                [str(python), "--version"], capture_output=True,
+                text=True, encoding="utf-8", errors="replace", timeout=10,
+                env=sanitize_environment(os.environ))
         except (OSError, subprocess.SubprocessError):
             return ""
         output = (completed.stdout or completed.stderr or "").strip()
@@ -4400,11 +5589,14 @@ class _AbilityRunner:
                      env: dict[str, str], on_output=None) -> dict:
         """Run one bounded process and return its output without raising on exit codes."""
         try:
+            preexec = self._resource_preexec()
+            options = {"preexec_fn": preexec} if preexec is not None else {}
             process = subprocess.Popen(
                 command, shell=shell, cwd=cwd, env=env,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 encoding="utf-8", errors="replace", start_new_session=(os.name != "nt"),
+                **options,
             )
         except OSError as error:
             raise ToolError(f"Could not start command: {error}") from error

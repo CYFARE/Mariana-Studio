@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from mariana.agents.mission import SwarmGraph
 from mariana.agents.swarm import (
     COMPACTED_PREFIX,
     CONVERGENCE_STOP_THRESHOLD,
@@ -251,6 +252,46 @@ def test_a_member_provider_native_tool_calls_execute_together():
     # parallel, so assert the set rather than the scheduler's completion order.
     assert sorted(seen) == ["a.txt", "b.txt"]
     assert result["final"] == "both read"
+
+
+def test_a_member_nested_input_wrapper_is_unwrapped_before_execution():
+    class WrappedGateway(SwarmGateway):
+        def __init__(self):
+            super().__init__()
+            self.member_turns = 0
+
+        def chat(self, config):
+            system = config["messages"][0]["content"]
+            if "Plan a focused team" in system:
+                return {"reply": json.dumps({
+                    "strategy": "map_reduce", "rounds": 0,
+                    "agents": [{"id": "reader", "label": "Reader", "role": "reader",
+                                 "task": "read the file", "tools": ["file.read"]}],
+                }), "usage": {}}
+            if "Synthesise the members' work" in system:
+                return {"reply": json.dumps({"final": "read it", "summary": "done"}),
+                        "usage": {}}
+            if "You are one member of the swarm" in system:
+                self.member_turns += 1
+                if self.member_turns == 1:
+                    return {"reply": json.dumps({"tool": "file.read", "input": {
+                        "input": {"path": "massextract/gui.py"}}}), "usage": {}}
+                return {"reply": json.dumps({"final": "found it"}), "usage": {}}
+            return super().chat(config)
+
+    seen = []
+    coordinator = SwarmCoordinator(
+        gateway=WrappedGateway(), swarm_id="swarm-nested-input", goal="read gui.py",
+        model="fake", tools=[{"id": "file.read", "type": "file.read"}],
+        executor=lambda member, tool_id, arguments: (
+            seen.append(arguments.get("path")) or {"content": "value = 1"}, True),
+        limits=LIMITS,
+    )
+    result = coordinator.run(strategy="map_reduce", rounds=0)
+
+    assert result["ok"] is True, result.get("error")
+    assert seen == ["massextract/gui.py"]
+    assert result["final"] == "read it"
 
 
 def test_leader_plan_runs_dependencies_in_waves_with_criteria():
@@ -1983,7 +2024,48 @@ def test_a_truncated_reasoning_reply_retries_with_a_larger_budget():
                              strategy="map_reduce", rounds=0)
     assert result["ok"] is True
     assert result["agents"][0]["output"] == "recovered answer"
-    assert gateway.member_calls == [(2_500, None), (6_000, "low")]
+    assert gateway.member_calls == [(2_500, None), (6_000, None)]
+
+
+def test_a_swarm_retry_keeps_the_configured_effort():
+    class ReasonerGateway(SwarmGateway):
+        def __init__(self):
+            super().__init__()
+            self.member_calls = []
+
+        def chat(self, config):
+            system = config["messages"][0]["content"]
+            if "Plan a focused team" in system:
+                return {"reply": json.dumps({
+                    "strategy": "map_reduce", "rounds": 0,
+                    "agents": [{"id": "a1", "task": "answer"}],
+                }), "usage": {}}
+            if "You are one member of the swarm" in system:
+                self.member_calls.append(config.get("reasoning_effort"))
+                if len(self.member_calls) == 1:
+                    return {"reply": "", "finish_reason": "length",
+                            "usage": {"completion_tokens": config["max_tokens"]}}
+                return {"reply": json.dumps({"final": "recovered answer"}), "usage": {}}
+            return super().chat(config)
+
+    gateway = ReasonerGateway()
+    coordinator = SwarmCoordinator(
+        gateway=gateway, swarm_id="swarm-keep-effort", goal="answer", model="fake",
+        tools=[], limits=LIMITS, effort="max",
+    )
+    result = coordinator.run(agents=[{"id": "a1", "task": "answer"}],
+                             strategy="map_reduce", rounds=0)
+    assert result["ok"] is True
+    assert gateway.member_calls == ["max", "max"]
+
+
+def test_swarm_accepts_xhigh_and_max_effort_levels():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-effort-levels", goal="answer",
+        model="fake", tools=[], limits=LIMITS, effort="xhigh", member_effort="max",
+    )
+    assert coordinator.effort == "xhigh"
+    assert coordinator.member_effort == "max"
 
 
 def test_an_empty_synthesis_retries_with_a_larger_budget():
@@ -2016,7 +2098,7 @@ def test_an_empty_synthesis_retries_with_a_larger_budget():
     result = coordinator.run(agents=[{"id": "a1", "task": "answer"}],
                              strategy="map_reduce", rounds=0)
     assert result["ok"] is True and result["final"] == "merged answer"
-    assert gateway.synthesis_calls == [(4_000, None), (8_000, "low")]
+    assert gateway.synthesis_calls == [(4_000, None), (8_000, None)]
 
 
 def test_the_retry_budget_grows_without_shrinking_a_large_budget():
@@ -3515,7 +3597,7 @@ def test_malformed_tool_parameters_do_not_break_the_prompt():
     )
     member = SwarmMember(id="a1", label="A", role="researcher", task="answer",
                          tools=["file.read"])
-    assert "Input keys: path" in coordinator._tool_lines(member)
+    assert "Input keys: path (required)" in coordinator._tool_lines(member)
     specs = coordinator._normalise_agents([
         {"id": "a2", "task": "read", "tools": [{"id": "file.read"}]},
     ])
@@ -4947,6 +5029,28 @@ def test_swarm_limits_reject_infinite_numeric_values():
     assert limits.max_seconds == defaults.max_seconds
 
 
+def test_autonomous_swarm_limits_and_deadline_roll_on_progress():
+    limits = SwarmLimits.from_mapping({
+        "autonomous": True, "max_steps": 200, "max_seconds": 10000,
+    })
+    assert limits.autonomous is True
+    assert limits.max_steps == 200 and limits.max_seconds == 10000.0
+    coordinator = SwarmCoordinator(
+        gateway=None, swarm_id="swarm-auto", goal="go", model="fake",
+        limits=SwarmLimits(max_agents=2, max_steps=2, max_seconds=20,
+                           autonomous=True), tools=[],
+    )
+    member = SwarmMember(id="a", label="A", role="reader", task="work")
+    member.steps = 1
+    coordinator._members = [member]
+    coordinator._started_monotonic = time.monotonic() - 25
+    coordinator.deadline = time.monotonic() - 1
+    coordinator.work_deadline = time.monotonic() - 2
+    assert coordinator._roll_autonomous_deadline() is True
+    assert coordinator.deadline > time.monotonic()
+    assert coordinator._roll_autonomous_deadline() is False
+
+
 def test_a_member_read_hash_guards_its_next_write():
     coordinator = SwarmCoordinator(
         gateway=SwarmGateway(), swarm_id="swarm-hash", goal="edit", model="fake",
@@ -5862,3 +5966,76 @@ def test_custom_network_tool_ids_use_the_network_cache_namespace():
     )
     assert coordinator._tool_cache_key("web_get", "http.fetch", "digest") == "net:digest"
     assert coordinator._tool_cache_key("file.read", "file.read", "digest").startswith("ws")
+
+
+def test_code_verify_is_a_write_tool_for_read_only_and_review_members():
+    executed = []
+    coordinator = SwarmCoordinator(
+        gateway=None, swarm_id="swarm-verify-write", goal="verify src", model="fake",
+        tools=[{"id": "verify", "type": "code.verify"},
+               {"id": "read", "type": "file.read"}],
+        executor=lambda *arguments: executed.append(arguments) or ({"ok": True}, True),
+        allow_write=True, allow_os_access=True,
+        limits=SwarmLimits(max_agents=2, max_seconds=20),
+    )
+    specs = coordinator._normalise_agents([{
+        "id": "verifier", "task": "verify src", "tools": ["verify", "read"],
+        "writes": ["src"],
+    }])
+    coordinator._build_members(specs)
+    member = coordinator._by_id["verifier"]
+    assert "verify" in member.tools
+    member.phase = "review"
+    refused = coordinator._member_tool(
+        member, {"tool": "verify", "input": {"commands": ["pytest"]}}, {}, 1)
+    assert "during a review" in refused and executed == []
+
+    read_only = SwarmCoordinator(
+        gateway=None, swarm_id="swarm-verify-readonly", goal="verify src", model="fake",
+        tools=[{"id": "verify", "type": "code.verify"}],
+        allow_write=False, allow_os_access=True, limits=SwarmLimits(max_agents=2),
+    )
+    specs = read_only._normalise_agents([{
+        "id": "reader", "task": "verify src", "tools": ["verify"],
+    }])
+    read_only._build_members(specs)
+    assert read_only._by_id["reader"].tools == []
+
+
+def test_a_swarm_member_can_run_a_zero_argument_dotless_dsml_tool():
+    executed = []
+    coordinator = SwarmCoordinator(
+        gateway=None, swarm_id="swarm-dotless", goal="fetch the status", model="fake",
+        tools=[{"id": "fetch", "type": "http.fetch"}],
+        executor=lambda member, tool_id, arguments: (
+            executed.append((member["id"], tool_id, arguments)) or ({"ok": True}, True)),
+        limits=SwarmLimits(max_agents=2),
+    )
+    action = coordinator._model_action('<invoke name="fetch"></invoke>')
+    assert action and action["calls"][0]["tool"] == "fetch"
+    member = SwarmMember(id="a1", label="A", role="reader", task="status",
+                         tools=["fetch"], read_only=True)
+    coordinator._by_id = {"a1": member}
+    _final, results = coordinator._member_actions(member, "work", action, {}, 1)
+    assert results and executed == [("a1", "fetch", {})]
+
+
+def test_swarm_import_state_is_atomic_when_a_later_component_is_corrupt():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-import-atomic", goal="old goal",
+        model="fake", limits=SwarmLimits(max_agents=2),
+    )
+    coordinator._graph.add_node("fact", "Old fact", "kept")
+    coordinator._todos.replace([{"id": "old", "text": "old todo", "owner": "leader"}])
+    before = copy.deepcopy(coordinator.export_state())
+    replacement = SwarmGraph()
+    replacement.add_node("fact", "New fact", "should not stick")
+    state = {
+        "graph": replacement.export_state(),
+        "todos": {"counter": "not-an-int", "steps": []},
+        "timeline": {"counter": 0, "entries": []},
+        "goal": "new goal",
+    }
+    assert coordinator.import_state(state) is False
+    assert coordinator.goal == "old goal"
+    assert coordinator.export_state() == before

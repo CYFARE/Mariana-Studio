@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from mariana.agents.mission import (
     MEMBER_NODE_KINDS, SwarmGraph, SwarmTimeline, SwarmTodos, SwarmTrace, mission_report,
     mission_snapshot,
@@ -828,3 +830,182 @@ def test_todo_derived_views_refresh_after_each_mutation():
     snapshot = todos.snapshot()
     assert snapshot["progress"]["counts"]["blocked"] == 1
     assert snapshot["done"] == 1
+
+
+def test_evicted_nodes_move_to_a_searchable_cold_archive():
+    graph = SwarmGraph(max_nodes=3)
+    goal = graph.add_node("goal", "Goal")
+    old = graph.add_node("fact", "Parser failure", "line 42 ParseError", author="a",
+                          parent=goal["id"], anchors=["path:src/parser.py"])
+    graph.add_node("fact", "Second", "two", author="b", parent=goal["id"])
+    graph.add_node("fact", "Third", "three", author="b", parent=goal["id"])
+    graph.add_node("fact", "Fourth", "four", author="b", parent=goal["id"])
+    assert graph.get(old["id"]) is None
+    assert graph.cold_count() >= 1
+    found = graph.search("ParseError", include_cold=True)
+    assert any(item["id"] == old["id"] and item.get("cold") for item in found)
+    assert graph.search("ParseError", include_cold=False) == []
+    digests = graph.cold_digests()
+    assert digests and digests[0]["id"].startswith("cold-")
+    expanded = graph.expand_cold(digests[0]["id"])
+    assert expanded["nodes"] and any(node["id"] == old["id"] for node in expanded["nodes"])
+    assert graph.expand_cold(old["id"])["id"] == old["id"]
+    restored = graph.restore_node(old["id"])
+    assert restored and restored["id"] == old["id"] and graph.get(old["id"]) is not None
+    assert graph.cold_count() >= 0
+
+
+def test_graph_and_todos_export_import_round_trip():
+    graph = SwarmGraph(max_nodes=4)
+    goal = graph.add_node("goal", "Goal")
+    fact = graph.add_node("fact", "Bound", "MAX_RETRIES caps the loop", author="a",
+                          parent=goal["id"], anchors=["path:src/a.py"])
+    graph.add_node("fact", "Two", "two", parent=goal["id"])
+    graph.add_node("fact", "Three", "three", parent=goal["id"])
+    graph.add_node("fact", "Four", "four", parent=goal["id"])
+    state = graph.export_state()
+    restored = SwarmGraph.from_state(state, max_nodes=4)
+    assert restored.get(goal["id"])["label"] == "Goal"
+    assert restored.get(fact["id"]) is None or restored.get(fact["id"])["kind"] == "fact"
+    assert restored.cold_count() == graph.cold_count()
+    assert restored.search("MAX_RETRIES") == graph.search("MAX_RETRIES")
+
+    todos = SwarmTodos(limit=8)
+    todos.replace([
+        {"id": "a", "text": "inspect", "priority": 8},
+        {"id": "b", "text": "fix", "depends_on": ["a"]},
+    ])
+    todos.complete("a", evidence="src/a.py:1")
+    todos.block("b", "needs a decision")
+    todo_state = todos.export_state()
+    loaded = SwarmTodos(limit=8).import_state(todo_state)
+    snapshot = loaded.snapshot()
+    steps = {step["id"]: step for step in snapshot["steps"]}
+    assert steps["a"]["status"] == "done" and steps["a"]["evidence"] == "src/a.py:1"
+    assert steps["b"]["status"] == "blocked"
+    assert steps["b"]["blocked_reason"] == "needs a decision"
+    timeline = SwarmTimeline()
+    timeline.record("plan", "planned the work", actor="leader")
+    restored_timeline = SwarmTimeline().import_state(timeline.export_state())
+    assert restored_timeline.latest()["text"] == "planned the work"
+    snapshot_view = mission_snapshot(graph, todos, SwarmTrace(), timeline)
+    assert "cold" in snapshot_view and snapshot_view["cold"]["count"] >= 1
+
+
+def test_graph_import_state_leaves_the_current_mission_intact_on_error():
+    graph = SwarmGraph(max_nodes=4)
+    goal = graph.add_node("goal", "Goal")
+    fact = graph.add_node("fact", "Bound", "MAX_RETRIES caps", parent=goal["id"])
+    with pytest.raises(ValueError):
+        graph.import_state({"nodes": [
+            {"id": "x", "kind": "fact", "label": "Bad", "round": "not-a-number"}]})
+    assert graph.get(goal["id"])["label"] == "Goal"
+    assert graph.get(fact["id"])["label"] == "Bound"
+    assert graph.search("MAX_RETRIES")
+
+
+def test_todos_and_timeline_import_state_are_atomic_and_preserve_created():
+    todos = SwarmTodos(limit=6)
+    todos.replace([{"id": "a", "text": "Inspect", "created": 123456.0}])
+    with pytest.raises(ValueError):
+        todos.import_state({"counter": "bad", "steps": [{"id": "b", "text": "B"}]})
+    assert [step["id"] for step in todos.snapshot()["steps"]] == ["a"]
+    # Numeric imported created timestamps survive replacement; invalid ones fall back.
+    todos.replace([{"id": "c", "text": "Check", "created": 654321.0},
+                   {"id": "d", "text": "Verify", "created": "yesterday"}])
+    steps = {step["id"]: step for step in todos.snapshot()["steps"]}
+    assert steps["c"]["created"] == 654321.0
+    assert isinstance(steps["d"]["created"], float) and steps["d"]["created"] != "yesterday"
+
+    timeline = SwarmTimeline()
+    timeline.record("plan", "planned the work")
+    with pytest.raises(ValueError):
+        timeline.import_state({"entries": [
+            {"kind": "plan", "text": "valid"},
+            {"kind": "plan", "text": "invalid", "round": "bad"},
+        ]})
+    assert timeline.latest()["text"] == "planned the work"
+
+
+def test_cold_archive_preserves_edges_across_staggered_evictions():
+    graph = SwarmGraph(max_nodes=3)
+    goal = graph.add_node("goal", "Goal")
+    first = graph.add_node("fact", "First", "alpha detail", parent=goal["id"])
+    second = graph.add_node("fact", "Second", "beta detail", parent=first["id"])
+    graph.add_node("fact", "Third", "gamma", parent=goal["id"])
+    graph.add_node("fact", "Fourth", "delta", parent=goal["id"])
+    # Both endpoints were evicted in different passes; the edge survives in both.
+    assert graph.cold_count() >= 2
+    first_cold = graph.expand_cold(first["id"])
+    second_cold = graph.expand_cold(second["id"])
+    assert first_cold and second_cold
+    wanted = (first["id"], second["id"])
+    for entry in (first_cold, second_cold):
+        assert any((edge.get("source"), edge.get("target")) == wanted
+                   for edge in entry.get("edges") or []), entry
+
+
+def test_adding_a_node_replaces_any_stale_cold_copy_of_the_same_id():
+    graph = SwarmGraph(max_nodes=3)
+    goal = graph.add_node("goal", "Goal")
+    archived = graph.add_node("fact", "Old", "stale text", parent=goal["id"])
+    graph.add_node("fact", "Two", "two", parent=goal["id"])
+    graph.add_node("fact", "Three", "three", parent=goal["id"])
+    assert graph.get(archived["id"]) is None and graph.expand_cold(archived["id"])
+    graph.add_node("fact", "Fresh", "new text", node_id=archived["id"])
+    assert graph.get(archived["id"])["label"] == "Fresh"
+    assert graph.expand_cold(archived["id"]) is None
+    assert all(item["label"] != "Old" for item in graph.cold_snapshot())
+
+
+def test_restored_node_survives_and_keeps_its_anchors():
+    graph = SwarmGraph(max_nodes=2)
+    goal = graph.add_node("goal", "Goal")
+    first = graph.add_node("fact", "First", "alpha", parent=goal["id"],
+                           anchors=["path:src/a.py"])
+    graph.add_node("fact", "Second", "beta", parent=goal["id"])
+    assert graph.get(first["id"]) is None
+    restored = graph.restore_node(first["id"])
+    assert restored and restored["id"] == first["id"]
+    assert graph.get(first["id"]) is not None
+    assert graph.search("alpha", include_cold=False)
+    assert "path:src/a.py" in graph.get(first["id"])["anchors"]
+    assert graph.expand_cold(first["id"]) is None
+
+
+def test_todo_created_timestamp_survives_a_state_round_trip():
+    todos = SwarmTodos(limit=6)
+    todos.replace([{"id": "a", "text": "Inspect", "created": 4242.5}])
+    loaded = SwarmTodos(limit=6).import_state(todos.export_state())
+    step = loaded.snapshot()["steps"][0]
+    assert step["created"] == 4242.5
+
+
+def test_todo_first_evidence_and_explicit_blockers_are_preserved():
+    todos = SwarmTodos(limit=6)
+    todos.replace([{"id": "t1", "text": "Fix", "owner": "reader"}])
+    assert todos.set_status("t1", "done", evidence="first proof") is True
+    assert todos.set_status("t1", "pending") is True
+    assert todos.set_status("t1", "done", evidence="second proof") is True
+    step = todos.snapshot()["steps"][0]
+    assert step["status"] == "done" and step["evidence"] == "first proof"
+
+    todos.replace([{"id": "t2", "text": "Blocked", "owner": "reader"}])
+    assert todos.block("t2", "needs credentials") is True
+    assert todos.mark_owner("reader", "pending") is False
+    step = next(item for item in todos.snapshot()["steps"] if item["id"] == "t2")
+    assert step["status"] == "blocked"
+    assert step["blocked_reason"] == "needs credentials"
+
+
+def test_replacing_a_cold_node_invalidates_the_digest_cache():
+    graph = SwarmGraph(max_nodes=2)
+    goal = graph.add_node("goal", "Goal")
+    old = graph.add_node("fact", "Old", "archived text", parent=goal["id"])
+    graph.add_node("fact", "Two", "two", parent=goal["id"])
+    graph.add_node("fact", "Three", "three", parent=goal["id"])
+    digests = graph.cold_digests(chars=4_000)
+    assert any(old["id"] in item["members"] for item in digests)
+    graph.add_node("fact", "Fresh", "replacement", node_id=old["id"])
+    refreshed = graph.cold_digests(chars=4_000)
+    assert all(old["id"] not in item["members"] for item in refreshed)

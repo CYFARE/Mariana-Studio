@@ -18,6 +18,19 @@
     return Boolean(job && job.active);
   }
 
+  function canInstall(status = state.status) {
+    if (!status) return false;
+    if (status.can_install === false || status.pip === false) return false;
+    const env = status.environment || {};
+    if (env.externally_managed || env.can_install === false) return false;
+    return true;
+  }
+
+  function blockedPackages(status = state.status) {
+    const value = status && status.blocked_packages;
+    return value && typeof value === "object" ? value : {};
+  }
+
   function show() {
     state.hidden = false;
     $("dependencies-panel").classList.remove("hidden");
@@ -37,6 +50,13 @@
   async function install(groups) {
     const wanted = groups && groups.length ? groups : (state.status ? state.status.missing : []);
     if (!wanted.length) { await check({ show: true }); return; }
+    if (!canInstall()) {
+      show();
+      render();
+      const env = (state.status && state.status.environment) || {};
+      toast(env.hint || "This Python environment cannot install packages; start Studio with the project virtual environment.", "error");
+      return;
+    }
     state.preparing = true;
     store.set(FAILED_KEY, "");
     show();
@@ -68,18 +88,20 @@
     state.dismissed = store.get("dependencies-dismissed", "") === signature(status);
     const failedBefore = store.get(FAILED_KEY, "") === signature(status);
     state.job = status.job || null;
+    const blockedOnly = !status.missing.length
+      && ((status.blocked && status.blocked.length) || Object.keys(blockedPackages(status)).length > 0);
 
     if (status.busy && status.job) { show(); render(); return; }
     if (status.errors && status.errors.length) { show(); render(); return; }
     if (!status.missing.length) {
-      if (options.show) { show(); render(); }
+      if (options.show || (blockedOnly && !state.dismissed)) { show(); render(); }
       else hide();
       return;
     }
     if (status.job && TERMINAL.has(status.job.status) && (!state.dismissed || options.show)) {
       show(); render(); return;
     }
-    if (status.auto_install && status.pip !== false && !state.dismissed && !failedBefore && !options.noInstall) {
+    if (status.auto_install && canInstall(status) && !state.dismissed && !failedBefore && !options.noInstall) {
       await install(status.missing);
       return;
     }
@@ -109,8 +131,16 @@
     return JSON.stringify({
       missing: status ? status.missing : [],
       errors: status ? status.errors || [] : [],
+      blocked: status ? status.blocked || [] : [],
+      blockedPackages: Object.keys(blockedPackages(status)).sort(),
+      environment: status && status.environment ? [
+        Boolean(status.environment.externally_managed),
+        Boolean(status.environment.can_install),
+        status.environment.hint || "",
+      ] : null,
       groups: status ? status.groups.map(group => [group.id, group.missing.length,
-        Boolean(group.error), Boolean(group.runtime_missing)]) : [],
+        Boolean(group.error), Boolean(group.runtime_missing),
+        (group.skipped || []).length, Boolean(group.blocked)]) : [],
       preparing: state.preparing,
       dismissed: state.dismissed,
       job: job ? [job.id, job.status, job.error, job.meta ? job.meta.group : "",
@@ -149,9 +179,19 @@
       title = "Requirement files are missing";
       subtitle = "Restore the missing requirements file, then check again.";
       tone = "failed";
+    } else if (status.missing.length && (status.environment || {}).externally_managed) {
+      title = "Python is managed by the system";
+      subtitle = (status.environment.hint
+        || "Start Studio with the project virtual environment (python mariana.py studio) or run python mariana.py setup.");
+      tone = "failed";
     } else if (status.missing.length && status.pip === false) {
       title = "pip is unavailable";
       subtitle = "Install pip in this Python environment, then reopen Studio.";
+      tone = "failed";
+    } else if (!status.missing.length && (status.blocked || []).length) {
+      const names = Object.keys(blockedPackages(status));
+      title = "Some optional features are unavailable on this platform";
+      subtitle = `Unavailable: ${names.join(", ") || status.blocked.join(", ")}. Studio will not retry them automatically.`;
       tone = "failed";
     } else if (job && job.status === "completed" && status.missing.length) {
       title = "Some dependencies are still unavailable";
@@ -169,7 +209,12 @@
       subtitle = "Every optional requirement group is satisfied.";
       tone = "completed";
     }
-    return { title, subtitle, tone, active, terminal, missing, errors, anyError };
+    return {
+      title, subtitle, tone, active, terminal, missing, errors, anyError,
+      blocked: status.blocked || [],
+      blockedOnly: !status.missing.length && Boolean((status.blocked || []).length),
+      canInstall: canInstall(status),
+    };
   }
 
   function renderProgress(view) {
@@ -190,6 +235,8 @@
     else if (job && job.status === "failed") stage = "Stopped with an error";
     else if (job && job.status === "cancelled") stage = "Stopped";
     else if (view.anyError) stage = "Missing requirement files";
+    else if (view.blockedOnly) stage = "Unavailable on this platform";
+    else if (status.missing.length && !view.canInstall) stage = "Cannot install into this Python";
     else if (job && job.status === "completed" && status.missing.length) stage = "Some groups remain missing";
     else if (job && job.status === "completed") stage = "All groups installed";
     else if (status.missing.length) stage = `${status.missing.length} group${status.missing.length === 1 ? "" : "s"} missing`;
@@ -213,18 +260,21 @@
     panel.setAttribute("aria-busy", String(state.preparing || view.active));
 
     Studio.ui.render($("dependencies-groups"), status.groups.map(group => {
+      const skipped = group.skipped || [];
       let groupTone = "installed";
-      if (group.error || view.missing.has(group.id)) {
+      if (group.error || view.missing.has(group.id) || skipped.length) {
         if (view.active && selected.has(group.id)) groupTone = currentGroup === group.id ? "installing" : "queued";
         else groupTone = "missing";
       }
       const runtimeNote = group.runtime && !group.runtime.ready
         ? (group.runtime.reason || `${group.runtime.label} missing`) : "";
       const detail = group.error || runtimeNote
-        || (group.missing.length ? `Missing: ${group.missing.join(", ")}` : "Installed");
+        || (skipped.length ? `Unavailable on this platform: ${skipped.map(item => item.name).join(", ")}`
+          : group.missing.length ? `Missing: ${group.missing.join(", ")}` : "Installed");
       return h("span", {
         class: `install-group ${groupTone}`.trim(), title: detail,
         text: `${group.title}${group.missing.length ? ` · ${group.missing.length}` : ""}`
+          + `${skipped.length ? ` · ${skipped.length} unavailable` : ""}`
           + `${group.runtime_missing ? " · browser" : ""}`
           + `${group.error ? " · missing file" : ""}`,
       });
@@ -247,6 +297,11 @@
       actions.append(Studio.ui.button("Dismiss", { small: true, kind: "ghost", onclick: dismiss }));
     } else if (job && job.status === "completed" && status.missing.length) {
       actions.append(Studio.ui.button("Retry", { small: true, kind: "primary", onclick: () => install(status.missing) }));
+      actions.append(Studio.ui.button("Dismiss", { small: true, kind: "ghost", onclick: dismiss }));
+    } else if (view.blockedOnly) {
+      actions.append(Studio.ui.button("Retry anyway", { small: true, kind: "primary", onclick: () => install(status.blocked) }));
+      actions.append(Studio.ui.button("Dismiss", { small: true, kind: "ghost", onclick: dismiss }));
+    } else if (status.missing.length && !view.canInstall) {
       actions.append(Studio.ui.button("Dismiss", { small: true, kind: "ghost", onclick: dismiss }));
     } else if (job && job.status === "completed") {
       actions.append(Studio.ui.button("Reload Studio", { small: true, kind: "primary", onclick: () => window.location.reload() }));

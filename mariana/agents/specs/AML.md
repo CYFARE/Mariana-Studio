@@ -1,4 +1,4 @@
-# Agent Management Language (AML) v1.22
+# Agent Management Language (AML) v1.25
 
 AML is a portable, human-readable format for describing an agent as a directed
 flowchart with abilities, model settings, schedules and run controls. The
@@ -6,7 +6,7 @@ canonical encoding is JSON; YAML is accepted on import when PyYAML is
 installed. Studio stores the normalized JSON form.
 
 - Media type: `application/vnd.mariana.aml+json`
-- Current version: `1.22` (a superset of `1.21`, `1.20`, `1.19`, `1.18`, `1.17`, `1.16`, `1.15`, `1.14`, `1.13`, `1.12`, `1.11`, `1.10`, `1.9`, `1.8`, `1.7`, `1.6`, `1.5`, `1.4`, `1.3`, `1.2`, `1.1` and `1.0`; see [Changelog](#9-changelog))
+- Current version: `1.25` (a superset of `1.24`, `1.23`, `1.22`, `1.21`, `1.20`, `1.19`, `1.18`, `1.17`, `1.16`, `1.15`, `1.14`, `1.13`, `1.12`, `1.11`, `1.10`, `1.9`, `1.8`, `1.7`, `1.6`, `1.5`, `1.4`, `1.3`, `1.2`, `1.1` and `1.0`; see [Changelog](#9-changelog))
 - Transport for execution: [Agent Management Protocol (AMP)](./AMP.md)
 - Studio location: **Agents** workspace → **Spec** panel
 
@@ -19,7 +19,7 @@ debug an automation entirely through HTTP.
 
 ```json
 {
-  "aml": "1.22",
+  "aml": "1.25",
   "kind": "agent",
   "id": "daily-digest",
   "name": "Daily digest",
@@ -79,7 +79,7 @@ debug an automation entirely through HTTP.
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
-| `aml` | string | recommended | `"1.22"`, `"1.21"`, `"1.20"`, `"1.19"`, `"1.18"`, `"1.17"`, `"1.16"`, `"1.15"`, `"1.14"`, `"1.13"`, `"1.12"`, `"1.11"`, `"1.10"`, `"1.9"`, `"1.8"`, `"1.7"`, `"1.6"`, `"1.5"`, `"1.4"`, `"1.3"`, `"1.2"`, `"1.1"` or `"1.0"`. An omitted value defaults to the current version; documents are normalized to `1.22`, and an unknown value validates with a warning. |
+| `aml` | string | recommended | `"1.25"`, `"1.24"`, `"1.23"`, `"1.22"`, `"1.21"`, `"1.20"`, `"1.19"`, `"1.18"`, `"1.17"`, `"1.16"`, `"1.15"`, `"1.14"`, `"1.13"`, `"1.12"`, `"1.11"`, `"1.10"`, `"1.9"`, `"1.8"`, `"1.7"`, `"1.6"`, `"1.5"`, `"1.4"`, `"1.3"`, `"1.2"`, `"1.1"` or `"1.0"`. An omitted value defaults to the current version; documents are normalized to `1.25`, and an unknown value validates with a warning. |
 | `kind` | string | yes | Must be `"agent"`. |
 | `id` | slug | recommended | Lowercase letters, digits and dashes. Derived from `name` when omitted. |
 | `name` | string | yes | Display name, max 120 chars. |
@@ -102,10 +102,11 @@ debug an automation entirely through HTTP.
 
 | Key | Default | Range | Meaning |
 |---|---:|---:|---|
-| `max_steps` | 100 | 1–1000 | Node executions allowed per run. |
-| `timeout` | 120 | 1–3600 | Wall-clock seconds, excluding debug pauses. |
+| `max_steps` | 100 | 1–1000 | Node executions allowed per run (up to 100000 in autonomous mode). |
+| `timeout` | 120 | 1–3600 | Wall-clock seconds, excluding debug pauses (up to 604800 in autonomous mode). |
 | `on_error` | `stop` | `stop`, `continue` | `continue` stores `{error, node}` and follows the first outgoing edge. |
 | `max_output_chars` | 60000 | ≥ 1000 | Run history output truncation limit. |
+| `autonomous` | `false` | boolean | Unattended long-run mode: AI agent nodes roll their iteration budget while work is progressing, confirm-gated abilities are auto-approved (hard denials still apply), `human` nodes use their default instead of waiting, and the longer step/time ranges above are allowed. |
 
 ### Run input contract
 
@@ -550,8 +551,8 @@ condition can branch on `nodes.<id>.valid`. Every execution emits a
 The run reports `status: "paused"` with `awaiting_input` set until someone
 answers through `POST /api/agents/runs/{run_id}/input`. The wait does not count
 toward `settings.timeout`. When `timeout` elapses the node uses `default`, or
-fails if there is none. In test mode it never waits: it uses `default`, else
-`true` / the first choice / an empty string.
+fails if there is none. In test mode or autonomous mode it never waits: it uses
+`default`, else `true` / the first choice / an empty string.
 
 ### Node output and state
 
@@ -701,11 +702,11 @@ unconstrained, so an array input such as `sqlite.query.params` is valid.
 | `code.outline` | `path`, `max_symbols` | `language`, `engine` (`ast`/`regex`), `total_lines`, `symbols[{name, kind, line, end_line?, signature?, decorators?, doc?, depth}]`, `imports`, `truncated`, `parse_error?` |
 | `code.verify` | `commands` (list of strings or argv lists), `path`, `venv`, `timeout` (total), `max_commands`, `fail_fast` | `ok`, `verified`, `passed`, `failed`, `unavailable`, `skipped`, `checks[{command, ok, returncode, timed_out, seconds, output, failures, unavailable?, reason?, install?}]`, `project`, `venv`, `python`, `python_version`, `timeout`, `hint`; commands run without a shell and use the project venv (including lane-named folders) |
 | `file.inspect` | `path`, `preview_chars`, `max_entries`, `ocr` | `mime`, `kind`, `language`, `binary`, `encoding?`, `line_count?`, `preview?`, `structured?`, `entries?`, `tables?`, `width`/`height`, `exif?`, `analysis?`, `hex?`, `hint`; type-aware metadata for any file |
-| `file.read` | `path`, `start_line`, `end_line` (default 200 lines) | `path`, `content`, `start_line`, `end_line`, `total_lines` (null while streaming a large file), `truncated`, `bytes`, `sha256` (null while streaming); a directory returns `entries`, a binary file returns `binary: true`, and a large file returns `large_file: true` |
+| `file.read` | `path`, `start_line`, `end_line` (default 200 lines), `max_chars` (200–20,000, default 3,600), `symbol` (a name from the outline), `ranges` (up to 12 disjoint `[start_line, end_line]` spans; mutually exclusive with `symbol`) | `path`, `content`, `start_line`, `end_line`, `total_lines` (null while streaming a large file), `ranges?` (when several spans were read), `truncated`, `bytes`, `sha256` (null while streaming); a directory returns `entries`, a binary file returns `binary: true`, and a large file returns `large_file: true` |
 | `file.write` | `path`, `content`, `expected_sha256` | `path`, `bytes`, `written`, `sha256`; a mismatched expected hash refuses the write |
 | `file.list` | `path`, `pattern`, `recursive`, `max_entries` | `path`, `pattern`, `entries[{path, type, bytes?, modified?}]`, `files[{name, bytes, modified, path}]`, `truncated` |
 | `file.edit` | `path`, `old`, `new`, `replace_all`, `expected_sha256` | `path`, `replacements`, `bytes`, `changed`, `sha256`; the old text must be unique unless `replace_all`, a miss suggests the closest block, and a mismatched expected hash refuses the edit |
-| `file.search` | `query`, `regex` (default true; an invalid pattern is searched literally), `case_sensitive`, `include` (comma-separated globs), `max_results` | `query`, `matches[{path, line, text}]`, `files_scanned` (null when Git grep ran), `truncated`, `engine`, `regex_fallback?` |
+| `file.search` | `query`, `regex` (default true; an invalid pattern is searched literally), `case_sensitive`, `include` (comma-separated globs), `max_results` | `query`, `matches[{path, line, text}]`, `files_scanned` (null when Git grep ran), `truncated`, `engine`, `regex_fallback?`, `regex_error?` (the exact pattern error), `hint?` with an escaped example or `regex=false` |
 | `file.tree` | `max_entries` (up to 20,000), `depth` | `entries[{path, type, bytes?}]`, `truncated`, `depth`; dependency folders are skipped |
 | `file.delete` | `path` | `path`, `deleted` |
 | `code.diagnostics` | `path` (file, folder or empty) | `files_checked`, `files_skipped`, `files_unsupported`, `unsupported_extensions`, `supported_extensions`, `issues[{path, line, column, message, rule, severity}]`, `ok`, `note` (when nothing was checked); checks Python syntax (`.py`, `.pyw`) and JSON, plus optional pyflakes rules. `ok` is true only when at least one supported file was checked and no issues were found. |
@@ -715,11 +716,13 @@ unconstrained, so an array input such as `sqlite.query.params` is valid.
 | `memory` | `action`, `key`, `value` | memory result |
 | `math.eval` | `expression` | `expression`, `value` |
 | `time.now` | – | `local`, `utc`, `epoch` |
-| `env.inspect` | `path`, `max_files` | `languages`, `kinds`, `manifests` (parsed name, dependencies and scripts), `commands` (install/test/lint/build/run), `test_frameworks`, `tests`, `files`, `entry_points`, `packages`, `venvs`, `toolchains`, `summary`; a bounded project survey |
+| `env.inspect` | `path`, `max_files` | `languages`, `kinds`, `manifests` (parsed name, dependencies and scripts), `commands` (install/test/lint/build/run), `test_frameworks`, `tests`, `files`, `entry_points`, `packages`, `venvs`, `toolchains`, `summary`, `visual` (platform, session, display, capture methods/tools, Pillow/OCR and vision configuration without secret values), `system` (bounded host summary, tool count and `system.inspect` hint); a bounded project survey |
 | `env.create` | `kind` (`auto`/`python`/`node`), `path`, `python`, `install`, `upgrade_pip`, `timeout` | `venv` (`path`, `python`, `version`), `commands[{command, ok, returncode, output?}]`, `installed`; creates a venv with `python -m venv` or installs Node dependencies from the lockfile; requires OS access and only uses fixed argument lists |
 | `env.run` | `command`, `venv`, `timeout` (1–600 s), `shell` | `command`, `venv`, `python`, `python_version`, `returncode`, `stdout`, `stderr`, `ok`, `timeout`, optional `timeout_requested`/`timeout_clamped`; detects a project venv at the workspace root, including lane-named folders such as `.venv-gil`, and runs with `VIRTUAL_ENV` and its scripts folder on PATH; a string is split with `shlex` unless `shell` is true; requires OS access |
+| `system.inspect` | `section` (`overview`/`system`/`tools`/`flatpaks`/`all`), `query`, `limit` (1–500), `refresh` | Bounded host inventory: `system` (OS/distro, kernel, architecture, Python, CPU, memory, GPUs), `display` session (x11/wayland/macos/windows/headless), `tools` (`matches[{name, paths}]`, `matched`, `total`, `count`, `path_dirs`, `flatpak_export_dirs`, `truncated`), `flatpaks` (`available`, `apps`, `count`, `note`), overview counts, notable tools and a hint; reads every executable on PATH plus Flatpak export directories and installed Flatpak applications |
+| `script.run` | `path`, optional `content`, `language` (`auto`/`python`/`shell`/`powershell`/`batch`/`node`/`typescript`/`ruby`/`perl`/`php`/`lua`/`r`/`julia`/`go`/`groovy`/`tcl`), `args` (list or quoted string), `cwd`, `venv` (`auto` or a relative path), `create_venv`, `requirements`, `packages` (validated pip specs), `timeout` (1–600 s) | `ok`, `language`, `path`, `command`, `interpreter`, `args`, `cwd`, `venv`, `created_venv`, `returncode`, `stdout`, `stderr`, `timed_out`, `timeout`, `elapsed`, `commands?`, `stdout_truncated?`/`stderr_truncated?`; writes the script atomically when `content` is given, infers the language from extension/shebang or defaults to Python, reuses an existing project venv (`.venv`, `venv`, `env`, lane-named), creates one on demand, installs from a requirements file or validated package list, and invokes the interpreter directly as argv (never through a shell); requires OS access |
 | `shell.exec` | `command`, `cwd` (relative to the sandbox), `timeout` (1–600 s) | `command`, `cwd`, `venv`, `returncode`, `stdout`, `stderr`, `ok`, `timeout`, optional `timeout_requested`/`timeout_clamped`, `warning` when a `cd` failed; the project venv is put on PATH; the hardcoded denylist blocks catastrophic recursive deletes before the command runs |
-| `ask_user` | `question`, `options` (a list of two or more labels), `allow_free_text`, `timeout` | `question`, `selected` (the chosen label or free-text answer); an interactive client renders the question, a non-interactive run returns a clear error instead of guessing |
+| `ask_user` | `question`, `options` (a list of 2 to 4 concrete labels for an ambiguous, subjective or visual brief), `allow_free_text`, `timeout` | `question`, `selected` (the chosen label or free-text answer); an interactive client renders the question, a non-interactive run returns a clear error instead of guessing |
 
 ### Security model
 
@@ -755,16 +758,18 @@ unconstrained, so an array input such as `sqlite.query.params` is valid.
   access**. The endpoint, model and API-key environment variable are author
   configuration; model input cannot redirect the image. The key is read from the
   environment and never returned.
-- `env.create` and `env.run` require **OS access**. They use fixed argument
-  lists, restrict the interpreter name, install only from a project manifest or
-  lockfile, and enforce a timeout.
+- `env.create`, `env.run` and `script.run` require **OS access**. They use
+  fixed argument lists, restrict the interpreter name, install only from a
+  project manifest or lockfile (or an explicitly validated package list for
+  `script.run`), and enforce a timeout. `script.run` runs an interpreter with the
+  script as an argv element and never enables shell expansion.
 - `sqlite.query` opens a sandbox database read-only unless the ability config sets
   `write: true`; a model or node input cannot widen that permission. `ATTACH` is
   denied, and every query runs with a deadline.
 - `git.inspect` runs fixed, read-only `git status`, `git diff` or `git log`
   arguments with external diffs, text conversion, pager and fsmonitor disabled.
   It never accepts a shell command.
-- `shell.exec`, `env.create` and `env.run` require the server owner to opt in,
+- `shell.exec`, `env.create`, `env.run` and `script.run` require the server owner to opt in,
   either with `allow_os_access` in Studio settings, `MARIANA_AGENT_ALLOW_OS=1`,
   or `MARIANA_AGENT_ALLOW_SHELL=1`; otherwise the node fails with an actionable
   error. OS access also lets HTTP tools reach private addresses and enables the
@@ -885,6 +890,45 @@ input. Overlapping runs for the same agent are skipped.
 ---
 
 ## 9. Changelog
+
+### 1.25
+
+- Added `system.inspect`, a read-only host inventory ability. It reports the OS
+  and kernel, architecture, Python, CPU, memory and GPUs, the display session,
+  every executable found on PATH and Flatpak export directories (with paths and
+  search), and installed Flatpak applications. Results are cached in memory and
+  at `agent-workspace/system-inventory.json`. `env.inspect` now includes a
+  compact `system` block, and the IDE system prompt includes the host summary.
+- Added `script.run`: write (optionally) and run a script in any installed
+  language, Python by default, inferred from `language`, the file extension or a
+  shebang. Python scripts reuse an existing project virtual environment, can
+  create one with `create_venv`, install from a `requirements` file or validated
+  `packages`, and report the resolved venv and interpreter. The script is
+  invoked directly as argv without a shell; OS access is required.
+- `env.inspect`'s `visual` block now reports the display session, per-session
+  capture methods (`window_capture`, `region_capture`) and an actionable hint.
+
+### 1.24
+
+- `file.read` accepts three optional inputs: `max_chars` (200–20,000,
+  default 3,600), `symbol` to read a whole function or class located by the
+  outline, and `ranges` to read up to 12 disjoint line spans in one call. Its
+  result includes `ranges` when several spans were read. `file.search` reports
+  the exact `regex_error` and hint when an invalid pattern falls back to a
+  literal search. `env.inspect` now includes a `visual` block describing the
+  host display, capture tools, Pillow/OCR availability and whether a vision
+  endpoint is configured (never credentials). Existing calls and results are
+  unchanged.
+
+### 1.23
+
+- Added `settings.autonomous` for unattended long-running flows. In autonomous
+  mode AI agent nodes extend their iteration budget while progress continues,
+  confirm-gated abilities are auto-approved with an audit log line (hard policy
+  denials still apply), `human` nodes resolve immediately from their default,
+  and the `settings.max_steps`, `settings.timeout` and agent-node
+  `max_iterations` ranges are raised to the multi-day backstops. Existing
+  documents and runtime behavior are unchanged when `autonomous` is absent.
 
 ### 1.22
 

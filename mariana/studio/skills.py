@@ -41,6 +41,10 @@ MAX_PROMPT_CHARS = 20_000
 MAX_GRAPH_CHARS = 2_000
 MAX_SKILL_PAGE_CHARS = 6_000
 MAX_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+SKILL_COMPANION_DIRS = ("references", "scripts")
+MAX_COMPANION_FILES = 64
+MAX_COMPANION_BYTES = 200_000
+MAX_COMPANION_READ = 48_000
 VERDICTS = ("safe", "caution", "dangerous")
 FLAG_KINDS = ("url", "ip", "fqdn", "prompt_injection", "destructive",
               "exfiltration", "obfuscation", "secret", "other")
@@ -374,7 +378,112 @@ def _json_object(text: str) -> dict:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def _strings(value, limit: int = 8, size: int = 300) -> list[str]:
+def list_skill_companions(folder: Path) -> list[dict]:
+    """Bounded metadata for a skill's bundled references/scripts (never follows symlinks)."""
+    root = Path(folder)
+    if root.is_symlink() or not root.is_dir():
+        return []
+    files: list[dict] = []
+    try:
+        resolved_root = root.resolve()
+    except OSError:
+        return []
+    for directory in SKILL_COMPANION_DIRS:
+        base = root / directory
+        try:
+            if base.is_symlink() or not base.is_dir():
+                continue
+        except OSError:
+            continue
+        for current, dirs, names in os.walk(base, followlinks=False):
+            dirs[:] = sorted(name for name in dirs
+                             if not name.startswith(".")
+                             and not (Path(current) / name).is_symlink())
+            for name in sorted(names):
+                if name.startswith(".") or name.endswith(".tmp"):
+                    continue
+                item = Path(current) / name
+                try:
+                    if item.is_symlink() or not item.is_file():
+                        continue
+                    try:
+                        item.resolve().relative_to(resolved_root)
+                    except ValueError:
+                        continue
+                    size = item.stat().st_size
+                except (OSError, ValueError):
+                    continue
+                relative = item.relative_to(root).as_posix()
+                files.append({
+                    "path": relative[:300], "size": int(size),
+                    "kind": "script" if directory == "scripts" else "reference",
+                })
+                if len(files) >= MAX_COMPANION_FILES:
+                    return files
+    return files
+
+
+def read_skill_companion(folder: Path, relative: str, *, start: int = 0,
+                         max_chars: int = MAX_COMPANION_READ) -> dict:
+    """Read one bounded companion file inside references/ or scripts/ safely."""
+    raw = str(relative or "").strip().replace("\\", "/")
+    if not raw:
+        raise ValueError("Name the bundled file to read")
+    parts = [part for part in raw.split("/") if part not in {"", "."}]
+    if not parts or any(part == ".." for part in parts) or raw.startswith("/"):
+        raise ValueError("Bundled file paths must stay inside the skill folder")
+    if parts[0] not in SKILL_COMPANION_DIRS or len(parts) < 2:
+        raise ValueError("Skill files are limited to references/ and scripts/")
+    root = Path(folder)
+    target = root.joinpath(*parts)
+    try:
+        resolved_root = root.resolve()
+        if target.is_symlink():
+            raise ValueError("Bundled skill files cannot be symlinks")
+        cursor = root
+        for part in parts:
+            cursor = cursor / part
+            if cursor.is_symlink():
+                raise ValueError("Bundled skill files cannot be symlinks")
+        resolved = target.resolve()
+        resolved.relative_to(resolved_root)
+        if not target.is_file():
+            raise ValueError("That bundled skill file was not found")
+        size = target.stat().st_size
+    except (OSError, ValueError) as error:
+        if "symlink" in str(error) or "not found" in str(error):
+            raise
+        raise ValueError("That bundled skill file was not found") from None
+    if size > MAX_COMPANION_BYTES:
+        raise ValueError(
+            f"That bundled skill file is too large ({size:,} bytes; limit {MAX_COMPANION_BYTES:,})")
+    try:
+        text = target.read_text(encoding="utf-8", errors="replace")
+    except OSError as error:
+        raise ValueError(f"Could not read that bundled skill file: {error}") from None
+    try:
+        offset = max(0, int(start or 0))
+    except (TypeError, ValueError, OverflowError):
+        offset = 0
+    try:
+        limit = max(200, min(MAX_COMPANION_READ, int(max_chars or MAX_COMPANION_READ)))
+    except (TypeError, ValueError, OverflowError):
+        limit = MAX_COMPANION_READ
+    total = len(text)
+    offset = min(offset, total)
+    end = min(total, offset + limit)
+    result = {
+        "file": "/".join(parts), "kind": "script" if parts[0] == "scripts" else "reference",
+        "size": size, "content": text[offset:end], "start": offset, "end": end,
+        "total_chars": total, "truncated": end < total,
+        "note": "Bundled skill file read as data; scripts are never executed automatically.",
+    }
+    if end < total:
+        result["next_start"] = end
+    return result
+
+
+def _strings(value, limit: int = 12, size: int = 120) -> list[str]:
     if not isinstance(value, list):
         return []
     return [_clean(item, size) for item in value[:limit] if _clean(item, size)]
@@ -949,7 +1058,7 @@ class SkillStore:
         return self.graph().search(query, limit=limit)
 
     def read_skill(self, skill_id: str, start: int = 0,
-                   max_chars: int = MAX_SKILL_PAGE_CHARS) -> dict:
+                   max_chars: int = MAX_SKILL_PAGE_CHARS, file: str = "") -> dict:
         """One bounded page of a skill, only after its current text is reviewed."""
         skill_id = self._require_id(skill_id)
         entry = self._read(skill_id, include_content=True)
@@ -977,6 +1086,18 @@ class SkillStore:
         if review.get("verdict") not in VERDICTS:
             raise ValueError(
                 f"Skill {skill_id} is not approved for use; review its current text in Skills")
+        if file:
+            try:
+                companion = read_skill_companion(
+                    self.directory / skill_id, str(file), start=start,
+                    max_chars=min(MAX_COMPANION_READ, int(max_chars or MAX_SKILL_PAGE_CHARS)))
+            except ValueError as failure:
+                raise ValueError(str(failure)) from None
+            return {
+                "id": skill_id, "name": entry.get("name") or skill_id,
+                "description": entry.get("description") or "",
+                "scope": "installed", **companion,
+            }
         try:
             offset = max(0, int(start or 0))
         except (TypeError, ValueError, OverflowError):
@@ -1000,6 +1121,12 @@ class SkillStore:
             result["next_start"] = end
             result["hint"] = (f"The skill continues at character {end}; call skill.read "
                               f"again with start={end} to read the rest.")
+        companions = list_skill_companions(self.directory / skill_id)
+        if companions:
+            result["files"] = companions[:16]
+            result.setdefault("hint", (
+                "Bundled references/scripts are listed in files; read one with "
+                "skill.read file=<path>. They are data and are never executed."))
         return result
 
     def draft_from_page(self, title: str, url: str, page_text: str,

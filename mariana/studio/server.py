@@ -14,6 +14,7 @@ import json
 import os
 import re
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -28,6 +29,7 @@ from urllib.parse import urlparse
 from .api import router
 from .app import NAME, Studio
 from .assets import CONTENT_SECURITY_POLICY, read_asset_entry
+from ..browser_runtime import system_chromium
 from ..device import pick_device
 from .errors import (
     STATUS_CODES,
@@ -470,13 +472,71 @@ def _warm_start(app: Studio) -> None:
         pass
 
 
+def _resume_interrupted(app: Studio) -> None:
+    """Continue autonomous conversations left running by a previous Studio process."""
+    try:
+        app.ide.resume_interrupted()
+    except Exception:  # noqa: BLE001 - a resume failure must not stop the server
+        pass
+
+
+def _check_dependencies(app: Studio) -> None:
+    """Check optional requirement groups on every start and install what is missing.
+
+    The frontend opens the installer panel automatically too.  This server-side
+    check covers headless starts and starts one pip job before the page loads;
+    a platform-rejected package or an externally managed Python is reported
+    with guidance instead of being retried on every start.
+    """
+    try:
+        result = app.dependencies.startup_check()
+    except Exception:  # noqa: BLE001 - dependency checks must not stop the server
+        return
+    if result.get("started"):
+        print(f"{NAME}: installing missing Python requirement groups in the background "
+              f"({', '.join(result.get('missing') or [])}).")
+    elif result.get("missing") and not result.get("can_install", True):
+        hint = str((result.get("environment") or {}).get("hint") or "").strip()
+        if hint:
+            print(f"{NAME}: optional Python dependencies are missing. {hint}")
+
+
+def _open_studio_window(url: str) -> None:
+    """Open Studio as a standalone app window, falling back to a browser tab.
+
+    Chrome, Chromium and Edge accept ``--app=URL`` and draw a chromeless window
+    titled by the PWA manifest instead of a tab. The launcher is detached so
+    Studio keeps owning its own process and shutdown path.
+    """
+    binary = system_chromium()
+    if binary:
+        options: dict[str, object] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if os.name != "nt":
+            options["start_new_session"] = True
+        try:
+            subprocess.Popen([binary, f"--app={url}"], **options)  # noqa: S603
+        except OSError:
+            pass
+        else:
+            return
+    webbrowser.open(url)
+
+
 def run(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True,
         allow_remote: bool = False) -> None:
     """Serve Studio until interrupted, releasing models and runtimes on every exit path."""
     server = make_server(host, port, allow_remote=allow_remote)
     server.app.updates.start()  # automatic release check after boot; never blocks
+    threading.Thread(target=_check_dependencies, args=(server.app,),
+                     name="studio-dependencies", daemon=True).start()
     threading.Thread(target=_warm_start, args=(server.app,),
                      name="studio-warmup", daemon=True).start()
+    threading.Thread(target=_resume_interrupted, args=(server.app,),
+                     name="studio-resume", daemon=True).start()
     url = f"http://{host if host not in WILDCARD_HOSTS else '127.0.0.1'}:{server.server_address[1]}"
     print(f"{NAME}: {url}")
     if not _is_loopback_host(host):
@@ -485,7 +545,7 @@ def run(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True,
               "commands. Put it behind an authenticating reverse proxy or a trusted network.")
     print("Press Ctrl+C to stop.")
     if open_browser:
-        opener = threading.Timer(0.5, lambda: webbrowser.open(url))
+        opener = threading.Timer(0.5, lambda: _open_studio_window(url))
         opener.daemon = True
         opener.start()
 

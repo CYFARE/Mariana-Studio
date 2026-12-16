@@ -123,20 +123,21 @@ dialog.palette::backdrop { background: var(--backdrop); }
 
 /* -- IDE chrome ------------------------------------------------------------
    The IDE owns the viewport like a native editor: no page padding, no raised
-   card, and an optional focus mode that folds both global chrome rows away.
-   Every other workspace keeps the padded, card-based layout. */
+   card, and focus mode hides the global sidebar and top bar so the IDE fills
+   the whole browser viewport while keeping all of its own panels. Every other
+   workspace keeps the padded, card-based layout. */
 body[data-view="ide"] .content { padding: 0; }
 body[data-view="ide"] .view.fill { height: calc(100vh - var(--topbar-height)); min-height: 0; }
 body[data-view="ide"] .ide-shell { border: 0; border-radius: 0; box-shadow: none;
   background: var(--editor-bg); }
 body.ide-focus .sidebar, body.ide-focus .topbar { display: none; }
 body.ide-focus .app { grid-template-columns: minmax(0, 1fr); }
-body.ide-focus .main { min-height: 100vh; }
+body.ide-focus .main { min-height: 100vh; min-height: 100dvh; }
 body.ide-focus .content { padding: 0; }
-body.ide-focus .view.fill { height: 100vh; }
+body.ide-focus .view.fill { height: 100vh; height: 100dvh; }
 
 @media (max-width: 900px) {
   body[data-view="ide"] .content, body.ide-focus .content { padding: 0; }
   body[data-view="ide"] .view.fill { height: calc(100vh - var(--topbar-height)); }
-  body.ide-focus .view.fill { height: 100vh; }
+  body.ide-focus .view.fill { height: 100vh; height: 100dvh; }
 }

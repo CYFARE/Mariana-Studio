@@ -1,14 +1,14 @@
-# Agent Management Protocol (AMP) v1.22
+# Agent Management Protocol (AMP) v1.25
 
 AMP is the HTTP/JSON protocol for creating, validating, running, testing,
 debugging and scheduling AML agents in Mariana Studio. It is intentionally
 small enough for another LLM to use from a prompt and complete enough for a
 local automation suite.
 
-- Current version: `1.22` (a superset of `1.21`, `1.20`, `1.19`, `1.18`, `1.17`, `1.16`, `1.15`, `1.14`, `1.13`, `1.12`, `1.11`, `1.10`, `1.9`, `1.8`, `1.7`, `1.6`, `1.5`, `1.4`, `1.3`, `1.2`, `1.1` and `1.0`; see [Changes in 1.22](#122))
+- Current version: `1.25` (a superset of `1.24`, `1.23`, `1.22`, `1.21`, `1.20`, `1.19`, `1.18`, `1.17`, `1.16`, `1.15`, `1.14`, `1.13`, `1.12`, `1.11`, `1.10`, `1.9`, `1.8`, `1.7`, `1.6`, `1.5`, `1.4`, `1.3`, `1.2`, `1.1` and `1.0`; see [Changes in 1.25](#125))
 - Transport: HTTP/1.1, JSON bodies, UTF-8
 - Base path: `/api/agents`
-- Language: [Agent Management Language (AML) v1.22](./AML.md)
+- Language: [Agent Management Language (AML) v1.25](./AML.md)
 - Discovery: `GET /api/agents/protocol`
 - Server default: `http://127.0.0.1:8765`
 
@@ -31,8 +31,8 @@ instead of hardcoding the schema.
 ```json
 {
   "protocol": "AMP",
-  "version": "1.22",
-  "aml_version": "1.22",
+  "version": "1.25",
+  "aml_version": "1.25",
   "tool_calling": {
     "formats": ["json", "dsml", "native"],
     "native_backends": ["openai-compatible", "anthropic", "ollama"],
@@ -157,6 +157,26 @@ accepts provider ids, provider groups and comma-separated provider/group lists;
 discovery publishes the provider metadata and selectable source options in the
 `web.search` parameter schema. The result shape and `news.headlines` are
 unchanged.
+
+AMP 1.24 publishes the additive `file.read` inputs (`max_chars`, `symbol`,
+`ranges`) in the ability schema and result fields, plus `regex_error`/`hint`
+for an invalid `file.search` pattern and the `visual` block on `env.inspect`.
+Discovery reports `version: "1.24"` and `aml_version: "1.24"`; existing fields
+and routes are unchanged.
+
+AMP 1.25 publishes two additive abilities in discovery and the tool catalogue:
+`system.inspect` (host system, display session, PATH/Flatpak executable search
+and Flatpak applications) and `script.run` (write and run a script in an
+installed language with an optional or created Python virtual environment and
+validated requirement installation). `env.inspect` results gain a `system`
+block and its `visual` block adds the display session, per-session capture
+methods and a hint. Discovery reports `version: "1.25"` and
+`aml_version: "1.25"`; existing abilities, routes and documents are unchanged.
+
+AMP 1.23 adds the autonomous run mode to AML `settings`. A run snapshot now
+reports `autonomous`, and autonomous runs auto-approve confirm-gated abilities,
+resolve `human` nodes from their defaults, and continue AI agent nodes while
+progress is being made.
 
 ### `GET /api/agents/spec/aml` and `GET /api/agents/spec/amp`
 
@@ -824,6 +844,32 @@ Errors are `{"error": "<actionable detail>", "code": "<coarse code>"}`.
 ---
 
 ## 12. Changes
+
+### 1.25
+
+- Discovery reports `version: "1.25"` and `aml_version: "1.25"`. Adds
+  `system.inspect` (OS/kernel/CPU/memory/GPU, display session, PATH and Flatpak
+  export executable search with paths, Flatpak apps, persisted host inventory)
+  and `script.run` (write and execute scripts in Python or another installed
+  language, reuse/create a venv and install requirements or validated packages,
+  direct argv execution without a shell, OS access required). `env.inspect`
+  results include a `system` block, and its `visual` block reports the session,
+  capture methods and a hint. Additive only.
+
+### 1.24
+
+- Discovery reports `version: "1.24"` and `aml_version: "1.24"`. The published
+  ability schema for `file.read` includes optional `max_chars`, `symbol` and
+  `ranges` inputs, and `env.inspect` results include a secret-free `visual`
+  block. `file.search` returns `regex_error` and a hint on literal fallback.
+  Additive only; existing routes, events and documents are unchanged.
+
+### 1.23
+
+- Discovery reports `version: "1.23"` and `aml_version: "1.23"`. Run snapshots
+  include `autonomous`; AML `settings.autonomous` enables unattended long-run
+  behavior (auto-approved confirm-gated abilities, default human-node answers,
+  rolling AI-agent iterations and larger step/time ranges). Additive only.
 
 ### 1.22
 

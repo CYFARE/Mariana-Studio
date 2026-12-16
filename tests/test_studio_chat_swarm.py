@@ -306,6 +306,16 @@ def test_prepare_validates_and_bounds_a_chat_swarm(tmp_path):
         with pytest.raises(BadRequestError, match=message):
             service.prepare({**chat_config(), **patch})
 
+    autonomous = service.prepare(chat_config(autonomous=True))
+    assert autonomous.autonomous is True and autonomous.limits.autonomous is True
+    assert autonomous.limits.max_seconds == 3600.0
+    assert autonomous.limits.max_steps == 64
+    assert "Autonomous mode" in autonomous.system
+    long_run = service.prepare(chat_config(
+        autonomous=True, max_seconds=20_000, max_steps=100,
+    ))
+    assert long_run.limits.max_seconds == 20_000.0 and long_run.limits.max_steps == 100
+
 
 def test_stream_runs_a_tool_less_swarm_and_ends_with_the_synthesis(tmp_path):
     gateway = ChatGateway()
@@ -636,6 +646,159 @@ def test_prepare_adds_skill_graph_tools_without_loading_bodies(tmp_path):
     assert "skill.search" in request.system and "skill.read" in request.system
     assert "skill.search" in request.skills
     assert "BODY-" not in request.system and "BODY-" not in request.skills
+
+
+def test_prepare_applies_lessons_and_side_questions_capture_the_goal(tmp_path):
+    from mariana.agents.untrusted import RULE_MARKER, UNTRUSTED_RULES
+    from mariana.studio.lessons import LessonStore
+
+    class Capture:
+        def __init__(self):
+            self.captured = {}
+
+        def capture(self, parent_id, snapshot):
+            self.captured[parent_id] = snapshot
+            return {"available": True}
+
+    store = LessonStore(tmp_path / "lessons", settings=lambda: {"lessons": {"mode": "inject"}})
+    store.add("Always run the mapped test before the full suite.", workspace_id="chat-swarm01")
+    capture = Capture()
+    service = ChatSwarm(tmp_path, ChatGateway(), lessons=store, side_questions=capture)
+    request = service.prepare(chat_config(chat_id="chat-swarm01"))
+    assert request.system.rstrip().endswith(UNTRUSTED_RULES)
+    assert "[[END_MARIANA_DATA nonce=" in request.system
+    assert request.system.index("[[END_MARIANA_DATA nonce=") < \
+        request.system.index(RULE_MARKER)
+    events = [event for event in service.stream(chat_config(chat_id="chat-swarm01"))
+              if event is not None]
+    assert events[-1]["type"] == "done"
+    assert capture.captured["chat-swarm01"]["model"] == "fake"
+    captured_messages = capture.captured["chat-swarm01"]["messages"]
+    assert captured_messages[-1]["content"] == "What is my name?"
+    assert any(item["content"] == "My name is Ada." for item in captured_messages)
+
+
+def test_swarm_keeps_long_system_prompt_and_lessons_whole(tmp_path):
+    from mariana.agents.swarm import SwarmCoordinator
+    from mariana.agents.untrusted import RULE_MARKER, UNTRUSTED_RULES, new_envelope
+
+    class FakeSkills:
+        def index(self):
+            return "Skills: " + "; ".join(f"skill-{index:02d}" for index in range(120))
+
+    class FakeLessons:
+        def inject(self, workspace_id="", query=""):
+            return new_envelope().wrap("lessons", "lesson detail " * 400)
+
+    service = ChatSwarm(tmp_path, ChatGateway(), skills=FakeSkills(), lessons=FakeLessons())
+    request = service.prepare(chat_config(
+        chat_id="chat-longsys1", tools={"files": True}, system_prompt="S" * 3_000))
+    assert request.system.rstrip().endswith(UNTRUSTED_RULES)
+    assert "[[END_MARIANA_DATA nonce=" in request.system
+    assert "lesson detail" in request.system and RULE_MARKER in request.system
+    coordinator = SwarmCoordinator(
+        gateway=ChatGateway(), swarm_id="swarm-long-system", goal=request.goal,
+        model=request.model, system=request.system, tools=request.tools,
+        limits=request.limits,
+    )
+    assert "[[END_MARIANA_DATA nonce=" in coordinator.system
+    assert "lesson detail" in coordinator.system
+    assert coordinator.system.rstrip().endswith(UNTRUSTED_RULES)
+
+
+def test_swarm_briefing_keeps_the_newest_turns_under_budget(tmp_path):
+    from mariana.agents.swarm import SwarmCoordinator, SwarmLimits, SwarmMember
+    from mariana.studio.chat_swarm import MAX_BRIEFING_CHARS
+
+    service = ChatSwarm(tmp_path, ChatGateway())
+    history = []
+    for index in range(8):
+        history.append({"role": "user", "content": f"OLD-USER-{index} " + "u" * 4_000})
+        history.append({"role": "assistant", "content": f"OLD-BOT-{index} " + "a" * 4_000})
+    history.append({"role": "user", "content": "LATEST-PRIOR-CONTEXT-NEEDLE " + "z" * 3_000})
+    history.append({"role": "assistant", "content": "Acknowledged."})
+    history.append({"role": "user", "content": "Current question"})
+    request = service.prepare(chat_config(
+        messages=history, chat_id="chat-brief01", tools={"files": True}))
+    assert len(request.briefing) <= MAX_BRIEFING_CHARS
+    assert "LATEST-PRIOR-CONTEXT-NEEDLE" in request.briefing
+    assert "OLD-USER-0" not in request.briefing
+    coordinator = SwarmCoordinator(
+        gateway=ChatGateway(), swarm_id="swarm-brief", goal=request.goal,
+        model=request.model, briefing=request.briefing, tools=request.tools,
+        limits=SwarmLimits(max_agents=2),
+    )
+    member = SwarmMember(id="a1", label="A", role="reader", task="answer")
+    coordinator._members = [member]
+    coordinator._by_id = {"a1": member}
+    prompt = "\n".join(str(item.get("content") or "")
+                       for item in coordinator._member_messages(member, "work", []))
+    assert "LATEST-PRIOR-CONTEXT-NEEDLE" in prompt
+
+
+def test_a_long_swarm_reply_is_not_cut_at_the_event_string_cap(tmp_path, monkeypatch):
+    import mariana.studio.chat_swarm as swarm_module
+
+    long_answer = "A" * 25_000
+
+    class FakeCoordinator:
+        def __init__(self, **kwargs):
+            self.id = "swarm-fake-long"
+
+        def run(self, **kwargs):
+            return {"ok": True, "assembled": False, "final": long_answer,
+                    "agents": [], "elapsed": 0.1, "usage": {}, "swarm": self.id}
+
+        def export_state(self):
+            return {}
+
+    monkeypatch.setattr(swarm_module, "SwarmCoordinator", FakeCoordinator)
+    service = ChatSwarm(tmp_path, ChatGateway())
+    events = [event for event in service.stream(chat_config(chat_id="chat-longr1"))
+              if event is not None]
+    done = next(event for event in events if event["type"] == "done")
+    assert len(done["reply"]) == 25_000
+
+
+def test_swarm_lessons_fall_back_to_mission_criteria(tmp_path, monkeypatch):
+    import mariana.studio.chat_swarm as swarm_module
+
+    recorded = {}
+
+    class FakeLessons:
+        def inject(self, workspace_id="", query=""):
+            return ""
+
+        def record_run(self, workspace_id, **kwargs):
+            recorded.update({"workspace_id": workspace_id, **kwargs})
+            return {"added": [], "skipped": 0}
+
+    class FakeCoordinator:
+        def __init__(self, **kwargs):
+            self.id = "chat-swarm-criteria"
+            self.options = kwargs
+
+        def export_state(self):
+            return {"version": 1}
+
+        def run(self, **kwargs):
+            return {
+                "ok": True, "final": "Done with findings.", "agents": [],
+                "mission": {"criteria": [
+                    {"label": "Tests pass", "text": "Run the full suite"},
+                    {"label": "Docs updated", "text": "Update the runbook"}]},
+            }
+
+    monkeypatch.setattr(swarm_module, "SwarmCoordinator", FakeCoordinator)
+    service = ChatSwarm(tmp_path, ChatGateway(), lessons=FakeLessons())
+    events = [event for event in service.stream(chat_config(chat_id="chat-less04"))
+              if event is not None]
+    assert events[-1]["type"] == "done"
+    assert recorded["workspace_id"] == "chat-less04"
+    assert recorded["status"] == "completed"
+    assert recorded["findings"] == [
+        {"label": "Tests pass", "text": "Run the full suite"},
+        {"label": "Docs updated", "text": "Update the runbook"}]
 
 
 def test_skill_tools_respect_the_chat_tool_policy(tmp_path):

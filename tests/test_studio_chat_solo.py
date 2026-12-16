@@ -160,6 +160,43 @@ def test_solo_reasoning_done_event_hides_tool_markup(tmp_path):
     assert "notes.txt" not in done["reasoning"]
 
 
+def test_a_tool_loop_replays_reasoning_content_to_the_next_request(tmp_path):
+    class ReasoningToolGateway(SoloGateway):
+        def stream(self, config, cancelled=None):
+            self.requests.append(copy.deepcopy(config))
+            yield {"type": "start", "model_id": "fake", "name": "Fake", "kind": "Fake"}
+            yield {"type": "reasoning", "text": "Checked the plan."}
+            reply = self.replies.pop(0) if self.replies else json.dumps({"final": "done"})
+            yield {"type": "delta", "text": reply}
+            yield {"type": "done", "reply": reply, "reasoning": "Checked the plan.",
+                   "usage": {"prompt_tokens": 5, "completion_tokens": 2}}
+
+    gateway = ReasoningToolGateway([
+        json.dumps({"tool": "file.read", "input": {"path": "notes.txt"}}),
+        json.dumps({"final": "The notes say hello."}),
+    ])
+    service = ChatSolo(tmp_path, gateway)
+    workspace = tmp_path / "agent-workspace" / "files" / "chats" / "chat-replay01"
+    workspace.mkdir(parents=True)
+    (workspace / "notes.txt").write_text("hello", encoding="utf-8")
+    messages = [
+        {"role": "user", "content": "Earlier question"},
+        {"role": "assistant", "content": "Earlier answer",
+         "reasoning_content": "Earlier thought."},
+        {"role": "user", "content": "Read notes.txt"},
+    ]
+    events = read_events(service, chat_config(
+        chat_id="chat-replay01", tools={"files": True}, messages=messages))
+    assert events[-1]["reply"] == "The notes say hello."
+    first = gateway.requests[0]["messages"]
+    earlier = next(item for item in first if item.get("role") == "assistant")
+    assert earlier["reasoning_content"] == "Earlier thought."
+    second = gateway.requests[1]["messages"]
+    tool_turn = [item for item in second if item.get("role") == "assistant"][-1]
+    assert "file.read" in tool_turn["content"]
+    assert tool_turn["reasoning_content"] == "Checked the plan."
+
+
 def test_a_solo_turn_streams_the_final_answer_but_not_the_tool_json(tmp_path):
     gateway = StreamingGateway([
         json.dumps({"tool": "file.read", "input": {"path": "notes.txt"}}),
@@ -349,7 +386,8 @@ def test_prepare_builds_the_solo_protocol_and_workspace(tmp_path):
     assert request.workspace.is_dir()
     assert "Solo tool protocol" in request.system
     assert "file.read" in request.system and '{"final"' in request.system
-    assert "Input keys:" in request.system and "path" in request.system
+    assert "Input keys:" in request.system and "path (required)" in request.system
+    assert "never wrap them in another input or arguments object" in request.system
     assert "agent-workspace/files/chats/chat-tool01" in request.system
     assert request.max_steps == 8 and request.max_seconds == 180.0
 
@@ -391,6 +429,73 @@ def test_prepare_requires_a_saved_conversation_for_tools(tmp_path):
             service.prepare({**chat_config(), **patch})
     with pytest.raises(BadRequestError, match="JSON object"):
         service.prepare(["not", "a", "dict"])
+
+
+def test_autonomous_solo_prepare_lifts_caps_and_sets_the_instruction(tmp_path):
+    service = ChatSolo(tmp_path, SoloGateway())
+    request = service.prepare(chat_config(
+        chat_id="chat-tool22", tools={"files": True}, autonomous=True,
+        max_steps=50, max_seconds=20_000,
+    ))
+    assert request.autonomous is True
+    assert request.max_steps == 50 and request.max_seconds == 20_000.0
+    assert "Autonomous mode" in request.system
+
+
+def test_autonomous_solo_extends_steps_and_retries_the_output_budget(tmp_path):
+    class BudgetGateway(SoloGateway):
+        def __init__(self):
+            super().__init__([])
+            self.requests = []
+
+        def stream(self, config, cancelled=None):
+            self.requests.append(copy.deepcopy(config))
+            yield {"type": "start", "model_id": "fake", "name": "Fake", "kind": "Fake"}
+            if len(self.requests) == 1:
+                yield {"type": "done", "reply": "", "finish_reason": "length",
+                       "usage": {"completion_tokens": config.get("max_tokens", 1024)}}
+                return
+            if len(self.requests) == 2:
+                reply = json.dumps({"tool": "file.read", "input": {"path": "notes.txt"}})
+            else:
+                reply = json.dumps({"final": "Finished autonomously."})
+            yield {"type": "done", "reply": reply,
+                   "usage": {"prompt_tokens": 5, "completion_tokens": 2}}
+
+    gateway = BudgetGateway()
+    service = ChatSolo(tmp_path, gateway)
+    workspace = tmp_path / "agent-workspace" / "files" / "chats" / "chat-tool23"
+    workspace.mkdir(parents=True)
+    (workspace / "notes.txt").write_text("hello", encoding="utf-8")
+    events = read_events(service, chat_config(
+        chat_id="chat-tool23", tools={"files": True}, max_steps=1,
+        max_seconds=180, max_tokens=1024, effort="max", autonomous=True,
+    ))
+    done = events[-1]
+    assert done["type"] == "done" and done["reply"] == "Finished autonomously."
+    statuses = [event.get("message", "") for event in events if event["type"] == "status"]
+    assert any("output budget" in message for message in statuses)
+    assert any("Extended the step budget" in message for message in statuses)
+    assert gateway.requests[0]["max_tokens"] == 1024
+    assert gateway.requests[1]["max_tokens"] == 16_384
+    assert all(request.get("effort") == "max" for request in gateway.requests)
+    assert done["tools"]["limit"] >= done["tools"]["rounds"]
+    assert done["tools"]["limit"] > 1
+
+
+def test_autonomous_approval_confirmer_approves_and_audits(tmp_path):
+    from mariana.studio.approvals import ApprovalRegistry
+    from mariana.studio.chat_tools import approval_confirmer
+
+    approvals = ApprovalRegistry(tmp_path)
+    confirm = approval_confirmer(
+        approvals, threading.Event(), parent_id="chat-auto", run_id="chat-solo",
+        autonomous=True,
+    )
+    assert confirm("shell.exec", {"command": "ls"}, "needs approval") is True
+    history = approvals.history()["decisions"]
+    assert history and history[0]["decided_by"] == "autonomous"
+    assert history[0]["tool"] == "shell.exec"
 
 
 def test_a_solo_turn_reads_a_file_and_returns_the_final_answer(tmp_path):
@@ -602,6 +707,26 @@ def test_an_unavailable_tool_is_reported_back_to_the_model(tmp_path):
         chat_id="chat-tool08", tools={"files": True}))
     tool_end = next(event for event in events if event["type"] == "tool_end")
     assert tool_end["ok"] is False and "missing path" in tool_end["error"]
+
+
+def test_a_solo_turn_unwraps_a_nested_input_wrapper(tmp_path):
+    gateway = SoloGateway([
+        json.dumps({"tool": "file.read",
+                    "input": {"input": {"path": "massextract/gui.py"}}}),
+        json.dumps({"final": "Read it."}),
+    ])
+    service = ChatSolo(tmp_path, gateway)
+    workspace = tmp_path / "agent-workspace" / "files" / "chats" / "chat-tool22"
+    workspace.mkdir(parents=True)
+    (workspace / "massextract").mkdir()
+    (workspace / "massextract" / "gui.py").write_text("value = 1\n", encoding="utf-8")
+
+    events = read_events(service, chat_config(
+        chat_id="chat-tool22", tools={"files": True}))
+    end = next(event for event in events if event["type"] == "tool_end")
+    assert end["ok"] is True, end.get("error")
+    assert "value = 1" in json.dumps(end["output"])
+    assert events[-1]["reply"] == "Read it."
 
 
 def test_a_solo_turn_can_batch_several_tool_calls(tmp_path):
@@ -876,3 +1001,247 @@ def test_skill_search_and_read_load_only_the_chosen_skill(tmp_path):
     assert "release-06" in json.dumps(gateway.requests[1]["messages"])
     assert "RELEASE-BODY" in json.dumps(gateway.requests[2]["messages"])
     assert "BODY-0" not in json.dumps(gateway.requests[2]["messages"])
+
+
+def test_plain_chat_and_stream_use_the_system_with_untrusted_rules(tmp_path):
+    from mariana.agents.untrusted import RULE_MARKER, UNTRUSTED_RULES
+
+    gateway = SoloGateway()
+    service = ChatSolo(tmp_path, gateway)
+    prepared = service.prepare(chat_config())
+    assert prepared.system.rstrip().endswith(UNTRUSTED_RULES)
+
+    result = service.chat(chat_config())
+    assert result["reply"] == "plain"
+    sent = gateway.chat_requests[-1]["system_prompt"]
+    assert sent.startswith("Be concise.")
+    assert sent.rstrip().endswith(UNTRUSTED_RULES) and RULE_MARKER in sent
+
+    read_events(service, chat_config())
+    streamed = gateway.requests[-1]["system_prompt"]
+    assert streamed.rstrip().endswith(UNTRUSTED_RULES)
+
+
+def test_lessons_injected_with_complete_frame_and_rules_last(tmp_path, monkeypatch):
+    import mariana.studio.chat_solo as solo_module
+    from mariana.agents.untrusted import RULE_MARKER, UNTRUSTED_RULES
+    from mariana.studio.lessons import LessonStore
+
+    monkeypatch.setattr(solo_module, "MAX_SOLO_SYSTEM_CHARS", 5_000)
+    store = LessonStore(tmp_path / "lessons", settings=lambda: {"lessons": {"mode": "inject"}})
+    store.add("Always run the mapped test before the full suite.", workspace_id="chat-less01")
+    service = ChatSolo(tmp_path, SoloGateway(), lessons=store)
+    prepared = service.prepare(chat_config(
+        chat_id="chat-less01", tools={"files": True},
+        system_prompt="Follow these rules carefully. " + "x" * 4_500))
+    assert prepared.system.rstrip().endswith(UNTRUSTED_RULES)
+    assert "[[MARIANA_DATA nonce=" in prepared.system
+    assert "[[END_MARIANA_DATA nonce=" in prepared.system
+    assert "mapped test" in prepared.system
+    assert prepared.system.index("[[END_MARIANA_DATA nonce=") < \
+        prepared.system.index(RULE_MARKER)
+
+
+def test_oversized_tool_result_keeps_spill_handle_within_budget(tmp_path):
+    from mariana.agents.spill import SpillStore
+
+    gateway = SoloGateway([
+        json.dumps({"tool": "file.search", "input": {"query": "line", "path": "."}}),
+        json.dumps({"final": "Done."}),
+    ])
+    workspace = tmp_path / "agent-workspace" / "files" / "chats" / "chat-spill03"
+    workspace.mkdir(parents=True)
+    (workspace / "big.txt").write_text("line of text\n" * 20_000, encoding="utf-8")
+    service = ChatSolo(tmp_path, gateway)
+    events = read_events(service, chat_config(
+        chat_id="chat-spill03", tools={"files": True}))
+    assert events[-1]["type"] == "done" and events[-1]["reply"] == "Done."
+    content = gateway.requests[1]["messages"][-1]["content"]
+    assert "spill_id" in content and "spill.read" in content
+    assert len(content) <= 6_400
+    store = SpillStore(tmp_path, "chat/chat-spill03")
+    listed = store.list()
+    assert listed and listed[0]["spill_id"] in content
+    assert '"query": "line"' in store.read(listed[0]["spill_id"], limit=10_000)["text"]
+
+
+def test_tool_guidance_keeps_the_tail_of_a_long_system_prompt(tmp_path):
+    from mariana.agents.untrusted import UNTRUSTED_RULES
+
+    service = ChatSolo(tmp_path, SoloGateway())
+    prompt = "BEGIN-RULES " + "S" * 3_000 + " END-MARKER"
+    prepared = service.prepare(chat_config(
+        chat_id="chat-sys001", tools={"files": True}, system_prompt=prompt))
+    assert "BEGIN-RULES" in prepared.system and "END-MARKER" in prepared.system
+    assert prepared.system.rstrip().endswith(UNTRUSTED_RULES)
+
+
+def test_solo_puts_skills_before_the_untrusted_boundary_rules(tmp_path):
+    from mariana.agents.untrusted import RULE_MARKER, UNTRUSTED_RULES
+
+    class FakeSkills:
+        def index(self):
+            return "Skills: release-notes and code-review"
+
+    gateway = SoloGateway()
+    service = ChatSolo(tmp_path, gateway, skills=FakeSkills())
+    prepared = service.prepare(chat_config(
+        chat_id="chat-skill21", tools={"files": True}))
+    assert "Skills: release-notes" in prepared.system
+    assert prepared.system.rstrip().endswith(UNTRUSTED_RULES)
+    assert prepared.system.index("Skills: release-notes") < \
+        prepared.system.index(RULE_MARKER)
+    read_events(service, chat_config(chat_id="chat-skill21", tools={"files": True}))
+    sent = gateway.requests[0]["system_prompt"]
+    assert sent.rstrip().endswith(UNTRUSTED_RULES)
+    assert sent.index("Skills: release-notes") < sent.index(RULE_MARKER)
+
+
+def test_lessons_keep_the_solo_protocol_and_tool_catalogue_intact(tmp_path):
+    from mariana.agents.untrusted import RULE_MARKER, UNTRUSTED_RULES, new_envelope
+
+    class FakeLessons:
+        def inject(self, workspace_id="", query=""):
+            return new_envelope().wrap("lessons", "lesson body " * 500)
+
+        def record_run(self, workspace_id, **kwargs):
+            return {}
+
+    service = ChatSolo(tmp_path, SoloGateway(), lessons=FakeLessons())
+    prepared = service.prepare(chat_config(
+        chat_id="chat-less99", tools={"files": True},
+        system_prompt="Follow these rules. " + "x" * 3_000))
+    system = prepared.system
+    assert "[[MARIANA_DATA nonce=" in system and "[[END_MARIANA_DATA nonce=" in system
+    assert system.rstrip().endswith(UNTRUSTED_RULES)
+    assert "lesson body" in system
+    assert system.index("[[END_MARIANA_DATA nonce=") < system.index(RULE_MARKER)
+    assert "Answer with a final object whenever you already know enough" in system
+    for tool in prepared.tools:
+        assert f"- {tool['id']}:" in system, tool["id"]
+
+
+def test_provider_error_after_a_write_keeps_tool_activity(tmp_path, monkeypatch):
+    def fake_executor(root, workspace, tools, cancelled, os_access=False, *,
+                      run_id="chat", permissions=None, **kwargs):
+        def execute(member, tool_id, arguments):
+            return {"path": arguments["path"], "written": True}, True
+        return execute
+
+    monkeypatch.setattr("mariana.studio.chat_solo.tool_executor", fake_executor)
+
+    class FailingGateway(SoloGateway):
+        def stream(self, config, cancelled=None):
+            if self.requests:
+                raise RuntimeError("provider died")
+            yield from super().stream(config, cancelled)
+
+    gateway = FailingGateway([
+        json.dumps({"tool": "file.write",
+                    "input": {"path": "out.txt", "content": "hi"}}),
+    ])
+    service = ChatSolo(tmp_path, gateway)
+    events = read_events(service, chat_config(
+        chat_id="chat-err001", tools={"files": True, "write": True}))
+    error = events[-1]
+    assert error["type"] == "error" and "provider died" in error["error"]
+    assert error["tools"]["changed_files"] == ["out.txt"]
+    assert error["tools"]["calls"][0]["tool"] == "file.write"
+
+
+def test_non_idempotent_tool_failures_are_not_retried(tmp_path, monkeypatch):
+    attempts = []
+
+    def fake_executor(root, workspace, tools, cancelled, os_access=False, *,
+                      run_id="chat", permissions=None, **kwargs):
+        def execute(member, tool_id, arguments):
+            attempts.append((tool_id, arguments.get("method")))
+            return {"error": "request timed out"}, False
+        return execute
+
+    monkeypatch.setattr("mariana.studio.chat_solo.tool_executor", fake_executor)
+    gateway = SoloGateway([
+        json.dumps({"tool": "http.fetch",
+                    "input": {"url": "https://example.test/", "method": "POST"}}),
+        json.dumps({"final": "Failed."}),
+    ])
+    service = ChatSolo(tmp_path, gateway)
+    events = read_events(service, chat_config(
+        chat_id="chat-retry1", tools={"files": False, "web": True}))
+    tool_end = next(event for event in events if event["type"] == "tool_end")
+    assert tool_end["ok"] is False
+    assert attempts == [("http.fetch", "POST")]
+    assert "attempts" not in tool_end
+
+
+def test_prepare_passes_sampling_options_to_gateway_validation(tmp_path):
+    class StrictGateway(SoloGateway):
+        def prepare(self, config, cancelled=None):
+            if config.get("temperature") == "hot":
+                raise BadRequestError("temperature must be a number")
+            return super().prepare(config, cancelled)
+
+    service = ChatSolo(tmp_path, StrictGateway())
+    with pytest.raises(BadRequestError, match="temperature"):
+        service.prepare(chat_config(chat_id="chat-val001", tools={"files": True},
+                                    temperature="hot"))
+
+
+def test_side_question_snapshot_and_lessons_are_recorded_on_a_solo_run(tmp_path):
+    from mariana.agents.untrusted import UNTRUSTED_RULES
+    from mariana.studio.lessons import LessonStore
+
+    class Capture:
+        def __init__(self):
+            self.captured = {}
+
+        def capture(self, parent_id, snapshot):
+            self.captured[parent_id] = snapshot
+            return {"available": True}
+
+    capture = Capture()
+    service = ChatSolo(tmp_path, SoloGateway(), side_questions=capture)
+    read_events(service, chat_config(chat_id="chat-side03"))
+    snapshot = capture.captured["chat-side03"]
+    assert snapshot["model"] == "fake"
+    assert any(item["content"] == "My name is Ada." for item in snapshot["messages"])
+    assert snapshot["system_prompt"].rstrip().endswith(UNTRUSTED_RULES)
+
+    lessons = LessonStore(tmp_path / "lessons2", settings=lambda: {"lessons": {"mode": "shadow"}})
+    gateway = SoloGateway([
+        json.dumps({"final": "Lesson: Always rerun the mapped test after a change."}),
+    ])
+    runner = ChatSolo(tmp_path, gateway, lessons=lessons)
+    events = read_events(runner, chat_config(
+        chat_id="chat-less02", tools={"files": True}))
+    assert events[-1]["type"] == "done"
+    stored = lessons.list(workspace_id="chat-less02")
+    assert stored["count"] >= 1
+    assert any("mapped test" in item["text"] for item in stored["lessons"])
+
+
+class ContextGateway(SoloGateway):
+    """A Solo gateway that reports a context window and output limit."""
+
+    def context_window(self, model_id=None, force=False):
+        return {"id": "fake", "name": "Fake", "kind": "fake", "found": True,
+                "context_window": 262_144, "source": "catalog", "unit": "tokens"}
+
+    def output_limit(self, model_id=None):
+        return 4_096
+
+
+def test_default_solo_budget_scales_with_the_model_context_window(tmp_path):
+    service = ChatSolo(tmp_path, ContextGateway())
+    config = chat_config(chat_id="chat-budget01", tools={"files": True})
+    request = service.prepare(config)
+    assert request.max_steps > 8 and request.max_seconds > 180.0
+    assert request.max_steps <= 24 and request.max_seconds <= 1_800.0
+    explicit = service.prepare({**config, "max_steps": 2, "max_seconds": 30})
+    assert explicit.max_steps == 2 and explicit.max_seconds == 30.0
+
+
+def test_solo_budget_stays_at_defaults_without_a_reported_window(tmp_path):
+    service = ChatSolo(tmp_path, SoloGateway())
+    request = service.prepare(chat_config(chat_id="chat-budget02", tools={"files": True}))
+    assert request.max_steps == 8 and request.max_seconds == 180.0

@@ -21,14 +21,22 @@ from pathlib import Path
 
 from ..agents.permissions import normalize_policy
 from ..agents.runtime import EMPTY_REPLIES, normalize_plan, parse_model_action
-from ..agents.toolcalls import LENGTH_FINISH_REASONS, strip_reasoning_markup, usable_text
+from ..agents.spill import SpillStore, bounded_json
+from ..agents.toolcalls import (
+    LENGTH_FINISH_REASONS, assistant_turn, strip_reasoning_markup, usable_text,
+)
 from ..agents.tools import (
     TOOL_ATTEMPTS, WRITE_ABILITY_TYPES, json_safe, missing_required_arguments,
     missing_required_message, normalise_tool_arguments, resolve_tool_id,
     retryable_tool_failure, tool_failure_hint,
 )
+from ..agents.untrusted import new_envelope, system_tail
 from .chat_tools import (
+    MAX_REPLY_CHARS,
     MAX_SYSTEM_CHARS,
+    READ_TOOLS,
+    accepted_executor_options,
+    apply_tool_rag,
     chat_messages,
     event_value,
     os_access_enabled,
@@ -39,13 +47,22 @@ from .chat_tools import (
     workspace_map,
 )
 from .errors import BadRequestError, UpstreamError
-from .validation import number, text
+from .run_budget import dynamic_run_budget
+from .sandbox import sandbox_policy
+from .validation import flag, number, text
 
 DEFAULT_MAX_STEPS = 8
 MAX_STEPS = 24
 MAX_ACTION_REPAIRS = 2
 DEFAULT_MAX_SECONDS = 180.0
 MAX_SOLO_SECONDS = 1_800.0
+# Autonomous Solo turns roll the requested step/time budget forward while the
+# model is still making progress, with hard backstops for multi-day runs.
+AUTONOMOUS_MAX_STEPS = 100_000
+AUTONOMOUS_MAX_SECONDS = 7 * 24 * 3600.0
+AUTONOMOUS_STEP_SEGMENT = 24
+AUTONOMOUS_MAX_OUTPUT_TOKENS = 131_072
+AUTONOMOUS_OUTPUT_RETRIES = 3
 OBSERVATION_CHARS = 6_000
 MAX_SIGNATURE_INPUT = 4_000
 MAX_ACTIVITY_CALLS = 32
@@ -54,23 +71,31 @@ MAX_OBSERVATION_TOTAL_CHARS = 18_000
 PARALLEL_TOOLS = frozenset({
     "file.read", "file.inspect", "file.list", "file.tree", "file.search",
     "code.outline", "code.diagnostics", "csv.read", "image.inspect", "env.inspect",
+    "system.inspect",
     "web.search", "http.fetch", "news.headlines", "browser.fetch",
 })
 MAX_PARALLEL_TOOLS = 8
-MAX_REPLY_CHARS = 400_000
 CACHEABLE_TOOLS = frozenset({
     "file.read", "file.inspect", "file.list", "file.tree", "file.search",
     "code.outline", "code.diagnostics", "csv.read", "image.inspect", "env.inspect",
+    "system.inspect",
 })
 MAX_CACHE_ENTRIES = 128
 MAX_CACHE_RESULT = 256_000
 CHAT_WRITE_TOOLS = frozenset({"file.write", "file.edit", "file.delete"})
 PASSTHROUGH = (
     "checkpoint", "temperature", "top_p", "top_k", "max_tokens", "device",
-    "prompt_format", "n_ctx", "seed", "stop", "effort", "show_reasoning",
+    "prompt_format", "n_ctx", "seed", "stop", "effort", "reasoning_effort",
+    "thinking", "show_reasoning",
     "guidance", "guidance_mode", "early_exit", "refine_steps",
     "refine_threshold", "candidates",
 )
+RETRY_SAFE_TOOLS = frozenset({
+    *READ_TOOLS, "web.search", "news.headlines", "traffic.search", "traffic.get",
+    "traffic.surface", "traffic.har", "remote.list", "remote.read", "remote.search",
+    "shell.list", "shell.read", "skill.search", "skill.read",
+    "go_to_definition", "find_references", "get_code_actions",
+})
 
 
 @dataclass
@@ -92,15 +117,27 @@ class ChatSoloRequest:
     options: dict = field(default_factory=dict)
     permissions: dict = field(default_factory=dict)
     skills: str = ""
+    chat_id: str = ""
+    autonomous: bool = False
 
 
 class ChatSolo:
     """Validate and run Chat's single-model tool loop."""
 
-    def __init__(self, root: Path, gateway, settings=None, skills=None):
+    def __init__(self, root: Path, gateway, settings=None, skills=None,
+                 traffic=None, approvals=None, shells=None, side_questions=None,
+                 lessons=None, custom_tools=None, mcp=None, remote=None):
         self.root = Path(root).resolve()
         self.gateway = gateway
         self.skills = skills
+        self.traffic = traffic
+        self.approvals = approvals
+        self.shells = shells
+        self.side_questions = side_questions
+        self.lessons = lessons
+        self.custom_tools = custom_tools
+        self.mcp = mcp
+        self.remote = remote
         self._settings = settings if callable(settings) else (lambda: settings or {})
         self._lock = threading.Lock()
         self._cancellations: set[threading.Event] = set()
@@ -121,7 +158,8 @@ class ChatSolo:
         model = text(config, "model", "", 200)
         if not model:
             raise BadRequestError("Choose a model before using chat tools")
-        entry, _ = self.gateway.prepare({"model": model, "messages": messages})
+        options = {key: value for key, value in config.items() if key in PASSTHROUGH}
+        entry, _ = self.gateway.prepare({"model": model, "messages": messages, **options})
         try:
             loaded_skills = self.skills.index() if self.skills is not None else ""
         except Exception:  # noqa: BLE001 - a broken skill must not block chat
@@ -132,10 +170,55 @@ class ChatSolo:
             settings = self._settings()
         except Exception:  # noqa: BLE001 - a settings failure keeps the safe default
             settings = {}
+        query = next((str(message.get("content") or "") for message in reversed(messages)
+                      if message.get("role") == "user"), "")
+        chat_id = text(config, "chat_id", "", 64).strip()
+        base_tools = list(access.tools)
+        if self.custom_tools is not None and base_tools:
+            try:
+                base_tools.extend(self.custom_tools.catalog())
+            except Exception:  # noqa: BLE001 - a broken custom tool must not block chat
+                pass
+        if self.mcp is not None and base_tools:
+            try:
+                base_tools.extend(self.mcp.tools())
+            except Exception:  # noqa: BLE001 - a broken MCP server must not block chat
+                pass
+        tools = apply_tool_rag(base_tools, query, self._settings)
         permissions = normalize_policy(
             settings.get("tool_permissions") if isinstance(settings, dict) else None)
         system_prompt = text(config, "system_prompt", "", MAX_SYSTEM_CHARS)
-        system = _instructions(system_prompt, access)
+        autonomous = flag(config, "autonomous", False)
+        lesson_text = ""
+        if self.lessons is not None:
+            try:
+                lesson_text = self.lessons.inject(chat_id, query) or ""
+            except Exception:  # noqa: BLE001 - lessons must not block chat
+                lesson_text = ""
+        extra_parts = []
+        if loaded_skills:
+            extra_parts.append(loaded_skills)
+        if lesson_text:
+            extra_parts.append(lesson_text)
+        if autonomous:
+            extra_parts.append(
+                "Autonomous mode: complete the task without asking the user. Make safe "
+                "assumptions yourself, keep working through tool calls until the task is "
+                "verified, and reply with the final answer only when the work is "
+                "complete. Do not repeat identical calls or restart work already done.")
+        # Budget the tool protocol and the extra blocks together so injected
+        # lessons can never slice off the protocol or its closing instruction.
+        tail = system_tail("")
+        reserved = len(tail) + 2 + sum(len(part) + 2 for part in extra_parts)
+        instructions_budget = max(1_000, MAX_SOLO_SYSTEM_CHARS - reserved)
+        system = _instructions(system_prompt, access, tools=tools,
+                               max_chars=instructions_budget)
+        for part in extra_parts:
+            system = (system.rstrip() + "\n\n" + part).strip()
+        # The code-owned untrusted-data rules always come last, after editable
+        # instructions, skills and injected lessons.
+        system = system_tail(system)
+        budget_basis = self._run_budget_basis(model, autonomous)
         return ChatSoloRequest(
             model=str(entry.get("id") or model),
             model_name=str(entry.get("name") or model),
@@ -144,16 +227,51 @@ class ChatSolo:
             messages=messages,
             system_prompt=system_prompt,
             system=system,
-            tools=access.tools,
+            tools=tools,
             workspace=access.workspace,
             os_access=access.os_access,
-            max_steps=number(config, "max_steps", DEFAULT_MAX_STEPS, 1, MAX_STEPS),
-            max_seconds=number(config, "max_seconds", DEFAULT_MAX_SECONDS, 10.0,
-                               MAX_SOLO_SECONDS, float),
-            options={key: value for key, value in config.items()
-                     if key in PASSTHROUGH},
+            max_steps=number(config, "max_steps", budget_basis["max_steps"], 1,
+                             AUTONOMOUS_MAX_STEPS if autonomous else MAX_STEPS),
+            max_seconds=number(config, "max_seconds", float(budget_basis["max_seconds"]), 10.0,
+                               AUTONOMOUS_MAX_SECONDS if autonomous else MAX_SOLO_SECONDS,
+                               float),
+            options=options,
             permissions=permissions,
             skills=loaded_skills,
+            chat_id=chat_id,
+            autonomous=autonomous,
+        )
+
+    def _run_budget_basis(self, model_id: str, autonomous: bool = False) -> dict:
+        """Scale default Solo limits from the model context window and output setting."""
+        window, unit, output_limit = 0, "tokens", 0
+        resolver = getattr(self.gateway, "context_window", None)
+        if callable(resolver):
+            try:
+                resolved = resolver(model_id)
+            except Exception:  # noqa: BLE001 - a probe must not block chat
+                resolved = None
+            if isinstance(resolved, dict):
+                unit = str(resolved.get("unit") or "tokens")
+                if str(resolved.get("source") or "") not in {
+                        "default", "unavailable", "not-found", "unknown"}:
+                    try:
+                        window = int(resolved.get("context_window") or 0)
+                    except (TypeError, ValueError, OverflowError):
+                        window = 0
+        limit_resolver = getattr(self.gateway, "output_limit", None)
+        if callable(limit_resolver):
+            try:
+                output_limit = int(limit_resolver(model_id) or 0)
+            except Exception:  # noqa: BLE001 - a missing limit keeps the default
+                output_limit = 0
+        return dynamic_run_budget(
+            window, unit=unit, output_limit=output_limit,
+            base_steps=DEFAULT_MAX_STEPS, base_seconds=int(DEFAULT_MAX_SECONDS),
+            min_steps=4, max_steps=MAX_STEPS, min_seconds=10,
+            max_seconds=int(MAX_SOLO_SECONDS),
+            step_extension=AUTONOMOUS_STEP_SEGMENT,
+            auto_continue_steps=AUTONOMOUS_STEP_SEGMENT,
         )
 
     # -- streaming -------------------------------------------------------
@@ -180,12 +298,12 @@ class ChatSolo:
 
     def _stream(self, request: ChatSoloRequest, cancelled: threading.Event):
         if not request.tools:
-            yield from self.gateway.stream(request.options | {
-                "model": request.model,
-                "messages": request.messages,
-                "system_prompt": (request.system_prompt
-                                  + ("\n\n" + request.skills if request.skills else "")),
-            }, cancelled)
+            model_config = {**request.options, "model": request.model,
+                            "messages": request.messages,
+                            "system_prompt": request.system,
+                            "telemetry_lane": "chat-solo"}
+            self._capture_side_questions(request, model_config, request.messages)
+            yield from self.gateway.stream(model_config, cancelled)
             return
         started = time.monotonic()
         yield event_value({
@@ -193,13 +311,25 @@ class ChatSolo:
             "name": request.model_name, "kind": request.kind_label,
         })
         history = []
-        history.extend({"role": message["role"], "content": message["content"]}
-                       for message in request.messages if message["role"] != "system")
+        history.extend(_trimmed(message) for message in request.messages
+                       if message["role"] != "system")
         allowed = {tool["id"]: tool for tool in request.tools}
         skill_options = {"skills": self.skills} if self.skills is not None else {}
-        execute = tool_executor(self.root, request.workspace, request.tools, cancelled,
-                                request.os_access, run_id="chat-solo",
-                                permissions=request.permissions, **skill_options)
+        spill = SpillStore(self.root, f"chat/{request.chat_id or 'solo'}")
+        owner = request.chat_id or "chat-solo"
+        executor_options = {
+            **skill_options,
+            "traffic": self.traffic, "approvals": self.approvals, "shells": self.shells,
+            "spill": spill, "sandbox": sandbox_policy(self._settings), "owner": owner,
+            "chat_id": request.chat_id, "custom_tools": self.custom_tools,
+            "mcp": self.mcp, "remote": self.remote,
+            "autonomous": request.autonomous,
+        }
+        execute = tool_executor(
+            self.root, request.workspace, request.tools, cancelled,
+            request.os_access, run_id="chat-solo",
+            permissions=request.permissions,
+            **accepted_executor_options(tool_executor, executor_options))
         activity: list[dict] = []
         changed_files: list[str] = []
         signatures: dict[str, int] = {}
@@ -210,31 +340,84 @@ class ChatSolo:
         usage = {"prompt_tokens": 0, "completion_tokens": 0}
         repairs = 0
         last_reply = ""
-        for step in range(1, request.max_steps + 1):
+        limit = request.max_steps
+        time_budget = float(request.max_seconds)
+        time_segment = max(1.0, time_budget)
+        step = 0
+        output_retries = 0
+        max_tokens_override = 0
+        segment_activity: list[dict] = []
+        segment_changed = False
+        segment_plan = False
+        while True:
             if cancelled.is_set():
-                yield _cancelled_event(activity, changed_files, request, step)
+                yield _cancelled_event(activity, changed_files, request, step, limit)
                 return
-            if time.monotonic() - started > request.max_seconds:
-                yield self._finish(
-                    request, _timeout_text(request, activity, changed_files), activity,
-                    changed_files, thoughts, usage, started, finish_reason="timeout",
-                    rounds=step)
-                return
+            if step >= limit:
+                if (request.autonomous and limit < AUTONOMOUS_MAX_STEPS
+                        and _solo_progress(segment_activity, segment_changed,
+                                           segment_plan)):
+                    added = min(AUTONOMOUS_MAX_STEPS - limit, AUTONOMOUS_STEP_SEGMENT)
+                    if added > 0:
+                        limit += added
+                        segment_activity.clear()
+                        segment_changed = False
+                        segment_plan = False
+                        history.append({"role": "user", "content": (
+                            "The step budget was extended automatically because this "
+                            "autonomous run is still making progress. Continue the task "
+                            "from the newest results; do not repeat work already done or "
+                            'restart the survey. Reply with {"final": "..."} when finished.'
+                        )})
+                        yield {"type": "status",
+                               "message": (f"Extended the step budget to {limit} rounds; "
+                                           "continuing automatically…")}
+                if step >= limit:
+                    break
+            if time.monotonic() - started > time_budget:
+                if (request.autonomous and time_budget < AUTONOMOUS_MAX_SECONDS
+                        and _solo_progress(segment_activity, segment_changed,
+                                           segment_plan)):
+                    added_time = min(time_segment, AUTONOMOUS_MAX_SECONDS - time_budget)
+                    if added_time > 0:
+                        time_budget += added_time
+                        segment_activity.clear()
+                        segment_changed = False
+                        segment_plan = False
+                        yield {"type": "status",
+                               "message": (f"Extended the time budget to "
+                                           f"{time_budget:.0f} seconds; continuing "
+                                           "automatically…")}
+                if time.monotonic() - started > time_budget:
+                    yield self._finish(
+                        request,
+                        _timeout_text(request, activity, changed_files,
+                                      seconds=time_budget), activity,
+                        changed_files, thoughts, usage, started, finish_reason="timeout",
+                        rounds=step, step_limit=limit)
+                    return
+            step += 1
             yield {"type": "status",
                    "message": "Thinking…" if step == 1 else (
-                       f"Round {step} of {request.max_steps} · reviewing the tool results…")}
+                       f"Round {step} of {limit} · reviewing the tool results…")}
+            round_thoughts: list[str] = []
             model_config = {
                 **request.options, "model": request.model,
                 "messages": [_trimmed(message) for message in history],
-                "system_prompt": (request.system
-                                  + ("\n\n" + request.skills if request.skills else ""))[:24_000],
+                "system_prompt": request.system,
+                "telemetry_lane": "chat-solo",
             }
+            if max_tokens_override:
+                model_config["max_tokens"] = max_tokens_override
+            self._capture_side_questions(request, model_config, history)
             final: dict = {}
             reasoning_seen = False
             cancelled_before = False
             answer_stream = _AnswerStream()
-            stream = self.gateway.stream(model_config, _LinkedCancel(cancelled))
+            stream = None
+            failure = None
             try:
+                stream = self.gateway.stream(model_config, _LinkedCancel(cancelled))
                 for event in stream:
                     if cancelled.is_set():
                         cancelled_before = True
@@ -242,8 +425,10 @@ class ChatSolo:
                     kind = event.get("type")
                     if kind == "reasoning" and event.get("text"):
                         reasoning_seen = True
-                        thoughts.append(str(event["text"]))
-                        yield {"type": "reasoning", "text": str(event["text"])}
+                        reasoning_text = str(event["text"])
+                        thoughts.append(reasoning_text)
+                        round_thoughts.append(reasoning_text)
+                        yield {"type": "reasoning", "text": reasoning_text}
                     elif kind == "delta" and event.get("text"):
                         visible = answer_stream.feed(str(event["text"]))
                         if visible:
@@ -252,18 +437,28 @@ class ChatSolo:
                         yield {"type": "status", "message": str(event["message"])}
                     elif kind == "done":
                         final = event
+            except Exception as error:  # noqa: BLE001 - report in-band with tool activity
+                failure = error
             finally:
                 close = getattr(stream, "close", None)
                 if close:
-                    close()
+                    try:
+                        close()
+                    except Exception:  # noqa: BLE001 - cleanup must not mask the error
+                        pass
+            if failure is not None:
+                yield _error_event(activity, changed_files, request, step, limit, failure)
+                return
             if cancelled_before:
-                yield _cancelled_event(activity, changed_files, request, step)
+                yield _cancelled_event(activity, changed_files, request, step, limit)
                 return
             for key in usage:
                 usage[key] += int((final.get("usage") or {}).get(key) or 0)
             reasoning = str(final.get("reasoning") or "")
             if reasoning and not reasoning_seen:
                 thoughts.append(reasoning)
+                round_thoughts.append(reasoning)
+            round_reasoning = "".join(round_thoughts)
             reply = str(final.get("reply") or "")
             last_reply = reply
             final_reason = str(final.get("finish_reason") or "stop")
@@ -272,54 +467,83 @@ class ChatSolo:
             reply_empty = (bool(final.get("empty")) or not reply.strip()
                            or reply.strip() in EMPTY_REPLIES)
             if reply_empty and final_reason in LENGTH_FINISH_REASONS:
+                if request.autonomous and output_retries < AUTONOMOUS_OUTPUT_RETRIES:
+                    output_retries += 1
+                    current = int(model_config.get("max_tokens") or 0)
+                    max_tokens_override = min(
+                        AUTONOMOUS_MAX_OUTPUT_TOKENS,
+                        max(16_384, current * 2 if current else 16_384))
+                    yield {"type": "status", "message": (
+                        f"The model used its output budget; retrying with "
+                        f"{max_tokens_override:,} output tokens and the same reasoning "
+                        "effort…")}
+                    step -= 1
+                    continue
                 yield self._finish(
                     request,
                     "The model used its whole output budget before writing an answer; raise "
                     "Maximum output tokens in conversation settings or choose a model that "
                     "returns visible text.",
                     activity, changed_files, thoughts, usage, started, finish_reason="length",
-                    rounds=step, notice=final_notice, served_by=final_served_by)
+                    rounds=step, step_limit=limit, notice=final_notice,
+                    served_by=final_served_by)
                 return
             action, calls = parse_model_action(reply)
+            if action is not None:
+                output_retries = 0
             if action is None:
                 answer = "" if reply_empty else usable_text(reply)
                 if answer and final_reason in LENGTH_FINISH_REASONS and _action_shaped(reply):
+                    if request.autonomous and output_retries < AUTONOMOUS_OUTPUT_RETRIES:
+                        output_retries += 1
+                        current = int(model_config.get("max_tokens") or 0)
+                        max_tokens_override = min(
+                            AUTONOMOUS_MAX_OUTPUT_TOKENS,
+                            max(16_384, current * 2 if current else 16_384))
+                        yield {"type": "status", "message": (
+                            f"The model ran out of output while writing a tool call; "
+                            f"retrying with {max_tokens_override:,} output tokens and "
+                            "the same reasoning effort…")}
+                        step -= 1
+                        continue
                     yield self._finish(
                         request,
                         "The model ran out of output while writing a tool call, so the call "
                         "was not run. Raise Maximum output tokens in conversation settings, "
                         "or ask it to continue in a follow-up.",
                         activity, changed_files, thoughts, usage, started,
-                        finish_reason="length", rounds=step,
+                        finish_reason="length", rounds=step, step_limit=limit,
                         notice=final_notice, served_by=final_served_by)
                     return
                 if answer:
                     yield self._finish(request, answer, activity, changed_files,
                                        thoughts, usage, started, finish_reason=final_reason,
-                                       rounds=step, notice=final_notice,
+                                       rounds=step, step_limit=limit, notice=final_notice,
                                        served_by=final_served_by)
                     return
                 if repairs >= MAX_ACTION_REPAIRS:
                     yield self._finish(
                         request, _fallback_text(last_reply, activity), activity,
                         changed_files, thoughts, usage, started, finish_reason="stop",
-                        rounds=step, notice=final_notice, served_by=final_served_by)
+                        rounds=step, step_limit=limit, notice=final_notice,
+                        served_by=final_served_by)
                     return
                 repairs += 1
-                history.append({"role": "assistant", "content": reply[:12_000]})
+                history.append(assistant_turn(reply, round_reasoning, 12_000))
                 history.append({"role": "user", "content": (
                     'Your reply was empty. Reply with {"final": "<answer>"} or call a tool.'
                 )})
                 continue
             plan = normalize_plan(action.get("plan")) if "plan" in action else None
             if plan:
+                segment_plan = True
                 yield {"type": "plan", "plan": plan}
             if not calls:
                 if "final" in action:
                     answer = usable_text(_text(action.get("final")))
                     if not answer and repairs < MAX_ACTION_REPAIRS:
                         repairs += 1
-                        history.append({"role": "assistant", "content": reply[:12_000]})
+                        history.append(assistant_turn(reply, round_reasoning, 12_000))
                         history.append({"role": "user", "content": (
                             'Your final answer was empty. Reply with {"final": "<summary>"} '
                             "describing the result, or continue with a tool call."
@@ -328,11 +552,11 @@ class ChatSolo:
                     yield self._finish(
                         request, answer or _fallback_text("", activity), activity,
                         changed_files, thoughts, usage, started,
-                        finish_reason=final_reason, rounds=step,
+                        finish_reason=final_reason, rounds=step, step_limit=limit,
                         notice=final_notice, served_by=final_served_by)
                     return
                 if plan:
-                    history.append({"role": "assistant", "content": reply})
+                    history.append(assistant_turn(reply, round_reasoning))
                     history.append({"role": "user", "content": (
                         "Plan recorded. Continue with a tool call, update the plan, "
                         "or reply with the final answer."
@@ -340,26 +564,41 @@ class ChatSolo:
                     continue
                 if repairs < MAX_ACTION_REPAIRS:
                     repairs += 1
-                    history.append({"role": "assistant", "content": reply[:12_000]})
+                    history.append(assistant_turn(reply, round_reasoning, 12_000))
                     history.append({"role": "user", "content": (
                         'That JSON object did not contain a tool call, a plan, or a final '
-                        'answer. Reply with {"tool": ...}, {"calls": [...]}, '
-                        '{"plan": [...]} or {"final": "..."} only.'
+                        'answer. Reply with {"tool": ..., "input": {...}}, {"calls": [...]}, '
+                        '{"plan": [...]} or {"final": "..."} only. Put input keys directly '
+                        'inside input; never wrap them in another input or arguments object.'
                     )})
                     continue
                 yield self._finish(request, _fallback_text(last_reply, activity), activity,
                                    changed_files, thoughts, usage, started, rounds=step,
-                                   notice=final_notice, served_by=final_served_by)
+                                   step_limit=limit, notice=final_notice,
+                                   served_by=final_served_by)
                 return
+            before_changed = len(changed_files)
+            before_activity = len(activity)
             observations = yield from self._run_tools(
                 request, calls, step, allowed, execute, signatures, activity,
                 changed_files, read_cache, cache_lock, revision, cancelled)
-            history.append({"role": "assistant", "content": reply})
-            history.append({"role": "user", "content": _observation_prompt(observations)})
+            if len(changed_files) > before_changed:
+                segment_changed = True
+            for record in activity[before_activity:]:
+                segment_activity.append({
+                    "tool": record.get("tool"), "input": record.get("input"),
+                    "ok": record.get("ok"),
+                })
+            if any(record.get("ok") and record.get("tool") in CHAT_WRITE_TOOLS
+                   for record in activity[before_activity:]):
+                segment_changed = True
+            history.append(assistant_turn(reply, round_reasoning))
+            history.append({"role": "user", "content": _observation_prompt(
+                observations, spill=spill)})
         yield self._finish(
-            request, _exhausted_text(request, activity, changed_files), activity,
+            request, _exhausted_text(request, activity, changed_files, limit), activity,
             changed_files, thoughts, usage, started, finish_reason="tool_limit",
-            rounds=request.max_steps)
+            rounds=limit, step_limit=limit)
 
     def chat(self, config: dict | ChatSoloRequest) -> dict:
         """Run a Solo turn to completion and return the final result."""
@@ -367,7 +606,8 @@ class ChatSolo:
         if not request.tools:
             return self.gateway.chat({
                 **request.options, "model": request.model,
-                "messages": request.messages, "system_prompt": request.system_prompt,
+                "messages": request.messages,
+                "system_prompt": request.system,
             })
         result: dict = {}
         for event in self.stream(request):
@@ -383,6 +623,26 @@ class ChatSolo:
         result["messages"] = request.messages
         return result
 
+    def _capture_side_questions(self, request: ChatSoloRequest,
+                                model_config: dict, history: list[dict]) -> None:
+        """Store the frozen turn context for `/btw` side questions."""
+        if self.side_questions is None or not request.chat_id:
+            return
+        try:
+            self.side_questions.capture(request.chat_id, {
+                "model": request.model,
+                "model_name": request.model_name,
+                "system_prompt": str(model_config.get("system_prompt") or ""),
+                "messages": [
+                    {"role": item.get("role"), "content": item.get("content")}
+                    for item in history if item.get("role") in {"user", "assistant"}
+                ],
+                "tools": [tool.get("id") for tool in request.tools],
+                "options": request.options,
+            })
+        except Exception:  # noqa: BLE001 - side questions must not disturb a chat turn
+            pass
+
     # -- internals -------------------------------------------------------
     def _prepare_call(self, call: dict, step: int, index: int, allowed: dict,
                       signatures: dict[str, int]) -> dict:
@@ -391,8 +651,9 @@ class ChatSolo:
         resolved = resolve_tool_id(tool_id, allowed)
         if resolved:
             tool_id = resolved
-        tool_input = normalise_tool_arguments(tool_id, tool_input)
         definition = allowed.get(tool_id) or {}
+        tool_input = normalise_tool_arguments(
+            tool_id, tool_input, definition.get("params"))
         label = str(definition.get("label") or tool_id or "tool")
         call_id = f"{step}-{index}"
         signature = json.dumps({"tool": tool_id, "input": json_safe(
@@ -529,6 +790,9 @@ class ChatSolo:
                 observation, ok = entry
                 cached = True
             else:
+                definition = next(
+                    (tool for tool in request.tools
+                     if str(tool.get("id") or tool.get("type") or "") == tool_id), {})
                 while True:
                     attempts += 1
                     if cancelled.is_set():
@@ -539,8 +803,8 @@ class ChatSolo:
                         {"id": "solo", "name": request.model_name}, tool_id, tool_input)
                     error = (observation.get("error") if isinstance(observation, dict)
                              else observation)
-                    if (ok or tool_id in WRITE_ABILITY_TYPES
-                            or attempts >= TOOL_ATTEMPTS
+                    if (ok or attempts >= TOOL_ATTEMPTS
+                            or not _retry_safe_tool(tool_id, tool_input, definition)
                             or not retryable_tool_failure(error)):
                         break
                 if ok and item["cacheable"]:
@@ -626,7 +890,7 @@ class ChatSolo:
     def _finish(self, request: ChatSoloRequest, reply: str, activity: list[dict],
                 changed_files: list[str], thoughts: list[str], usage: dict,
                 started: float, *, finish_reason: str = "stop", rounds: int = 0,
-                notice: str = "", served_by: str = "") -> dict:
+                step_limit: int = 0, notice: str = "", served_by: str = "") -> dict:
         elapsed = max(time.monotonic() - started, 1e-6)
         completion = int(usage.get("completion_tokens") or 0)
         calls = activity[:MAX_ACTIVITY_CALLS]
@@ -644,7 +908,7 @@ class ChatSolo:
                 "calls": calls,
                 "changed_files": changed_files,
                 "rounds": rounds,
-                "limit": request.max_steps,
+                "limit": step_limit or request.max_steps,
             },
         }
         if completion:
@@ -668,6 +932,16 @@ class ChatSolo:
             bounded["reply"] = reply[:MAX_REPLY_CHARS]
             if "reasoning" in payload:
                 bounded["reasoning"] = str(payload["reasoning"])[:MAX_REPLY_CHARS]
+        if self.lessons is not None and request.chat_id:
+            try:
+                self.lessons.record_run(
+                    request.chat_id,
+                    status="completed" if finish_reason in {"stop", "length"} else "failed",
+                    summary=str(reply or "")[:4_000],
+                    session_id=request.chat_id,
+                )
+            except Exception:  # noqa: BLE001 - lessons must not fail a chat turn
+                pass
         return bounded
 
 
@@ -876,7 +1150,11 @@ def _cache_put(cache: dict[str, tuple[dict, bool]], key: str,
 
 def _trimmed(message: dict) -> dict:
     """The gateway rewrites long messages; keep the tool protocol intact."""
-    return {"role": message["role"], "content": str(message.get("content") or "")}
+    entry = {"role": message["role"], "content": str(message.get("content") or "")}
+    reasoning = message.get("reasoning_content")
+    if message["role"] == "assistant" and isinstance(reasoning, str) and reasoning:
+        entry["reasoning_content"] = reasoning
+    return entry
 
 
 def _text(value) -> str:
@@ -890,30 +1168,82 @@ def _text(value) -> str:
         return str(value)
 
 
-def _instructions(system_prompt: str, access) -> str:
-    """The conversation instructions plus the Solo tool protocol."""
-    guidance = tool_guidance(system_prompt, access.tools, access.web, access.os_access,
-                             audience="solo", files=access.files)
-    if not access.tools:
-        return guidance
-    names = ", ".join(tool["id"] for tool in access.tools)
+def _retry_safe_tool(tool_id: str, arguments, definition=None) -> bool:
+    """Whether retrying a failed tool call is safe (read-only or method-safe)."""
+    if tool_id in WRITE_ABILITY_TYPES or tool_id in CHAT_WRITE_TOOLS:
+        return False
+    definition = definition if isinstance(definition, dict) else {}
+    tool_type = str(definition.get("type") or tool_id)
+    if tool_type in WRITE_ABILITY_TYPES:
+        return False
+    values = arguments if isinstance(arguments, dict) else {}
+    if tool_type == "http.fetch":
+        config = definition.get("config") if isinstance(definition.get("config"), dict) else {}
+        method = str(values.get("method") or config.get("method") or "GET").upper()
+        return method in {"GET", "HEAD", "OPTIONS"}
+    if tool_type == "sqlite.query":
+        config = definition.get("config") if isinstance(definition.get("config"), dict) else {}
+        write = config.get("write")
+        return not (write is True or str(write or "").strip().lower()
+                    in {"1", "true", "yes", "on"})
+    return tool_id in RETRY_SAFE_TOOLS or tool_type in RETRY_SAFE_TOOLS
+
+
+def _instructions(system_prompt: str, access, tools=None,
+                  max_chars: int | None = None) -> str:
+    """The conversation instructions plus the Solo tool protocol.
+
+    The protocol and catalogue are code-owned and stay intact; only the
+    user-supplied instructions and workspace listing are trimmed to fit the
+    caller's budget.
+    """
+    available = list(tools) if tools is not None else list(access.tools)
+    if not available:
+        guidance = tool_guidance(system_prompt, available, access.web, access.os_access,
+                                 audience="solo", files=access.files)
+        limit = max_chars if max_chars is not None else MAX_SOLO_SYSTEM_CHARS
+        return guidance[:max(0, limit)]
+    names = ", ".join(tool["id"] for tool in available)
     sections = [
-        guidance,
         "Solo tool protocol. Reply with ONLY one JSON object and no other text:",
         '{"tool": "<tool id>", "input": {<input keys>}}',
         '{"calls": [{"tool": "<tool id>", "input": {...}}, ...]}',
         '{"final": "<the complete answer for the user>"}',
+        ("Put input keys directly inside input, for example "
+         '{"tool": "file.read", "input": {"path": "src/main.py"}}. Never wrap them '
+         "in another input or arguments object; native tool calls pass those keys "
+         "directly as arguments. Required keys are marked (required)."),
         f"Available tools: {names}.",
-        tool_catalogue(access.tools),
+        tool_catalogue(available),
         ("Answer with a final object whenever you already know enough; call a tool only "
          "when its result is needed. Never claim a result you did not receive."),
     ]
+    protocol = "\n\n".join(sections)
+    limit = max_chars if max_chars is not None else max(
+        0, MAX_SOLO_SYSTEM_CHARS - len(system_tail("")))
+    note_only = tool_guidance("", available, access.web, access.os_access,
+                              audience="solo", files=access.files)
+    workspace_block = ""
     if access.workspace is not None:
         label = f"agent-workspace/files/chats/{access.workspace.name}"
-        sections.append(
+        workspace_block = (
             f"Conversation workspace: {label}. File tool paths are relative to it.\n"
             f"Files:\n{workspace_map(access.workspace)}")
-    return "\n\n".join(sections)[:MAX_SOLO_SYSTEM_CHARS]
+    workspace_room = max(0, limit - len(protocol) - len(note_only) - 4)
+    if workspace_block and workspace_room > 120:
+        if len(workspace_block) > workspace_room:
+            workspace_block = workspace_block[:workspace_room].rstrip() + "\n…"
+    else:
+        workspace_block = ""
+    prompt_room = max(0, limit - len(protocol) - len(note_only)
+                      - (len(workspace_block) + 2 if workspace_block else 0) - 4)
+    guidance = tool_guidance(system_prompt[:prompt_room] if system_prompt else "",
+                             available, access.web, access.os_access,
+                             audience="solo", files=access.files)
+    parts = [guidance, protocol]
+    if workspace_block:
+        parts.append(workspace_block)
+    return "\n\n".join(parts)
 
 
 def _action_shaped(value) -> bool:
@@ -932,8 +1262,30 @@ def _action_shaped(value) -> bool:
     return any(marker in head for marker in ('"tool"', '"calls"', '"plan"', '"final"'))
 
 
-def _observation_json(value, limit: int) -> str:
+def _observation_json(value, limit: int, spill=None, field: str = "tool_output") -> str:
     """A valid JSON observation no longer than ``limit`` characters."""
+    limit = max(1, int(limit or 1))
+    if spill is not None:
+        bounded = bounded_json(value, max(1, limit - 64), spill, field=field, label="chat")
+        rendered = json.dumps(bounded, ensure_ascii=False)
+        if len(rendered) <= limit:
+            return rendered
+        if isinstance(bounded, dict) and bounded.get("spill_id"):
+            # Keep the spill handle inside the budget by shrinking only the
+            # preview text; never drop the id the model needs to read the rest.
+            preview = str(bounded.get("preview") or "")
+            candidate = {**bounded, "preview": ""}
+            if len(json.dumps(candidate, ensure_ascii=False)) <= limit:
+                low, high = 0, len(preview)
+                while low < high:
+                    middle = (low + high + 1) // 2
+                    candidate["preview"] = preview[:middle]
+                    if len(json.dumps(candidate, ensure_ascii=False)) <= limit:
+                        low = middle
+                    else:
+                        high = middle - 1
+                candidate["preview"] = preview[:low]
+                return json.dumps(candidate, ensure_ascii=False)
     rendered = json.dumps(json_safe(value, limit), ensure_ascii=False)
     if len(rendered) <= limit:
         return rendered
@@ -941,22 +1293,29 @@ def _observation_json(value, limit: int) -> str:
                        "preview": rendered[:max(0, limit - 160)]}, ensure_ascii=False)
 
 
-def _observation_prompt(observations: list[dict]) -> str:
+def _observation_prompt(observations: list[dict], spill=None) -> str:
+    envelope = new_envelope()
     if len(observations) == 1:
         item = observations[0]
-        rendered = _observation_json(item["result"], OBSERVATION_CHARS)
-        return (f"Tool result for {item['tool']}:\n{rendered}\n\n"
+        rendered = _observation_json(
+            item["result"], OBSERVATION_CHARS - 160, spill=spill,
+            field=f"tool:{item.get('tool') or 'tool'}")
+        framed = envelope.wrap(f"tool:{item.get('tool') or 'tool'}", rendered)
+        return (f"Tool result for {item['tool']}:\n{framed}\n\n"
                 "Use another tool, or reply with the final answer.")
     # One user message carries every result, so share the gateway's message
     # budget instead of letting the first calls crowd out the later ones.
-    per_result = max(500, (MAX_OBSERVATION_TOTAL_CHARS - 300) // max(1, len(observations)))
+    per_result = max(500, (MAX_OBSERVATION_TOTAL_CHARS - 700) // max(1, len(observations)))
     limit = min(OBSERVATION_CHARS, per_result)
     blocks = []
     for item in observations:
-        rendered = _observation_json(item["result"], limit)
+        rendered = _observation_json(
+            item["result"], limit, spill=spill,
+            field=f"tool:{item.get('tool') or 'tool'}")
         status = "returned" if item["ok"] else "failed"
         blocks.append(f"{item['tool']} {status}:\n{rendered}")
-    return ("Tool results:\n\n" + "\n\n".join(blocks) +
+    framed = envelope.wrap("tool_results", "\n\n".join(blocks))
+    return ("Tool results:\n\n" + framed +
             "\n\nUse another tool, or reply with the final answer.")
 
 
@@ -986,10 +1345,25 @@ def _empty_answer_text() -> str:
     return "The model returned no answer. Try again or choose another model."
 
 
+def _solo_progress(activity: list[dict], changed: bool, plan: bool) -> bool:
+    """Whether a Solo segment did real work and may roll its budget forward."""
+    if changed or plan:
+        return True
+    successes: dict[str, int] = {}
+    for record in activity:
+        if not record.get("ok"):
+            continue
+        key = json.dumps({"tool": record.get("tool"), "input": record.get("input")},
+                         sort_keys=True, default=str)
+        successes[key] = successes.get(key, 0) + 1
+    return any(count <= 2 for count in successes.values())
+
+
 def _exhausted_text(request: ChatSoloRequest, activity: list[dict],
-                    changed_files: list[str]) -> str:
+                    changed_files: list[str], limit: int | None = None) -> str:
+    rounds = request.max_steps if limit is None else limit
     lines = [
-        f"I used all {request.max_steps} tool rounds without reaching a final answer.",
+        f"I used all {rounds} tool rounds without reaching a final answer.",
         "",
         "The tool activity is in the card below. Ask a narrower follow-up to continue.",
     ]
@@ -1001,9 +1375,10 @@ def _exhausted_text(request: ChatSoloRequest, activity: list[dict],
 
 
 def _timeout_text(request: ChatSoloRequest, activity: list[dict],
-                  changed_files: list[str]) -> str:
+                  changed_files: list[str], seconds: float | None = None) -> str:
+    budget = request.max_seconds if seconds is None else seconds
     lines = [
-        f"I stopped after {request.max_seconds:.0f} seconds without reaching a final answer.",
+        f"I stopped after {budget:.0f} seconds without reaching a final answer.",
         "The tool activity is in the card below; ask a follow-up to continue.",
     ]
     if activity:
@@ -1014,12 +1389,27 @@ def _timeout_text(request: ChatSoloRequest, activity: list[dict],
 
 
 def _cancelled_event(activity: list[dict], changed_files: list[str],
-                     request: ChatSoloRequest, rounds: int = 0) -> dict:
+                     request: ChatSoloRequest, rounds: int = 0,
+                     limit: int | None = None) -> dict:
     return event_value({
         "type": "error",
         "error": "Chat stopped before the answer was finished",
         "code": "cancelled",
         "tools": {"calls": activity[:MAX_ACTIVITY_CALLS],
                   "changed_files": changed_files,
-                  "rounds": rounds, "limit": request.max_steps},
+                  "rounds": rounds, "limit": limit or request.max_steps},
+    })
+
+
+def _error_event(activity: list[dict], changed_files: list[str],
+                 request: ChatSoloRequest, rounds: int, limit: int,
+                 failure: Exception) -> dict:
+    """Report a provider failure without losing the tool activity already done."""
+    return event_value({
+        "type": "error",
+        "error": str(failure) or type(failure).__name__,
+        "code": str(getattr(failure, "code", "") or "upstream_error"),
+        "tools": {"calls": activity[:MAX_ACTIVITY_CALLS],
+                  "changed_files": changed_files,
+                  "rounds": rounds, "limit": limit or request.max_steps},
     })

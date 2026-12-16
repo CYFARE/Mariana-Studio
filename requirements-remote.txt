@@ -1,0 +1,5 @@
+# Optional remote-server acceleration: SFTP and SSH password/passphrase
+# authentication without OpenSSH key files. Install manually with
+#   pip install -r requirements-remote.txt
+# Key and ssh-agent connections work with the OpenSSH client alone.
+paramiko>=3.4

@@ -67,6 +67,20 @@
     let pollTimer = null;
     let waitText = null;
     let closed = false;
+    const CAPABILITY_OPTIONS = [
+      ["tools", "Tools / function calling"],
+      ["images", "Image understanding"],
+      ["parallel_tool_calls", "Parallel tool calls"],
+      ["prompt_cache_key", "Prompt cache key"],
+      ["chat_completions", "Chat completions"],
+      ["interleaved_reasoning", "Interleaved reasoning"],
+      ["max_tokens_parameter", "max_tokens parameter"],
+    ];
+    const CAPABILITY_DEFAULTS = {
+      tools: true, images: true, parallel_tool_calls: false,
+      prompt_cache_key: true, chat_completions: true,
+      interleaved_reasoning: false, max_tokens_parameter: true,
+    };
 
     const provider = h("select", { "aria-label": "Provider" },
       providers.map(item => h("option", { value: item.id, text: item.name, selected: item.id === preset.id })));
@@ -83,7 +97,28 @@
     });
     const keyEnv = h("input", { value: current.api_key_env || preset.key_env || "", placeholder: "Environment variable" });
     const context = h("input", { type: "number", min: 0, value: current.context_length || "" });
+    const maxTokens = h("input", { type: "number", min: 0, value: current.max_tokens || "" });
     const output = h("input", { type: "number", min: 0, value: current.max_output_tokens || "" });
+    const maxCompletion = h("input", { type: "number", min: 0, value: current.max_completion_tokens || "" });
+    const effort = h("select", { "aria-label": "Reasoning effort" },
+      ["", "none", "minimal", "low", "medium", "high", "xhigh", "max"].map(value => h("option", {
+        value,
+        text: value === "none" ? "None (thinking off)"
+          : value ? `${value[0].toUpperCase()}${value.slice(1)}` : "Automatic (model default)",
+        selected: (current.reasoning_effort || "") === value,
+      })));
+    const capabilityInputs = {};
+    const capabilityTouched = (existing && current.capabilities
+      && typeof current.capabilities === "object") ? { ...current.capabilities } : {};
+    for (const [key, label] of CAPABILITY_OPTIONS) {
+      const input = h("input", {
+        type: "checkbox",
+        checked: key in capabilityTouched
+          ? Boolean(capabilityTouched[key]) : Boolean(CAPABILITY_DEFAULTS[key]),
+      });
+      input.addEventListener("change", () => { capabilityTouched[key] = input.checked; });
+      capabilityInputs[key] = input;
+    }
     const headers = h("textarea", { rows: 2, value: JSON.stringify(current.headers || {}), spellcheck: false });
     const fallback = h("input", { type: "checkbox", checked: current.refusal_fallback !== false });
     const note = h("p", { class: "help", text: preset.note || "" });
@@ -105,15 +140,73 @@
     if (view.reused) return;
 
     let fetchedModels = [];
-    const fillFromModel = () => {
+    let lastProfileModel = model.value.trim();
+    const autoValues = {};
+    const autoCapabilities = {};
+    const profileInputs = {
+      context_length: context, max_tokens: maxTokens, max_output_tokens: output,
+      max_completion_tokens: maxCompletion, reasoning_effort: effort,
+    };
+
+    function clearAutoProfile() {
+      for (const [key, input] of Object.entries(profileInputs)) {
+        if (input.value === autoValues[key]) {
+          input.value = "";
+          delete autoValues[key];
+        }
+      }
+      for (const [key] of CAPABILITY_OPTIONS) {
+        if (key in autoCapabilities && capabilityTouched[key] === autoCapabilities[key]) {
+          delete capabilityTouched[key];
+          capabilityInputs[key].checked = Boolean(CAPABILITY_DEFAULTS[key]);
+        }
+        delete autoCapabilities[key];
+      }
+    }
+
+    function applyModelProfile(entry, overwrite) {
+      if (!entry) return;
+      for (const key of ["context_length", "max_tokens", "max_output_tokens",
+        "max_completion_tokens"]) {
+        const input = profileInputs[key];
+        if (!overwrite && input.value) continue;
+        input.value = Number(entry[key]) > 0 ? String(Number(entry[key])) : "";
+        autoValues[key] = input.value;
+      }
+      if (overwrite || !effort.value) {
+        const choices = Array.from(effort.options).map(option => option.value);
+        const wanted = entry.reasoning_effort || "";
+        effort.value = choices.includes(wanted) ? wanted : "";
+        autoValues.reasoning_effort = effort.value;
+      }
+      if (overwrite && entry.capabilities && typeof entry.capabilities === "object") {
+        for (const [key] of CAPABILITY_OPTIONS) {
+          if (!(key in entry.capabilities)) continue;
+          const checked = Boolean(entry.capabilities[key]);
+          capabilityInputs[key].checked = checked;
+          capabilityTouched[key] = checked;
+          autoCapabilities[key] = checked;
+        }
+      }
+    }
+
+    const fillFromModel = ({ overwrite = false } = {}) => {
       const wanted = model.value.trim();
       const entry = fetchedModels.find(item => (item.id || item.name) === wanted);
-      if (!entry) return;
-      if (!context.value && entry.context_length) context.value = entry.context_length;
-      if (!output.value && entry.max_output_tokens) output.value = entry.max_output_tokens;
+      if (!entry) {
+        if (overwrite && wanted !== lastProfileModel) clearAutoProfile();
+        lastProfileModel = wanted;
+        return;
+      }
+      applyModelProfile(entry, overwrite);
+      lastProfileModel = wanted;
     };
-    model.addEventListener("change", fillFromModel);
-    model.addEventListener("blur", fillFromModel);
+    model.addEventListener("change", () => {
+      fillFromModel({ overwrite: true });
+    });
+    model.addEventListener("blur", () => {
+      fillFromModel();
+    });
     const modelRow = h("div", { class: "input-action" }, model,
       Studio.ui.button("Fetch models", {
         onclick: async event => {
@@ -126,7 +219,7 @@
           Studio.ui.render(dataList, fetchedModels.map(item => h("option", { value: item.id || item.name || item })));
           renderFetchedModels();
           if (fetchedModels.length && !model.value) model.value = fetchedModels[0].id || fetchedModels[0].name || fetchedModels[0];
-          fillFromModel();
+          fillFromModel({ overwrite: true });
           Studio.toast(`Found ${fetchedModels.length} model(s).`, "success");
         },
       }));
@@ -151,7 +244,7 @@
     modelPick.addEventListener("change", () => {
       if (!modelPick.value) return;
       model.value = modelPick.value;
-      fillFromModel();
+      fillFromModel({ overwrite: true });
       model.focus();
     });
 
@@ -385,6 +478,7 @@
     function applyPreset(initial = false) {
       preset = providers.find(item => item.id === provider.value) || providers[0];
       login = preset.login || null;
+      if (!initial) clearAutoProfile();
       if (!initial || !existing) {
         fetchedModels = [];
         renderFetchedModels();
@@ -415,7 +509,7 @@
       if (useLogin && (!login || !login.signed_in)) {
         throw new Error(`Sign in to ${preset.name} before saving this provider.`);
       }
-      return {
+      const config = {
         id: current.id || "", provider: provider.value,
         kind: useLogin && login && login.endpoint_kind ? login.endpoint_kind : preset.kind,
         name: name.value.trim(), base_url: url.value.trim(), model: model.value.trim(),
@@ -424,9 +518,18 @@
         auth_provider: useLogin ? provider.value : "",
         clear_api_key: useLogin,
         context_length: Number(context.value) || 0,
+        max_tokens: Number(maxTokens.value) || 0,
         max_output_tokens: Number(output.value) || 0,
+        max_completion_tokens: Number(maxCompletion.value) || 0,
+        reasoning_effort: effort.value,
         refusal_fallback: fallback.checked,
       };
+      const capabilities = {};
+      for (const [key] of CAPABILITY_OPTIONS) {
+        if (key in capabilityTouched) capabilities[key] = Boolean(capabilityInputs[key].checked);
+      }
+      if (Object.keys(capabilities).length) config.capabilities = capabilities;
+      return config;
     }
 
     provider.addEventListener("change", () => {
@@ -460,6 +563,18 @@
       h("div", { class: "form-grid" },
         Studio.ui.field("Context tokens (optional)", context),
         Studio.ui.field("Maximum output tokens (optional)", output)),
+      h("div", { class: "form-grid" },
+        Studio.ui.field("Maximum tokens (optional)", maxTokens,
+          "Legacy max_tokens field; 0 selects the model default."),
+        Studio.ui.field("Maximum completion tokens (optional)", maxCompletion,
+          "Used when the endpoint rejects max_tokens."),
+        Studio.ui.field("Reasoning effort", effort,
+          "Automatic keeps the model's best setting when one is known.")),
+      h("fieldset", { class: "provider-capabilities" },
+        h("legend", { text: "Endpoint capabilities" }),
+        h("div", { class: "form-grid" },
+          ...CAPABILITY_OPTIONS.map(([key, label]) =>
+            h("label", { class: "check" }, capabilityInputs[key], label)))),
       Studio.ui.field("Custom headers (JSON)", headers),
       h("label", { class: "check" }, fallback, "Enable Anthropic server-side refusal fallback for supported models"),
     );
@@ -480,7 +595,7 @@
                 renderFetchedModels();
                 if (fetchedModels.length) {
                   model.value = fetchedModels[0].id || fetchedModels[0].name || fetchedModels[0];
-                  fillFromModel();
+                  fillFromModel({ overwrite: true });
                 }
               } catch (error) {
                 Studio.toast(`Could not fetch the model list: ${error.message}`, "info");

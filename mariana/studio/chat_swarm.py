@@ -25,11 +25,19 @@ from pathlib import Path
 
 from ..agents.aml import MAX_SWARM_AGENTS, SWARM_STRATEGIES
 from ..agents.permissions import normalize_policy
-from ..agents.swarm import SwarmCoordinator, SwarmLimits, snapshot_due
+from ..agents.spill import SpillStore
+from ..agents.swarm import (
+    AUTONOMOUS_MAX_SECONDS, AUTONOMOUS_MAX_STEPS, SwarmCoordinator, SwarmLimits,
+    snapshot_due,
+)
+from ..agents.untrusted import system_tail
 from ..workspace import chat_files_path
 from .chat_tools import (
     CHAT_ID_PATTERN,
+    MAX_REPLY_CHARS,
     MAX_SYSTEM_CHARS,
+    accepted_executor_options,
+    apply_tool_rag,
     event_value as _event_value,
     chat_messages as _messages,
     os_access_enabled,
@@ -40,6 +48,7 @@ from .chat_tools import (
     workspace_map as _workspace_map,
 )
 from .errors import BadRequestError, ConflictError, NotFoundError
+from .sandbox import sandbox_policy
 from .validation import choice, flag, number, text
 
 # Kept for callers that imported the helper before it moved to ``chat_tools``.
@@ -87,6 +96,9 @@ class ChatSwarmRequest:
     os_access: bool
     permissions: dict = field(default_factory=dict)
     skills: str = ""
+    chat_id: str = ""
+    autonomous: bool = False
+    messages: list[dict] = field(default_factory=list)
 
 
 class _SwarmJob:
@@ -101,10 +113,21 @@ class _SwarmJob:
 class ChatSwarm:
     """Validate and run Chat agent swarms, with per-conversation tools."""
 
-    def __init__(self, root: Path, gateway, settings=None, skills=None):
+    def __init__(self, root: Path, gateway, settings=None, skills=None,
+                 traffic=None, approvals=None, shells=None, side_questions=None,
+                 lessons=None, custom_tools=None, mcp=None, missions=None, remote=None):
         self.root = Path(root).resolve()
         self.gateway = gateway
         self.skills = skills
+        self.traffic = traffic
+        self.approvals = approvals
+        self.shells = shells
+        self.side_questions = side_questions
+        self.lessons = lessons
+        self.custom_tools = custom_tools
+        self.mcp = mcp
+        self.missions = missions
+        self.remote = remote
         self._settings = settings if callable(settings) else (lambda: settings or {})
         self._lock = threading.Lock()
         self._jobs: set[_SwarmJob] = set()
@@ -145,18 +168,44 @@ class ChatSwarm:
             settings = {}
         permissions = normalize_policy(
             settings.get("tool_permissions") if isinstance(settings, dict) else None)
-        tools = access.tools
+        query = next((str(message.get("content") or "") for message in reversed(messages)
+                      if message.get("role") == "user"), "")
+        chat_id = text(config, "chat_id", "", 64).strip()
+        base_tools = list(access.tools)
+        if self.custom_tools is not None and base_tools:
+            try:
+                base_tools.extend(self.custom_tools.catalog())
+            except Exception:  # noqa: BLE001 - a broken custom tool must not block a swarm
+                pass
+        if self.mcp is not None and base_tools:
+            try:
+                base_tools.extend(self.mcp.tools())
+            except Exception:  # noqa: BLE001 - a broken MCP server must not block a swarm
+                pass
+        tools = apply_tool_rag(base_tools, query, self._settings)
+        lessons_text = ""
+        if self.lessons is not None:
+            try:
+                lessons_text = self.lessons.inject(chat_id, query)
+            except Exception:  # noqa: BLE001 - lessons must not block a swarm
+                lessons_text = ""
         workspace = access.workspace
+        autonomous = flag(config, "autonomous", False)
         strategy = choice(config, "strategy", "auto", SWARM_STRATEGIES)
         max_agents = number(config, "max_agents", 16, 1, MAX_SWARM_AGENTS)
-        max_steps = number(config, "max_steps", 12, 1, MAX_RESEARCH_STEPS)
+        max_steps = number(
+            config, "max_steps", 64 if autonomous else 12, 1,
+            AUTONOMOUS_MAX_STEPS if autonomous else MAX_RESEARCH_STEPS)
         rounds = number(config, "rounds", 1, 0, DEFAULTS.max_rounds)
-        max_seconds = number(config, "max_seconds", 300.0, 20.0, MAX_RESEARCH_SECONDS, float)
+        max_seconds = number(
+            config, "max_seconds", 3600.0 if autonomous else 300.0, 20.0,
+            AUTONOMOUS_MAX_SECONDS if autonomous else MAX_RESEARCH_SECONDS, float)
         limits = SwarmLimits(
             max_agents=max_agents,
             max_steps=max_steps,
             max_rounds=rounds,
             max_seconds=float(max_seconds),
+            autonomous=autonomous,
             max_messages=min(1_000, max(160, max_agents * 8)),
             max_message_chars=2_000,
             max_memory_entries=min(1_000, max(60, max_agents * 6)),
@@ -183,9 +232,16 @@ class ChatSwarm:
             leader_model=leader_model,
             goal=_goal(messages),
             briefing=_briefing(messages[:-1], system_prompt, workspace, tools),
-            system=_guidance(system_prompt, tools, access.web, os_access,
-                             files=access.files)
-                   + ("\n\n" + loaded_skills if loaded_skills else ""),
+            system=system_tail(
+                _guidance(system_prompt, tools, access.web, os_access,
+                          files=access.files)
+                + ("\n\nAutonomous mode: finish the task without asking the user. "
+                   "Make safe assumptions, keep making concrete progress with the "
+                   "available tools, verify the result and only then synthesise the "
+                   "final answer. Do not repeat identical calls or restart finished work."
+                   if autonomous else "")
+                + ("\n\n" + loaded_skills if loaded_skills else "")
+                + ("\n\n" + lessons_text if lessons_text else "")),
             strategy=strategy,
             rounds=rounds,
             limits=limits,
@@ -198,6 +254,9 @@ class ChatSwarm:
             os_access=os_access,
             permissions=permissions,
             skills=loaded_skills,
+            chat_id=chat_id,
+            autonomous=autonomous,
+            messages=messages,
         )
 
     def read_file(self, chat_id: str, relative: str) -> dict:
@@ -338,6 +397,31 @@ class ChatSwarm:
 
         try:
             skill_options = {"skills": self.skills} if self.skills is not None else {}
+            spill = SpillStore(self.root, f"chat/{request.chat_id or 'swarm'}")
+            executor_options = {
+                **skill_options,
+                "traffic": self.traffic, "approvals": self.approvals,
+                "shells": self.shells, "spill": spill,
+                "sandbox": sandbox_policy(self._settings),
+                "owner": request.chat_id or "chat-swarm", "chat_id": request.chat_id,
+                "custom_tools": self.custom_tools, "mcp": self.mcp,
+                "remote": self.remote, "autonomous": request.autonomous,
+            }
+            if self.side_questions is not None and request.chat_id:
+                try:
+                    history = [
+                        {"role": item.get("role"), "content": item.get("content")}
+                        for item in request.messages
+                        if item.get("role") in {"user", "assistant"}
+                    ] or [{"role": "user", "content": request.goal}]
+                    self.side_questions.capture(request.chat_id, {
+                        "model": request.model, "model_name": request.model_name,
+                        "system_prompt": request.system,
+                        "messages": history,
+                        "tools": [tool.get("id") for tool in request.tools],
+                    })
+                except Exception:  # noqa: BLE001 - side questions must not stop a swarm
+                    pass
             coordinator = SwarmCoordinator(
                 gateway=self.gateway,
                 swarm_id=f"chat-swarm-{uuid.uuid4().hex[:10]}",
@@ -350,7 +434,7 @@ class ChatSwarm:
                                     job.cancelled, request.os_access,
                                     run_id="chat-swarm",
                                     permissions=request.permissions,
-                                    **skill_options)
+                                    **accepted_executor_options(_executor, executor_options))
                           if request.tools else None),
                 limits=request.limits,
                 allow_write=request.allow_write,
@@ -366,10 +450,41 @@ class ChatSwarm:
             state["coordinator"] = coordinator
             result = coordinator.run(
                 agents=None, strategy=request.strategy, rounds=request.rounds)
+            if self.missions is not None:
+                try:
+                    self.missions.save(
+                        coordinator.id, coordinator.export_state(),
+                        meta={"chat_id": request.chat_id,
+                              "goal": request.goal[:200]})
+                except Exception:  # noqa: BLE001 - archiving must not fail a swarm
+                    pass
+            if self.lessons is not None and request.chat_id:
+                try:
+                    findings = result.get("findings")
+                    if not isinstance(findings, list):
+                        mission_value = result.get("mission")
+                        mission = mission_value if isinstance(mission_value, dict) else {}
+                        criteria = mission.get("criteria")
+                        findings = criteria if isinstance(criteria, list) else None
+                    self.lessons.record_run(
+                        request.chat_id,
+                        status="completed" if result.get("ok") else "failed",
+                        summary=str(result.get("final") or "")[:4000],
+                        findings=findings if isinstance(findings, list) else None,
+                        session_id=request.chat_id,
+                        error=str(result.get("error") or "")[:600])
+                except Exception:  # noqa: BLE001 - lessons must not fail a swarm
+                    pass
             summary = _summary(result)
             summary["tools"] = [tool["id"] for tool in request.tools]
             if result.get("ok"):
-                job.events.put(_event_value({"type": "done", **_done(request, result, summary)}))
+                done = _done(request, result, summary)
+                bounded = _event_value({"type": "done", **done})
+                if isinstance(bounded, dict):
+                    # Like Solo, the answer uses the stored-message ceiling rather
+                    # than the generic per-field event cap.
+                    bounded["reply"] = str(done.get("reply") or "")[:MAX_REPLY_CHARS]
+                job.events.put(bounded)
             else:
                 job.events.put(_event_value({
                     "type": "error",
@@ -394,34 +509,54 @@ def _goal(messages: list[dict]) -> str:
 
 def _briefing(history: list[dict], system_prompt: str,
               workspace: Path | None, tools: list[dict]) -> str:
-    """Turn earlier conversation turns and the workspace into the shared briefing."""
-    sections = []
+    """Turn earlier conversation turns and the workspace into the shared briefing.
+
+    The newest turns are kept first when the briefing budget is tight; an older
+    turn is dropped rather than silently cutting off the latest context.
+    """
+    fixed = []
     if system_prompt:
-        sections.append(f"Conversation system prompt:\n{system_prompt}")
+        fixed.append(f"Conversation system prompt:\n{system_prompt[:3_000]}")
     if tools and workspace is not None:
         label = f"agent-workspace/files/chats/{workspace.name}"
-        sections.append(
+        listing = _workspace_map(workspace)[:2_500]
+        fixed.append(
             f"Conversation workspace: {label}. File tool paths are relative to it.\n"
-            f"Files:\n{_workspace_map(workspace)}"
+            f"Files:\n{listing}"
         )
-        sections.append(
+        fixed.append(
             "Use file.list or file.tree to confirm what exists before reading. Never invent a "
             "path or claim a tool result you did not receive."
         )
-    turns = []
-    for message in history[-12:]:
-        if message["role"] == "system":
-            continue
-        speaker = "User" if message["role"] == "user" else "Assistant"
-        turns.append(f"{speaker}: {message['content'][:MAX_BRIEFING_TURN_CHARS]}")
-    if turns:
-        sections.append("Conversation so far:\n" + "\n\n".join(turns))
+    tail = []
     if not tools:
-        sections.append(
+        tail.append(
             "This is a text-only Chat conversation. There is no project workspace and no tools: "
             "work from the conversation text alone, never emit a tool call, and never claim to "
             "read, run or change anything."
         )
+    heading = "Conversation so far:\n"
+    used = len("\n\n".join(fixed + [heading] + tail))
+    kept: list[str] = []
+    for message in reversed(history[-12:]):
+        if message.get("role") not in {"user", "assistant"}:
+            continue
+        speaker = "User" if message["role"] == "user" else "Assistant"
+        line = f"{speaker}: {str(message.get('content') or '')[:MAX_BRIEFING_TURN_CHARS]}"
+        separator = 2 if kept else 0
+        remaining = MAX_BRIEFING_CHARS - used - separator
+        if remaining <= 40:
+            break
+        if len(line) > remaining:
+            line = line[:max(1, remaining - 1)].rstrip() + "…"
+        kept.append(line)
+        used += len(line) + separator
+        if len(line) < len(f"{speaker}: ") + 1:
+            break
+    sections = list(fixed)
+    if kept:
+        sections.append(heading + "\n\n".join(reversed(kept)))
+    sections.extend(tail)
     return "\n\n".join(sections)[:MAX_BRIEFING_CHARS]
 
 
