@@ -74,3 +74,15 @@ def test_acp_empty_task_is_rejected(tmp_path):
     with studio(tmp_path) as (_, base):
         status, body = request_error(base + "/api/acp/agents/fake/prompt", {"task": " "})
         assert status == 400 and "task" in body["error"]
+
+
+def test_acp_cancel_route_reports_whether_the_agent_is_running(tmp_path):
+    write_settings(tmp_path)
+    with studio(tmp_path) as (_, base):
+        stopped = request(base + "/api/acp/agents/fake/cancel", {})
+        assert stopped["cancel"] == {"agent": "fake", "cancelled": False}
+        request(base + "/api/acp/agents/fake/start", {})
+        cancelled = request(base + "/api/acp/agents/fake/cancel", {})
+        assert cancelled["cancel"] == {"agent": "fake", "cancelled": True}
+        status, body = request_error(base + "/api/acp/agents/missing/cancel", {})
+        assert status == 404 and "not configured" in body["error"]

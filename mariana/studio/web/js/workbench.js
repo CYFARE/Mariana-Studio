@@ -454,9 +454,7 @@
 
   function appendTurn(role, text) {
     const transcript = $("studio-assistant-transcript");
-    const body = h("div", { class: role === "assistant" ? "markdown" : "text" });
-    if (role === "assistant") body.textContent = text;
-    else body.textContent = text;
+    const body = h("div", { class: role === "assistant" ? "markdown" : "text", text });
     const turn = h("div", { class: `studio-assistant-turn ${role}` }, body);
     transcript.append(turn);
     transcript.scrollTop = transcript.scrollHeight;
@@ -478,6 +476,26 @@
     status.textContent = "Thinking…";
     state.assistantAbort = new AbortController();
     let text = "";
+    let paintFrame = 0;
+    let settled = false;
+    let completed = false;
+    const paint = () => {
+      paintFrame = 0;
+      if (settled) return;
+      reply.body.textContent = text;
+      reply.turn.scrollIntoView({ block: "nearest" });
+    };
+    const schedulePaint = () => {
+      if (paintFrame || settled) return;
+      paintFrame = typeof requestAnimationFrame === "function"
+        ? requestAnimationFrame(paint) : setTimeout(paint, 16);
+    };
+    const cancelPaint = () => {
+      if (!paintFrame) return;
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(paintFrame);
+      else clearTimeout(paintFrame);
+      paintFrame = 0;
+    };
     try {
       await api.stream("/api/workbench/assistant/stream", {
         prompt,
@@ -491,32 +509,40 @@
           if (!event) return;
           if (event.type === "delta" && event.text) {
             text += event.text;
-            reply.body.textContent = text;
-            reply.turn.scrollIntoView({ block: "nearest" });
+            schedulePaint();
           } else if (event.type === "done") {
+            settled = true;
+            completed = true;
+            cancelPaint();
             text = event.reply || text;
-            reply.body.textContent = "";
             reply.body.innerHTML = Studio.markdown.render(text);
             status.textContent = "";
           } else if (event.type === "error") {
+            settled = true;
+            completed = true;
+            cancelPaint();
             reply.turn.classList.add("error");
             reply.body.textContent = event.error || "The assistant failed.";
             status.textContent = "";
           }
         },
       });
-      if (!text) {
-        reply.body.textContent = "No reply.";
+      settled = true;
+      cancelPaint();
+      if (!completed) {
+        reply.body.textContent = text || "No reply.";
       }
     } catch (error) {
       if (error.name === "AbortError") {
-        reply.body.textContent += "\n(stopped)";
+        reply.body.textContent = `${text}\n(stopped)`;
       } else {
         reply.turn.classList.add("error");
         reply.body.textContent = error.message;
         status.textContent = "";
       }
     } finally {
+      settled = true;
+      cancelPaint();
       state.assistantBusy = false;
       state.assistantAbort = null;
       if (status.textContent === "Thinking…") status.textContent = "";

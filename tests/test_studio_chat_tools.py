@@ -17,6 +17,17 @@ def _tools(extra=None):
     return tools
 
 
+def test_chat_catalogue_exposes_the_data_archive_and_patch_tools():
+    read_only = {tool["id"] for tool in tool_definitions(files=True, write=False, web=False)}
+    assert {"json.query", "json.validate", "text.diff", "code.symbols", "archive.list",
+            "time.calc"} <= read_only
+    assert "file.patch" not in read_only and "archive.extract" not in read_only
+    writes = {tool["id"] for tool in tool_definitions(files=True, write=True, web=False)}
+    assert {"file.patch", "file.move", "file.copy", "csv.write", "archive.extract",
+            "archive.create"} <= writes
+    assert "archive.extract" not in tool_definitions(files=False, write=False, web=False)
+
+
 def test_accepted_executor_options_filters_fixed_signature_doubles():
     def fixed(root, workspace, tools, cancelled, os_access=False, run_id="chat",
               permissions=None, skills=None):

@@ -152,8 +152,10 @@
     const roots = nodes.filter(node => !incoming.get(node.id));
     const queue = (roots.length ? roots : nodes.slice(0, 1)).map(node => [node, 0]);
     const seen = new Set();
-    while (queue.length) {
-      const [node, level] = queue.shift();
+    let head = 0;
+    while (head < queue.length) {
+      const [node, level] = queue[head];
+      head += 1;
       if (seen.has(node.id)) continue;
       seen.add(node.id);
       node.rank = level;
@@ -606,7 +608,7 @@
      source behind a disclosure, so copy and inspection still work. */
   function enhance(root) {
     if (!root || !root.querySelectorAll) return;
-    for (const block of Array.from(root.querySelectorAll(".code-block"))) {
+    for (const block of root.querySelectorAll(".code-block")) {
       if (block.dataset.enhanced) continue;
       const language = block.querySelector(".code-lang");
       const name = language ? language.textContent.trim().toLowerCase() : "";

@@ -4,7 +4,7 @@
 An editor launches this script and speaks newline-delimited JSON-RPC 2.0 on
 stdin/stdout.  Logs and errors go to stderr so the protocol stream stays clean.
 
-    python scripts/acp_server.py --root /path/to/project
+    python scripts/acp_server.py --root /path/to/project --model <model-id>
 """
 
 from __future__ import annotations
@@ -26,11 +26,13 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Mariana Studio ACP agent (stdio)")
     parser.add_argument("--root", default=str(ROOT),
                         help="Project folder the agent works in (default: repository root)")
+    parser.add_argument("--model", default="",
+                        help="Model id to use for prompts (empty: Studio default chat model)")
     args = parser.parse_args(argv)
     # Protocol output owns stdout; service construction must not pollute it.
     with contextlib.redirect_stdout(sys.stderr):
         app = Studio(Path(args.root).resolve())
-        server = AcpServer(app.gateway, app.root, app.skills)
+        server = AcpServer(app.gateway, app.root, app.skills, model=args.model)
     try:
         server.serve(sys.stdin, sys.stdout)
     except KeyboardInterrupt:

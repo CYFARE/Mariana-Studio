@@ -72,6 +72,23 @@ def test_unknown_user_and_wrong_password_share_one_message(tmp_path):
         auth.authenticate("nobody", "admin")
 
 
+def test_unknown_accounts_still_run_password_hashing(tmp_path, monkeypatch):
+    from mariana.studio import auth as auth_module
+
+    calls = []
+    original = auth_module._hash_password
+
+    def spy(password, salt, iterations):
+        calls.append((password, salt, iterations))
+        return original(password, salt, iterations)
+
+    monkeypatch.setattr(auth_module, "_hash_password", spy)
+    auth, _ = service(tmp_path)
+    with pytest.raises(Exception, match="username or password is incorrect"):
+        auth.authenticate("nobody", "admin")
+    assert calls and calls[-1][1] == auth_module._DUMMY_SALT
+
+
 def test_roles_do_not_restrict_workspaces_but_admin_manages_accounts(tmp_path):
     auth, _ = service(tmp_path)
     auth.create_user("editor", "operator password", "operator")

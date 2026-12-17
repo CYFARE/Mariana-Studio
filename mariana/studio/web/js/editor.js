@@ -117,6 +117,7 @@
       class: "code-input", spellcheck: false, autocomplete: "off", autocapitalize: "off",
       wrap: "off", "aria-label": options.label || "Code editor", "aria-multiline": "true",
     });
+    const bandElements = [lineBand, gutterCurrent];
     const languageButton = Studio.h("button", {
       class: "code-language", type: "button", "aria-haspopup": "menu",
       title: "Change language mode",
@@ -153,6 +154,7 @@
     let gutterLast = -1;
     let gutterDirty = true;
     let checkpoints = [{ line: 0, state: null }];
+    let stateCache = { line: 0, state: null, content: -1, grammar: "" };
     let rendered = { first: -1, last: -1, content: -1, decor: -1, language: "", scrollLeft: -1, scrollTop: -1 };
     let reviewKey = "";
     let currentLine = 0;
@@ -275,14 +277,32 @@
       return input.value.slice(starts[index], lineEnd(index));
     }
 
+    function isWordCode(code) {
+      return (code >= 48 && code <= 57) || (code >= 65 && code <= 90)
+        || (code >= 97 && code <= 122) || code === 95 || code === 36;
+    }
+
     function wordAt(value, offset) {
-      const token = /[A-Za-z_$][\w$]*/g;
-      let match;
-      while ((match = token.exec(value))) {
-        if (offset < match.index) break;
-        if (offset <= match.index + match[0].length) return match[0];
+      let anchor = -1;
+      const length = value.length;
+      if (offset < length && isWordCode(value.charCodeAt(offset))) anchor = offset;
+      else if (offset > 0 && isWordCode(value.charCodeAt(offset - 1))) anchor = offset - 1;
+      if (anchor < 0) return "";
+      let start = anchor;
+      while (start > 0 && isWordCode(value.charCodeAt(start - 1))) start -= 1;
+      let end = anchor + 1;
+      while (end < length && isWordCode(value.charCodeAt(end))) end += 1;
+      while (start < end) {
+        const code = value.charCodeAt(start);
+        if (code !== 36 && code !== 95
+            && !(code >= 65 && code <= 90) && !(code >= 97 && code <= 122)) {
+          start += 1;
+          continue;
+        }
+        break;
       }
-      return "";
+      if (start >= end || offset < start || offset > end) return "";
+      return value.slice(start, end);
     }
 
     function resetCheckpoints() {
@@ -312,11 +332,21 @@
       let checkpoint = checkpoints[low];
       let state = checkpoint.state;
       let index = checkpoint.line;
+      /* A cursor move or scroll near the previous scan can continue from that
+         result instead of replaying up to 63 lines from the last checkpoint. */
+      if (stateCache.content === contentVersion && stateCache.grammar === grammarId
+          && stateCache.line > index && stateCache.line <= line) {
+        state = stateCache.state;
+        index = stateCache.line;
+      }
+      const value = input.value;
       while (index < line) {
-        state = highlighter.scanLine(lineText(index), state, grammarId).state;
+        const nextStart = index + 1 < starts.length ? starts[index + 1] - 1 : value.length;
+        state = highlighter.scanLine(value.slice(starts[index], nextStart), state, grammarId).state;
         index += 1;
         if (index % CHECKPOINT_LINES === 0) addCheckpoint(index, state);
       }
+      stateCache = { line, state, content: contentVersion, grammar: grammarId };
       return state;
     }
 
@@ -375,9 +405,13 @@
       gutterInner.style.transform = `translateY(${Math.round(paddingTop + first * lineHeight - scrollTop)}px)`;
     }
 
+    const EMPTY_DECORATIONS = [];
+
     function decorationsForLine(line, length) {
+      const spans = review.addedSpans.size ? review.addedSpans.get(line) : null;
+      const found = find.byLine && find.byLine.size ? find.byLine.get(line) : null;
+      if (!spans && !found && !brackets.length) return EMPTY_DECORATIONS;
       const ranges = [];
-      const spans = review.addedSpans.get(line);
       if (spans) {
         for (const span of spans) {
           const start = clamp(Number(span.start) || 0, 0, length);
@@ -385,14 +419,19 @@
           if (end > start) ranges.push({ start, end, type: "review-word-add" });
         }
       }
-      const found = find.byLine && find.byLine.get(line);
-      if (found) ranges.push(...found);
-      for (const bracket of brackets) {
-        if (lineOf(bracket.start).index !== line) continue;
-        const start = bracket.start - starts[line];
-        if (start >= 0 && start < length + 1) ranges.push({ start, end: start + 1, type: bracket.type });
+      if (found) {
+        for (const range of found) ranges.push(range);
       }
-      ranges.sort((left, right) => left.start - right.start || left.end - right.end);
+      if (brackets.length) {
+        const lineStart = starts[line];
+        const lineEndOffset = line + 1 < starts.length ? starts[line + 1] - 1 : input.value.length;
+        for (const bracket of brackets) {
+          if (bracket.start < lineStart || bracket.start > lineEndOffset) continue;
+          const start = bracket.start - lineStart;
+          if (start >= 0 && start < length + 1) ranges.push({ start, end: start + 1, type: bracket.type });
+        }
+      }
+      if (ranges.length > 1) ranges.sort((left, right) => left.start - right.start || left.end - right.end);
       return ranges;
     }
 
@@ -400,6 +439,30 @@
       const decorations = decorationsForLine(line, text.length);
       if (!tokens.length && !decorations.length) {
         if (text) fragment.append(document.createTextNode(text));
+        return;
+      }
+      if (!decorations.length) {
+        /* Syntax tokens are already sorted and non-overlapping: emit them
+           directly instead of allocating, sorting and merging boundaries. */
+        let cursor = 0;
+        for (const token of tokens) {
+          if (token.start > cursor) {
+            fragment.append(document.createTextNode(text.slice(cursor, token.start)));
+          }
+          const start = token.start < cursor ? cursor : token.start;
+          const end = token.end > text.length ? text.length : token.end;
+          if (end > start) {
+            const chunk = text.slice(start, end);
+            if (token.type) {
+              const span = document.createElement("span");
+              span.className = `tok-${token.type}`;
+              span.textContent = chunk;
+              fragment.append(span);
+            } else fragment.append(document.createTextNode(chunk));
+          }
+          if (end > cursor) cursor = end;
+        }
+        if (cursor < text.length) fragment.append(document.createTextNode(text.slice(cursor)));
         return;
       }
       const boundaries = [0, text.length];
@@ -473,6 +536,9 @@
           renderLine(fragment, text, line, result.tokens);
           fragment.append(document.createTextNode("\n"));
         }
+        if (syntax && last < lineCount()) {
+          stateCache = { line: last, state, content: contentVersion, grammar: grammarId };
+        }
       } catch (error) {
         setClass(editor, "overlay", false);
         highlightInner.replaceChildren();
@@ -534,7 +600,7 @@
     function updateBands() {
       measure();
       const top = paddingTop + currentLine * lineHeight - (Number(input.scrollTop) || 0);
-      for (const element of [lineBand, gutterCurrent]) {
+      for (const element of bandElements) {
         if (element.style) {
           element.style.transform = `translateY(${Math.round(top)}px)`;
           element.style.height = `${lineHeight}px`;
@@ -575,31 +641,49 @@
           const ignored = tokenTypeAt(index);
           if (ignored !== "comment" && ignored !== "string" && ignored !== "code") {
             const target = BRACKETS[char];
-            const forward = "([{".includes(char);
+            const openCode = char.charCodeAt(0);
+            const targetCode = target.charCodeAt(0);
+            const forward = openCode === 40 || openCode === 91 || openCode === 123;
             const step = forward ? 1 : -1;
+            const limit = forward ? Math.min(value.length - 1, index + 200000)
+              : Math.max(0, index - 200000);
             let depth = 0;
             let found = -1;
-            for (let cursor = index; cursor >= 0 && cursor < value.length; cursor += step) {
-              const character = value[cursor];
-              if (character === char) depth += 1;
-              else if (character === target) {
-                depth -= 1;
-                if (depth === 0) {
-                  found = cursor;
-                  break;
+            if (forward) {
+              for (let cursor = index; cursor <= limit; cursor += 1) {
+                const code = value.charCodeAt(cursor);
+                if (code === openCode) depth += 1;
+                else if (code === targetCode) {
+                  depth -= 1;
+                  if (depth === 0) { found = cursor; break; }
                 }
               }
-              if (Math.abs(cursor - index) > 200000) break;
+            } else {
+              for (let cursor = index; cursor >= limit; cursor -= 1) {
+                const code = value.charCodeAt(cursor);
+                if (code === openCode) depth += 1;
+                else if (code === targetCode) {
+                  depth -= 1;
+                  if (depth === 0) { found = cursor; break; }
+                }
+              }
             }
             next.push({ start: index, end: index + 1, type: found >= 0 ? "bracket-match" : "bracket-unmatched" });
             if (found >= 0) next.push({ start: found, end: found + 1, type: "bracket-match" });
           }
         }
       }
-      const previous = brackets.map(item => `${item.start}:${item.type}`).join("|");
-      const current = next.map(item => `${item.start}:${item.type}`).join("|");
+      let changed = brackets.length !== next.length;
+      if (!changed) {
+        for (let index = 0; index < next.length; index += 1) {
+          if (brackets[index].start !== next[index].start || brackets[index].type !== next[index].type) {
+            changed = true;
+            break;
+          }
+        }
+      }
       brackets = next;
-      if (previous !== current) {
+      if (changed) {
         decorVersion += 1;
         schedulePaint(false);
       }

@@ -9,7 +9,6 @@ tools.  This module is torch-free and never imports Studio or the agents.
 
 from __future__ import annotations
 
-import copy
 import os
 import platform
 import re
@@ -474,7 +473,9 @@ def _host_scan(include_flatpaks: bool = True, refresh: bool = False,
     with _CACHE_LOCK:
         if (not refresh and _CACHE["value"] is not None and _CACHE["key"] == key
                 and now - _CACHE["at"] < _memory_ttl(ttl)):
-            return copy.deepcopy(_CACHE["value"])
+            # Callers build their own top-level dict and only read nested values;
+            # deep-copying the large tool map on every prompt was a hot path.
+            return dict(_CACHE["value"])
         value = {
             "system": _system_info(),
             "display": _display_info(),
@@ -484,8 +485,8 @@ def _host_scan(include_flatpaks: bool = True, refresh: bool = False,
                 "note": "Flatpak discovery was skipped",
             },
         }
-        _CACHE.update(key=key, at=now, value=copy.deepcopy(value))
-        return copy.deepcopy(value)
+        _CACHE.update(key=key, at=now, value=value)
+        return dict(value)
 
 
 def inventory_path(root: Path | str) -> Path:

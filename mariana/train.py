@@ -44,10 +44,8 @@ from .data import build_dataset, fetch_corpus
 from .device import Amp, configure_training, empty_cache, vram_snapshot
 from .freeze import freeze_mariana
 from .latent import latent_batch_loss
-from .model import HAS_FLEX, MarianaLM
-
-if HAS_FLEX:
-    from torch.nn.attention.flex_attention import create_block_mask
+from .model import HAS_FLEX, MarianaLM, disable_sparse_moe_compilation
+from .optim import adamw
 
 
 # ---------------------------------------------------------------------------
@@ -78,6 +76,8 @@ def build_flex_block_mask(cutoffs: torch.Tensor, ctx: int, block_size: int, devi
     ``causal_only`` rows keep the strictly causal mask, matching the per-row
     mask annealing of :func:`corrupt_batch`.
     """
+    from torch.nn.attention.flex_attention import create_block_mask
+
     cutoffs = cutoffs.to(device)
     if causal_only is not None:
         causal_only = causal_only.to(device).bool()
@@ -133,7 +133,8 @@ def _diffusion_cutoff_floor(cfg: Config, length: int) -> int:
     return floor
 
 
-def corrupt_batch(x, cfg: Config, max_t: float = 1.0, p_causal: float = 0.0,
+def corrupt_batch(x, cfg: Config, max_t: float = 1.0,
+                  p_causal: float | torch.Tensor = 0.0,
                   use_flex: bool = False, device=None):
     """Return inputs/targets/etc for one hybrid training batch.
 
@@ -143,6 +144,9 @@ def corrupt_batch(x, cfg: Config, max_t: float = 1.0, p_causal: float = 0.0,
     Corruption and masks are built with tensor ops directly on the training
     device.  The old B x L Python loop was a surprisingly large host-side cost
     for small models and also forced a synchronous CPU -> GPU handoff.
+
+    ``p_causal`` may be a scalar tensor so a compiled caller can update the
+    annealing rate without changing the traced graph.
     """
     B, width = x.shape
     # The model is trained on ``ctx_len`` bytes; accepting a wider batch would
@@ -292,6 +296,31 @@ def _cf_final_logits_needed(cfg: Config) -> bool:
 
 def _cf_exit_logits_needed(cfg: Config) -> bool:
     return cfg.w_cf_exit > 0 or cfg.w_cf_ponder > 0 or cfg.w_cf_prior > 0
+
+
+def compile_fast_objective(model, cfg: Config, device, mode: str = "default"):
+    """Compile Sprint-DRV's corruption, masks, forward and losses into one graph.
+
+    Compiling the objective rather than only the model lets Inductor fuse the
+    mask/conditioning construction and the fixed-shape loss reductions with the
+    forward graph, and AOTAutograd compiles the matching backward through the
+    loss.  The dense ``fast_hybrid_losses`` path has no Python dynamic shapes
+    beyond the loop count, so it stays traceable.
+    """
+    if not cfg.fast_train or cfg.use_latent or cfg.use_moe or cfg.cf_loopt:
+        return None
+
+    def objective(xb, n_loops, p_causal):
+        (inputs, targets, originals, times, region, attn_mask,
+         flex_bm) = corrupt_batch(
+            xb, cfg, p_causal=p_causal, use_flex=False, device=device
+        )
+        return fast_hybrid_losses(
+            model, inputs, targets, originals, times, region, attn_mask,
+            flex_bm, cfg, n_loops,
+        )
+
+    return torch.compile(objective, mode=mode)
 
 
 def fast_hybrid_losses(model, inputs, targets, originals, times, region, attn_mask,
@@ -503,14 +532,21 @@ def _merge_latent_losses(losses, lat):
 
 
 def train_step(model, xb, device, cfg: Config, amp: Amp, causal_mask,
-               use_flex: bool, p_causal: float, grad_accum: int, do_step: bool,
-               optimizer, step: int, total_steps: int):
-    inputs, targets, originals, times, region, attn_mask, flex_bm = corrupt_batch(
-        xb, cfg, p_causal=p_causal, use_flex=use_flex, device=device
+               use_flex: bool, p_causal: float | torch.Tensor, grad_accum: int,
+               do_step: bool, optimizer, step: int, total_steps: int,
+               compiled_fast=None):
+    use_compiled = (
+        compiled_fast is not None and cfg.fast_train and not cfg.use_latent
     )
-    inputs, targets, originals, times, region, attn_mask = _to(
-        device, inputs, targets, originals, times, region, attn_mask
-    )
+    if use_compiled:
+        inputs = targets = originals = times = region = attn_mask = flex_bm = None
+    else:
+        inputs, targets, originals, times, region, attn_mask, flex_bm = corrupt_batch(
+            xb, cfg, p_causal=p_causal, use_flex=use_flex, device=device
+        )
+        inputs, targets, originals, times, region, attn_mask = _to(
+            device, inputs, targets, originals, times, region, attn_mask
+        )
 
     if cfg.cf_loopt:
         n_loops = sample_loop_count(cfg, step, total_steps)
@@ -529,12 +565,22 @@ def train_step(model, xb, device, cfg: Config, amp: Amp, causal_mask,
                 model, xb[:, : cfg.ctx_len], cfg, device, training=True,
                 diffusion_floor=latent_floor,
             )
-        losses = hybrid_losses(
-            model, inputs, targets, originals, times, region, attn_mask,
-            flex_bm, cfg, causal_mask, n_loops,
-            latent_memory=lat.get("diffusion_memory") if lat else None,
-            latent_memory_mask=lat.get("diffusion_memory_mask") if lat else None,
-        )
+        if use_compiled:
+            xb_device = (
+                xb.to(device, non_blocking=True)
+                if torch.device(xb.device) != torch.device(device) else xb
+            )
+            threshold = p_causal
+            if not isinstance(threshold, torch.Tensor):
+                threshold = torch.tensor(threshold, device=device)
+            losses = compiled_fast(xb_device, n_loops, threshold)
+        else:
+            losses = hybrid_losses(
+                model, inputs, targets, originals, times, region, attn_mask,
+                flex_bm, cfg, causal_mask, n_loops,
+                latent_memory=lat.get("diffusion_memory") if lat else None,
+                latent_memory_mask=lat.get("diffusion_memory_mask") if lat else None,
+            )
         if lat is not None:
             _merge_latent_losses(losses, lat)
         loss = losses["total"] / grad_accum
@@ -1028,13 +1074,11 @@ def train(args, cfg: Config, device) -> MarianaLM:
     if getattr(args, "freeze_layers", 0) or getattr(args, "freeze_embeddings", False):
         print(f"Fine-tune scope: {trainable / 1e6:.2f}M trainable parameters")
     trainable_parameters = [p for p in model.parameters() if p.requires_grad]
-    if device.type == "cuda":
-        try:
-            optimizer = torch.optim.AdamW(trainable_parameters, fused=True, **opt_kwargs)
-        except (TypeError, RuntimeError):
-            optimizer = torch.optim.AdamW(trainable_parameters, **opt_kwargs)
-    else:
-        optimizer = torch.optim.AdamW(trainable_parameters, **opt_kwargs)
+    optimizer = adamw(
+        trainable_parameters,
+        fused=True if device.type == "cuda" else None,
+        **opt_kwargs,
+    )
     if resume_state is not None:
         saved_count = sum(
             len(group.get("params", []))
@@ -1050,6 +1094,7 @@ def train(args, cfg: Config, device) -> MarianaLM:
             )
 
     compiled = False
+    compiled_fast = None
     compile_choice = getattr(args, "compile", None)
     if compile_choice is None:
         # A resume only pays for compilation on the steps it will actually run.
@@ -1061,30 +1106,50 @@ def train(args, cfg: Config, device) -> MarianaLM:
             )
     if compile_choice:
         compile_mode = getattr(args, "compile_mode", "default")
-        if cfg.use_moe:
-            print(
-                "torch.compile with sparse MoE keeps the grouped expert FFN "
-                "eager via a graph break; the net gain is architecture-dependent "
-                "and measured slower on the default deep MoE + SAINT profile; "
-                "prefer --no-compile unless you benchmark this exact model."
-            )
-        try:
-            model = torch.compile(model, mode=compile_mode)
-            compiled = True
-            if cfg.use_latent:
-                extra = (
-                    "; the sparse-MoE FFN stays eager via a graph break"
-                    if cfg.use_moe else ""
+        if (
+            cfg.fast_train and not cfg.use_latent and not cfg.use_moe
+            and not getattr(args, "flex", False)
+        ):
+            try:
+                compiled_fast = compile_fast_objective(
+                    model, cfg, device, mode=compile_mode
                 )
+            except Exception as e:
+                print(f"torch.compile unavailable: {e}")
+            if compiled_fast is not None:
+                compiled = True
                 print(
-                    f"torch.compile enabled for latent/SAINT training "
-                    f"(mode={compile_mode}, no CUDA graphs){extra}; dynamic "
-                    "thought shapes may recompile and then fall back to eager."
+                    f"Sprint-DRV torch.compile enabled (mode={compile_mode}, "
+                    "no CUDA graphs): corruption, masks, forward and losses "
+                    "share one graph."
                 )
-            else:
-                print(f"torch.compile enabled (mode={compile_mode}, no CUDA graphs)")
-        except Exception as e:
-            print(f"torch.compile unavailable: {e}")
+        if compiled_fast is None:
+            if cfg.use_moe:
+                print(
+                    "torch.compile with sparse MoE keeps the grouped expert FFN "
+                    "eager via a graph break; the net gain is architecture-dependent "
+                    "and measured slower on the default deep MoE + SAINT profile; "
+                    "prefer --no-compile unless you benchmark this exact model."
+                )
+            try:
+                if cfg.use_moe:
+                    disable_sparse_moe_compilation()
+                model = torch.compile(model, mode=compile_mode)
+                compiled = True
+                if cfg.use_latent:
+                    extra = (
+                        "; the sparse-MoE FFN stays eager via a graph break"
+                        if cfg.use_moe else ""
+                    )
+                    print(
+                        f"torch.compile enabled for latent/SAINT training "
+                        f"(mode={compile_mode}, no CUDA graphs){extra}; dynamic "
+                        "thought shapes may recompile and then fall back to eager."
+                    )
+                else:
+                    print(f"torch.compile enabled (mode={compile_mode}, no CUDA graphs)")
+            except Exception as e:
+                print(f"torch.compile unavailable: {e}")
 
     use_flex = _flex_available(
         getattr(args, "flex", False), cfg, device, compiled
@@ -1118,6 +1183,9 @@ def train(args, cfg: Config, device) -> MarianaLM:
     t_start = time.time()
     t_last = t_start
     train_iter = iter(train_loader)
+    p_causal_arg = (
+        torch.zeros((), device=device) if compiled_fast is not None else 0.0
+    )
 
     completed = start_step
     try:
@@ -1133,6 +1201,10 @@ def train(args, cfg: Config, device) -> MarianaLM:
 
             # mask annealing: start ~50% causal-only batches, anneal to 0
             p_causal = 0.5 * max(0.0, 1.0 - progress / max(args.anneal_frac, 1e-6))
+            if compiled_fast is not None:
+                # A device scalar keeps the compiled graph's guards stable while
+                # the annealing schedule changes every step.
+                p_causal_arg.fill_(p_causal)
 
             metrics: dict[str, torch.Tensor] = {}
             for accum_idx in range(args.grad_accum):
@@ -1143,9 +1215,10 @@ def train(args, cfg: Config, device) -> MarianaLM:
                     xb = next(train_iter)[0]
                 try:
                     losses = train_step(
-                        model, xb, device, cfg, amp, causal_mask, use_flex, p_causal,
+                        model, xb, device, cfg, amp, causal_mask, use_flex,
+                        p_causal_arg if compiled_fast is not None else p_causal,
                         args.grad_accum, accum_idx == args.grad_accum - 1,
-                        optimizer, step, args.steps,
+                        optimizer, step, args.steps, compiled_fast=compiled_fast,
                     )
                 except Exception as error:
                     if memory.is_oom_error(error):

@@ -1,10 +1,10 @@
 # AML and AMP: a portable language and protocol for local agent automation
 
-**Whitepaper · Mariana v2.3.8 · 2026-12-16**
+**Whitepaper · Mariana v2.4.0 · 2026-12-17**
 
 | | |
 | --- | --- |
-| Status | Implemented; AML 1.25 and AMP 1.25 |
+| Status | Implemented; AML 1.27 and AMP 1.27 |
 | Canonical specifications | [`mariana/agents/specs/AML.md`](../../mariana/agents/specs/AML.md), [`mariana/agents/specs/AMP.md`](../../mariana/agents/specs/AMP.md) |
 | Guide | [agentic.md](../agentic.md) |
 | Live specifications | `GET /api/agents/spec/aml`, `GET /api/agents/spec/amp` |
@@ -60,7 +60,16 @@ display session, PATH and Flatpak executable search with paths, and installed
 Flatpak applications, cached at `agent-workspace/system-inventory.json`) and
 `script.run` (write and run a script in any installed language, Python by
 default, reusing or creating a virtual environment and installing requirements
-or validated package specs before direct argv execution without a shell). AML 1.23 adds
+or validated package specs before direct argv execution without a shell).
+AML 1.26 extends `web.search` with domain include/exclude filters, date-range
+and recency filters, relevance scoring and sorting, offset paging,
+per-domain caps, result facets and references, and bounded page-text
+extraction through the guarded HTTP fetcher. AML 1.27 adds atomic patching
+(`file.patch`), sandboxed move/copy, structured JSON query and validation,
+CSV writing, zip/tar listing, creation and safe extraction, project-wide symbol
+search and date/time calculation, plus `context`/`files_only` search
+extensions, `columns`/`offset` CSV paging and read-only Git `show`/`branches`.
+AML 1.23 adds
 `settings.autonomous` for unattended long-running
 flows: AI agent nodes roll their iteration budget while progress continues,
 confirm-gated abilities are auto-approved with an audit log line (hard denials
@@ -115,7 +124,7 @@ name, nodes, and edges:
 
 ```json
 {
-  "aml": "1.25",
+  "aml": "1.27",
   "kind": "agent",
   "id": "daily-digest",
   "name": "Daily digest",
@@ -588,9 +597,9 @@ behind them.
 
 ## References
 
-1. Mariana. *Agent Management Language (AML) v1.25.*
+1. Mariana. *Agent Management Language (AML) v1.27.*
    [`mariana/agents/specs/AML.md`](../../mariana/agents/specs/AML.md).
-2. Mariana. *Agent Management Protocol (AMP) v1.25.*
+2. Mariana. *Agent Management Protocol (AMP) v1.27.*
    [`mariana/agents/specs/AMP.md`](../../mariana/agents/specs/AMP.md).
 3. Mariana. *Agents in Mariana Studio: AML and AMP.*
    [`docs/agentic.md`](../agentic.md).
@@ -607,7 +616,7 @@ behind them.
   author      = {{Mariana contributors}},
   institution = {Mariana},
   year        = {2026},
-  version     = {2.3.8},
+  version     = {2.4.0},
   url         = {https://github.com/CYFARE/Mariana/blob/main/docs/whitepapers/aml-amp.md}
 }
 ```

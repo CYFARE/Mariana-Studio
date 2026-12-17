@@ -30,6 +30,29 @@ def test_forward_shapes():
     assert "hidden" in extras
 
 
+def test_adaln_bucket_table_matches_token_conditioning():
+    """Projecting the 64-entry bucket table once is the token-level identity."""
+    torch.manual_seed(0)
+    cfg = tiny_cfg()
+    model = MarianaLM(cfg).eval()
+    times = torch.randint(0, cfg.n_time_buckets, (2, cfg.ctx_len))
+    table = model._cond_table()
+    token = model._cond_delta(times)
+    assert torch.equal(table[0], torch.zeros_like(table[0]))
+    torch.testing.assert_close(table[times], token, atol=1e-6, rtol=1e-6)
+    block = model.pre[0]
+    x = torch.randn(2, cfg.ctx_len, cfg.dim)
+    angles_pos = model.angles_pos[: cfg.ctx_len]
+    with torch.no_grad():
+        bucketed, _ = block(
+            x, None, angles_pos, model.angles_time, times, cond_table=table
+        )
+        explicit, _ = block(
+            x, token, angles_pos, model.angles_time, times
+        )
+    torch.testing.assert_close(bucketed, explicit, atol=1e-6, rtol=1e-6)
+
+
 def test_causal_attention_flag_matches_the_explicit_mask():
     """``causal_attn`` must be exactly the lower-triangular mask.
 

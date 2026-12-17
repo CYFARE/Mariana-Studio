@@ -1,4 +1,4 @@
-# Agent Management Language (AML) v1.25
+# Agent Management Language (AML) v1.27
 
 AML is a portable, human-readable format for describing an agent as a directed
 flowchart with abilities, model settings, schedules and run controls. The
@@ -6,7 +6,7 @@ canonical encoding is JSON; YAML is accepted on import when PyYAML is
 installed. Studio stores the normalized JSON form.
 
 - Media type: `application/vnd.mariana.aml+json`
-- Current version: `1.25` (a superset of `1.24`, `1.23`, `1.22`, `1.21`, `1.20`, `1.19`, `1.18`, `1.17`, `1.16`, `1.15`, `1.14`, `1.13`, `1.12`, `1.11`, `1.10`, `1.9`, `1.8`, `1.7`, `1.6`, `1.5`, `1.4`, `1.3`, `1.2`, `1.1` and `1.0`; see [Changelog](#9-changelog))
+- Current version: `1.27` (a superset of `1.26`, `1.25`, `1.24`, `1.23`, `1.22`, `1.21`, `1.20`, `1.19`, `1.18`, `1.17`, `1.16`, `1.15`, `1.14`, `1.13`, `1.12`, `1.11`, `1.10`, `1.9`, `1.8`, `1.7`, `1.6`, `1.5`, `1.4`, `1.3`, `1.2`, `1.1` and `1.0`; see [Changelog](#9-changelog))
 - Transport for execution: [Agent Management Protocol (AMP)](./AMP.md)
 - Studio location: **Agents** workspace → **Spec** panel
 
@@ -19,7 +19,7 @@ debug an automation entirely through HTTP.
 
 ```json
 {
-  "aml": "1.25",
+  "aml": "1.27",
   "kind": "agent",
   "id": "daily-digest",
   "name": "Daily digest",
@@ -79,7 +79,7 @@ debug an automation entirely through HTTP.
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
-| `aml` | string | recommended | `"1.25"`, `"1.24"`, `"1.23"`, `"1.22"`, `"1.21"`, `"1.20"`, `"1.19"`, `"1.18"`, `"1.17"`, `"1.16"`, `"1.15"`, `"1.14"`, `"1.13"`, `"1.12"`, `"1.11"`, `"1.10"`, `"1.9"`, `"1.8"`, `"1.7"`, `"1.6"`, `"1.5"`, `"1.4"`, `"1.3"`, `"1.2"`, `"1.1"` or `"1.0"`. An omitted value defaults to the current version; documents are normalized to `1.25`, and an unknown value validates with a warning. |
+| `aml` | string | recommended | `"1.27"`, `"1.26"`, `"1.25"`, `"1.24"`, `"1.23"`, `"1.22"`, `"1.21"`, `"1.20"`, `"1.19"`, `"1.18"`, `"1.17"`, `"1.16"`, `"1.15"`, `"1.14"`, `"1.13"`, `"1.12"`, `"1.11"`, `"1.10"`, `"1.9"`, `"1.8"`, `"1.7"`, `"1.6"`, `"1.5"`, `"1.4"`, `"1.3"`, `"1.2"`, `"1.1"` or `"1.0"`. An omitted value defaults to the current version; documents are normalized to `1.27`, and an unknown value validates with a warning. |
 | `kind` | string | yes | Must be `"agent"`. |
 | `id` | slug | recommended | Lowercase letters, digits and dashes. Derived from `name` when omitted. |
 | `name` | string | yes | Display name, max 120 chars. |
@@ -689,7 +689,7 @@ unconstrained, so an array input such as `sqlite.query.params` is valid.
 | `http.fetch` | `url` or node input, `method`, `headers`, `body`, `timeout`, `allow_private`, `extract` (`raw`/`text`), `max_chars` | `status`, `headers`, `body`, `json` when parseable; with `extract: "text"`, `text` (readable text, HTML stripped) replaces `body` |
 | `download.fetch` | `url`, `path` (file or folder), `connections` (1–16), `tool` (`auto`/`builtin`/`aria2c`/`axel`/`lftp`/`bits`/`powershell`/`curl`/`wget`/`wget2`/`bitsadmin`/`certutil`), `sha256`, `expected_bytes`, `resume`, `overwrite`, `timeout`, `probe` | `path`, `bytes`, `sha256`, `tool`, `parallel`, `native`, `platform`, `connections`, `ranges`, `resumed`, `verified`, `seconds`, `url`, `content_type`, and the help-derived `command` when a native tool ran; a checksum mismatch removes the file |
 | `news.headlines` | `url` (empty = Google News), `query`, `source` (`auto`/`google`/`bing`), `region`, `language`, `date`, `limit` (1–50), `include_summary`, `timeout` | `url`, `source_used`, `feed_title`, `items[{title, link, source, published, date}]`, `count`, `total`, `date_matched`, `latest_date`, `dates`, `note`; `auto` tries Google News then Bing News. Compatibility feed-only path; prefer `web.search` for combined results |
-| `web.search` | `query`, `source` (`auto`/`all`/`web`/`news`, a provider id such as `wikipedia`/`hackernews`/`arxiv`/`bbc`, a group such as `india`/`world`/`tech`/`academic`/`developer`, or a comma-separated list of those), `scope` (`auto`/`all`/`web`/`news`), `url` (custom RSS/Atom feed), `region`, `language`, `date`, `limit` (1–50), `include_summary`, `timeout` | `ok`, `query`, `as_of`, `source_used`, `providers_used`, `providers_tried`, `fallbacks`, `feed_title`, `results[{title, url, snippet?, source, published?, date?, kind, provider}]`, `count`, `total`, `truncated`, `requested_date`, `date_matched`, `latest_date`, `dates`, `note`; built-in providers cover general web (Bing, DuckDuckGo, Mojeek, Wikipedia, Hacker News), developer/reference (GitHub repositories and issues, Stack Overflow, Reddit), academic (arXiv, Crossref, OpenAlex, PubMed, Semantic Scholar) and RSS news (Google News, Bing News, Yahoo News, BBC, CNN, NPR, Guardian, Al Jazeera, France 24, DW, Sky News, CNBC, TechCrunch, The Verge, Wired, Ars Technica, MIT Technology Review, Hacker News RSS, The Hindu, Times of India, Indian Express, NDTV, Hindustan Times, Mint, Economic Times, Firstpost, Reddit r/news, ScienceDaily, NASA, Nature, ESPN); merges web and news providers, deduplicates URLs, falls back per family and reports partial provider failures instead of failing when results arrived |
+| `web.search` | `query`, `source` (`auto`/`all`/`web`/`news`, a provider id such as `wikipedia`/`hackernews`/`arxiv`/`bbc`, a group such as `india`/`world`/`tech`/`academic`/`developer`, or a comma-separated list of those), `scope` (`auto`/`all`/`web`/`news`), `url` (custom RSS/Atom feed), `region`, `language`, `date`, `since`, `until`, `recency` (`24h`, `7d`, `2w`, `1m`, `1y`, `today`/`week`/`month`/`year`), `domains` (include host names; subdomains match), `exclude_domains`, `limit` (1–50), `offset` (0–1,000), `sort` (`provider`/`relevance`/`newest`), `max_per_domain` (0–50, 0 = unlimited), `fetch_pages` (0–5), `max_page_chars` (200–20,000, default 4,000), `include_summary`, `timeout` | `ok`, `query`, `as_of`, `source_used`, `providers_used`, `providers_tried`, `fallbacks`, `feed_title`, `results[{title, url, snippet?, source, published?, date?, kind, provider, score, rank, ref, content?, content_chars?, content_truncated?, content_type?, content_error?}]`, `count`, `total`, `truncated`, `offset`, `sort`, `domains`, `exclude_domains`, `max_per_domain`, `requested_date`, `date_matched`, `requested_since`, `requested_until`, `recency`, `date_range_matched`, `latest_date`, `dates`, `facets{domains, sources, providers, kinds}`, `pages_requested?`, `pages_fetched?`, `page_failures?`, `note`; built-in providers cover general web (Bing, DuckDuckGo, Mojeek, Wikipedia, Hacker News), developer/reference (GitHub repositories and issues, Stack Overflow, Reddit), academic (arXiv, Crossref, OpenAlex, PubMed, Semantic Scholar) and RSS news (Google News, Bing News, Yahoo News, BBC, CNN, NPR, Guardian, Al Jazeera, France 24, DW, Sky News, CNBC, TechCrunch, The Verge, Wired, Ars Technica, MIT Technology Review, Hacker News RSS, The Hindu, Times of India, Indian Express, NDTV, Hindustan Times, Mint, Economic Times, Firstpost, Reddit r/news, ScienceDaily, NASA, Nature, ESPN); merges web and news providers, deduplicates URLs, falls back per family and reports partial provider failures instead of failing when results arrived |
 | `browser.fetch` | `url`, `timeout`, `max_chars` | `title`, `text`, `chars`, `truncated`, `engine`; renders JavaScript in Playwright or a Chromium binary and requires OS access |
 | `browser.act` | `url`, `actions` (up to 20 objects: `click`, `fill`, `press`, `select`, `check`, `uncheck`, `hover`, `wait`, `wait_for`, `scroll`, `goto`, `reload`, `back`, `forward`, `upload`, `focus`, `blur`), `timeout`, `max_chars`, `include_links`, `include_forms`, `include_aria`, `screenshot`, `screenshot_path`, `full_page` | `url`, `title`, `text`, `links`, `forms`, `aria?`, `actions[{index, type, ok, error?}]`, optional `screenshot`; requires Playwright and OS access, and a route guard aborts private-address requests made by page JavaScript |
 | `browser.screenshot` | `url`, `path`, `actions`, `width`, `height`, `full_page`, `ocr`, `timeout` | `path`, `bytes`, `mime`, `width`, `height`, `analysis` (brightness, contrast, dominant colours), `ocr?`; saves under the sandbox and requires OS access |
@@ -700,22 +700,34 @@ unconstrained, so an array input such as `sqlite.query.params` is valid.
 | `image.inspect` | `path`, `ocr` | `format`, `width`, `height`, `mime`, `exif?`, `analysis`, `ocr?`; local image analysis with Pillow and Tesseract as optional extras |
 | `vision.analyze` | `path`, `question`; author config `endpoint`, `model`, `api_key_env`, `detail`, `max_tokens`, `timeout` | `answer`, `model`, `host`, `has_api_key`, `usage`; sends one image to an author-configured OpenAI-compatible multimodal endpoint and requires OS access |
 | `code.outline` | `path`, `max_symbols` | `language`, `engine` (`ast`/`regex`), `total_lines`, `symbols[{name, kind, line, end_line?, signature?, decorators?, doc?, depth}]`, `imports`, `truncated`, `parse_error?` |
+| `code.symbols` | `query`, `path` (file or folder), `mode` (`definitions`/`references`), `kind` (function/class/method/type/...), `exact`, `regex`, `case_sensitive`, `max_results` (1–300) | `query`, `mode`, `path`, `count`, `files_scanned`, `truncated`, `engine`, `symbols[{path, name, kind, line, language, engine, end_line?, signature?, decorators?, doc?, depth?}]` in definitions mode or `matches[{path, line, column, text}]` in references mode, `hint?` |
 | `code.verify` | `commands` (list of strings or argv lists), `path`, `venv`, `timeout` (total), `max_commands`, `fail_fast` | `ok`, `verified`, `passed`, `failed`, `unavailable`, `skipped`, `checks[{command, ok, returncode, timed_out, seconds, output, failures, unavailable?, reason?, install?}]`, `project`, `venv`, `python`, `python_version`, `timeout`, `hint`; commands run without a shell and use the project venv (including lane-named folders) |
 | `file.inspect` | `path`, `preview_chars`, `max_entries`, `ocr` | `mime`, `kind`, `language`, `binary`, `encoding?`, `line_count?`, `preview?`, `structured?`, `entries?`, `tables?`, `width`/`height`, `exif?`, `analysis?`, `hex?`, `hint`; type-aware metadata for any file |
 | `file.read` | `path`, `start_line`, `end_line` (default 200 lines), `max_chars` (200–20,000, default 3,600), `symbol` (a name from the outline), `ranges` (up to 12 disjoint `[start_line, end_line]` spans; mutually exclusive with `symbol`) | `path`, `content`, `start_line`, `end_line`, `total_lines` (null while streaming a large file), `ranges?` (when several spans were read), `truncated`, `bytes`, `sha256` (null while streaming); a directory returns `entries`, a binary file returns `binary: true`, and a large file returns `large_file: true` |
 | `file.write` | `path`, `content`, `expected_sha256` | `path`, `bytes`, `written`, `sha256`; a mismatched expected hash refuses the write |
 | `file.list` | `path`, `pattern`, `recursive`, `max_entries` | `path`, `pattern`, `entries[{path, type, bytes?, modified?}]`, `files[{name, bytes, modified, path}]`, `truncated` |
 | `file.edit` | `path`, `old`, `new`, `replace_all`, `expected_sha256` | `path`, `replacements`, `bytes`, `changed`, `sha256`; the old text must be unique unless `replace_all`, a miss suggests the closest block, and a mismatched expected hash refuses the edit |
-| `file.search` | `query`, `regex` (default true; an invalid pattern is searched literally), `case_sensitive`, `include` (comma-separated globs), `max_results` | `query`, `matches[{path, line, text}]`, `files_scanned` (null when Git grep ran), `truncated`, `engine`, `regex_fallback?`, `regex_error?` (the exact pattern error), `hint?` with an escaped example or `regex=false` |
+| `file.patch` | `diff` (unified diff with `---`/`+++` and `@@` hunks, up to 50 files) or `path` plus `edits` (`[{old, new, replace_all?}]`), `expected_sha256` (single-file only) | `files[{path, hunks, added, removed, changed, created, bytes, sha256, replacements?}]`, `file_count`, `hunks`, `added`, `removed`, `changed`, `changed_files`, and `path`/`sha256` for one file; every hunk is matched against the exact current text before an atomic write, hunks may not overlap, and creation needs `--- /dev/null`. Deletions and renames are refused |
+| `file.move` | `from`, `to`, `overwrite` (default false) | `from`, `to`, `moved`, `kind`, `overwritten`, `changed`, `changed_files`, `removed_files`, `files?`, `files_truncated?`; moves or renames a file or folder inside the sandbox, refuses symlink sources, moving a folder into itself, and replacing an existing file without `overwrite` (folders are never replaced) |
+| `file.copy` | `from`, `to`, `overwrite` (default false) | `from`, `to`, `copied`, `kind`, `files`, `bytes`, `overwritten?`, `skipped_symlinks?`, `changed_files`, `sha256?`; copies a file or folder inside the sandbox, skipping symlinks, bounded to 2,000 files and 100 MB, and refusing an existing folder destination |
+| `file.search` | `query`, `regex` (default true; an invalid pattern is searched literally), `case_sensitive`, `include` (comma-separated globs), `max_results`, `context` (0–5 lines before/after each match), `files_only` | `query`, `matches[{path, line, text, before?, after?}]`, `files_scanned` (null when Git grep ran), `truncated`, `engine`, `context?`, `files?`/`file_count?`/`files_only?` with unique paths and match counts, `regex_fallback?`, `regex_error?` (the exact pattern error), `hint?` with an escaped example or `regex=false` |
 | `file.tree` | `max_entries` (up to 20,000), `depth` | `entries[{path, type, bytes?}]`, `truncated`, `depth`; dependency folders are skipped |
 | `file.delete` | `path` | `path`, `deleted` |
+| `text.diff` | `left`, `right` (sandbox files) or `left_text`, `right_text`; `context` (0–10, default 3), `ignore_whitespace`, `max_chars` | `mode` (`files`/`text`), `left`, `right`, `identical`, `changed`, `similarity`, `added_lines`, `removed_lines`, `hunks`, `diff` (bounded unified diff), `truncated`, `left_bytes`, `right_bytes` |
+| `json.query` | `path` or `data`, `query` (bounded path language: `.key`, `['key']`, `[n]`, `[*]`, slices, `..key`, filters `[?(@.field op literal)]`, or JSON Pointer `/a/b/0`), `format` (`auto`/`json`/`jsonl`), `limit` (1–5,000), `max_chars` | `source`, `format`, `query`, `count`, `matches[{path, value}]`, `truncated`, `values_truncated`, `first`, `hint?`; node, depth and value-size limits are enforced |
+| `json.validate` | `path` or `data`, `schema` (object or JSON string) or `schema_path`, `format`, `max_errors` (1–50) | `source`, `mode`, `schema_source`, `schema_valid`, `schema_errors`, `valid`, `errors[{path, rule, message}]`, `error_count`, `errors_truncated`, `records`, `hint`; JSON Lines records are validated individually with `$[index]` paths |
+| `archive.list` | `path`, `format?`, `limit` (1–10,000) | `path`, `format`, `entries[{name, type, size, compressed_size?, modified?, path?, unsafe?, suspicious?, encrypted?}]`, `count`, `total`, `truncated`, `uncompressed_bytes`, `warning?`, `hint?` |
+| `archive.extract` | `path`, `destination` (default archive name without its suffix), `members` (names, folders or glob patterns), `overwrite`, `max_files` (1–2,000), `max_bytes` | `path`, `format`, `destination`, `extracted`, `files`, `directories`, `bytes`, `skipped[{name, reason}]`, `skipped_count`, `overwritten`, `changed`, `changed_files`; refuses traversal, absolute paths, links, devices, encrypted entries, oversized members and suspicious compression ratios |
+| `archive.create` | `path`, `sources` (up to 200 files or folders), `format` (`zip`/`tar`/`tar.gz`/`tar.bz2`/`tar.xz`, or inferred), `base`, `overwrite` | `path`, `format`, `entries`, `files`, `source_bytes`, `bytes`, `sha256`, `created`, `overwritten`, `changed`, `changed_files`, `skipped[{path, reason}]`, `skipped_count`; writes to a temporary archive and replaces atomically |
 | `code.diagnostics` | `path` (file, folder or empty) | `files_checked`, `files_skipped`, `files_unsupported`, `unsupported_extensions`, `supported_extensions`, `issues[{path, line, column, message, rule, severity}]`, `ok`, `note` (when nothing was checked); checks Python syntax (`.py`, `.pyw`) and JSON, plus optional pyflakes rules. `ok` is true only when at least one supported file was checked and no issues were found. |
 | `sqlite.query` | `path`, `sql`, `params` (list or object), `max_rows`, `timeout`; ability config `write` (default false) | `columns`, `rows`, `row_count`, `truncated`, `changes`; one parameterized SQLite statement in the sandbox |
-| `csv.read` | `path`, `delimiter`, `header` (default true), `max_rows` | `columns`, `rows` (objects), `row_count`, `truncated`; CSV/TSV in the sandbox |
-| `git.inspect` | `action` (`status`/`diff`/`log`), `path`, `staged`, `limit`, `max_chars` | Read-only `branch`, `files`, `diff` or `commits` for a Git repository inside the sandbox (git must be installed); every result carries `repository: true`, and an empty repository's log returns `commits: []` with a hint |
+| `csv.read` | `path`, `delimiter`, `header` (default true), `max_rows`, `offset`, `columns` | `columns`, `rows` (objects), `row_count`, `truncated`, `offset?`, `available_columns?`, `missing_columns?`; CSV/TSV in the sandbox with column projection and row paging |
+| `csv.write` | `path`, `rows` (list of objects or lists), `columns`, `delimiter`, `header` (default true), `append`, `expected_sha256` | `path`, `rows_written`, `columns`, `delimiter`, `header`, `append`, `bytes`, `sha256`, `changed`, `written?`, `changed_files?`; append preserves existing rows and requires matching columns, and writes are atomic |
+| `git.inspect` | `action` (`status`/`diff`/`log`/`show`/`branches`), `path`, `ref` (for `show`), `staged`, `limit`, `max_chars` | Read-only `branch`/`files`/`diff`/`commits`/`text` (for `show`)/`branches[{name, current, hash, date, subject}]` for a Git repository inside the sandbox (git must be installed); every result carries `repository: true`, an empty repository's log returns `commits: []` with a hint, and `show` rejects option-like or invalid refs |
 | `memory` | `action`, `key`, `value` | memory result |
 | `math.eval` | `expression` | `expression`, `value` |
 | `time.now` | – | `local`, `utc`, `epoch` |
+| `time.calc` | `action` (`parse`/`add`/`diff`/`format`/`convert`), `value`, `start`, `end`, `amount`, `unit` (`seconds`/`minutes`/`hours`/`days`/`weeks`/`months`/`years`), `timezone` (IANA name or offset), `format` (strftime pattern) | Parse returns `iso`, `utc`, `epoch`, `timezone`, `utc_offset_seconds`, `date`, `time`, `has_time`, `weekday`, `weekday_number`, `day_of_year`; `add` returns the resulting fields with `amount`/`unit` (calendar months/year clamp the day); `diff` returns signed `total_seconds`, decomposed `days`/`hours`/`minutes`/`seconds`, totals and `calendar_days`; `format` returns `formatted`; `convert` returns the target timezone fields. Naive values are UTC unless `timezone` is set |
 | `env.inspect` | `path`, `max_files` | `languages`, `kinds`, `manifests` (parsed name, dependencies and scripts), `commands` (install/test/lint/build/run), `test_frameworks`, `tests`, `files`, `entry_points`, `packages`, `venvs`, `toolchains`, `summary`, `visual` (platform, session, display, capture methods/tools, Pillow/OCR and vision configuration without secret values), `system` (bounded host summary, tool count and `system.inspect` hint); a bounded project survey |
 | `env.create` | `kind` (`auto`/`python`/`node`), `path`, `python`, `install`, `upgrade_pip`, `timeout` | `venv` (`path`, `python`, `version`), `commands[{command, ok, returncode, output?}]`, `installed`; creates a venv with `python -m venv` or installs Node dependencies from the lockfile; requires OS access and only uses fixed argument lists |
 | `env.run` | `command`, `venv`, `timeout` (1–600 s), `shell` | `command`, `venv`, `python`, `python_version`, `returncode`, `stdout`, `stderr`, `ok`, `timeout`, optional `timeout_requested`/`timeout_clamped`; detects a project venv at the workspace root, including lane-named folders such as `.venv-gil`, and runs with `VIRTUAL_ENV` and its scripts folder on PATH; a string is split with `shlex` unless `shell` is true; requires OS access |
@@ -729,10 +741,28 @@ unconstrained, so an array input such as `sqlite.query.params` is valid.
 - File abilities are sandboxed to `agent-workspace/files`. Absolute paths are
   allowed only when they resolve inside that directory. Path traversal and
   symlink escapes are rejected.
+- `file.patch` matches every hunk against the exact current text before writing;
+  all files are prepared in memory and written atomically, with rollback on a
+  write failure. It refuses symlink paths, deletions, renames and traversal.
+  `file.move` and `file.copy` stay inside the sandbox, refuse symlink sources and
+  never overwrite existing files unless `overwrite` is true; directory copy is
+  bounded and skips symlinks. `csv.write` rewrites atomically and supports an
+  `expected_sha256` guard.
+- `archive.extract` and `archive.create` use bounded entry, member and byte
+  limits. Extraction rejects absolute paths and `..` traversal, skips symlinks,
+  hardlinks, devices and encrypted entries, refuses a suspicious compression
+  ratio, checks every target against the sandbox and never overwrites an existing
+  file unless `overwrite` is true. `archive.list` flags unsafe or suspicious
+  entries without extracting them. `archive.create` writes to a temporary archive
+  and replaces the destination atomically.
+- `json.query` and `json.validate` read bounded JSON or JSON Lines files (or
+  inline data) and enforce node, depth, result and character limits; queries are
+  a fixed path language, not executable code. `text.diff`, `code.symbols` and
+  `time.calc` are read-only and bounded.
 - HTTP blocks localhost/private/link-local/reserved addresses by default. Set
   `allow_private: true` on that specific ability to opt in. Cloud metadata
   addresses (`169.254.169.254`, `metadata.google.internal`) are always blocked.
-- `web.search` runs through a provider registry. Default web providers (Bing web RSS, DuckDuckGo, Mojeek, Wikipedia, Hacker News) and default news providers (Google News, Bing News, Yahoo News, or a custom RSS/Atom feed) are tried in fallback order per family; `source` can instead name one provider, a group (for example `india`, `world`, `tech`, `science`, `academic`, `developer`, `business`, `sports`, `general`) or a comma-separated list of providers and groups, which are tried in that order. News feeds that do not take a query in the URL are filtered locally and skipped when nothing matches. Results are normalised, merged and deduplicated by URL. A failed provider is reported in `fallbacks` and partial results still succeed; only total failure raises an actionable error. It needs a `query`, sends every request through the guarded HTTP path, and blocks private addresses unless the server owner enables **OS access** or the ability opts in.
+- `web.search` runs through a provider registry. Default web providers (Bing web RSS, DuckDuckGo, Mojeek, Wikipedia, Hacker News) and default news providers (Google News, Bing News, Yahoo News, or a custom RSS/Atom feed) are tried in fallback order per family; `source` can instead name one provider, a group (for example `india`, `world`, `tech`, `science`, `academic`, `developer`, `business`, `sports`, `general`) or a comma-separated list of providers and groups, which are tried in that order. News feeds that do not take a query in the URL are filtered locally and skipped when nothing matches. Results are normalised, merged and deduplicated by URL. Domain filters are applied to every provider's results (so a provider with no match falls through), and engines that support search operators also receive `site:`/`-site:` terms. Exact-date, date-range and recency filters return the newest available items with a mismatch note when nothing qualifies; undated items are dropped only when a date range is requested and dated items match. Results receive a deterministic `score`, optional `sort` (`relevance`/`newest`), `offset` paging, `max_per_domain` caps and an `rN` reference. `fetch_pages` reads up to five top result URLs through the same guarded HTTP fetcher, converts HTML to readable text and reports per-page failures in `page_failures` without failing the search. A failed provider is reported in `fallbacks` and partial results still succeed; only total failure raises an actionable error. It needs a `query`, sends every request through the guarded HTTP path, and blocks private addresses unless the server owner enables **OS access** or the ability opts in.
 - `news.headlines` reads a public RSS/Atom feed and returns structured, dated
   headlines. With no URL it uses Google News for `region` and `language`; a
   `query` becomes a Google News search or filters a supplied feed. `source: auto`
@@ -766,9 +796,11 @@ unconstrained, so an array input such as `sqlite.query.params` is valid.
 - `sqlite.query` opens a sandbox database read-only unless the ability config sets
   `write: true`; a model or node input cannot widen that permission. `ATTACH` is
   denied, and every query runs with a deadline.
-- `git.inspect` runs fixed, read-only `git status`, `git diff` or `git log`
-  arguments with external diffs, text conversion, pager and fsmonitor disabled.
-  It never accepts a shell command.
+- `git.inspect` runs fixed, read-only `git status`, `git diff`, `git log`,
+  `git show` or `git for-each-ref` arguments with external diffs, text
+  conversion, pager and fsmonitor disabled. It never accepts a shell command,
+  rejects option-like or pathspec-style `ref` values and hides denied paths from
+  diffs and status results.
 - `shell.exec`, `env.create`, `env.run` and `script.run` require the server owner to opt in,
   either with `allow_os_access` in Studio settings, `MARIANA_AGENT_ALLOW_OS=1`,
   or `MARIANA_AGENT_ALLOW_SHELL=1`; otherwise the node fails with an actionable
@@ -890,6 +922,51 @@ input. Overlapping runs for the same agent are skipped.
 ---
 
 ## 9. Changelog
+
+### 1.27
+
+- Added workspace-editing abilities. `file.patch` applies a unified diff (up to
+  50 files) or an ordered `edits` list to sandbox files atomically: every hunk
+  is matched against the current text before any write, `expected_sha256`
+  guards single-file patches, creation uses `--- /dev/null`, and deletions and
+  renames are refused. `file.move` and `file.copy` move, rename or copy files
+  and folders inside the sandbox with symlink and self-containment checks and
+  bounded recursion. `file.search` adds `context` lines and a `files_only`
+  unique-path summary.
+- Added structured-data abilities. `json.query` evaluates a bounded path
+  language over JSON or JSON Lines (keys, indices, wildcards, slices, recursive
+  descent, simple filters and JSON Pointer); `json.validate` reports path errors
+  against the bounded schema subset; `csv.write` writes or appends CSV/TSV rows
+  atomically and `csv.read` adds `columns` projection and `offset` paging;
+  `text.diff` compares files or inline text with a unified diff and similarity.
+- Added archive abilities `archive.list`, `archive.extract` and
+  `archive.create` for zip and tar archives. Extraction rejects traversal and
+  absolute names, skips symlinks, hardlinks, devices and encrypted entries,
+  refuses oversized members and suspicious compression ratios, and never
+  overwrites an existing file unless `overwrite` is true; creation writes to a
+  temporary archive and replaces atomically.
+- Added `code.symbols`, a project-wide symbol definition and reference search
+  (Python AST plus bounded patterns for other languages), and `time.calc` for
+  parsing, adding, comparing, converting and formatting dates, times and unix
+  timestamps with IANA or fixed-offset timezones.
+- `git.inspect` adds read-only `show` (with a validated `ref`) and `branches`
+  actions.
+
+### 1.26
+
+- Extended `web.search` with result controls that keep existing calls and the
+  response shape unchanged: `domains`/`exclude_domains` filters (with site
+  operators added for engines that support them), `since`/`until` date ranges,
+  `recency` durations, deterministic relevance `score` plus `sort`
+  (`provider`/`relevance`/`newest`), `offset` paging, `max_per_domain` caps and
+  `rN` result references. Results include `facets` (top domains, sources,
+  providers and kinds), and total failure hints when filters are active.
+- `web.search` can read page text: `fetch_pages` (0–5) fetches the readable text of
+  the top results through the same guarded HTTP fetcher, bounded by
+  `max_page_chars` (200–20,000), returning `content`,
+  `content_chars`/`content_truncated`/`content_type` or `content_error` per
+  result plus `pages_requested`, `pages_fetched` and `page_failures`; a page
+  failure is reported and never fails the search.
 
 ### 1.25
 

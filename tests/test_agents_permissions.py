@@ -510,3 +510,9 @@ def test_shell_grammar_does_not_bypass_dangerous_deletes_or_argv_rules():
         "FOO=1 git push",
     ):
         assert check_permission("shell.exec", {"command": command}, policy)[0] == CONFIRM, command
+
+
+def test_dangerous_shell_fast_paths_still_detect_quoted_rm_spellings():
+    for command in ("r''m -rf /", 'r"m" -rf /', "r\\m -rf /", "env r''m -rf /"):
+        assert dangerous_shell_command(command), command
+    assert not dangerous_shell_command("ls -la")

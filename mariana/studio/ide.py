@@ -54,7 +54,7 @@ from ..agents.tools import (
     DIAGNOSTIC_SUFFIXES, TOOL_ATTEMPTS, execute_ability, format_tool_inputs, json_safe,
     missing_required_arguments, missing_required_message, nearest_tool_id,
     normalise_tool_arguments, resolve_tool_id, retryable_tool_failure, tool_failure_hint,
-    vision_configuration, visual_environment,
+    tool_write_targets, vision_configuration, visual_environment,
 )
 from ..workspace import ensure_workspace, read_json, write_json
 from . import symbols
@@ -82,7 +82,9 @@ MODE_INFO = {
         "description": "Read and diagnose only; no file is changed.",
         "tools": ("file.read", "file.inspect", "file.list", "file.tree", "file.search",
                   "skill.search", "skill.read", "spill.read",
-                  "code.outline", "code.diagnostics", "csv.read", "sqlite.query", "git.inspect",
+                  "code.outline", "code.diagnostics", "code.symbols", "csv.read",
+                  "json.query", "json.validate", "text.diff", "archive.list",
+                  "sqlite.query", "git.inspect", "time.calc",
                   "image.inspect", "env.inspect", "system.inspect",
                   "web.search", "http.fetch", "news.headlines", "browser.fetch",
                   "traffic.search", "traffic.get", "traffic.surface",
@@ -97,7 +99,9 @@ MODE_INFO = {
         "description": "Read, search and make precise file edits, with snapshots.",
         "tools": ("file.read", "file.inspect", "file.list", "file.tree", "file.search",
                   "skill.search", "skill.read", "spill.read",
-                  "code.outline", "code.diagnostics", "csv.read", "sqlite.query", "git.inspect",
+                  "code.outline", "code.diagnostics", "code.symbols", "csv.read",
+                  "json.query", "json.validate", "text.diff", "archive.list",
+                  "sqlite.query", "git.inspect", "time.calc",
                   "image.inspect", "env.inspect", "system.inspect",
                   "web.search", "http.fetch", "news.headlines", "browser.fetch",
                   "traffic.search", "traffic.get", "traffic.surface", "traffic.har",
@@ -106,15 +110,17 @@ MODE_INFO = {
                   "mission.list", "mission.expand", "mission.restore",
                   "agent.swarm", "ask_user",
                   "agent.delegate", "go_to_definition", "find_references", "get_code_actions",
-                  "apply_code_action", "file.write", "file.edit"),
+                  "apply_code_action", "file.write", "file.edit", "file.patch",
+                  "file.move", "file.copy", "csv.write", "archive.create"),
     },
     "auto": {
         "label": "Auto",
         "description": "Edit, delete, diagnose and run commands when shell access is enabled.",
         "tools": ("file.read", "file.inspect", "file.list", "file.tree", "file.search",
                   "skill.search", "skill.read", "spill.read",
-                  "code.outline", "code.diagnostics", "code.verify", "csv.read",
-                  "sqlite.query", "git.inspect",
+                  "code.outline", "code.diagnostics", "code.symbols", "code.verify",
+                  "csv.read", "json.query", "json.validate", "text.diff", "archive.list",
+                  "sqlite.query", "git.inspect", "time.calc",
                   "image.inspect", "env.inspect", "env.create", "env.run", "script.run",
                   "system.inspect",
                   "web.search", "http.fetch", "news.headlines", "browser.fetch", "browser.act",
@@ -130,7 +136,9 @@ MODE_INFO = {
                   "ask_user",
                   "agent.delegate", "go_to_definition", "find_references", "get_code_actions",
                   "apply_code_action",
-                  "file.write", "file.edit", "file.delete", "download.fetch", "shell.exec"),
+                  "file.write", "file.edit", "file.delete", "file.patch", "file.move",
+                  "file.copy", "csv.write", "archive.extract", "archive.create",
+                  "download.fetch", "shell.exec"),
     },
 }
 FINISHED = frozenset({"completed", "failed", "cancelled"})
@@ -359,7 +367,10 @@ _LANGUAGE_NAMES = {
     ".babelrc": "JSON", ".eslintrc": "JSON", ".prettierrc": "JSON",
 }
 
-_WRITE_TOOLS = frozenset({"file.write", "file.edit", "file.delete"})
+_WRITE_TOOLS = frozenset({
+    "file.write", "file.edit", "file.delete", "file.patch", "file.move", "file.copy",
+    "csv.write", "archive.extract", "archive.create",
+})
 # Writes that can show the pending diff in the tool card before the bytes land.
 _EDIT_PREVIEW_TOOLS = frozenset({"file.write", "file.edit"})
 MAX_PREVIEW_DIFF_CHARS = 20_000
@@ -368,8 +379,10 @@ MAX_PREVIEW_DIFF_CHARS = 20_000
 # resolved against the IDE workspace.
 _WORKSPACE_PATH_TOOLS = frozenset({
     "file.read", "file.write", "file.edit", "file.delete", "file.list", "file.tree",
-    "file.inspect", "code.outline", "code.diagnostics", "code.verify", "git.inspect",
-    "csv.read", "sqlite.query", "image.inspect", "vision.analyze", "env.inspect",
+    "file.inspect", "file.patch", "code.outline", "code.diagnostics", "code.symbols",
+    "code.verify", "git.inspect", "csv.read", "csv.write", "json.query", "json.validate",
+    "archive.list", "archive.extract", "archive.create",
+    "sqlite.query", "image.inspect", "vision.analyze", "env.inspect",
     "env.create", "go_to_definition", "find_references", "get_code_actions",
     "apply_code_action", "download.fetch", "browser.screenshot",
 })
@@ -381,8 +394,10 @@ _STREAMING_TOOLS = frozenset({"shell.exec", "env.run", "env.create", "script.run
 # Writes, deletes, shell commands and swarms always stay in call order.
 _PARALLEL_TOOLS = frozenset({
     "file.read", "file.inspect", "file.list", "file.tree", "file.search",
-    "skill.search", "skill.read", "code.outline", "code.diagnostics", "csv.read", "sqlite.query",
-    "git.inspect", "image.inspect", "env.inspect", "system.inspect",
+    "skill.search", "skill.read", "code.outline", "code.diagnostics", "code.symbols",
+    "csv.read", "json.query", "json.validate", "text.diff", "archive.list",
+    "sqlite.query", "git.inspect", "time.calc", "image.inspect", "env.inspect",
+    "system.inspect",
     "web.search", "http.fetch", "news.headlines", "browser.fetch",
     "go_to_definition", "find_references", "get_code_actions",
     "spill.read", "traffic.search", "traffic.get", "traffic.surface", "traffic.har",
@@ -7207,7 +7222,7 @@ class IdeService:
                                         AUTONOMOUS_RETRY_BASE_SECONDS
                                         * (2 ** min(network_retries - 1, 7)))
                         else:
-                            delay = float(network_retries)
+                            delay = 0.25 * network_retries
                         run.event(
                             "log", level="warning", iteration=iteration,
                             message=(f"Model endpoint failed ({failure}); retrying in "
@@ -9472,6 +9487,7 @@ class IdeService:
             return self._screen_capture_tool(run, workspace_id, arguments)
         relative = (str(arguments.get("path") or "").strip()
                     if tool_type in _WORKSPACE_PATH_TOOLS else "")
+        prepared: list[str] = []
         try:
             if relative and relative not in {".", "./"}:
                 resolved = self._workspace_file(
@@ -9483,8 +9499,10 @@ class IdeService:
                 if normalised != relative:
                     arguments = {**arguments, "path": normalised}
                 relative = normalised
-            if tool_type in _WRITE_TOOLS and relative:
-                self._prepare_change(session, workspace_id, relative)
+            if tool_type in _WRITE_TOOLS:
+                for target in self._snapshot_targets(workspace_id, tool_type, arguments):
+                    self._prepare_change(session, workspace_id, target)
+                    prepared.append(target)
             cancel_signal = cancelled if cancelled is not None else run.cancelled
             preview_sent = False
 
@@ -9601,39 +9619,68 @@ class IdeService:
             change = None
             failed = isinstance(observation, dict) and (
                 observation.get("ok") is False or bool(observation.get("error")))
-            if failed and tool_type in _WRITE_TOOLS and relative:
-                self._discard_unedited_change(session, relative)
-            if tool_type in _WRITE_TOOLS and relative and not failed:
-                change = self._record_change(session, workspace_id, relative)
-                if isinstance(observation, dict) and change:
+            if failed:
+                for target in prepared:
+                    self._discard_unedited_change(session, target)
+            recorded: list[dict] = []
+            if tool_type in _WRITE_TOOLS and not failed:
+                changed_targets = self._changed_targets(observation, prepared, tool_type)
+                for target in prepared:
+                    if target not in changed_targets:
+                        self._discard_unedited_change(session, target)
+                for target in changed_targets:
+                    try:
+                        if self._workspace_file(workspace_id, target).is_dir():
+                            self._discard_unedited_change(session, target)
+                            continue
+                    except (BadRequestError, NotFoundError, ValueError, OSError):
+                        pass
+                    if target in prepared:
+                        item = self._record_change(session, workspace_id, target)
+                    else:
+                        try:
+                            if not self._workspace_file(workspace_id, target).exists():
+                                continue
+                        except (BadRequestError, NotFoundError, ValueError, OSError):
+                            continue
+                        item = self._record_created_change(session, workspace_id, target)
+                    if not item:
+                        continue
+                    recorded.append(item)
+                    run.event("file_changed", path=item["path"],
+                              existed=item.get("existed", True),
+                              added=item["added"], removed=item["removed"],
+                              diff=item["diff"],
+                              truncated=item.get("truncated", False),
+                              tracked=item.get("tracked", True),
+                              line=item.get("line", 0),
+                              deleted=item.get("deleted", False),
+                              at_epoch=time.time())
+                if recorded and isinstance(observation, dict):
                     observation = {
                         **observation,
-                        "added": change.get("added", 0),
-                        "removed": change.get("removed", 0),
+                        "added": sum(int(item.get("added") or 0) for item in recorded),
+                        "removed": sum(int(item.get("removed") or 0) for item in recorded),
+                        "changed_files": [item["path"] for item in recorded],
                     }
-                    if change.get("diff"):
-                        observation["diff"] = change["diff"][:4000]
-                    if (tool_type == "file.write" and change.get("existed")
-                            and int(change.get("added") or 0)
-                            + int(change.get("removed") or 0) >= 150):
+                    if len(recorded) == 1 and recorded[0].get("diff"):
+                        observation["diff"] = recorded[0]["diff"][:4000]
+                    if (len(recorded) == 1 and tool_type in {
+                            "file.write", "file.edit", "file.patch"}
+                            and recorded[0].get("existed")
+                            and int(recorded[0].get("added") or 0)
+                            + int(recorded[0].get("removed") or 0) >= 150
+                            and tool_type == "file.write"):
                         note = ("This replaced a large existing file; review the diff and "
                                 "verify the change before continuing.")
                         existing = str(observation.get("hint") or "").strip()
                         observation["hint"] = f"{existing} {note}" if existing else note
-                if change:
-                    run.event("file_changed", path=change["path"],
-                              existed=change.get("existed", True),
-                              added=change["added"], removed=change["removed"],
-                              diff=change["diff"],
-                              truncated=change.get("truncated", False),
-                              tracked=change.get("tracked", True),
-                              line=change.get("line", 0),
-                              deleted=change.get("deleted", False),
-                              at_epoch=time.time())
-                    if (isinstance(observation, dict) and tool_type in {"file.write", "file.edit"}
-                            and Path(relative).suffix.lower() in DIAGNOSTIC_SUFFIXES):
+                    changed_path = (recorded[0]["path"] if len(recorded) == 1
+                                    else "")
+                    if (changed_path and tool_type in {"file.write", "file.edit", "file.patch"}
+                            and Path(changed_path).suffix.lower() in DIAGNOSTIC_SUFFIXES):
                         try:
-                            report = self.diagnostics(workspace_id, relative)
+                            report = self.diagnostics(workspace_id, changed_path)
                             if isinstance(report, dict):
                                 checked = int(report.get("files_checked") or 0)
                                 issues = report.get("issues")
@@ -9657,10 +9704,12 @@ class IdeService:
                                     }
                         except Exception:  # noqa: BLE001 - verification must not fail the edit
                             pass
+                if len(recorded) == 1:
+                    change = recorded[0]
             return observation, not failed, change, arguments
         except Exception as failure:  # noqa: BLE001 - the model sees the failure
-            if tool_type in _WRITE_TOOLS and relative:
-                self._discard_unedited_change(session, relative)
+            for target in prepared:
+                self._discard_unedited_change(session, target)
             return {"error": str(failure)}, False, None, arguments
 
     def _filter_observation(self, tool_type: str, observation, excluded: list[str]):
@@ -11987,6 +12036,114 @@ class IdeService:
                 lock = threading.Lock()
                 self._change_locks[key] = lock
             return lock
+
+    def _snapshot_targets(self, workspace_id: str, tool_type: str,
+                          arguments: dict) -> list[str]:
+        """Workspace-relative files a write tool may change, for pre-write snapshots."""
+        workspace = self.workspace_path(workspace_id)
+        targets: list[str] = []
+
+        def add(value) -> None:
+            text = str(value or "").strip().replace("\\", "/")
+            while text.startswith("./"):
+                text = text[2:]
+            if text and text not in targets and len(targets) < 300:
+                targets.append(text)
+
+        for raw in tool_write_targets(tool_type, arguments):
+            value = str(raw or "").strip()
+            if not value or value in {".", "./"}:
+                continue
+            try:
+                resolved = self._workspace_file(workspace_id, value)
+            except (BadRequestError, NotFoundError, ValueError, OSError):
+                continue
+            if resolved.is_dir():
+                count = 0
+                try:
+                    for folder, names, filenames in os.walk(resolved, followlinks=False):
+                        base = Path(folder)
+                        names[:] = [name for name in names
+                                    if name not in IGNORED_DIRS
+                                    and not (base / name).is_symlink()]
+                        for name in sorted(filenames):
+                            child = base / name
+                            if child.is_symlink():
+                                continue
+                            try:
+                                normalised = child.relative_to(workspace).as_posix()
+                            except ValueError:
+                                continue
+                            add(normalised)
+                            count += 1
+                            if count >= 300:
+                                break
+                        if count >= 300:
+                            break
+                except OSError:
+                    pass
+                continue
+            try:
+                add(resolved.relative_to(workspace).as_posix())
+            except ValueError:
+                continue
+        return targets
+
+    @staticmethod
+    def _changed_targets(observation, prepared: list[str], tool_type: str) -> list[str]:
+        """Workspace-relative paths a successful write tool actually changed."""
+        targets: list[str] = []
+
+        def add(value) -> None:
+            text = str(value or "").strip().replace("\\", "/")
+            while text.startswith("./"):
+                text = text[2:]
+            if text and text not in targets and len(targets) < 300:
+                targets.append(text)
+
+        if not isinstance(observation, dict):
+            return list(prepared)
+        changed_files = observation.get("changed_files")
+        explicit = isinstance(changed_files, list)
+        if isinstance(changed_files, list):
+            for item in changed_files[:300]:
+                add(item)
+        files = observation.get("files")
+        if isinstance(files, list):
+            explicit = True
+            if not changed_files:
+                for item in files[:300]:
+                    if isinstance(item, str):
+                        add(item)
+                    elif isinstance(item, dict) and item.get("changed") is not False:
+                        add(item.get("path"))
+        removed_files = observation.get("removed_files")
+        if isinstance(removed_files, list):
+            explicit = True
+            for item in removed_files[:500]:
+                add(item)
+        if tool_type in {"file.write", "file.edit", "file.delete"}:
+            if (observation.get("changed") or observation.get("written")
+                    or observation.get("deleted")):
+                add(observation.get("path"))
+        if not targets and not explicit and (
+                observation.get("changed") or observation.get("written")
+                or observation.get("deleted") or observation.get("created")):
+            targets = list(prepared)
+        return targets
+
+    def _record_created_change(self, session: dict, workspace_id: str,
+                               relative: str) -> dict | None:
+        """Start a change entry for a file a multi-file tool created this call."""
+        changes = session.setdefault("changes", {})
+        key = str(relative)
+        if key not in changes:
+            changes[key] = {
+                "path": key, "existed": False, "snapshot": None, "tracked": True,
+                "edits": 0, "added": 0, "removed": 0, "diff": "", "truncated": False,
+                "line": 0, "deleted": False, "reverted": False,
+            }
+        return self._record_change(session, workspace_id, key)
 
     def _prepare_change(self, session: dict, workspace_id: str, relative: str) -> None:
         with self._change_lock(relative):

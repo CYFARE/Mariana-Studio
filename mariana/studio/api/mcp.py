@@ -33,6 +33,30 @@ def restart_server(app, request):
     return {"server": app.mcp.restart(request.params["server_id"])}
 
 
+@router.post("/api/mcp/servers/{server_id}/refresh")
+def refresh_server(app, request):
+    """Rediscover one MCP server's tools, resources, prompts and templates."""
+    return {"server": app.mcp.refresh(request.params["server_id"])}
+
+
+@router.post("/api/mcp/servers/{server_id}/ping")
+def ping_server(app, request):
+    """Check that one MCP server answers the protocol ping request."""
+    timeout = number(request.json, "timeout", 5, 0.5, 30)
+    return {"ping": app.mcp.ping(request.params["server_id"], timeout)}
+
+
+@router.get("/api/mcp/servers/{server_id}/notifications")
+def read_notifications(app, request):
+    """Recent MCP notifications for one server, paged with ``?since=<seq>``."""
+    raw = request.arg("since", "0")
+    try:
+        since = max(0, int(raw))
+    except (TypeError, ValueError):
+        raise BadRequestError("since must be a non-negative integer") from None
+    return app.mcp.notifications(request.params["server_id"], since)
+
+
 @router.post("/api/mcp/servers/{server_id}/resources/read")
 def read_resource(app, request):
     """Read one MCP resource by URI."""

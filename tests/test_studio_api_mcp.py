@@ -81,3 +81,21 @@ def test_mcp_unknown_server_is_a_clear_404(tmp_path):
         status, body = request_error(
             base + f"/api/mcp/tools/{quote('bad', safe='')}/call", {"arguments": {}})
         assert status == 400 and "mcp:<server>:<tool>" in body["error"]
+
+
+def test_mcp_routes_ping_refresh_and_notifications(tmp_path):
+    write_settings(tmp_path)
+    with studio(tmp_path) as (_, base):
+        started = request(base + "/api/mcp/servers/fake/start", {})
+        assert started["server"]["protocol_version"] == "2025-06-18"
+        pinged = request(base + "/api/mcp/servers/fake/ping", {})
+        assert pinged["ping"]["ok"] is True
+        assert pinged["ping"]["latency_ms"] >= 0
+        refreshed = request(base + "/api/mcp/servers/fake/refresh", {})
+        assert refreshed["server"]["running"] is True
+        assert refreshed["server"]["tools"][0]["name"] == "echo"
+        notifications = request(base + "/api/mcp/servers/fake/notifications")
+        assert notifications["server"] == "fake" and notifications["notifications"] == []
+        status, body = request_error(
+            base + "/api/mcp/servers/fake/notifications?since=abc")
+        assert status == 400 and "non-negative" in body["error"]

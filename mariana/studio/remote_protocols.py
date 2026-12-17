@@ -626,8 +626,22 @@ class SftpCliTransport(Transport):
             while normalized not in {"", ".", "/"}:
                 targets.add(normalized)
                 normalized = posixpath.dirname(normalized)
-        for path in sorted(targets, key=lambda item: item.count("/")):
-            self.mkdir(path)
+        ordered = sorted(targets, key=lambda item: item.count("/"))
+        # One sftp process creates every missing ancestor and one verifies them,
+        # instead of spawning two processes per path segment.  ``-mkdir`` ignores
+        # "already exists"; the ordered ``ls`` fails if a directory is still absent.
+        for start in range(0, len(ordered), MAX_SFTP_BATCH_DIRS):
+            chunk = ordered[start:start + MAX_SFTP_BATCH_DIRS]
+            created = self._batch(
+                [f"-mkdir {sftp_quote(path)}" for path in chunk], check=False)
+            verified = self._batch(
+                [f"ls -d {sftp_quote(path)}" for path in chunk], check=False)
+            if verified["code"] != 0:
+                detail = "\n".join(part for part in (
+                    str(created.get("stderr") or "").strip(),
+                    str(verified.get("stderr") or "").strip(),
+                ) if part)
+                raise _remote_error(detail, f"could not create {chunk[-1]}")
 
     def remove(self, path: str) -> None:
         for command in ("rm", "rmdir"):

@@ -8,7 +8,7 @@
   const Studio = window.Studio;
   const ESCAPES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
   const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})[ \t]*([^\n]*)$/;
-  const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
+
   const ITEM = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
   const TASK = /^\[([ xX])\][ \t]+/;
   const RULE = /^\s*([-*_])(?:\s*\1){2,}\s*$/;
@@ -46,8 +46,21 @@
   }
 
   function closesFence(line, marker, size) {
-    const match = FENCE_CLOSE.exec(line);
-    return Boolean(match) && match[1][0] === marker && match[1].length >= size;
+    /* Fence lines are mostly prose while searching for a closer: scan the few
+       relevant code units instead of running a regular expression per line. */
+    const length = line.length;
+    let index = 0;
+    while (index < 3 && index < length && line.charCodeAt(index) === 32) index += 1;
+    const markerCode = marker.charCodeAt(0);
+    let end = index;
+    while (end < length && line.charCodeAt(end) === markerCode) end += 1;
+    if (end - index < size) return false;
+    while (end < length) {
+      const code = line.charCodeAt(end);
+      if (code !== 32 && code !== 9) return false;
+      end += 1;
+    }
+    return true;
   }
 
   /* Replace every fenced block with a placeholder line before escaping.  A
@@ -60,9 +73,12 @@
     const keep = index => { if (sources) sources.push(index); };
     let index = 0;
     while (index < lines.length) {
-      const open = FENCE_OPEN.exec(lines[index]);
+      const line = lines[index];
+      /* Most prose has no fence marker at all; avoid the regex on every line. */
+      const open = line.indexOf("`") >= 0 || line.indexOf("~") >= 0
+        ? FENCE_OPEN.exec(line) : null;
       if (!open) {
-        body.push(lines[index]);
+        body.push(line);
         keep(index);
         index += 1;
         continue;
@@ -98,7 +114,8 @@
 
   function codeBlock(code, language) {
     const label = language ? `<span class="code-lang">${escapeHtml(language)}</span>` : "";
-    return `<div class="code-block">${label}${COPY_BUTTON}<pre><code>${escapeHtml(code.replace(/\n$/, ""))}</code></pre></div>`;
+    const body = code.charCodeAt(code.length - 1) === 10 ? code.slice(0, -1) : code;
+    return `<div class="code-block">${label}${COPY_BUTTON}<pre><code>${escapeHtml(body)}</code></pre></div>`;
   }
 
   const INLINE_SPECIAL = /[`!\[*_~]|https?:\/\//;
@@ -108,62 +125,132 @@
     if (!INLINE_SPECIAL.test(escaped)) return escaped;
     const held = [];
     const hold = html => `\u0001${held.push(html) - 1}\u0001`;
-    let text = escaped
-      .replace(/```([^`\n]+)```/g, (_, code) => hold(`<code>${code}</code>`))
-      .replace(/`([^`\n]+)`/g, (_, code) => hold(`<code>${code}</code>`));
-    text = text.replace(/!\[([^\]\n]*)\]\(([^\s)]+)\)/g, (whole, alt, url) => (
-      SAFE_IMAGE.test(url)
-        ? hold(`<img src="${url}" alt="${alt}" loading="lazy">`)
-        : whole
-    ));
-    text = text.replace(/\[([^\]\n]+)\]\(([^\s)]+)\)/g, (whole, label, url) => (
-      SAFE_LINK.test(url) ? hold(`<a href="${url}" target="_blank" rel="noreferrer noopener">${label}</a>`) : whole
-    ));
-    text = text.replace(/(^|[\s(])(https?:\/\/[^\s<>"']+[^\s<>"'.,;:!?)])/g, (_, lead, url) => (
-      `${lead}${hold(`<a href="${url}" target="_blank" rel="noreferrer noopener">${url}</a>`)}`
-    ));
-    text = text
-      .replace(/\*\*([^*\n]+(?:\*(?!\*)[^*\n]+)*)\*\*/g, "<strong>$1</strong>")
-      .replace(/(^|[^\w_])__([^_\n]+)__(?![\w_])/g, "$1<strong>$2</strong>")
-      .replace(/(^|[^*\w])\*([^*\s][^*\n]*?)\*(?![*\w])/g, "$1<em>$2</em>")
-      .replace(/(^|[^\w_])_([^_\s][^_\n]*?)_(?![\w_])/g, "$1<em>$2</em>")
-      .replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
-    return text.replace(/\u0001(\d+)\u0001/g, (_, index) => held[Number(index)] || "");
+    let text = escaped;
+    if (text.indexOf("`") >= 0) {
+      text = text
+        .replace(/```([^`\n]+)```/g, (_, code) => hold(`<code>${code}</code>`))
+        .replace(/`([^`\n]+)`/g, (_, code) => hold(`<code>${code}</code>`));
+    }
+    if (text.indexOf("[") >= 0) {
+      text = text.replace(/!\[([^\]\n]*)\]\(([^\s)]+)\)/g, (whole, alt, url) => (
+        SAFE_IMAGE.test(url)
+          ? hold(`<img src="${url}" alt="${alt}" loading="lazy">`)
+          : whole
+      ));
+      text = text.replace(/\[([^\]\n]+)\]\(([^\s)]+)\)/g, (whole, label, url) => (
+        SAFE_LINK.test(url) ? hold(`<a href="${url}" target="_blank" rel="noreferrer noopener">${label}</a>`) : whole
+      ));
+    }
+    if (text.indexOf("http") >= 0) {
+      text = text.replace(/(^|[\s(])(https?:\/\/[^\s<>"']+[^\s<>"'.,;:!?)])/g, (_, lead, url) => (
+        `${lead}${hold(`<a href="${url}" target="_blank" rel="noreferrer noopener">${url}</a>`)}`
+      ));
+    }
+    if (text.indexOf("**") >= 0) {
+      text = text.replace(/\*\*([^*\n]+(?:\*(?!\*)[^*\n]+)*)\*\*/g, "<strong>$1</strong>");
+    }
+    if (text.indexOf("__") >= 0) {
+      text = text.replace(/(^|[^\w_])__([^_\n]+)__(?![\w_])/g, "$1<strong>$2</strong>");
+    }
+    if (text.indexOf("*") >= 0) {
+      text = text.replace(/(^|[^*\w])\*([^*\s][^*\n]*?)\*(?![*\w])/g, "$1<em>$2</em>");
+    }
+    if (text.indexOf("_") >= 0) {
+      text = text.replace(/(^|[^\w_])_([^_\s][^_\n]*?)_(?![\w_])/g, "$1<em>$2</em>");
+    }
+    if (text.indexOf("~~") >= 0) {
+      text = text.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
+    }
+    return held.length ? text.replace(/\u0001(\d+)\u0001/g, (_, index) => held[Number(index)] || "") : text;
   }
 
   function indentOf(line) {
-    return /^\s*/.exec(line)[0].replace(/\t/g, "    ").length;
+    let width = 0;
+    for (let index = 0; index < line.length; index += 1) {
+      const code = line.charCodeAt(index);
+      if (code === 32) width += 1;
+      else if (code === 9) width += 4;
+      else if (code < 128) {
+        if (code !== 11 && code !== 12 && code !== 13) break;
+        width += 1;
+      } else if (/\s/.test(line[index])) width += 1;
+      else break;
+    }
+    return width;
   }
 
   function isOrdered(marker) {
-    return /\d/.test(marker);
+    for (let index = 0; index < marker.length; index += 1) {
+      const code = marker.charCodeAt(index);
+      if (code >= 48 && code <= 57) return true;
+    }
+    return false;
   }
 
   function cells(row) {
-    return row.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(cell => cell.trim());
+    const text = row.trim();
+    const start = text.charCodeAt(0) === 124 ? 1 : 0;
+    const end = text.length > start && text.charCodeAt(text.length - 1) === 124
+      ? text.length - 1 : text.length;
+    const parts = text.slice(start, end).split("|");
+    for (let index = 0; index < parts.length; index += 1) parts[index] = parts[index].trim();
+    return parts;
   }
 
-  function isTable(lines, index) {
-    return lines[index].includes("|") && index + 1 < lines.length && TABLE_DIVIDER.test(lines[index + 1])
-      && cells(lines[index]).length === cells(lines[index + 1]).length;
+  function cellCount(row) {
+    const text = row.trim();
+    const start = text.charCodeAt(0) === 124 ? 1 : 0;
+    const end = text.length > start && text.charCodeAt(text.length - 1) === 124
+      ? text.length - 1 : text.length;
+    let count = 1;
+    for (let index = start; index < end; index += 1) {
+      if (text.charCodeAt(index) === 124) count += 1;
+    }
+    return count;
   }
 
-  function startsBlock(lines, index) {
+  function tableAt(lines, index) {
     const line = lines[index];
-    return /^\u0000\d+\u0000$/.test(line.trim()) || HEADING.test(line) || RULE.test(line)
-      || /^&gt;/.test(line) || ITEM.test(line) || isTable(lines, index)
-      || setextLevel(lines, index) > 0;
+    if (line.indexOf("|") < 0 || index + 1 >= lines.length) return false;
+    const divider = lines[index + 1];
+    if (!TABLE_DIVIDER.test(divider)) return false;
+    return cellCount(line) === cellCount(divider);
   }
 
-  /* A paragraph line immediately followed by === or --- is a setext heading,
-     but only when the line itself is not already another block. */
-  function setextLevel(lines, index) {
-    if (index + 1 >= lines.length || !SETEXT.test(lines[index + 1])) return 0;
-    const line = lines[index];
-    if (!line.trim() || /^\u0000\d+\u0000$/.test(line.trim()) || HEADING.test(line)
-        || RULE.test(line) || /^&gt;/.test(line) || ITEM.test(line) || isTable(lines, index)) return 0;
-    return /^=/.test(lines[index + 1].trim()) ? 1 : 2;
+  function placeholderAt(line) {
+    return line.indexOf("\u0000") >= 0 ? /^\u0000(\d+)\u0000$/.exec(line.trim()) : null;
   }
+
+  /* Classify a line once per render.  Paragraph scanning asks about the next
+     line several times (startsBlock, setextLevel, the block renderer itself),
+     so caching the regex results removes most of the Markdown parser's work. */
+  function lineClassifier(lines) {
+    const cache = new Array(lines.length);
+    return function infoAt(index) {
+      let info = cache[index];
+      if (info) return info;
+      const line = lines[index];
+      const placeholder = placeholderAt(line);
+      const heading = line.charCodeAt(0) === 35 ? HEADING.exec(line) : null;
+      const quote = line.startsWith("&gt;");
+      const item = ITEM.exec(line);
+      const rule = RULE.test(line);
+      const table = tableAt(lines, index);
+      let setext = 0;
+      if (index + 1 < lines.length && SETEXT.test(lines[index + 1])) {
+        if (line.trim() && !placeholder && !heading && !rule && !quote && !item && !table) {
+          setext = lines[index + 1].trim().charCodeAt(0) === 61 ? 1 : 2;
+        }
+      }
+      info = {
+        placeholder, heading, quote, item, rule, table, setext,
+        block: Boolean(placeholder || heading || quote || item || rule || table || setext),
+      };
+      cache[index] = info;
+      return info;
+    };
+  }
+
 
   function renderList(lines, start, render = true) {
     const first = ITEM.exec(lines[start]);
@@ -214,16 +301,20 @@
     if (!render) return ["", index];
     const tag = ordered ? "ol" : "ul";
     const number = ordered ? parseInt(first[2], 10) : 1;
-    const taskList = items.some(item => item.task !== null);
+    let taskList = false;
+    for (let itemIndex = 0; itemIndex < items.length; itemIndex += 1) {
+      if (items[itemIndex].task !== null) { taskList = true; break; }
+    }
     let open = ordered && number > 1 ? `<ol start="${number}"` : `<${tag}`;
     if (taskList) open += ' class="task-list"';
     open += ">";
-    const body = items.map(item => {
+    let body = "";
+    for (const item of items) {
       const check = item.task === null ? ""
         : `<input type="checkbox" disabled${item.task ? " checked" : ""}>`;
       const className = item.task === null ? "" : ' class="task-list-item"';
-      return `<li${className}>${check}${inline(item.text).replace(/\n/g, "<br>")}${item.children}</li>`;
-    }).join("");
+      body += `<li${className}>${check}${inline(item.text).replace(/\n/g, "<br>")}${item.children}</li>`;
+    }
     return [`${open}${body}</${tag}>`, index];
   }
 
@@ -242,10 +333,16 @@
       index += 1;
     }
     if (!render) return ["", index];
+    const opens = head.map((_, column) => aligns[column] ? `<td class="${aligns[column]}">` : "<td>");
     const header = head.map((cell, column) => `<th${aligns[column] ? ` class="${aligns[column]}"` : ""}>${inline(cell)}</th>`).join("");
-    const body = rows.map(row => `<tr>${head.map((_, column) => (
-      `<td${aligns[column] ? ` class="${aligns[column]}"` : ""}>${inline(row[column] || "")}</td>`
-    )).join("")}</tr>`).join("");
+    let body = "";
+    for (const row of rows) {
+      body += "<tr>";
+      for (let column = 0; column < head.length; column += 1) {
+        body += `${opens[column]}${inline(row[column] || "")}</td>`;
+      }
+      body += "</tr>";
+    }
     return [`<table><thead><tr>${header}</tr></thead><tbody>${body}</tbody></table>`, index];
   }
 
@@ -259,6 +356,7 @@
     const rendered = options.rendered || [];
     const cachedAt = position => position < reuse && typeof rendered[position] === "string"
       ? rendered[position] : null;
+    const infoAt = lineClassifier(lines);
     let index = 0;
     while (index < lines.length) {
       const line = lines[index];
@@ -268,46 +366,44 @@
       }
       const cached = cachedAt(output.length);
       if (options.starts) options.starts.push(index);
-      const placeholder = /^\u0000(\d+)\u0000$/.exec(line.trim());
-      if (placeholder) {
-        output.push(cached !== null ? cached : (blocks[Number(placeholder[1])] || ""));
+      const info = infoAt(index);
+      if (info.placeholder) {
+        output.push(cached !== null ? cached : (blocks[Number(info.placeholder[1])] || ""));
         index += 1;
         continue;
       }
-      const heading = HEADING.exec(line);
-      if (heading) {
-        if (cached !== null) output.push(cached);
-        else output.push(`<h${heading[1].length}>${inline(heading[2])}</h${heading[1].length}>`);
+      if (info.heading) {
+        output.push(cached !== null ? cached
+          : `<h${info.heading[1].length}>${inline(info.heading[2])}</h${info.heading[1].length}>`);
         index += 1;
         continue;
       }
-      const setext = setextLevel(lines, index);
-      if (setext) {
-        output.push(cached !== null ? cached : `<h${setext}>${inline(line.trim())}</h${setext}>`);
+      if (info.setext) {
+        output.push(cached !== null ? cached : `<h${info.setext}>${inline(line.trim())}</h${info.setext}>`);
         index += 2;
         continue;
       }
-      if (RULE.test(line)) {
+      if (info.rule) {
         output.push(cached !== null ? cached : "<hr>");
         index += 1;
         continue;
       }
-      if (/^&gt;/.test(line)) {
+      if (info.quote) {
         const quoted = [];
-        while (index < lines.length && /^&gt;/.test(lines[index])) {
+        while (index < lines.length && lines[index].startsWith("&gt;")) {
           quoted.push(lines[index].replace(/^&gt;\s?/, ""));
           index += 1;
         }
         output.push(cached !== null ? cached : `<blockquote>${renderBlocks(quoted, blocks)}</blockquote>`);
         continue;
       }
-      if (ITEM.test(line)) {
+      if (info.item) {
         const [html, next] = renderList(lines, index, cached === null);
         output.push(cached !== null ? cached : html);
         index = next;
         continue;
       }
-      if (isTable(lines, index)) {
+      if (info.table) {
         const [html, next] = renderTable(lines, index, cached === null);
         output.push(cached !== null ? cached : html);
         index = next;
@@ -315,8 +411,7 @@
       }
       const paragraph = [line];
       index += 1;
-      while (index < lines.length && lines[index].trim() && !startsBlock(lines, index)
-          && !setextLevel(lines, index)) {
+      while (index < lines.length && lines[index].trim() && !infoAt(index).block) {
         paragraph.push(lines[index]);
         index += 1;
       }
@@ -383,7 +478,8 @@
     const lines = source.split("\n");
     let state = null;
     const fragment = document.createDocumentFragment();
-    lines.forEach((line, index) => {
+    for (let index = 0; index < lines.length; index += 1) {
+      const line = lines[index];
       const result = Studio.highlight.scanLine(line, state, grammar);
       state = result.state;
       let cursor = 0;
@@ -397,7 +493,7 @@
       }
       if (cursor < line.length) fragment.append(document.createTextNode(line.slice(cursor)));
       if (index < lines.length - 1) fragment.append(document.createTextNode("\n"));
-    });
+    }
     code.replaceChildren(fragment);
     block.dataset.highlighted = "true";
   }
@@ -446,7 +542,7 @@
   function enhance(root, options = {}) {
     if (!root) return root;
     if (options.diagrams !== false && Studio.diagrams) Studio.diagrams.enhance(root);
-    for (const block of Array.from(root.querySelectorAll(".code-block"))) {
+    for (const block of root.querySelectorAll(".code-block")) {
       if (block.dataset.enhanced) continue;
       if (options.lazy) queueHighlight(block);
       else highlightBlock(block);
@@ -499,7 +595,7 @@
       element.replaceChildren();
       state = {
         raw: "", lines: [""], stableLine: 0, stablePieces: [],
-        rendered: [], count: 0, tail: null, fenceCache: new Map(),
+        count: 0, tail: null, fenceCache: new Map(),
       };
       streamStates.set(element, state);
     }
@@ -511,7 +607,6 @@
       state.lines = normalise(raw).split("\n");
       state.stableLine = 0;
       state.stablePieces = [];
-      state.rendered = [];
       state.count = 0;
       state.tail = null;
       element.replaceChildren();
@@ -519,18 +614,20 @@
     const sliceStart = state.stableLine;
     const slice = sliceStart > 0 ? state.lines.slice(sliceStart) : state.lines;
     const result = renderSlice(slice, state.fenceCache);
-    const pieces = state.stablePieces.length
-      ? state.stablePieces.concat(result.pieces) : result.pieces;
+    const pieces = result.pieces;
     /* The old tail may have become a stable block with final content. */
     if (state.tail) {
       state.tail.remove();
       state.tail = null;
     }
-    const already = state.count > 0 ? state.count - 1 : 0;
+    /* Append only the blocks that became stable since the previous tick.
+       Keeping a growing array avoids copying the whole stable prefix on every
+       stream frame, which made long replies quadratic. */
     const stable = Math.max(0, pieces.length - 1);
-    if (stable > already) {
+    if (stable > 0) {
       const template = document.createElement("template");
-      for (let index = already; index < stable; index += 1) {
+      for (let index = 0; index < stable; index += 1) {
+        state.stablePieces.push(pieces[index]);
         template.innerHTML = pieces[index];
         const node = template.content.firstElementChild;
         if (node) element.append(node);
@@ -545,9 +642,7 @@
         state.tail = tail;
       }
     }
-    state.count = pieces.length;
-    state.rendered = pieces;
-    state.stablePieces = pieces.length > 1 ? pieces.slice(0, -1) : [];
+    state.count = state.stablePieces.length + (pieces.length ? 1 : 0);
     if (result.pieces.length) state.stableLine = sliceStart + result.start;
     return element;
   }

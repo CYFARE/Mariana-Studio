@@ -1603,7 +1603,7 @@ def test_a_hung_model_call_cannot_outlive_the_time_budget():
     gateway = HungGateway()
     coordinator = SwarmCoordinator(
         gateway=gateway, swarm_id="swarm-hung", goal="answer", model="fake", tools=[],
-        limits=SwarmLimits(max_agents=2, max_steps=2, max_rounds=0, max_seconds=1,
+        limits=SwarmLimits(max_agents=2, max_steps=2, max_rounds=0, max_seconds=0.25,
                            max_messages=20, max_message_chars=200),
     )
     started = time.monotonic()
@@ -1712,7 +1712,7 @@ def test_a_hung_member_does_not_discard_a_finished_members_work():
     gateway = OneHungGateway()
     coordinator = SwarmCoordinator(
         gateway=gateway, swarm_id="swarm-hung-partial", goal="answer", model="fake",
-        tools=[], limits=SwarmLimits(max_agents=2, max_steps=2, max_rounds=0, max_seconds=1,
+        tools=[], limits=SwarmLimits(max_agents=2, max_steps=2, max_rounds=0, max_seconds=0.25,
                                      max_messages=20, max_message_chars=200),
         on_event=None,
     )
@@ -5457,7 +5457,7 @@ def test_a_hung_leader_call_cannot_outlive_the_time_budget():
     gateway = HungLeaderGateway()
     coordinator = SwarmCoordinator(
         gateway=gateway, swarm_id="swarm-hung-leader", goal="answer", model="fake",
-        tools=[], limits=SwarmLimits(max_agents=1, max_steps=1, max_seconds=1),
+        tools=[], limits=SwarmLimits(max_agents=1, max_steps=1, max_seconds=0.25),
     )
     started = time.monotonic()
     try:
@@ -5859,6 +5859,20 @@ def test_blackboard_recall_uses_the_new_version_after_a_write():
     recalled = board.recall("beta", limit=1)
     assert "beta" in recalled
     assert "alpha" not in recalled
+
+
+def test_blackboard_value_cache_invalidates_on_write_and_delete():
+    board = SwarmBlackboard(max_entries=4, max_chars=4_000)
+    board.write("a", "finding.cache", {"text": "alpha evidence " * 20})
+    assert "alpha" in board.digest(limit=4, value_chars=120)
+    assert "alpha" in board.recall("alpha evidence", limit=2, value_chars=120)
+    board.write("b", "finding.cache", {"text": "beta evidence " * 20})
+    updated = board.digest(limit=4, value_chars=120)
+    assert "beta" in updated and "alpha" not in updated
+    assert "beta" in board.recall("beta evidence", limit=2, value_chars=120)
+    assert board.delete("finding.cache")
+    assert "beta" not in board.digest(limit=4, value_chars=120)
+    assert "beta" not in board.recall("beta evidence", limit=2, value_chars=120)
 
 
 def test_prefetched_reads_seed_the_run_cache_for_members():

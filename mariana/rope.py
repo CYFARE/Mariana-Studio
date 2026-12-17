@@ -68,12 +68,13 @@ def precompute_rope(angles_pos, angles_time, times):
     return torch.cos(angles), torch.sin(angles)
 
 
-def rotate_pairs(x, cos, sin):
+def rotate_pairs(x, cos, sin, use_fused=True):
     """Rotate interleaved dimension pairs of ``x`` by ``(cos, sin)``.
 
     Three implementations, chosen once per call:
 
-    * a fused Triton kernel on CUDA (:mod:`mariana.kernels`);
+    * a fused Triton kernel on CUDA (:mod:`mariana.kernels`) when
+      ``use_fused`` is true;
     * a complex64 multiply in fp32 -- one kernel tree instead of four strided
       elementwise passes, measured 3-14x faster than the slice form;
     * the portable slice assignment used everywhere else (ONNX, compile,
@@ -82,7 +83,7 @@ def rotate_pairs(x, cos, sin):
     ``cos``/``sin`` broadcast against ``x[..., 0::2]``: in the model they are
     ``(B, 1, T, D/2)``.  The fused paths treat them as constants.
     """
-    fast = fused_rope(x, cos, sin)
+    fast = fused_rope(x, cos, sin) if use_fused else None
     if fast is not None:
         return fast
 

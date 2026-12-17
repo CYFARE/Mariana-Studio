@@ -7,16 +7,23 @@ the Discovery centre that downloads datasets and third-party bases.
 
 from __future__ import annotations
 
+import importlib
 from pathlib import Path
 
 from ..errors import UnavailableError
-from ..models.catalog import TRANSFORMERS_HINT, ModelError, has_module
 from ..validation import number
-from . import datasets, discovery, hf, native
 
 __all__ = ["DatasetManager", "FinetuneService", "hf", "native"]
 
-DatasetManager = datasets.DatasetManager
+
+def __getattr__(name: str):
+    if name in {"datasets", "discovery", "hf", "native", "memory", "dataset", "lora", "trainer"}:
+        module = importlib.import_module(f".{name}", __name__)
+        globals()[name] = module
+        return module
+    if name == "DatasetManager":
+        return importlib.import_module(".datasets", __name__).DatasetManager
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class FinetuneService:
@@ -26,9 +33,16 @@ class FinetuneService:
         self.root = Path(root).resolve()
         self.gateway = gateway
         self.training = training
-        self.datasets = DatasetManager(self.root, registry) if registry is not None else None
+        if registry is not None:
+            from .datasets import DatasetManager
+
+            self.datasets = DatasetManager(self.root, registry)
+        else:
+            self.datasets = None
 
     def _entry(self, model_id: str | None) -> dict:
+        from ..models.catalog import ModelError
+
         if not model_id:
             raise ModelError("Select a base model to fine-tune")
         entry = self.gateway.get(str(model_id))
@@ -38,6 +52,8 @@ class FinetuneService:
 
     def bases(self, force: bool = False) -> dict:
         """Every model, split into tunable bases and those that are not (with the reason)."""
+        from ..models.catalog import TRANSFORMERS_HINT, has_module
+
         tunable, other = [], []
         for entry in self.gateway.catalog(force):
             if entry["kind"] == "mariana-ncm-tokenizer":
@@ -61,17 +77,27 @@ class FinetuneService:
     def inspect(self, model_id: str | None) -> dict:
         entry = self._entry(model_id)
         if entry["kind"].startswith("mariana"):
+            from . import native
+
             return native.inspect(self.root, entry["absolute_path"])
+        from . import hf
+
         return hf.inspect(entry)
 
     def plan(self, config: dict) -> dict:
         entry = self._entry(config.get("base"))
         if entry["kind"].startswith("mariana"):
+            from . import native
+
             return native.plan(self.root, {**config, "base": entry["absolute_path"]})
+        from . import hf
+
         return hf.plan(self.root, entry, config)
 
     def start(self, config: dict) -> dict:
         """Validate, then launch through the shared training manager."""
+        from ..models.catalog import ModelError
+
         planned = self.plan(config)
         if planned["engine"] == "hf":
             if not planned["ready"]:
@@ -85,6 +111,8 @@ class FinetuneService:
     def discover(self, platform: str = "datasets", query: str = "",
                  limit: int = 24) -> dict:
         """Search public hubs and mark results already present in the workspace."""
+        from . import discovery
+
         results, warnings = discovery.search(platform, query, limit)
         installed = self.datasets.installed() if self.datasets is not None else []
         local = {item["repo"]: item for item in installed}
@@ -122,6 +150,8 @@ class FinetuneService:
 
     def dataset_info(self, repo: str) -> dict:
         """Splits and card metadata for a dataset, plus a saved copy if one exists."""
+        from . import discovery
+
         info = discovery.dataset_info(repo)
         if self.datasets is not None:
             info["local"] = next(
@@ -132,6 +162,8 @@ class FinetuneService:
 
     def start_dataset(self, config: dict) -> dict:
         """Download one dataset split as JSON Lines and make it the data folder."""
+        from . import datasets, discovery
+
         if self.datasets is None:
             raise UnavailableError("Dataset downloads need the Studio job runner; restart Studio.")
         return self.datasets.start_huggingface(

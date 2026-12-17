@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import subprocess
-import sys
 import threading
 from pathlib import Path
 from unittest.mock import patch
@@ -539,33 +537,18 @@ def test_state_polling_stays_responsive_while_a_start_copies_a_backup(tmp_path):
 
 
 def test_parquet_inspect_then_smart_does_not_crash(tmp_path):
-    pytest.importorskip("pyarrow")
+    pa = pytest.importorskip("pyarrow")
+    import pyarrow.parquet as pq
+
     folder = tmp_path / "input"
     folder.mkdir()
-    subprocess.run([
-        sys.executable, "-c",
-        "import pyarrow as pa, pyarrow.parquet as pq, sys; "
-        "pq.write_table(pa.table({'text': ['hello parquet']}), sys.argv[1])",
-        str(folder / "table.parquet"),
-    ], check=True)
-    script = r"""
-import sys
-from pathlib import Path
-from tests.helpers import request, studio
-with studio(Path(sys.argv[2])) as (server, base):
-    request(base + '/api/corpus/inspect', {'path': sys.argv[1]})
-    result = request(base + '/api/corpus/smart', {
-        'folder': sys.argv[1], 'corpus_mode': 'smart', 'technique': 'fast', 'device': 'cpu',
-    })
-    assert result['corpus']['output_bytes'] > 0
-    print('inspect-then-smart OK')
-"""
-    completed = subprocess.run(
-        [sys.executable, "-c", script, str(folder), str(tmp_path / "workspace")],
-        cwd=ROOT, capture_output=True, text=True, timeout=90,
-    )
-    assert completed.returncode == 0, completed.stdout + completed.stderr
-    assert "inspect-then-smart OK" in completed.stdout
+    pq.write_table(pa.table({"text": ["hello parquet"]}), folder / "table.parquet")
+    with studio(tmp_path / "workspace") as (server, base):
+        request(base + "/api/corpus/inspect", {"path": str(folder)})
+        result = request(base + "/api/corpus/smart", {
+            "folder": str(folder), "corpus_mode": "smart", "technique": "fast", "device": "cpu",
+        })
+        assert result["corpus"]["output_bytes"] > 0
 
 
 @pytest.mark.slow

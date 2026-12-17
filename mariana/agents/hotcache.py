@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import threading
 import time
 from array import array
@@ -452,7 +453,8 @@ class ToolHotCache:
 TOOL_HOT_CACHE = ToolHotCache()
 
 
-def read_cached(path, max_bytes: int, cache: HotCache | None = None, accept=None):
+def read_cached(path, max_bytes: int, cache: HotCache | None = None, accept=None,
+                *, info=None):
     """Read a small file through the hot cache.
 
     Returns ``(data, stat)`` or ``(None, stat)`` when the path is missing, too
@@ -460,11 +462,12 @@ def read_cached(path, max_bytes: int, cache: HotCache | None = None, accept=None
     cached, so binary files never occupy the budget.
     """
     cache = cache or HOT_CACHE
-    try:
-        info = os.stat(path)
-    except OSError:
-        return None, None
-    if not os.path.isfile(path) or info.st_size > max_bytes:
+    if info is None:
+        try:
+            info = os.stat(path)
+        except OSError:
+            return None, None
+    if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
         return None, info
     signature = f"{info.st_mtime_ns}:{info.st_size}"
     key = str(path)
@@ -495,13 +498,13 @@ def read_text_cached(path, max_bytes: int, encoding: str = "utf-8",
         info = os.stat(path)
     except OSError:
         return None, None
-    if not os.path.isfile(path) or info.st_size > max_bytes:
+    if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
         return None, info
     signature = f"{info.st_mtime_ns}:{info.st_size}"
     key = f"{path}\x00{encoding}\x00{errors}"
 
     def load() -> DecodedText | None:
-        data, _ = read_cached(path, max_bytes, accept=accept)
+        data, _ = read_cached(path, max_bytes, accept=accept, info=info)
         if data is None:
             return None
         try:

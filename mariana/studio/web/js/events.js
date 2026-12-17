@@ -14,7 +14,11 @@
   }
 
   function emit(name, payload) {
-    for (const handler of Array.from(listeners.get(name) || [])) {
+    const handlers = listeners.get(name);
+    if (!handlers || !handlers.size) return;
+    /* The common one-listener case needs no snapshot allocation. */
+    const candidates = handlers.size === 1 ? handlers : Array.from(handlers);
+    for (const handler of candidates) {
       try {
         handler(payload);
       } catch (error) {
@@ -47,7 +51,8 @@
     const handlers = shortcuts.get(combo);
     if (!handlers) return;
     let handled = false;
-    for (const handler of Array.from(handlers)) {
+    const candidates = handlers.size === 1 ? handlers : Array.from(handlers);
+    for (const handler of candidates) {
       try {
         if (handler(event) !== false) handled = true;
       } catch (error) {

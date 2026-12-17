@@ -43,6 +43,28 @@ TYPE_NAMES = frozenset({
 })
 _SCHEMA_KEYWORDS = frozenset(SCHEMA_KEYWORDS)
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*\Z")
+_PATTERN_CACHE: dict[str, re.Pattern] = {}
+
+
+def _compiled_pattern(pattern: str) -> re.Pattern:
+    compiled = _PATTERN_CACHE.get(pattern)
+    if compiled is None:
+        compiled = re.compile(pattern)
+        if len(_PATTERN_CACHE) < 256:
+            _PATTERN_CACHE[pattern] = compiled
+    return compiled
+
+
+_IDENTIFIER_CACHE: dict[str, bool] = {}
+
+
+def _is_identifier(text: str) -> bool:
+    cached = _IDENTIFIER_CACHE.get(text)
+    if cached is None:
+        cached = _IDENTIFIER.fullmatch(text) is not None
+        if len(_IDENTIFIER_CACHE) < 512:
+            _IDENTIFIER_CACHE[text] = cached
+    return cached
 
 
 def _is_number(value) -> bool:
@@ -100,7 +122,7 @@ def _same_json(left, right) -> bool:
 
 def _child_path(path: str, key) -> str:
     text = str(key)
-    if _IDENTIFIER.fullmatch(text):
+    if _is_identifier(text):
         return f"{path}.{text}"
     return f"{path}[{json.dumps(text, ensure_ascii=False)}]"
 
@@ -231,7 +253,7 @@ def schema_errors(schema, path: str = "$", depth: int = 0) -> list[str]:
             error(f"pattern is limited to {MAX_PATTERN_CHARS} characters")
         else:
             try:
-                re.compile(pattern)
+                _compiled_pattern(pattern)
             except re.error as failure:
                 error(f"pattern is not a valid regular expression: {failure}")
 
@@ -266,11 +288,21 @@ def validate_value(value, schema, path: str = "$", depth: int = 0) -> list[dict]
 
     if "type" in schema:
         raw = schema["type"]
-        names = [raw] if isinstance(raw, str) else raw if isinstance(raw, list) else []
-        if not any(_matches_type(value, name) for name in names):
-            add("type", f"expected {' or '.join(str(name) for name in names)}, "
-                        f"got {_json_type(value)}")
-            return errors
+        if isinstance(raw, str):
+            if not _matches_type(value, raw):
+                add("type", f"expected {raw}, got {_json_type(value)}")
+                return errors
+        else:
+            names = raw if isinstance(raw, list) else []
+            matched = False
+            for name in names:
+                if _matches_type(value, name):
+                    matched = True
+                    break
+            if not matched:
+                add("type", f"expected {' or '.join(str(name) for name in names)}, "
+                            f"got {_json_type(value)}")
+                return errors
 
     if "const" in schema and not _same_json(value, schema["const"]):
         expected = json.dumps(schema["const"], ensure_ascii=False, default=str)[:200]
@@ -289,11 +321,16 @@ def validate_value(value, schema, path: str = "$", depth: int = 0) -> list[dict]
             for name in required[:MAX_REQUIRED]:
                 if isinstance(name, str) and name not in value:
                     add("required", f"missing required property {name!r}")
-        for key, child in list(properties.items())[:MAX_PROPERTIES]:
-            if key in value and len(errors) < MAX_ERRORS:
-                errors.extend(validate_value(value[key], child,
-                                             _child_path(path, key), depth + 1)
-                              [:MAX_ERRORS - len(errors)])
+        checked = 0
+        for key, child in properties.items():
+            if checked >= MAX_PROPERTIES or len(errors) >= MAX_ERRORS:
+                break
+            checked += 1
+            if key in value:
+                child_errors = validate_value(value[key], child,
+                                              _child_path(path, key), depth + 1)
+                if child_errors:
+                    errors.extend(child_errors[:MAX_ERRORS - len(errors)])
         if schema.get("additionalProperties") is False:
             extra = sorted(set(value) - set(properties), key=str)[:10]
             if extra:
@@ -307,12 +344,14 @@ def validate_value(value, schema, path: str = "$", depth: int = 0) -> list[dict]
         if "maxItems" in schema and len(value) > schema["maxItems"]:
             add("maxItems", f"allows at most {schema['maxItems']} items")
         if isinstance(schema.get("items"), dict):
+            item_schema = schema["items"]
             for index, item in enumerate(value):
                 if len(errors) >= MAX_ERRORS:
                     break
-                errors.extend(validate_value(item, schema["items"],
-                                             f"{path}[{index}]", depth + 1)
-                              [:MAX_ERRORS - len(errors)])
+                child_errors = validate_value(item, item_schema,
+                                              f"{path}[{index}]", depth + 1)
+                if child_errors:
+                    errors.extend(child_errors[:MAX_ERRORS - len(errors)])
 
     elif isinstance(value, str):
         if "minLength" in schema and len(value) < schema["minLength"]:
@@ -321,7 +360,7 @@ def validate_value(value, schema, path: str = "$", depth: int = 0) -> list[dict]
             add("maxLength", f"allows at most {schema['maxLength']} characters")
         if isinstance(schema.get("pattern"), str):
             try:
-                if re.search(schema["pattern"], value) is None:
+                if _compiled_pattern(schema["pattern"]).search(value) is None:
                     add("pattern", "does not match " + json.dumps(schema["pattern"]))
             except re.error as failure:
                 add("schema", f"pattern is not a valid regular expression: {failure}")

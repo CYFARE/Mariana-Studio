@@ -329,9 +329,32 @@ def report(root: Path | str | None = None, probe_torch: bool = False) -> dict:
         },
     }
     if probe_torch:
-        for key in ("current", "project_venv", "nogil_venv"):
-            if data[key]:
-                data[key]["torch"] = torch_capabilities(data[key]["path"])
+        lanes = [key for key in ("current", "project_venv", "nogil_venv") if data[key]]
+        # The project venv and the running interpreter are usually the same
+        # executable; probing each distinct path once, in parallel, avoids
+        # paying for two or three sequential torch imports.
+        targets: dict[str, str] = {}
+        for key in lanes:
+            # ``abspath`` normalises relative paths without resolving the venv's
+            # interpreter symlink (which would escape the virtual environment).
+            path = str(data[key]["path"])
+            targets[key] = os.path.abspath(path)
+        distinct = list(dict.fromkeys(targets[key] for key in lanes))
+        results: dict[str, dict | None] = {}
+        if len(distinct) == 1:
+            results[distinct[0]] = torch_capabilities(distinct[0])
+        elif distinct:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=len(distinct), thread_name_prefix="torch-probe") as pool:
+                pending = {target: pool.submit(torch_capabilities, target) for target in distinct}
+                for target, future in pending.items():
+                    try:
+                        results[target] = future.result()
+                    except Exception:  # noqa: BLE001 - a broken probe reports missing
+                        results[target] = None
+        for key in lanes:
+            data[key]["torch"] = results.get(targets[key])
     return data
 
 

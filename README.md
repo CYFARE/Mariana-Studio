@@ -11,7 +11,7 @@
   <strong>A one-stop research and development studio for language models.</strong>
 </p>
 <p align="center">
-  <a href="VERSION.txt"><img src="https://img.shields.io/badge/version-2.3.9-4c64c5?labelColor=2f343e" alt="Version 2.3.9"></a>
+  <a href="VERSION.txt"><img src="https://img.shields.io/badge/version-2.4.0-4c64c5?labelColor=2f343e" alt="Version 2.4.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-4c64c5?labelColor=2f343e" alt="License: AGPL-3.0"></a>
   <img src="https://img.shields.io/badge/python-3.10%2B-4c64c5?labelColor=2f343e&logo=python&logoColor=white" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/devices-CUDA%20%7C%20XPU%20%7C%20MPS%20%7C%20CPU-4c64c5?labelColor=2f343e" alt="CUDA, XPU, MPS and CPU">
@@ -215,10 +215,14 @@ One of those measurements, from the
 | Sprint-DRV `--fast` | 134,835 | `█████████████`&nbsp;4.49× | 819 MiB |
 | **Sprint-DRV** `--fast` `--compile` | **167,132** | `████████████████`&nbsp;**5.57×** | **641 MiB** |
  
-Measured on an 8 GB consumer laptop GPU (BF16, PyTorch 2.13+cu130) with the
-default dense 9M-parameter model, batch 16, context 256 and synthetic batches.
-These are throughput measurements, not a claim of identical sample efficiency or
-final quality, and compilation has a startup cost that pays off over a long run.
+Measured on an 8 GB consumer laptop GPU (BF16) with the default dense
+9M-parameter model, batch 16, context 256 and synthetic batches. A later audit
+on PyTorch 2.15.0+cu132 with bucket-addressed conditioning and the compiled
+Sprint-DRV objective measured **17.56 ms/step** (**233,248 byte-tokens/s**,
+**620 MiB** peak), **7.77×** the original trainer; see
+[docs/cuda-training.md](docs/cuda-training.md). These are throughput
+measurements, not a claim of identical sample efficiency or final quality, and
+compilation has a startup cost that pays off over a long run.
  
 ## Export
  

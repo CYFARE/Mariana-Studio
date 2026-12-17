@@ -28,7 +28,7 @@ from . import delta, done, reasoning
 
 DEFAULT_BASE = "https://cloudcode-pa.googleapis.com"
 API_VERSION = "v1internal"
-DEFAULT_MODEL = "gemini-2.5-pro"
+DEFAULT_MODEL = "gemini-4-hydrogen"
 REQUEST_TIMEOUT = 300
 PROJECT_TIMEOUT = 30
 CLIENT_METADATA = {
@@ -37,11 +37,13 @@ CLIENT_METADATA = {
     "pluginType": "GEMINI",
 }
 MODELS = [
-    {"id": "gemini-2.5-pro", "name": "Gemini 2.5 Pro",
+    {"id": "gemini-4-carbon", "name": "Gemini 4 Carbon",
      "context_length": 1_048_576, "max_output_tokens": 65_536},
-    {"id": "gemini-2.5-flash", "name": "Gemini 2.5 Flash",
+    {"id": "gemini-4-neon", "name": "Gemini 4 Neon",
      "context_length": 1_048_576, "max_output_tokens": 65_536},
-    {"id": "gemini-2.5-flash-lite", "name": "Gemini 2.5 Flash Lite",
+    {"id": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen",
+     "context_length": 1_048_576, "max_output_tokens": 65_536},
+    {"id": "gemini-3.8-flash", "name": "Gemini 3.8 Flash",
      "context_length": 1_048_576, "max_output_tokens": 65_536},
 ]
 
@@ -281,7 +283,13 @@ def contents_for(messages: list[dict]) -> tuple[str, list[dict]]:
     return "\n\n".join(system).strip(), contents
 
 
-def _generation_config(request) -> dict:
+GEMINI_THINKING_LEVELS = {
+    "minimal": "low", "low": "low", "medium": "medium",
+    "high": "high", "xhigh": "high", "max": "high", "ultra": "high",
+}
+
+
+def _generation_config(request, model: str = "") -> dict:
     config = {
         "temperature": max(0.0, min(2.0, float(request.temperature))),
         "topP": max(0.0, min(1.0, float(request.top_p))),
@@ -289,8 +297,18 @@ def _generation_config(request) -> dict:
     }
     if request.top_k:
         config["topK"] = int(request.top_k)
+    thinking: dict = {}
     if request.options.get("show_reasoning"):
-        config["thinkingConfig"] = {"includeThoughts": True}
+        thinking["includeThoughts"] = True
+    effort = str(request.options.get("reasoning_effort")
+                 or request.options.get("effort") or "").strip().lower()
+    if str(model or "").lower().startswith("gemini-2.5"):
+        if effort == "none":
+            thinking["thinkingBudget"] = 0
+    elif effort in GEMINI_THINKING_LEVELS:
+        thinking["thinkingLevel"] = GEMINI_THINKING_LEVELS[effort]
+    if thinking:
+        config["thinkingConfig"] = thinking
     return config
 
 
@@ -321,7 +339,8 @@ def _finish_reason(reason: str) -> str:
 def stream(gateway, entry, request):
     endpoint = gateway.endpoints.get(entry["id"])
     provider = endpoint.get("auth_provider") or endpoint.get("provider") or "gemini"
-    token = gateway.auth.access_token(provider)
+    resolver = getattr(gateway, "_oauth_token", None)
+    token = resolver(endpoint) if callable(resolver) else gateway.auth.access_token(provider)
     project = ensure_project(endpoint, token, gateway.auth, request.cancelled)
     model = endpoint.get("model") or DEFAULT_MODEL
     system, contents = contents_for(request.messages)
@@ -332,7 +351,7 @@ def stream(gateway, entry, request):
         "model": model,
         "request": {
             "contents": contents,
-            "generationConfig": _generation_config(request),
+            "generationConfig": _generation_config(request, model),
         },
     }
     if system:

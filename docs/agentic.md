@@ -7,9 +7,9 @@
 Mariana Studio's **Agents** workspace is a visual and programmatic automation suite.
 It has two public specifications:
 
-- [Agent Management Language (AML) v1.25](../mariana/agents/specs/AML.md) — the
+- [Agent Management Language (AML) v1.27](../mariana/agents/specs/AML.md) — the
   portable agent/flow document.
-- [Agent Management Protocol (AMP) v1.25](../mariana/agents/specs/AMP.md) — the
+- [Agent Management Protocol (AMP) v1.27](../mariana/agents/specs/AMP.md) — the
   HTTP/JSON protocol for creating, validating, running, testing, debugging and
   scheduling AML agents.
 
@@ -38,7 +38,15 @@ r/news, ScienceDaily, NASA, Nature and ESPN), plus any custom RSS/Atom URL.
 Results are normalised and deduplicated, and per-provider fallbacks are
 reported. `source` selects one provider, a group (`india`, `world`, `tech`,
 `science`, `academic`, `developer`, `business`, `sports`, and more) or a
-comma-separated list of providers and groups. `news.headlines` remains the
+comma-separated list of providers and groups. AML/AMP 1.26 extends `web.search`
+with domain include/exclude filters (also sent as `site:` operators to engines
+that support them), `since`/`until` date ranges and `recency` durations, a
+deterministic relevance `score` with `sort` (`provider`/`relevance`/`newest`),
+`offset` paging, `max_per_domain` caps and `rN` result references; responses add
+`facets` and date-range metadata while preserving existing fields. Setting
+`fetch_pages` (0–5) reads the readable text of the top results through the same
+guarded HTTP fetcher, bounded by `max_page_chars`, and reports per-page failures
+without failing the search. `news.headlines` remains the
 compatible feed-only path, `http.fetch` reads a specific page, and
 `download.fetch` moves a large public file into the sandbox (write permission
 required). Shell
@@ -103,7 +111,7 @@ For the coding workspace and its dedicated `/api/ide` protocol, see
 
 ## Coding, browser and environment abilities
 
-AML 1.14–1.25 add the abilities a long coding task needs beyond reading
+AML 1.14–1.27 add the abilities a long coding task needs beyond reading
 and editing text:
 
 - `system.inspect` (AML 1.25) surveys the host without changing it: OS and kernel,
@@ -144,6 +152,24 @@ and editing text:
   `file.write` and `file.edit` accept `expected_sha256` and refuse a stale
   write. A missed `file.edit` block now returns the closest block with line
   numbers and a similarity score, never an automatic fuzzy edit.
+- `file.patch` applies a unified diff (up to 50 files) or an ordered `edits`
+  list atomically: every hunk is matched against the exact current text before
+  any write, creation uses `--- /dev/null`, and deletions or renames are refused.
+  `file.move` and `file.copy` move, rename or copy files and folders inside the
+  sandbox with symlink, self-containment and overwrite checks; directory copy is
+  bounded. `file.search` adds `context` lines and a `files_only` summary.
+- Structured data and archives now have first-class abilities. `json.query`
+  evaluates a bounded path language over JSON or JSON Lines (keys, indices,
+  wildcards, slices, recursive descent, filters and JSON Pointer);
+  `json.validate` reports path errors against the bounded schema subset;
+  `csv.write` writes or appends CSV/TSV atomically while `csv.read` adds
+  `columns` projection and `offset` paging; `text.diff` compares files or inline
+  text. `archive.list`, `archive.extract` and `archive.create` handle zip and tar
+  archives with traversal, link, encryption, size and compression-ratio guards.
+  `code.symbols` finds definitions and references across the project (Python AST
+  and bounded patterns for other languages), and `time.calc` parses, adds,
+  compares, converts and formats dates and times. `git.inspect` adds `show` and
+  `branches`.
 - `env.inspect` surveys the project without starting a process: languages,
   parsed manifests and dependencies, install/test/lint/build/run commands,
   test files and frameworks, entry points, monorepo packages, Python virtual
@@ -197,12 +223,16 @@ and editing text:
   read from the environment and never returned. Use `image.inspect` when the
   task can be answered offline.
 
-Chat grants `file.inspect`, `image.inspect`, `env.inspect` and `code.outline`
-whenever files are enabled; the browser, vision, environment and `code.verify`
-tools join the catalogue when OS access is enabled. The IDE exposes the same
-abilities in Ask, Edit and Auto where they make sense (outline, environment and
-image inspection in Ask/Edit; creation, verification, automation, screenshots
-and vision in Auto).
+Chat grants `file.inspect`, `image.inspect`, `env.inspect`, `code.outline`,
+`code.symbols`, `json.query`, `json.validate`, `text.diff`, `archive.list` and
+`time.calc` whenever files are enabled; `file.patch`, `file.move`, `file.copy`,
+`csv.write`, `archive.create` and `archive.extract` join with writes, and the
+browser, vision, environment and `code.verify` tools join the catalogue when OS
+access is enabled. The IDE exposes the same abilities in Ask, Edit and Auto
+where they make sense: the data, archive-list, symbol and time tools in every
+mode; `file.patch`, `file.move`, `file.copy`, `csv.write` and `archive.create`
+in Edit/Auto; `archive.extract`, creation, verification, automation, screenshots
+and vision in Auto. Every touched file is snapshotted for review and revert.
 
 Both are also served live by the Studio server and are readable in the designer's
 **Spec** panel:
@@ -404,9 +434,54 @@ around a few cheap primitives rather than polling:
 - **Tool dispatch** resolves ability types through a fixed id map, computes one
   canonical compact JSON signature and SHA-256 per call and reuses it for both
   the run cache and the cross-run hot cache, and finds reply JSON with
-  `str.find` + `JSONDecoder.raw_decode` instead of copying the remaining reply
-  for every brace. Members use a `slots=True` dataclass; channel history and the
+  `str.find` + `JSONDecoder.raw_decode` at the index after a cheap object/array
+  start pre-screen, avoiding suffix copies and error line/column scans for
+  prose braces. Members use a `slots=True` dataclass; channel history and the
   timeline copy only the requested tail.
+- **Python hot paths** (`toolcalls.py`, `compression.py`, `untrusted.py`,
+  `permissions.py`, `tools.py`, `spill.py`): markup detection rejects large
+  prose with one lowercased marker check; DSML tag scanning resolves the next
+  closer once in a linear pass; DSML residue is repaired only when the marker
+  is present and protected reasoning code is restored in one regex pass. CRAFT
+  anchors deduplicate incrementally while preserving order, collapse clean ASCII
+  whitespace without a regex and guard impossible URL/path/file/line searches;
+  compression scoring skips path regexes when a unit has no `.` or `/`.
+  Untrusted framing checks the marker stem with a lowercase scan and precompiles
+  its field cleaner. Permission checks fast-path simple shell commands and skip
+  `shlex` and substitution work when a command cannot contain `rm`; tool
+  argument normalisation precomputes alias keys and regexes; `json_safe` returns
+  scalars without a decode round trip and spill JSON encoding uses one strict
+  pass before falling back to NaN neutralisation. On the development machine
+  (CPython 3.14), 210-220 KB `usable_text()` drops from 5.4 to 0.18 ms, 200 KB
+  DSML parsing from 11.8 to 1.1 ms, `strip_reasoning_markup()` from 27.4 to
+  3.7 ms, brace-heavy `extract_action_span()` from 1.18 to 0.08 ms, 80 KB
+  `compress_text()` from 46.5 to 7.1 ms and `compact_turns()` from 40.5 to
+  12.1 ms; tool argument normalisation drops from 44 to 18 µs and a simple
+  shell permission check from 21 to 6 µs.
+- **Remaining agent modules** (`web_search.py`, `envguard.py`, `coding.py`,
+  `runtime.py`, `schema.py`, `aml.py`, `hotcache.py`, `authoring.py`):
+  `html_to_text()` runs a pre-screened regex pipeline for well-formed pages and
+  falls back to an exact parser-equivalent scan for unusual markup; secret
+  redaction guards each regex with a literal marker; project scans use
+  `os.scandir`, cached MIME suffix lookups and cached toolchain probes, reuse
+  the classification head for small files and skip line splitting for shebangs;
+  runtime JSON extraction pre-screens candidates and decodes at the index;
+  schema validation caches compiled patterns/identifier checks and skips
+  per-value allocations; AML caches parsed expressions/patterns and skips
+  template regexes when no marker is present; hot-cache reads avoid duplicate
+  `stat` calls and authoring reference prompts are cached. On the development
+  machine (CPython 3.14), 300 KB HTML extraction drops from 53.7 to 11.5 ms,
+  210 KB plain redaction from 42.1 to 1.3 ms (secret-bearing text 42.4 to
+  10.1 ms), a 1,020-file project scan from 75.0 to 28.6 ms, valid 200-item
+  schema validation from 3.1 to 1.9 ms and cached AML expression evaluation
+  from 14 to 5 µs; differential runs over 10,000 random HTML samples and 3,000
+  JSON strings matched the previous parsers.
+- **Swarm memory and mission search**: `SwarmBlackboard` caches each entry's
+  rendered and compressed value by version (invalidated by write/delete), and
+  `SwarmGraph.search` caches lowercased node haystacks by graph revision and
+  cold generation. On the same machine, a 600-node graph search drops from 0.69
+  to 0.29 ms, warmed blackboard `recall()` from 1.58 to 0.35 ms and `digest()`
+  from 2.74 to 0.016 ms.
 
 On the reference RTX 4060 laptop (CPython 3.14.10, GIL lane), an instant-gateway
 8-member plan with three tool turns per member and one peer-review round measured

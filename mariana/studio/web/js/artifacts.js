@@ -285,18 +285,21 @@
     } else {
       let state = null;
       const rows = body.split("\n");
-      rows.forEach((line, index) => {
+      const fragment = document.createDocumentFragment();
+      for (let index = 0; index < rows.length; index += 1) {
+        const line = rows[index];
         const result = highlighter.scanLine(line, state, grammar);
         state = result.state;
         let cursor = 0;
         for (const token of result.tokens) {
-          if (token.start > cursor) pre.append(document.createTextNode(line.slice(cursor, token.start)));
-          pre.append(h("span", { class: `tok-${token.type}`, text: line.slice(token.start, token.end) }));
+          if (token.start > cursor) fragment.append(document.createTextNode(line.slice(cursor, token.start)));
+          fragment.append(h("span", { class: `tok-${token.type}`, text: line.slice(token.start, token.end) }));
           cursor = token.end;
         }
-        if (cursor < line.length) pre.append(document.createTextNode(line.slice(cursor)));
-        if (index < rows.length - 1) pre.append(document.createTextNode("\n"));
-      });
+        if (cursor < line.length) fragment.append(document.createTextNode(line.slice(cursor)));
+        if (index < rows.length - 1) fragment.append(document.createTextNode("\n"));
+      }
+      pre.append(fragment);
     }
     wrap.append(pre);
     if (clipped) {
@@ -308,13 +311,13 @@
   function sanitizeDesign(body, token) {
     const rules = [];
     let inline = 0;
-    for (const element of Array.from(body.querySelectorAll("*"))) {
+    for (const element of body.querySelectorAll("*")) {
       const tag = element.tagName.toLowerCase();
       if (BLOCKED_TAGS.has(tag)) {
         element.remove();
         continue;
       }
-      for (const attribute of Array.from(element.attributes)) {
+      for (const attribute of element.attributes) {
         const name = attribute.name.toLowerCase();
         if (name.startsWith("on") || BLOCKED_ATTRIBUTES.has(name)) {
           element.removeAttribute(attribute.name);
@@ -359,7 +362,7 @@
     const documentParser = new DOMParser();
     const parsed = documentParser.parseFromString(text(source), "text/html");
     const styles = [];
-    for (const style of Array.from(parsed.querySelectorAll("style"))) {
+    for (const style of parsed.querySelectorAll("style")) {
       styles.push(style.textContent || "");
       style.remove();
     }

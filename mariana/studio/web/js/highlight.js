@@ -70,6 +70,32 @@
     { open: '"', close: '"', escape: "\\", multiline: false },
     { open: "'", close: "'", escape: "\\", multiline: false },
   ];
+  const QUOTE_SPECS = {
+    '"': { close: '"', escape: "\\" },
+    "'": { close: "'", escape: "\\" },
+    "`": { close: "`", escape: "\\" },
+  };
+  const LIFETIME = /'[A-Za-z_]\w*/y;
+  const SYMBOL = /:[A-Za-z_]\w*[?!=]?/y;
+  const PREPROCESSOR = /#\s*[A-Za-z_]\w*/y;
+  const PREPROCESSOR_HEADER = /\s*([<"][^>"\n]*[>"])/y;
+  const ENTITY = /&(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]+);/g;
+  const TAG_NAME = /[A-Za-z][\w:.-]*/y;
+  const TAG_VALUE = /[^\s>]+/y;
+  const TAG_ATTRIBUTE = /[^\s=/>]+/y;
+  const CSS_AT = /@[A-Za-z-]+/y;
+  const CSS_VARIABLE = /\$[A-Za-z_][\w-]*/y;
+  const CSS_IMPORTANT = /!important\b/iy;
+  const CSS_ID = /#[A-Za-z_-][\w-]*/y;
+  const CSS_IDENTIFIER = /[A-Za-z_-][\w-]*/y;
+  const JSX_NAME = /[A-Za-z_$][\w$.:-]*/y;
+  const JSX_ATTRIBUTE = /[A-Za-z_$@:][\w$@:.-]*/y;
+  const YAML_TAG = /[&*!][\w.:-]*/y;
+  const YAML_WORD = /[^\s,#\[\]{}]+/y;
+  const YAML_KEY = /([^#\n][^:\n]*?):(?=\s|$)/y;
+  const YAML_CONSTANT = /^(?:true|false|null|~|yes|no|on|off)$/i;
+  const YAML_NUMBER = /^[+-]?(?:\d[\d_]*(?:\.\d+)?|\.\d+)$/;
+  const INLINE_SPECIAL = /[\\`\[!<*_~hH]/g;
 
   function strings(list) {
     return (list || STRINGS).slice().sort((left, right) => right.open.length - left.open.length);
@@ -163,7 +189,7 @@
   function lineCommentAt(text, index, grammar) {
     for (const marker of grammar.lineComments) {
       if (!text.startsWith(marker, index)) continue;
-      if (marker === "#" && grammar.hashNeedsSpace && index > 0 && !/\s/.test(text[index - 1])) continue;
+      if (marker === "#" && grammar.hashNeedsSpace && index > 0 && !isSpaceAt(text, index - 1)) continue;
       return marker;
     }
     return null;
@@ -226,13 +252,15 @@
     }
 
     if (grammar.preprocessor) {
-      while (index < length && /\s/.test(text[index])) index += 1;
-      if (text[index] === "#") {
-        const match = /^#\s*[A-Za-z_]\w*/.exec(text.slice(index));
+      while (index < length && isSpaceAt(text, index)) index += 1;
+      if (text.charCodeAt(index) === 35) {
+        PREPROCESSOR.lastIndex = index;
+        const match = PREPROCESSOR.exec(text);
         if (match) {
           pushToken(tokens, index, index + match[0].length, "meta");
           index += match[0].length;
-          const header = /^\s*([<"][^>"\n]*[>"])/.exec(text.slice(index));
+          PREPROCESSOR_HEADER.lastIndex = index;
+          const header = PREPROCESSOR_HEADER.exec(text);
           if (header) {
             const start = index + header[0].indexOf(header[1]);
             pushToken(tokens, start, start + header[1].length, "string");
@@ -301,9 +329,8 @@
       }
 
       if (grammar.lifetimes && code === 39 && isNameStartCode(text.charCodeAt(index + 1))) {
-        const match = /'[A-Za-z_]\w*/y;
-        match.lastIndex = index;
-        const lifetime = match.exec(text);
+        LIFETIME.lastIndex = index;
+        const lifetime = LIFETIME.exec(text);
         if (lifetime && text[lifetime.index + lifetime[0].length] !== "'") {
           pushToken(tokens, index, index + lifetime[0].length, "type");
           index += lifetime[0].length;
@@ -343,9 +370,8 @@
 
       if (grammar.symbols && code === 58 && isNameStartCode(text.charCodeAt(index + 1))
           && (index === 0 || (!isWordCode(text.charCodeAt(index - 1)) && text[index - 1] !== ":"))) {
-        const match = /:[A-Za-z_]\w*[?!=]?/y;
-        match.lastIndex = index;
-        const symbol = match.exec(text);
+        SYMBOL.lastIndex = index;
+        const symbol = SYMBOL.exec(text);
         if (symbol) {
           pushToken(tokens, index, index + symbol[0].length, "constant");
           index += symbol[0].length;
@@ -390,7 +416,8 @@
           else if (grammar.capitalized === "variable"
             && (isUpperCode(word.charCodeAt(0)) || word.charCodeAt(0) === 95)) type = "variable";
         }
-        if (!type && grammar.functionCalls && FUNCTION_DECLARATIONS.has(previousWord(text, index))) {
+        if (!type && grammar.functionCalls && index > 0 && isSpaceAt(text, index - 1)
+            && FUNCTION_DECLARATIONS.has(previousWord(text, index))) {
           type = "function";
         }
         pushToken(tokens, index, end, type);
@@ -425,7 +452,10 @@
     for (const token of inner.tokens) {
       const start = token.start + from;
       const end = Math.min(token.end + from, to);
-      if (end > start) tokens.push({ start, end, type: token.type });
+      if (end <= start) continue;
+      token.start = start;
+      token.end = end;
+      tokens.push(token);
     }
     return inner.state || null;
   }
@@ -502,8 +532,9 @@
     const base = grammar || GRAMMARS.javascript;
     const inner = scan(text.slice(from, to), null, base);
     for (const token of inner.tokens) {
-      tokens.push({ start: token.start + from, end: Math.min(token.end + from, to),
-        type: token.type });
+      token.start += from;
+      token.end = Math.min(token.end + from, to);
+      tokens.push(token);
     }
   }
 
@@ -607,7 +638,8 @@
       pushToken(tokens, cursor, cursor + 1, "punctuation");
       return { index: cursor + 1, closing, selfClosing: true };
     }
-    const name = /^[A-Za-z_$][\w$.:-]*/.exec(text.slice(cursor));
+    JSX_NAME.lastIndex = cursor;
+    const name = JSX_NAME.exec(text);
     if (name) {
       pushToken(tokens, cursor, cursor + name[0].length, "tag");
       cursor += name[0].length;
@@ -615,7 +647,7 @@
     let selfClosing = closing;
     while (cursor < length) {
       const char = text[cursor];
-      if (/\s/.test(char)) {
+      if (isSpaceAt(text, cursor)) {
         cursor += 1;
         continue;
       }
@@ -640,7 +672,7 @@
         continue;
       }
       if (char === '"' || char === "'") {
-        const end = findStringEnd(text, cursor + 1, { close: char, escape: "\\", multiline: false });
+        const end = findStringEnd(text, cursor + 1, QUOTE_SPECS[char]);
         if (end < 0) {
           pushToken(tokens, cursor, length, "string");
           return { index: length, closing, selfClosing };
@@ -654,7 +686,8 @@
         cursor += 1;
         continue;
       }
-      const attribute = /^[A-Za-z_$@:][\w$@:.-]*/.exec(text.slice(cursor));
+      JSX_ATTRIBUTE.lastIndex = cursor;
+      const attribute = JSX_ATTRIBUTE.exec(text);
       if (attribute) {
         pushToken(tokens, cursor, cursor + attribute[0].length, "attr");
         cursor += attribute[0].length;
@@ -756,10 +789,9 @@
   }
 
   function scanTextEntities(text, from, to, tokens) {
-    const pattern = /&(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]+);/g;
-    pattern.lastIndex = from;
+    ENTITY.lastIndex = from;
     let match;
-    while ((match = pattern.exec(text)) && match.index < to) {
+    while ((match = ENTITY.exec(text)) && match.index < to) {
       const end = match.index + match[0].length;
       if (end > to) break;
       pushToken(tokens, match.index, end, "constant");
@@ -782,25 +814,28 @@
       closing = text.startsWith("</", index);
       pushToken(tokens, index, index + (closing ? 2 : 1), "punctuation");
       index += closing ? 2 : 1;
-      const nameMatch = /^[A-Za-z][\w:.-]*/.exec(text.slice(index));
+      TAG_NAME.lastIndex = index;
+      const nameMatch = TAG_NAME.exec(text);
       if (!nameMatch) return { index: index + 1, state: null, raw: null };
       name = nameMatch[0];
       pushToken(tokens, index, index + name.length, "tag");
       index += name.length;
-      rawTag = !closing && RAW_TAGS.has(name.toLowerCase()) ? name.toLowerCase() : "";
+      const lower = name.toLowerCase();
+      rawTag = !closing && RAW_TAGS.has(lower) ? lower : "";
     }
+    const lowerName = name.toLowerCase();
 
     while (index < length) {
       const char = text[index];
       if (quote) {
-        const end = findStringEnd(text, index, { close: quote, escape: "\\" });
+        const end = findStringEnd(text, index, QUOTE_SPECS[quote] || QUOTE_SPECS['"']);
         if (end < 0) {
           pushToken(tokens, index, length, "string");
           return { index: length,
             state: { kind: "tag", name, closing, rawTag, rawType, quote, expectValue, attribute } };
         }
         pushValueTokens(text, index, end, attribute, tokens);
-        if (name.toLowerCase() === "script" && attribute.toLowerCase() === "type") {
+        if (lowerName === "script" && attribute.toLowerCase() === "type") {
           rawType = text.slice(index + 1, end - 1);
         }
         index = end;
@@ -816,12 +851,12 @@
         pushToken(tokens, index, index + 2, "punctuation");
         return { index: index + 2, state: null, raw: null };
       }
-      if (/\s/.test(char)) {
+      if (isSpaceAt(text, index)) {
         index += 1;
         continue;
       }
       if (char === '"' || char === "'") {
-        const end = findStringEnd(text, index + 1, { close: char, escape: "\\" });
+        const end = findStringEnd(text, index + 1, QUOTE_SPECS[char]);
         if (end < 0) {
           pushToken(tokens, index, length, "string");
           return { index: length,
@@ -829,7 +864,7 @@
                      expectValue: false, attribute } };
         }
         pushValueTokens(text, index, end, attribute, tokens);
-        if (name.toLowerCase() === "script" && attribute.toLowerCase() === "type") {
+        if (lowerName === "script" && attribute.toLowerCase() === "type") {
           rawType = text.slice(index + 1, end - 1);
         }
         index = end;
@@ -843,10 +878,11 @@
         continue;
       }
       if (expectValue) {
-        const value = /^[^\s>]+/.exec(text.slice(index));
+        TAG_VALUE.lastIndex = index;
+        const value = TAG_VALUE.exec(text);
         if (value) {
           pushToken(tokens, index, index + value[0].length, "string");
-          if (name.toLowerCase() === "script" && attribute.toLowerCase() === "type") {
+          if (lowerName === "script" && attribute.toLowerCase() === "type") {
             rawType = value[0];
           }
           index += value[0].length;
@@ -854,7 +890,8 @@
           continue;
         }
       }
-      const match = /^[^\s=/>]+/.exec(text.slice(index));
+      TAG_ATTRIBUTE.lastIndex = index;
+      const match = TAG_ATTRIBUTE.exec(text);
       if (match) {
         attribute = match[0];
         pushToken(tokens, index, index + match[0].length, "attr");
@@ -891,6 +928,7 @@
     const length = text.length;
     state = state || null;
 
+    let lowerText = null;
     while (index < length) {
       if (state && state.kind === "comment") {
         const close = state.close || "-->";
@@ -906,8 +944,9 @@
       }
 
       if (state && state.kind === "raw") {
+        if (lowerText === null) lowerText = text.toLowerCase();
         const close = `</${state.tag}`;
-        const at = text.toLowerCase().indexOf(close, index);
+        const at = lowerText.indexOf(close, index);
         const end = at < 0 ? length : at;
         if (end > index) {
           const chunk = text.slice(index, end);
@@ -980,7 +1019,8 @@
         index = end + close.length;
         continue;
       }
-      if (/[A-Za-z/]/.test(text[index + 1] || "")) {
+      const nextCode = text.charCodeAt(index + 1);
+      if ((nextCode >= 65 && nextCode <= 90) || (nextCode >= 97 && nextCode <= 122) || nextCode === 47) {
         const parsed = parseTag(text, index, null, tokens);
         index = parsed.index;
         state = parsed.state;
@@ -1025,7 +1065,7 @@
 
     while (index < length) {
       const char = text[index];
-      if (/\s/.test(char)) {
+      if (isSpaceAt(text, index)) {
         index += 1;
         continue;
       }
@@ -1044,8 +1084,7 @@
         break;
       }
       if (char === '"' || char === "'") {
-        const close = char;
-        const end = findStringEnd(text, index + 1, { close, escape: "\\" });
+        const end = findStringEnd(text, index + 1, QUOTE_SPECS[char]);
         if (end < 0) {
           pushToken(tokens, index, length, "string");
           break;
@@ -1054,8 +1093,11 @@
         index = end;
         continue;
       }
-      if (char === "@" && /[A-Za-z-]/.test(text[index + 1] || "")) {
-        const match = /^@[A-Za-z-]+/y.exec(text.slice(index));
+      const nextCode = text.charCodeAt(index + 1);
+      if (char === "@" && ((nextCode >= 65 && nextCode <= 90)
+          || (nextCode >= 97 && nextCode <= 122) || nextCode === 45)) {
+        CSS_AT.lastIndex = index;
+        const match = CSS_AT.exec(text);
         if (match) {
           const name = match[0].slice(1);
           const next = nextSignificant(text, index + match[0].length);
@@ -1065,16 +1107,23 @@
           continue;
         }
       }
-      if (char === "$" && /[A-Za-z_]/.test(text[index + 1] || "")) {
-        const match = /^\$[A-Za-z_][\w-]*/.exec(text.slice(index));
-        pushToken(tokens, index, index + match[0].length, "variable");
-        index += match[0].length;
-        continue;
+      if (char === "$" && ((nextCode >= 65 && nextCode <= 90)
+          || (nextCode >= 97 && nextCode <= 122) || nextCode === 95)) {
+        CSS_VARIABLE.lastIndex = index;
+        const match = CSS_VARIABLE.exec(text);
+        if (match) {
+          pushToken(tokens, index, index + match[0].length, "variable");
+          index += match[0].length;
+          continue;
+        }
       }
-      if (char === "!" && /^!important\b/i.test(text.slice(index))) {
-        pushToken(tokens, index, index + 10, "keyword");
-        index += 10;
-        continue;
+      if (char === "!") {
+        CSS_IMPORTANT.lastIndex = index;
+        if (CSS_IMPORTANT.test(text)) {
+          pushToken(tokens, index, index + 10, "keyword");
+          index += 10;
+          continue;
+        }
       }
       if (char === "#") {
         CSS_HEX.lastIndex = index;
@@ -1084,14 +1133,17 @@
           index += hex[0].length;
           continue;
         }
-        const id = /^#[A-Za-z_-][\w-]*/.exec(text.slice(index));
+        CSS_ID.lastIndex = index;
+        const id = CSS_ID.exec(text);
         if (id) {
           pushToken(tokens, index, index + id[0].length, mode === "selector" ? "constant" : "property");
           index += id[0].length;
           continue;
         }
       }
-      if (/\d/.test(char) || (char === "." && /\d/.test(text[index + 1] || ""))) {
+      const code = char.charCodeAt(0);
+      if ((code >= 48 && code <= 57)
+          || (char === "." && nextCode >= 48 && nextCode <= 57)) {
         CSS_UNIT.lastIndex = index;
         const number = CSS_UNIT.exec(text);
         if (number) {
@@ -1118,7 +1170,8 @@
         index += 1;
         continue;
       }
-      const identifier = /^[A-Za-z_-][\w-]*/.exec(text.slice(index));
+      CSS_IDENTIFIER.lastIndex = index;
+      const identifier = CSS_IDENTIFIER.exec(text);
       if (identifier) {
         const word = identifier[0];
         const end = index + word.length;
@@ -1156,6 +1209,10 @@
   function scanInline(text, from, to, tokens) {
     let index = from;
     while (index < to) {
+      INLINE_SPECIAL.lastIndex = index;
+      const found = INLINE_SPECIAL.exec(text);
+      if (!found || found.index >= to) break;
+      index = found.index;
       const char = text[index];
       if (char === "\\") {
         index += 2;
@@ -1171,7 +1228,7 @@
       if (char === "`") {
         let run = 1;
         while (text[index + run] === "`") run += 1;
-        const fence = "`".repeat(run);
+        const fence = text.slice(index, index + run);
         const close = text.indexOf(fence, index + run);
         if (close >= 0 && close + run <= to) {
           pushToken(tokens, index, close + run, "code");
@@ -1226,8 +1283,8 @@
       }
       if (char === "*" || char === "_" || char === "~") {
         const run = text[index + 1] === char ? 2 : 1;
-        const marker = char.repeat(run);
-        const start = index + marker.length;
+        const marker = text.slice(index, index + run);
+        const start = index + run;
         const close = text.indexOf(marker, start);
         if (close >= 0 && close < to) {
           const type = run === 2 ? (char === "~" ? "strikethrough" : "strong") : "emphasis";
@@ -1371,7 +1428,7 @@
   /* -- YAML and data formats ------------------------------------------------ */
 
   function scanQuotedValue(text, index, tokens, close, type = "string") {
-    const end = findStringEnd(text, index + 1, { close, escape: "\\" });
+    const end = findStringEnd(text, index + 1, QUOTE_SPECS[close] || QUOTE_SPECS['"']);
     if (end < 0) {
       pushToken(tokens, index, text.length, type);
       return text.length;
@@ -1382,12 +1439,12 @@
 
   function scanYamlValue(text, index, tokens) {
     while (index < text.length) {
-      const char = text[index];
-      if (/\s/.test(char)) {
+      if (isSpaceAt(text, index)) {
         index += 1;
         continue;
       }
-      if (char === "#" && (index === 0 || /\s/.test(text[index - 1]))) {
+      const char = text[index];
+      if (char === "#" && (index === 0 || isSpaceAt(text, index - 1))) {
         pushToken(tokens, index, text.length, "comment");
         return text.length;
       }
@@ -1396,21 +1453,30 @@
         continue;
       }
       if (char === "&" || char === "*" || char === "!") {
-        const match = /^[&*!][\w.:-]*/.exec(text.slice(index));
-        pushToken(tokens, index, index + match[0].length, "meta");
-        index += match[0].length;
-        continue;
+        YAML_TAG.lastIndex = index;
+        const match = YAML_TAG.exec(text);
+        if (match) {
+          pushToken(tokens, index, index + match[0].length, "meta");
+          index += match[0].length;
+          continue;
+        }
       }
       if (char === "[" || char === "]" || char === "{" || char === "}") {
         pushToken(tokens, index, index + 1, "punctuation");
         index += 1;
         continue;
       }
-      const word = /^[^\s,#\[\]{}]+/.exec(text.slice(index));
+      YAML_WORD.lastIndex = index;
+      const word = YAML_WORD.exec(text);
       if (word) {
         const value = word[0];
-        const type = /^(?:true|false|null|~|yes|no|on|off)$/i.test(value) ? "constant"
-          : /^[+-]?(?:\d[\d_]*(?:\.\d+)?|\.\d+)$/.test(value) ? "number" : null;
+        const first = value.charCodeAt(0);
+        let type = null;
+        if (first === 43 || first === 45 || first === 46 || (first >= 48 && first <= 57)) {
+          if (YAML_NUMBER.test(value)) type = "number";
+        } else if (first === 126 || (first >= 65 && first <= 90) || (first >= 97 && first <= 122)) {
+          if (YAML_CONSTANT.test(value)) type = "constant";
+        }
         pushToken(tokens, index, index + value.length, type);
         index += value.length;
         continue;
@@ -1447,7 +1513,8 @@
       pushToken(tokens, start, start + list[0].length, "meta");
       start += list[0].length;
     }
-    const key = /^([^#\n][^:\n]*?):(?=\s|$)/.exec(text.slice(start));
+    YAML_KEY.lastIndex = start;
+    const key = YAML_KEY.exec(text);
     if (key) {
       pushToken(tokens, start, start + key[1].length, "property");
       start += key[0].length;

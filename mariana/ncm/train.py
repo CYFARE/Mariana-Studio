@@ -11,6 +11,7 @@ from torch.utils.data import DataLoader, TensorDataset
 from ..checkpoint import load_checkpoint
 from ..data import corpus_rows_split, fetch_corpus
 from ..device import Amp, configure_training, empty_cache
+from ..optim import adamw
 from .config import NCMConfig
 from .generator import NCMGenerator
 from .tokenizer import MultiscaleTokenizer
@@ -59,12 +60,7 @@ def make_optimizer(model, lr, device):
         {"params": no_decay, "weight_decay": 0.0},
     ]
     kwargs = dict(lr=lr, betas=(0.9, 0.95))
-    if device.type == "cuda":
-        try:
-            return torch.optim.AdamW(groups, fused=True, **kwargs)
-        except (TypeError, RuntimeError):
-            pass
-    return torch.optim.AdamW(groups, **kwargs)
+    return adamw(groups, fused=True if device.type == "cuda" else None, **kwargs)
 
 
 def load_optimizer_state(optimizer, state, model=None):
@@ -140,6 +136,15 @@ def free_running_metrics(model, batch, cfg, device):
     return result
 
 
+def _prompt_padding(prompt, cfg):
+    """Check padding and row validity on a CPU batch before it moves to a device."""
+    padded = prompt == cfg.pad_token
+    has_padding = bool(padded.any())
+    if has_padding and bool(padded.all(dim=1).any()):
+        raise ValueError("each prompt needs at least one non-padding token")
+    return has_padding
+
+
 def cache_generator_codes(model, rows, cfg, args, device, amp):
     started = time.time()
     dtype = torch.int16 if cfg.codebook_size <= 32768 else torch.int32
@@ -157,9 +162,11 @@ def cache_generator_codes(model, rows, cfg, args, device, amp):
     try:
         with torch.no_grad():
             for batch in loader:
-                target = batch[0][:, cfg.prefix_len:].to(device, non_blocking=True).long()
+                target_rows = batch[0][:, cfg.prefix_len:].long()
+                has_padding = bool((target_rows == cfg.pad_token).any())
+                target = target_rows.to(device, non_blocking=True)
                 with amp.autocast():
-                    encoded = model.tokenizer.encode(target)
+                    encoded = model.tokenizer.encode(target, has_padding=has_padding)
                 count = target.shape[0]
                 for destination, source in zip(codes, encoded):
                     destination[offset:offset + count].copy_(source.cpu())
@@ -286,23 +293,34 @@ def run_training(model, train_ids, val_ids, cfg, args, device, checkpoint, stage
     def losses_for(batch, training=True, active_levels=None):
         with amp.autocast():
             if stage == "tokenizer":
-                rows = batch[0].to(device, non_blocking=True).long()
-                return model(rows[:, -cfg.ctx_len:])
+                rows = batch[0].long()
+                has_padding = bool((rows == cfg.pad_token).any())
+                rows = rows[:, -cfg.ctx_len:].to(device, non_blocking=True)
+                return model(rows, has_padding=has_padding)
             if len(batch) == cfg.n_levels + 2:
-                prompt = batch[0].to(device, non_blocking=True).long()
-                target = batch[1].to(device, non_blocking=True).long()
+                prompt_rows = batch[0].long()
+                prompt_padding = _prompt_padding(prompt_rows, cfg)
+                prompt = prompt_rows.to(device, non_blocking=True)
+                target = batch[1].long().to(device, non_blocking=True)
                 codes = [code.to(device, non_blocking=True).long() for code in batch[2:]]
             elif len(batch) == cfg.n_levels + 1:
-                prompt = batch[0].to(device, non_blocking=True).long()
+                prompt_rows = batch[0].long()
+                prompt_padding = _prompt_padding(prompt_rows, cfg)
+                prompt = prompt_rows.to(device, non_blocking=True)
                 target = None
                 codes = [code.to(device, non_blocking=True).long() for code in batch[1:]]
             else:
-                rows = batch[0].to(device, non_blocking=True).long()
+                rows = batch[0].long()
+                prompt_rows, target_rows = rows[:, :cfg.prefix_len], rows[:, cfg.prefix_len:]
+                prompt_padding = _prompt_padding(prompt_rows, cfg)
+                target_padding = bool((target_rows == cfg.pad_token).any())
+                rows = rows.to(device, non_blocking=True)
                 prompt, target = rows[:, :cfg.prefix_len], rows[:, cfg.prefix_len:]
                 with torch.no_grad():
-                    codes = model.tokenizer.encode(target)
+                    codes = model.tokenizer.encode(target, has_padding=target_padding)
             return model.loss(
                 prompt, codes, target=target, active_levels=active_levels,
+                has_padding=prompt_padding,
             )
 
     steps_per_epoch = max(1, math.ceil(len(train_loader) / args.grad_accum))

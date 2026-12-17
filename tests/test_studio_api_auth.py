@@ -74,6 +74,21 @@ def test_default_admin_signs_in_and_unlocks_studio(tmp_path):
         assert body["auth"]["user"]["username"] == "admin"
 
 
+def test_login_cookie_is_secure_behind_a_tls_proxy(tmp_path):
+    enable_access_control(tmp_path)
+    with studio(tmp_path) as (_, base):
+        request = urllib.request.Request(
+            base + "/api/auth/login",
+            data=json.dumps({"username": "admin", "password": "admin"}).encode(),
+            headers={"Content-Type": "application/json", "X-Forwarded-Proto": "https"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            cookie = response.headers.get("Set-Cookie", "")
+        assert "mariana_session=" in cookie and "Secure" in cookie
+        assert "HttpOnly" in cookie and "SameSite=Strict" in cookie
+
+
 def test_admin_cruds_users_and_roles_without_other_restrictions(tmp_path):
     enable_access_control(tmp_path)
     with studio(tmp_path) as (_, base):

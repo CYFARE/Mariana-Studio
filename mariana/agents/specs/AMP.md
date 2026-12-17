@@ -1,14 +1,14 @@
-# Agent Management Protocol (AMP) v1.25
+# Agent Management Protocol (AMP) v1.27
 
 AMP is the HTTP/JSON protocol for creating, validating, running, testing,
 debugging and scheduling AML agents in Mariana Studio. It is intentionally
 small enough for another LLM to use from a prompt and complete enough for a
 local automation suite.
 
-- Current version: `1.25` (a superset of `1.24`, `1.23`, `1.22`, `1.21`, `1.20`, `1.19`, `1.18`, `1.17`, `1.16`, `1.15`, `1.14`, `1.13`, `1.12`, `1.11`, `1.10`, `1.9`, `1.8`, `1.7`, `1.6`, `1.5`, `1.4`, `1.3`, `1.2`, `1.1` and `1.0`; see [Changes in 1.25](#125))
+- Current version: `1.27` (a superset of `1.26`, `1.25`, `1.24`, `1.23`, `1.22`, `1.21`, `1.20`, `1.19`, `1.18`, `1.17`, `1.16`, `1.15`, `1.14`, `1.13`, `1.12`, `1.11`, `1.10`, `1.9`, `1.8`, `1.7`, `1.6`, `1.5`, `1.4`, `1.3`, `1.2`, `1.1` and `1.0`; see [Changes in 1.27](#127))
 - Transport: HTTP/1.1, JSON bodies, UTF-8
 - Base path: `/api/agents`
-- Language: [Agent Management Language (AML) v1.25](./AML.md)
+- Language: [Agent Management Language (AML) v1.27](./AML.md)
 - Discovery: `GET /api/agents/protocol`
 - Server default: `http://127.0.0.1:8765`
 
@@ -31,8 +31,8 @@ instead of hardcoding the schema.
 ```json
 {
   "protocol": "AMP",
-  "version": "1.25",
-  "aml_version": "1.25",
+  "version": "1.27",
+  "aml_version": "1.27",
   "tool_calling": {
     "formats": ["json", "dsml", "native"],
     "native_backends": ["openai-compatible", "anthropic", "ollama"],
@@ -172,6 +172,24 @@ validated requirement installation). `env.inspect` results gain a `system`
 block and its `visual` block adds the display session, per-session capture
 methods and a hint. Discovery reports `version: "1.25"` and
 `aml_version: "1.25"`; existing abilities, routes and documents are unchanged.
+
+AMP 1.26 publishes the additive `web.search` result controls in the ability
+schema: `domains`, `exclude_domains`, `since`, `until`, `recency`, `offset`,
+`sort`, `max_per_domain`, `fetch_pages` and `max_page_chars`. Results now carry
+`score`, `rank`, `ref`, `facets`, date-range metadata and optional page text
+(`content`, `content_chars`, `content_truncated`, `content_type` or
+`content_error`), plus `pages_requested`, `pages_fetched` and `page_failures`.
+Discovery reports `version: "1.26"` and `aml_version: "1.26"`; existing
+abilities, routes, response fields and documents are unchanged.
+
+AMP 1.27 publishes additive workspace, data and archive abilities in discovery
+and the tool catalogues: `file.patch`, `file.move`, `file.copy`, `text.diff`,
+`json.query`, `json.validate`, `csv.write`, `archive.list`, `archive.extract`,
+`archive.create`, `code.symbols` and `time.calc`. `file.search` adds `context`
+and `files_only`, `csv.read` adds `columns` and `offset`, and `git.inspect` adds
+`show` and `branches` plus a `ref` input. Discovery reports `version: "1.27"`
+and `aml_version: "1.27"`; existing abilities, routes, response fields and
+documents are unchanged.
 
 AMP 1.23 adds the autonomous run mode to AML `settings`. A run snapshot now
 reports `autonomous`, and autonomous runs auto-approve confirm-gated abilities,
@@ -826,8 +844,14 @@ Errors are `{"error": "<actionable detail>", "code": "<coarse code>"}`.
 - Shell access is opt-in per server via `MARIANA_AGENT_ALLOW_SHELL=1`.
 - `sqlite.query` is read-only unless the ability config sets `write: true`;
   `ATTACH` is denied and a query deadline is enforced.
-- `git.inspect` runs fixed read-only status, diff and log commands with external
-  diffs, text conversion, pager and fsmonitor disabled.
+- `git.inspect` runs fixed read-only status, diff, log, show and branch
+  commands with external diffs, text conversion, pager and fsmonitor disabled;
+  `show` rejects option-like or pathspec-style refs.
+- `file.patch`, `file.move` and `file.copy` stay inside the file sandbox, refuse
+  symlink writes/sources and write atomically. `archive.extract` refuses
+  traversal, absolute names, links, encrypted entries, oversized members and
+  suspicious compression ratios, and `archive.create` replaces its destination
+  atomically. `json.query` and `json.validate` are bounded read-only tools.
 - Imported AML is executable. Review `abilities`, URLs and shell commands before
   running.
 - A swarm cannot reach another swarm, another run, the network or a wider file
@@ -844,6 +868,29 @@ Errors are `{"error": "<actionable detail>", "code": "<coarse code>"}`.
 ---
 
 ## 12. Changes
+
+### 1.27
+
+- Discovery reports `version: "1.27"` and `aml_version: "1.27"`. Adds the
+  additive abilities `file.patch` (unified diff or ordered edits applied
+  atomically with exact hunk matching), `file.move`, `file.copy`, `text.diff`,
+  `json.query` (bounded path language over JSON/JSON Lines), `json.validate`
+  (bounded schema subset), `csv.write`, `archive.list`, `archive.extract`,
+  `archive.create`, `code.symbols` and `time.calc`. `file.search` adds `context`
+  and `files_only`; `csv.read` adds `columns` and `offset`; `git.inspect` adds
+  `show`, `branches` and `ref`. Chat exposes the read tools with files enabled
+  and the write tools with writes enabled; the IDE exposes them in Ask, Edit and
+  Auto according to their read/write nature and snapshots every touched file.
+  Additive only; existing abilities, routes, events and documents are unchanged.
+
+### 1.26
+
+- Discovery reports `version: "1.26"` and `aml_version: "1.26"`. The published
+  `web.search` schema adds optional domain filters, date-range/recency filters,
+  pagination, sorting, per-domain caps and bounded page-text extraction
+  (`fetch_pages`, `max_page_chars`). Results gain `score`, `rank`, `ref`,
+  `facets`, date-range fields and optional page content/errors. Additive only;
+  existing abilities, routes, events and documents are unchanged.
 
 ### 1.25
 

@@ -73,6 +73,7 @@ CONVERGENCE_WINDOW = 4
 _TOKEN = re.compile(r"[a-z0-9][a-z0-9_./\\-]{1,63}")
 _SPACE = re.compile(r"\s+")
 _PART = re.compile(r"[_./\\-]+")
+_IDENTIFIER = re.compile(r"[^a-z0-9]+")
 _STOPWORDS = frozenset({
     "the", "and", "for", "with", "that", "this", "from", "into", "then", "than",
     "are", "was", "were", "has", "have", "had", "not", "but", "you", "your",
@@ -87,8 +88,11 @@ _STOPWORDS = frozenset({
 
 def _clean(value, limit: int) -> str:
     """One line of untrusted text, whitespace-collapsed and size-capped."""
-    text = _SPACE.sub(" ", str(value or "")).strip()
-    return text[:limit]
+    text = str(value or "")
+    if not (text.isascii() and not any(
+            char in text for char in ("  ", "\t", "\n", "\r", "\f", "\v"))):
+        text = _SPACE.sub(" ", text)
+    return text.strip()[:limit]
 
 
 def _clip(value, limit: int) -> str:
@@ -112,7 +116,7 @@ def _priority(value) -> int:
 
 def _identifier(value, fallback: str = "", limit: int = 24) -> str:
     """Canonical todo id or owner, matching the coordinator's id cleaner."""
-    candidate = re.sub(r"[^a-z0-9]+", "-", str(value or "").lower()).strip("-")
+    candidate = _IDENTIFIER.sub("-", str(value or "").lower()).strip("-")
     return (candidate or fallback)[:limit]
 
 
@@ -170,6 +174,10 @@ class SwarmGraph:
         self._cold: OrderedDict[str, dict] = OrderedDict()
         self._cold_generation = 0
         self._cold_digest_cache: tuple[int, int, int, list[dict]] | None = None
+        # Search rebuilds each node's lowercased haystack only when the graph
+        # revision changes; repeated mission searches reuse the joined text.
+        self._search_cache_key: tuple[int, int] | None = None
+        self._search_haystacks: dict[str, str] = {}
 
     # -- nodes -----------------------------------------------------------
     def add_node(self, kind: str, label, text="", *, author="", round_no=0,
@@ -447,26 +455,35 @@ class SwarmGraph:
                    if kinds else None)
         cap = max(1, min(20, int(limit or 8)))
         with self._lock:
-            active = []
-            for node in self._nodes.values():
-                if allowed is not None and node["kind"] not in allowed:
-                    continue
-                haystack = (f"{node['label']} {node['text']} "
-                            + " ".join(node["anchors"])).lower()
-                matched = sum(1 for term in terms if term in haystack)
-                if matched:
-                    active.append((matched, node["at"], node["id"], False))
-            cold_rows = []
-            if include_cold:
-                for entry in self._cold.values():
-                    node = entry["node"]
+            cache_key = (self._revision, self._cold_generation)
+            if self._search_cache_key != cache_key:
+                self._search_haystacks.clear()
+                self._search_cache_key = cache_key
+            haystacks = self._search_haystacks
+
+            def rows_for(nodes, cold: bool):
+                result = []
+                for node in nodes:
                     if allowed is not None and node["kind"] not in allowed:
                         continue
-                    haystack = (f"{node['label']} {node['text']} "
-                                + " ".join(node["anchors"])).lower()
-                    matched = sum(1 for term in terms if term in haystack)
+                    identifier = node["id"]
+                    haystack = haystacks.get(identifier)
+                    if haystack is None:
+                        haystack = (f"{node['label']} {node['text']} "
+                                    + " ".join(node["anchors"])).lower()
+                        haystacks[identifier] = haystack
+                    matched = 0
+                    for term in terms:
+                        if term in haystack:
+                            matched += 1
                     if matched:
-                        cold_rows.append((matched, node["at"], node["id"], True))
+                        result.append((matched, node["at"], identifier, cold))
+                return result
+
+            active = rows_for(self._nodes.values(), False)
+            cold_rows = rows_for(
+                (entry["node"] for entry in self._cold.values()), True
+            ) if include_cold else []
             # Active hits always rank before archived hits at the same score.
             active.sort(reverse=True)
             cold_rows.sort(reverse=True)

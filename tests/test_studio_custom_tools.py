@@ -166,6 +166,24 @@ def test_private_host_fails_closed_when_dns_cannot_resolve(monkeypatch):
     assert _private_host("http://public.example.test/x") is True
 
 
+def test_http_tool_rechecks_the_connected_peer_for_dns_rebinding(tmp_path, monkeypatch):
+    server = mock_provider({
+        ("GET", "/x"): lambda handler, payload: (200, {"ok": True}),
+    })
+    store = CustomToolStore(tmp_path)
+    with serving(server) as base:
+        store.create({
+            "id": "rebind", "name": "Rebind", "kind": "http",
+            "config": {"url": base + "/x", "method": "GET"},
+        })
+        # Simulate DNS answering with a public address for the pre-check and a
+        # loopback address for the connection itself.
+        monkeypatch.setattr("mariana.studio.custom_tools._private_host", lambda url: False)
+        result, ok = store.execute("custom:rebind", {}, os_access=False)
+        assert ok is False and "Private addresses are blocked" in result["error"]
+        assert server.calls == []
+
+
 def test_http_redirect_revalidates_target_strips_credentials_and_enforces_policy(tmp_path):
     target = mock_provider({("GET", "/final"): lambda handler, payload: (
         200, {"auth": handler.headers.get("Authorization", ""),

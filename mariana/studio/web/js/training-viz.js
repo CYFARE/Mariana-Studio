@@ -195,8 +195,12 @@
     /* metrics: { points: [[stage, step, loss]], validation: [[stage, step, loss]] } */
     update(metrics) {
       const next = metrics && Array.isArray(metrics.points) ? metrics : { points: [], validation: [] };
-      const restarted = next.points.length < this.metrics.points.length;
-      this.metrics = { points: next.points, validation: next.validation || [] };
+      const points = next.points;
+      const validation = next.validation || [];
+      const restarted = points.length < this.metrics.points.length;
+      if (!restarted && samePoints(this.metrics.points, points)
+          && samePoints(this.metrics.validation, validation)) return;
+      this.metrics = { points, validation };
       if (restarted) {
         this.pinned = false;
         this.hover = null;
@@ -206,7 +210,12 @@
 
     stages() {
       const names = [];
-      for (const point of this.metrics.points) if (!names.includes(point[0])) names.push(point[0]);
+      const seen = new Set();
+      for (const point of this.metrics.points) {
+        if (seen.has(point[0])) continue;
+        seen.add(point[0]);
+        names.push(point[0]);
+      }
       return names;
     }
 
@@ -214,7 +223,11 @@
       if (this._seriesSource === this.metrics && this._seriesStage === this.stage) {
         return this._seriesValue;
       }
-      const pick = rows => rows.filter(row => row[0] === this.stage).map(row => [row[1], row[2]]);
+      const pick = rows => {
+        const picked = [];
+        for (const row of rows) if (row[0] === this.stage) picked.push([row[1], row[2]]);
+        return picked;
+      };
       this._seriesSource = this.metrics;
       this._seriesStage = this.stage;
       this._seriesValue = { training: pick(this.metrics.points), validation: pick(this.metrics.validation) };
@@ -567,6 +580,16 @@
   }
 
   /* Headline numbers for the stat tiles next to the chart. */
+  function samePoints(left, right) {
+    if (!left || !right || left.length !== right.length) return false;
+    for (let index = 0; index < left.length; index += 1) {
+      const a = left[index];
+      const b = right[index];
+      if (!a || !b || a[0] !== b[0] || a[1] !== b[1] || a[2] !== b[2]) return false;
+    }
+    return true;
+  }
+
   function summarize(metrics) {
     const latest = (metrics && metrics.latest) || {};
     const values = latest.metrics || {};
@@ -590,10 +613,17 @@
       this.job = null;
       this.chart = new LossChart(document.getElementById(ids.chart));
       this.progress = Studio.ui.progress("Training progress");
+      this.dom = {
+        empty: document.getElementById(ids.empty), content: document.getElementById(ids.content),
+        status: document.getElementById(ids.status), title: document.getElementById(ids.title),
+        stage: document.getElementById(ids.stage), stats: document.getElementById(ids.stats),
+        logs: document.getElementById(ids.logs), pause: document.getElementById(ids.pause),
+        cancel: document.getElementById(ids.cancel), chat: document.getElementById(ids.chat),
+      };
       document.getElementById(ids.progress).append(this.progress);
-      document.getElementById(ids.pause).addEventListener("click", () => this.control("pause"));
-      document.getElementById(ids.cancel).addEventListener("click", () => this.control("cancel"));
-      document.getElementById(ids.chat).addEventListener("click", () => {
+      this.dom.pause.addEventListener("click", () => this.control("pause"));
+      this.dom.cancel.addEventListener("click", () => this.control("cancel"));
+      this.dom.chat.addEventListener("click", () => {
         if (this.job && this.job.checkpoint_ready) Studio.views.go("chat", { model: (this.job.result || {}).model_id || this.job.checkpoint, new: "1" });
       });
       runPanels.add(this);
@@ -620,20 +650,20 @@
 
     update(job) {
       this.job = job;
-      const empty = document.getElementById(this.ids.empty);
-      const content = document.getElementById(this.ids.content);
-      empty.classList.toggle("hidden", Boolean(job));
-      content.classList.toggle("hidden", !job);
+      const dom = this.dom;
+      dom.empty.classList.toggle("hidden", Boolean(job));
+      dom.content.classList.toggle("hidden", !job);
       if (!job) { this.chart.update({ points: [], validation: [] }); return; }
-      document.getElementById(this.ids.status).replaceChildren(Studio.ui.status(job.status));
-      document.getElementById(this.ids.title).textContent = job.title || "Training";
-      document.getElementById(this.ids.stage).textContent = `${job.stage || "Working"}${job.error ? ` · ${job.error}` : ""}`;
+      dom.status.replaceChildren(Studio.ui.status(job.status));
+      const titleText = job.title || "Training";
+      if (dom.title.textContent !== titleText) dom.title.textContent = titleText;
+      const stageText = `${job.stage || "Working"}${job.error ? ` · ${job.error}` : ""}`;
+      if (dom.stage.textContent !== stageText) dom.stage.textContent = stageText;
       const current = job.current_step || 0;
       const total = job.total_steps || 0;
       const percent = total ? 100 * current / total : 0;
       this.progress.update(percent, job.status === "failed" ? "failed" : job.status === "completed" ? "done" : total ? "active" : "indeterminate");
       const summary = summarize(job.metrics || {});
-      const stats = document.getElementById(this.ids.stats);
       /* The tiles are stable nodes: mutate their values instead of rebuilding
          four elements on every progress poll. */
       if (!this.statNodes) {
@@ -643,18 +673,19 @@
           Studio.ui.stat({ compact: true, label: "Best loss", value: "" }),
           Studio.ui.stat({ compact: true, label: "Throughput", value: "" }),
         ];
-        Studio.clear(stats).append(...this.statNodes);
+        this.statValues = this.statNodes.map(node => node.querySelector(".stat-value"));
+        Studio.clear(dom.stats).append(...this.statNodes);
       }
       const values = [
         `${format.number(current)} / ${total ? format.number(total) : "—"}`,
         summary.loss, summary.best, summary.throughput,
       ];
-      this.statNodes.forEach((node, index) => {
-        const value = node.querySelector(".stat-value");
+      for (let index = 0; index < this.statValues.length; index += 1) {
+        const value = this.statValues[index];
         if (value && value.textContent !== values[index]) value.textContent = values[index];
-      });
+      }
       this.chart.update(job.metrics || { points: [], validation: [] });
-      const logs = document.getElementById(this.ids.logs);
+      const logs = dom.logs;
       const lines = job.logs || [];
       const lastLine = lines.length ? lines[lines.length - 1] : "";
       /* Logs only grow within a job: skip the join and the text replacement when
@@ -667,10 +698,10 @@
         logs.textContent = lines.join("\n");
         if (atBottom) logs.scrollTop = logs.scrollHeight;
       }
-      const active = ["preparing", "running"].includes(job.status);
-      document.getElementById(this.ids.pause).disabled = !active || job.pause_requested;
-      document.getElementById(this.ids.cancel).disabled = !active || job.cancel_requested;
-      document.getElementById(this.ids.chat).disabled = !job.checkpoint_ready;
+      const active = job.status === "preparing" || job.status === "running";
+      dom.pause.disabled = !active || job.pause_requested;
+      dom.cancel.disabled = !active || job.cancel_requested;
+      dom.chat.disabled = !job.checkpoint_ready;
       Studio.emit("training", job);
     }
   }

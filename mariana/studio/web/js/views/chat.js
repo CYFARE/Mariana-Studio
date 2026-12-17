@@ -73,6 +73,8 @@
   }
 
   let layout = null;
+  let messageCache = new WeakMap();
+  let messageCacheDoc = null;
 
   const state = {
     chats: [],
@@ -485,11 +487,17 @@
     liveClock = 0;
   }
 
-  function liveContentFor(message) {
+  function messageArticle(message) {
+    const cached = messageCache.get(message);
+    if (cached && cached.element && cached.element.isConnected) return cached.element;
     if (!state.doc) return null;
     const index = state.doc.messages.indexOf(message);
-    if (index < 0) return null;
-    const article = $("chat-messages").children[index];
+    return index < 0 ? null : $("chat-messages").children[index] || null;
+  }
+
+  function liveContentFor(message) {
+    if (!state.doc) return null;
+    const article = messageArticle(message);
     return article ? article.querySelector(".message-content") : null;
   }
 
@@ -835,12 +843,34 @@
     return parts.join("\n\n");
   }
 
-  function messagePromptParts(message) {
+  const messagePromptCache = new WeakMap();
+
+  function promptPartsFor(message) {
     const body = String(message.content || "");
+    const attachments = message.attachments;
+    const count = attachments ? attachments.length : 0;
+    const role = message.role;
+    const cached = messagePromptCache.get(message);
+    if (cached && cached.body === body && cached.error === message.error
+        && cached.attachments === attachments && cached.count === count
+        && cached.role === role) {
+      return cached;
+    }
     // An error message that replaced the whole reply is not an assistant turn.
     const usable = message.error && body === message.error ? "" : body;
-    const extra = attachmentPrompt(message.attachments);
-    return { extra, prompt: extra && usable ? `${extra}\n\n${usable}` : extra || usable };
+    const extra = attachmentPrompt(attachments);
+    const entry = {
+      body, error: message.error, attachments, count, role, extra,
+      prompt: extra && usable ? `${extra}\n\n${usable}` : extra || usable,
+      unit: "", estimate: 0, extraUnit: "", extraEstimate: 0,
+    };
+    messagePromptCache.set(message, entry);
+    return entry;
+  }
+
+  function messagePromptParts(message) {
+    const entry = promptPartsFor(message);
+    return { extra: entry.extra, prompt: entry.prompt };
   }
 
   function messagePrompt(message) {
@@ -849,16 +879,18 @@
 
   function outgoingMessages(target = state.doc) {
     const messages = target ? target.messages : state.doc ? state.doc.messages : [];
-    return messages
-      .filter(message => !message.pending && message.role !== "system")
-      .map(message => {
-        const entry = { role: message.role, content: messagePrompt(message) };
-        if (message.role === "assistant" && message.reasoning) {
-          entry.reasoning_content = message.reasoning;
-        }
-        return entry;
-      })
-      .filter(message => message.content);
+    const result = [];
+    for (const message of messages) {
+      if (message.pending || message.role === "system") continue;
+      const content = messagePrompt(message);
+      if (!content) continue;
+      const entry = { role: message.role, content };
+      if (message.role === "assistant" && message.reasoning) {
+        entry.reasoning_content = message.reasoning;
+      }
+      result.push(entry);
+    }
+    return result;
   }
 
   function removeMessage(index) {
@@ -1068,9 +1100,6 @@
     return article;
   }
 
-  let messageCache = new WeakMap();
-  let messageCacheDoc = null;
-
   function messageMetrics(message) {
     return [
       message.tokens_per_second ? Number(message.tokens_per_second).toFixed(1) : "",
@@ -1104,12 +1133,29 @@
     return String(output).length;
   }
 
+  const toolKeyCache = new WeakMap();
+  const toolRevisions = new WeakMap();
+
+  function touchTools(activity) {
+    if (!activity || typeof activity !== "object") return;
+    toolRevisions.set(activity, (toolRevisions.get(activity) || 0) + 1);
+  }
+
   function toolsKey(message) {
     if (!message.tools) return "";
     const activity = normaliseToolActivity(message.tools);
-    const calls = activity.calls.map(call =>
-      `${call.id || ""}:${call.tool || ""}:${call.pending ? 1 : call.ok === false ? 2 : 3}:${call.error || ""}:${toolOutputKey(call.output)}:${call.attempts || 0}:${call.cached ? 1 : 0}`).join("|");
-    return `${calls}#${activity.changed_files.join(",")}#${activity.rounds || 0}/${activity.limit || 0}`;
+    const revision = toolRevisions.get(activity) || 0;
+    const cached = toolKeyCache.get(activity);
+    if (cached && cached.revision === revision) return cached.key;
+    let calls = "";
+    for (let index = 0; index < activity.calls.length; index += 1) {
+      const call = activity.calls[index];
+      if (index) calls += "|";
+      calls += `${call.id || ""}:${call.tool || ""}:${call.pending ? 1 : call.ok === false ? 2 : 3}:${call.error || ""}:${toolOutputKey(call.output)}:${call.attempts || 0}:${call.cached ? 1 : 0}`;
+    }
+    const key = `${calls}#${activity.changed_files.join(",")}#${activity.rounds || 0}/${activity.limit || 0}`;
+    toolKeyCache.set(activity, { revision, key });
+    return key;
   }
 
   function actionsKey(message, index) {
@@ -1291,12 +1337,20 @@
       ({ history, sent, attachmentTokens, attachments, systemTokens } = cache);
     } else {
       for (const message of messages) {
-        const { extra, prompt } = messagePromptParts(message);
-        if (!prompt) continue;
-        history += Studio.tokens.estimate(`${prompt}\n${message.role}`, context.unit) + 4;
+        const parts = promptPartsFor(message);
+        if (!parts.prompt) continue;
+        if (parts.unit !== context.unit) {
+          parts.unit = context.unit;
+          parts.estimate = Studio.tokens.estimate(`${parts.prompt}\n${message.role}`, context.unit) + 4;
+        }
+        history += parts.estimate;
         sent += 1;
-        if (extra) {
-          attachmentTokens += Studio.tokens.estimate(extra, context.unit);
+        if (parts.extra) {
+          if (parts.extraUnit !== context.unit) {
+            parts.extraUnit = context.unit;
+            parts.extraEstimate = Studio.tokens.estimate(parts.extra, context.unit);
+          }
+          attachmentTokens += parts.extraEstimate;
           attachments += (message.attachments || []).length;
         }
       }
@@ -2122,6 +2176,8 @@
     } else if (Array.isArray(event.changed_files)) {
       activity.changed_files = event.changed_files.slice();
     }
+    touchTools(activity);
+    if (message.tools !== activity) touchTools(message.tools);
   }
 
   function toolDetail(call) {
@@ -2242,8 +2298,7 @@
 
   function paintSwarmCard(message) {
     if (!message || !state.doc || !message.swarm) return;
-    const index = state.doc.messages.indexOf(message);
-    const article = index < 0 ? null : $("chat-messages").children[index];
+    const article = messageArticle(message);
     const holder = article ? article.querySelector(".message-swarm") : null;
     if (!holder) return;
     const active = document.activeElement && holder.contains(document.activeElement)
@@ -2603,6 +2658,7 @@
           call.ok = false;
           call.error = call.error || "Stopped before this call finished.";
         }
+        touchTools(assistant.tools);
       }
       endLive(assistant);
       cancelLiveReply();

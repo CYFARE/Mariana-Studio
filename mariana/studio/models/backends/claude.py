@@ -39,6 +39,11 @@ FALLBACK_MODELS = frozenset({
     "claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-5", "claude-opus-5",
     "claude-sonnet-5-5",
 })
+STOP_REASONS = {
+    "end_turn": "stop", "stop_sequence": "stop",
+    "max_tokens": "length", "model_context_window_exceeded": "length",
+    "pause_turn": "stop",
+}
 
 
 def _sdk():
@@ -156,6 +161,22 @@ def _friendly(anthropic, error) -> Exception:
     return error
 
 
+def _finish_reason(stop: str) -> str:
+    return STOP_REASONS.get(stop, stop or "stop")
+
+
+def _stop_notice(stop: str) -> str:
+    if stop == "max_tokens":
+        return ("The reply stopped at the max-tokens limit. Thinking counts toward that limit; "
+                "raise Max tokens to let the model finish.")
+    if stop == "model_context_window_exceeded":
+        return ("The conversation reached the model's context window. Shorten or compact "
+                "the chat, or start a new one.")
+    if stop == "pause_turn":
+        return "The model paused mid-turn; ask it to continue."
+    return ""
+
+
 def _refusal_notice(message) -> str:
     details = getattr(message, "stop_details", None)
     category = getattr(details, "category", None)
@@ -230,7 +251,8 @@ def stream(gateway, entry, request):
     token = ""
     if endpoint.get("auth") == "oauth":
         provider = endpoint.get("auth_provider") or endpoint.get("provider") or "anthropic"
-        token = gateway.auth.access_token(provider)
+        resolver = getattr(gateway, "_oauth_token", None)
+        token = resolver(endpoint) if callable(resolver) else gateway.auth.access_token(provider)
     client = client_for(endpoint, token=token)
     attempts = [True, False] if use_fallback else [False]
     final = None
@@ -289,19 +311,18 @@ def stream(gateway, entry, request):
         counts["cached_tokens"] = cached
     if written:
         counts["cache_write_tokens"] = written
+    stop = final.stop_reason or "stop"
     result = {
         "usage": counts,
         "prompt_format": "anthropic-messages",
-        "finish_reason": {"end_turn": "stop", "max_tokens": "length"}.get(
-            final.stop_reason, final.stop_reason or "stop"),
+        "finish_reason": _finish_reason(stop),
     }
-    if final.stop_reason == "refusal":
+    if stop == "refusal":
         result["notice"] = _refusal_notice(final)
-    elif final.stop_reason == "max_tokens":
-        result["notice"] = (
-            "The reply stopped at the max-tokens limit. Thinking counts toward that limit; "
-            "raise Max tokens to let the model finish."
-        )
+    else:
+        notice = _stop_notice(stop)
+        if notice:
+            result["notice"] = notice
     if _served_by_fallback(final) and final.stop_reason != "refusal":
         result["served_by"] = final.model
         result["notice"] = f"{model} declined this request; {final.model} answered instead."

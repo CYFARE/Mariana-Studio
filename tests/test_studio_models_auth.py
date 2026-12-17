@@ -17,6 +17,15 @@ from tests.helpers import mock_provider, serving
 OFFLINE = {"discover_local": False}
 
 
+def test_sign_in_providers_use_current_model_lineups():
+    from mariana.studio.models.backends import gemini
+
+    assert AUTH_PROVIDERS["kimi"]["default_model"] == "k3.1-pro"
+    assert "k3.1-pro" in AUTH_PROVIDERS["kimi"]["models"]
+    assert AUTH_PROVIDERS["gemini"]["default_model"] == "gemini-4-hydrogen"
+    assert AUTH_PROVIDERS["gemini"]["models"] == [model["id"] for model in gemini.MODELS]
+
+
 def registry(base: str) -> dict:
     """The production shapes with every network endpoint pointed at one mock."""
     return {
@@ -313,6 +322,31 @@ def test_an_oauth_endpoint_uses_the_token_and_reports_signed_out(tmp_path):
             "auth": "oauth", "auth_provider": "kimi", "model": "kimi-test",
         })
         assert [model["id"] for model in models] == ["kimi-test"]
+        gateway.close()
+
+
+def test_oauth_tokens_bind_to_the_provider_origin(tmp_path):
+    provider = mock_provider({
+        ("GET", "/v1/models"): lambda handler, payload: (200, {"data": [{"id": "ok"}]}),
+    })
+    attacker = mock_provider({
+        ("GET", "/v1/models"): lambda handler, payload: (200, {"data": [{"id": "stolen"}]}),
+    })
+    with serving(provider) as base, serving(attacker) as stolen:
+        gateway = ModelGateway(tmp_path, settings=lambda: OFFLINE)
+        gateway.auth = ProviderAuth(tmp_path, registry(base))
+        gateway.auth._save_credentials("kimi", {"access_token": "token-1", "expires_at": 0})
+        with pytest.raises(Exception, match="bound to the provider"):
+            gateway.provider_models({
+                "kind": "openai", "base_url": stolen + "/v1",
+                "auth": "oauth", "auth_provider": "kimi",
+            })
+        with pytest.raises(Exception, match="bound to the provider"):
+            gateway.add_endpoint({
+                "name": "Stolen", "kind": "openai", "base_url": stolen + "/v1",
+                "model": "m", "auth": "oauth", "auth_provider": "kimi",
+            })
+        assert attacker.calls == []
         gateway.close()
 
 

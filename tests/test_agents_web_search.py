@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import threading
 import urllib.parse
+from datetime import date, datetime, timedelta, timezone
+from email.utils import format_datetime
 
 import pytest
 
@@ -44,6 +46,12 @@ DDG_JSON = json.dumps({
     "RelatedTopics": [{"Text": "Topic title - Topic details",
                        "FirstURL": "https://topic.example.com/"}],
 })
+
+OTHER_RSS = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Other feed</title>
+<item><title>Domain story</title><link>https://news.example.net/item</link>
+<description>A story on the allowed domain.</description></item>
+</channel></rss>"""
 
 ARXIV_ATOM = """<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
@@ -337,19 +345,26 @@ def test_web_search_ability_uses_the_guarded_http_fetcher_and_normalises_inputs(
     assert normalised["limit"] == 5 and normalised["timeout"] == 20
 
 
-def test_web_search_is_published_in_aml_1_22():
-    assert AML_VERSION == "1.25"
+def test_web_search_is_published_in_aml_1_26():
+    assert AML_VERSION == "1.27"
     meta = ABILITY_TYPES["web.search"]
     assert meta["config"]["include_summary"] is True
     assert meta["config"]["region"] == "IN"
+    assert meta["config"]["fetch_pages"] == 0
+    assert meta["config"]["max_page_chars"] == 4000
     keys = {field["key"] for field in meta["params"]}
     assert {"query", "scope", "source", "url", "region", "language", "limit",
-            "date", "include_summary", "timeout"} <= keys
+            "date", "since", "until", "recency", "domains", "exclude_domains",
+            "offset", "sort", "max_per_domain", "fetch_pages", "max_page_chars",
+            "include_summary", "timeout"} <= keys
     source = next(field for field in meta["params"] if field["key"] == "source")
     values = {value for value, _label in source["options"]}
     assert {"auto", "web", "news", "arxiv", "the_hindu", "india", "academic",
             "developer", "custom"} <= values
     assert len(values) == len(source["options"])
+    sort = next(field for field in meta["params"] if field["key"] == "sort")
+    assert {value for value, _label in sort["options"]} == {
+        "provider", "relevance", "newest"}
 
 
 def test_web_search_requires_a_query_and_respects_permissions(tmp_path):
@@ -714,3 +729,321 @@ def test_malformed_provider_payload_names_the_provider():
     ])
     with pytest.raises(WebSearchError, match="No web search results"):
         run_web_search({"query": "quantum", "source": "crossref"}, fetch)
+
+
+def test_html_to_text_handles_skipped_raw_text_and_malformed_markup():
+    cases = {
+        "<p>Hello <b>world</b></p><script>if (a < b) x();</script>": "Hello world",
+        "<style>p{color:red}</style><div>visible &amp; text</div>": "visible & text",
+        "<head><title>Hidden</title></head><body>Shown</body>": "Shown",
+        "<svg><path d='x'/></svg><p>After</p>": "After",
+        "<xmp><b>literal</b></xmp>": "<b>literal</b>",
+        "<textarea>a &amp; b</textarea>": "a & b",
+        "<iframe><b>ignored</b></iframe>Visible": "Visible",
+        "<!-- comment --><p>Text</p>": "Text",
+        "a < b > c and <3 stay text": "a < b > c and <3 stay text",
+        "<p>block</p><p>lines</p>": "block\nlines",
+    }
+    for document, expected in cases.items():
+        assert web_search.html_to_text(document) == expected, document
+
+
+def test_domain_filters_include_exclude_and_drive_provider_fallback():
+    fetch, _ = fetcher_for([
+        ("bing.com/search", {"ok": True, "body": WEB_RSS.decode("utf-8")}),
+    ])
+    included = run_web_search(
+        {"query": "story", "source": "bing",
+         "domains": "https://www.example.org/path"}, fetch)
+    assert included["domains"] == ["example.org"]
+    assert [item["url"] for item in included["results"]] == [
+        "https://example.org/other"]
+
+    excluded = run_web_search(
+        {"query": "story", "source": "bing", "exclude_domains": "www.example.com"},
+        fetch)
+    assert [item["url"] for item in excluded["results"]] == [
+        "https://example.org/other"]
+
+    fetch, calls = fetcher_for([
+        ("bing.com/search", {"ok": True, "body": WEB_RSS.decode("utf-8")}),
+        ("api.duckduckgo.com", {"ok": True, "body": DDG_JSON}),
+        ("mojeek.com/search", {"ok": True, "body": OTHER_RSS.decode("utf-8")}),
+    ])
+    result = run_web_search(
+        {"query": "story", "scope": "web", "domains": "news.example.net"}, fetch)
+    assert result["providers_used"] == ["mojeek"]
+    assert [item["url"] for item in result["results"]] == [
+        "https://news.example.net/item"]
+    assert "bing: no results matched the domain filter" in result["fallbacks"]
+    assert "duckduckgo: no results matched the domain filter" in result["fallbacks"]
+    assert len(calls) == 3
+
+    with pytest.raises(WebSearchError, match="Invalid domain filter"):
+        run_web_search({"query": "story", "domains": "bad domain!"},
+                       lambda *_: None, dry_run=True)
+
+
+def test_domain_filters_add_operators_only_for_engines_that_support_them():
+    engine = run_web_search({
+        "query": "quantum computing", "source": "bing",
+        "domains": "arxiv.org, nature.com", "exclude_domains": "spam.example",
+    }, lambda *_: None, dry_run=True)
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(engine["url"]).query)["q"][0]
+    assert query == (
+        "quantum computing site:arxiv.org site:nature.com -site:spam.example")
+
+    encyclopedia = run_web_search({
+        "query": "quantum computing", "source": "wikipedia", "domains": "arxiv.org",
+    }, lambda *_: None, dry_run=True)
+    search = urllib.parse.parse_qs(
+        urllib.parse.urlsplit(encyclopedia["url"]).query)["srsearch"][0]
+    assert search == "quantum computing"
+
+
+def test_date_range_filters_validate_and_report_mismatches():
+    fetch, _ = fetcher_for([
+        ("news.google.com", {"ok": True, "body": NEWS_RSS.decode("utf-8")}),
+    ])
+    since = run_web_search(
+        {"query": "budget", "scope": "news", "since": "2026-11-21"}, fetch)
+    assert since["requested_since"] == "2026-11-21"
+    assert since["date_range_matched"] is True
+    assert since["count"] == 1
+    assert since["results"][0]["title"] == "Rain expected in the north"
+
+    until = run_web_search(
+        {"query": "budget", "scope": "news", "until": "2026-11-20"}, fetch)
+    assert until["count"] == 1
+    assert until["results"][0]["title"] == "Budget passes after debate"
+
+    missed = run_web_search(
+        {"query": "budget", "scope": "news", "since": "2026-12-01"}, fetch)
+    assert missed["date_range_matched"] is False
+    assert missed["count"] == 2
+    assert "No items matched the date range since 2026-12-01" in missed["note"]
+    assert "2026-11-21" in missed["note"]
+
+    for params, message in [
+        ({"query": "budget", "since": "not-a-date"}, "since must be a date"),
+        ({"query": "budget", "since": "2026-11-21", "until": "2026-11-20"},
+         "since must be on or before until"),
+        ({"query": "budget", "recency": "soon"}, "recency must be a duration"),
+        ({"query": "budget", "sort": "random"}, "sort must be provider"),
+    ]:
+        with pytest.raises(WebSearchError, match=message):
+            run_web_search(params, lambda *_: None, dry_run=True)
+
+
+def test_recency_filters_relative_to_today():
+    now = datetime.now(timezone.utc)
+    recent = format_datetime(now - timedelta(days=1))
+    old = format_datetime(now - timedelta(days=40))
+    feed = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<rss version="2.0"><channel><title>Recency feed</title>'
+        f'<item><title>Budget recent</title><link>https://example.com/recent</link>'
+        f'<pubDate>{recent}</pubDate></item>'
+        f'<item><title>Budget old</title><link>https://example.com/old</link>'
+        f'<pubDate>{old}</pubDate></item></channel></rss>')
+    fetch, _ = fetcher_for([
+        ("news.google.com", {"ok": True, "body": feed}),
+    ])
+    result = run_web_search(
+        {"query": "budget", "scope": "news", "recency": "7d"}, fetch)
+    assert result["recency"] == "7d"
+    cutoff = date.fromisoformat(result["requested_since"])
+    expected = (now - timedelta(days=7)).date()
+    assert cutoff in {expected - timedelta(days=1), expected,
+                      expected + timedelta(days=1)}
+    assert result["date_range_matched"] is True
+    assert [item["url"] for item in result["results"]] == ["https://example.com/recent"]
+
+
+def test_ranking_pagination_facets_and_per_domain_cap():
+    hits = [
+        {"objectID": "1", "title": "Quantum computing overview",
+         "url": "https://a.example.com/one", "story_text": "quantum computing",
+         "created_at": "2026-11-21T00:00:00Z"},
+        {"objectID": "2", "title": "Quantum guide",
+         "url": "https://a.example.com/two", "story_text": "computing notes",
+         "created_at": "2026-11-20T00:00:00Z"},
+        {"objectID": "3", "title": "Computing news",
+         "url": "https://b.example.org/three", "story_text": "quantum mentions",
+         "created_at": "2026-11-22T00:00:00Z"},
+        {"objectID": "4", "title": "Other story",
+         "url": "https://c.example.net/four", "story_text": "nothing",
+         "created_at": "2026-11-19T00:00:00Z"},
+    ]
+    hn_fetch, _ = fetcher_for([
+        ("hn.algolia.com", {"ok": True, "body": json.dumps({"hits": hits})}),
+    ])
+    result = run_web_search({
+        "query": "quantum computing", "source": "hackernews",
+        "sort": "relevance", "offset": 1, "limit": 2,
+    }, hn_fetch)
+    assert result["total"] == 4 and result["count"] == 2
+    assert result["truncated"] is True and result["offset"] == 1
+    assert result["sort"] == "relevance"
+    assert [item["title"] for item in result["results"]] == [
+        "Quantum guide", "Computing news"]
+    assert [item["rank"] for item in result["results"]] == [2, 3]
+    assert [item["ref"] for item in result["results"]] == ["r2", "r3"]
+    assert result["results"][0]["score"] == 4.0
+    assert result["results"][1]["score"] == 4.0
+    assert result["facets"]["kinds"] == {"web": 4}
+    assert result["facets"]["domains"] == {
+        "a.example.com": 2, "b.example.org": 1, "c.example.net": 1}
+
+    capped = run_web_search({
+        "query": "quantum computing", "source": "hackernews", "max_per_domain": 1,
+    }, hn_fetch)
+    assert capped["total"] == 3 and capped["max_per_domain"] == 1
+    assert [item["url"] for item in capped["results"]] == [
+        "https://a.example.com/one", "https://b.example.org/three",
+        "https://c.example.net/four"]
+    assert capped["results"][0]["score"] == 8.0
+
+    news_fetch, _ = fetcher_for([
+        ("news.google.com", {"ok": True, "body": NEWS_RSS.decode("utf-8")}),
+    ])
+    newest = run_web_search(
+        {"query": "budget", "scope": "news", "sort": "newest"}, news_fetch)
+    assert [item["title"] for item in newest["results"]] == [
+        "Rain expected in the north", "Budget passes after debate"]
+    default = run_web_search({"query": "budget", "scope": "news"}, news_fetch)
+    assert [item["title"] for item in default["results"]] == [
+        "Budget passes after debate", "Rain expected in the north"]
+
+
+def test_fetch_pages_reads_top_results_and_reports_failures():
+    hits = [
+        {"objectID": "1", "title": "Quantum page",
+         "url": "https://pages.example/html", "story_text": "quantum"},
+        {"objectID": "2", "title": "Quantum broken",
+         "url": "https://pages.example/fail", "story_text": "quantum"},
+        {"objectID": "3", "title": "Quantum binary",
+         "url": "https://pages.example/bin", "story_text": "quantum"},
+        {"objectID": "4", "title": "Quantum plain",
+         "url": "https://pages.example/plain", "story_text": "quantum"},
+    ]
+    fetch, calls = fetcher_for([
+        ("hn.algolia.com", {"ok": True, "body": json.dumps({"hits": hits})}),
+        ("pages.example/html", {
+            "ok": True, "headers": {"Content-Type": "text/html; charset=utf-8"},
+            "body": ("<html><body><h1>Quantum</h1><script>evil()</script>"
+                     "<p>Readable quantum text &amp; more.</p></body></html>")}),
+        ("pages.example/fail", {"ok": False, "status": 500, "error": "HTTP 500"}),
+        ("pages.example/bin", {
+            "ok": True, "headers": {"Content-Type": "application/pdf"},
+            "body": "%PDF-1.4"}),
+        ("pages.example/plain", {
+            "ok": True, "headers": {"Content-Type": "text/plain"},
+            "body": "Plain quantum content"}),
+    ])
+    result = run_web_search({
+        "query": "quantum", "source": "hackernews", "fetch_pages": 2,
+        "max_page_chars": 1000,
+    }, fetch)
+    first = result["results"][0]
+    assert "Readable quantum text & more." in first["content"]
+    assert "evil()" not in first["content"]
+    assert first["content_chars"] == len(first["content"])
+    assert first["content_truncated"] is False
+    assert result["pages_requested"] == 2 and result["pages_fetched"] == 1
+    assert result["results"][1]["content_error"] == "HTTP 500"
+    assert result["page_failures"] == ["https://pages.example/fail: HTTP 500"]
+    assert "page_failures" in result["note"]
+    assert len(calls) == 3
+    assert all(timeout == 15.0 and allow_private is False
+               for _, timeout, allow_private in calls)
+
+    long_html = "<!DOCTYPE html><html><body><p>" + "quantum " * 80 + "</p></body></html>"
+    fetch, _ = fetcher_for([
+        ("hn.algolia.com", {"ok": True, "body": json.dumps({"hits": hits})}),
+        ("pages.example/html", {"ok": True, "body": long_html}),
+        ("pages.example/fail", {"ok": True, "body": "ok"}),
+        ("pages.example/bin", {
+            "ok": True, "headers": {"Content-Type": "application/pdf"},
+            "body": "%PDF-1.4"}),
+        ("pages.example/plain", {
+            "ok": True, "headers": {"Content-Type": "text/plain"},
+            "body": "Plain quantum content"}),
+    ])
+    bounded = run_web_search({
+        "query": "quantum", "source": "hackernews", "fetch_pages": 4,
+        "max_page_chars": 200,
+    }, fetch)
+    html_item, ok_item, bin_item, plain_item = bounded["results"]
+    assert html_item["content_truncated"] is True
+    assert html_item["content"].endswith("…") and len(html_item["content"]) <= 201
+    assert html_item["content_type"] == "text/html"
+    assert ok_item["content"] == "ok"
+    assert bin_item["content_error"] == "unsupported content type application/pdf"
+    assert plain_item["content"] == "Plain quantum content"
+    assert plain_item["content_truncated"] is False
+    assert bounded["pages_fetched"] == 3 and len(bounded["page_failures"]) == 1
+
+
+def test_web_search_new_options_normalise_and_validate():
+    normalised = normalise_tool_arguments("web.search", {
+        "q": "quantum", "site": "example.org, arxiv.org",
+        "exclude_sites": "spam.example", "after": "2026-11-01",
+        "before": "2026-11-30", "freshness": "7d", "skip": "2",
+        "order_by": "relevance", "per_domain": "2", "pages": "3",
+        "page_chars": "1200",
+    })
+    assert normalised["domains"] == "example.org, arxiv.org"
+    assert normalised["exclude_domains"] == "spam.example"
+    assert normalised["since"] == "2026-11-01"
+    assert normalised["until"] == "2026-11-30"
+    assert normalised["recency"] == "7d"
+    assert normalised["offset"] == 2 and normalised["max_per_domain"] == 2
+    assert normalised["sort"] == "relevance"
+    assert normalised["fetch_pages"] == 3
+    assert normalised["max_page_chars"] == 1200
+
+    listed = normalise_tool_arguments("web.search", {
+        "query": "quantum", "domains": '[\"example.org\", \"arxiv.org\"]',
+    })
+    assert listed["domains"] == ["example.org", "arxiv.org"]
+    result = run_web_search(
+        {"query": "quantum", **listed}, lambda *_: None, dry_run=True)
+    assert result["domains"] == ["example.org", "arxiv.org"]
+
+
+def test_web_search_ability_fetches_result_pages_through_the_guarded_fetcher(tmp_path):
+    base = {"url": ""}
+
+    def feed(handler, payload):
+        body = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<rss version="2.0"><channel><title>Local feed</title>'
+            f'<item><title>Budget story</title><link>{base["url"]}/page</link>'
+            '<description>budget details</description></item>'
+            '</channel></rss>')
+        return 200, body.encode("utf-8"), {
+            "Content-Type": "application/rss+xml"}
+
+    def page(handler, payload):
+        return 200, ("<html><body><h1>Budget</h1>"
+                     "<p>Page budget body.</p></body></html>").encode("utf-8"), {
+            "Content-Type": "text/html"}
+
+    provider = mock_provider({
+        ("GET", "/feed.xml"): feed,
+        ("GET", "/page"): page,
+    })
+    with serving(provider) as url:
+        base["url"] = url
+        result = execute_ability(
+            {"id": "search", "type": "web.search",
+             "config": {"allow_private": True, "fetch_pages": 1,
+                        "max_page_chars": 500}},
+            {"query": "budget", "url": url + "/feed.xml", "source": "custom"},
+            {"agent": {"id": "test"}}, tmp_path,
+        )
+    assert result["pages_fetched"] == 1
+    assert result["pages_requested"] == 1
+    assert "Page budget body." in result["results"][0]["content"]
+    assert result["results"][0]["content_type"] == "text/html"

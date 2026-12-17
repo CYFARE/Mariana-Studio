@@ -12,6 +12,7 @@ failures print one ``ERROR: <what to do>`` line and exit with status 1.
 from __future__ import annotations
 
 import argparse
+import importlib
 import importlib.util
 import json
 import math
@@ -24,18 +25,61 @@ import weakref
 from datetime import datetime
 from pathlib import Path
 
-import torch
-import torch.nn.functional as F
-from torch import nn
-
 from . import memory
 from ...memory import (MemoryPressureError, check as check_host_memory,
                        snapshot as host_memory)
-from .dataset import (
-    IGNORE_INDEX, ExampleBuilder, collate, encode_chat, iter_batches, iter_chat_examples,
-    iter_text_blocks, split_examples,
-)
-from .lora import count_parameters, inject_lora, load_adapter, merge_adapter, save_adapter
+from ...optim import adamw
+
+
+class _LazyModule:
+    """Import a module on first attribute access so CLI preflight stays fast."""
+
+    def __init__(self, name: str):
+        self._name = name
+        self._module = None
+
+    def _load(self):
+        if self._module is None:
+            self._module = importlib.import_module(self._name)
+        return self._module
+
+    def __getattr__(self, attribute: str):
+        return getattr(self._load(), attribute)
+
+
+class _LazyAttribute:
+    """Resolve an attribute lazily, caching it after the first access."""
+
+    def __init__(self, owner, name: str):
+        self._owner = owner
+        self._name = name
+        self._value = None
+
+    def _load(self):
+        if self._value is None:
+            self._value = getattr(self._owner, self._name)
+        return self._value
+
+    def __getattr__(self, attribute: str):
+        return getattr(self._load(), attribute)
+
+
+torch = _LazyModule("torch")
+nn = _LazyAttribute(torch, "nn")
+
+
+def collate(*args, **kwargs):
+    """Delegate to :mod:`dataset` while keeping ``trainer.collate`` patchable."""
+    from .dataset import collate as implementation
+
+    return implementation(*args, **kwargs)
+
+
+def split_examples(*args, **kwargs):
+    """Delegate to :mod:`dataset` while keeping ``trainer.split_examples`` patchable."""
+    from .dataset import split_examples as implementation
+
+    return implementation(*args, **kwargs)
 
 METADATA_NAME = "mariana-finetune.json"
 METHODS = ("lora", "full", "last_layers")
@@ -327,6 +371,10 @@ def unfreeze_last_layers(model: nn.Module, count: int) -> int:
 
 def build_examples(tokenizer, config: dict):
     """Tokenize data into a compact store, streaming instead of loading it twice."""
+    from .dataset import (
+        ExampleBuilder, encode_chat, iter_chat_examples, iter_text_blocks,
+    )
+
     data = config["data"]
     block_size = config["block_size"]
     builder = ExampleBuilder(config["max_tokens"], config["max_examples"])
@@ -403,6 +451,8 @@ def _chunked_loss(model, base, head, batch: dict, autocast: bool, device,
         hidden = output[0]
     if not torch.is_tensor(hidden) or hidden.ndim != 3:
         raise TypeError("the backbone did not return a hidden-state tensor")
+    from .dataset import IGNORE_INDEX
+
     hidden = hidden[:, :-1]
     targets = batch["labels"][:, 1:]
     supervised = int((targets != IGNORE_INDEX).sum())
@@ -416,7 +466,8 @@ def _chunked_loss(model, base, head, batch: dict, autocast: bool, device,
             part = head(hidden[:, start:start + chunk])
         part = part.float().reshape(-1, part.shape[-1])
         target = targets[:, start:start + chunk].reshape(-1)
-        total = total + F.cross_entropy(part, target, ignore_index=IGNORE_INDEX, reduction="sum")
+        total = total + torch.nn.functional.cross_entropy(
+            part, target, ignore_index=IGNORE_INDEX, reduction="sum")
     return total / supervised, supervised
 
 
@@ -424,6 +475,8 @@ def _full_logits_loss(model, batch: dict, autocast: bool, device,
                       autocast_dtype: torch.dtype,
                       chunk_tokens: int) -> tuple[torch.Tensor, int]:
     """Portable loss for models that need their own forward (softcaps, wrappers)."""
+    from .dataset import IGNORE_INDEX
+
     with torch.autocast(device_type=device.type, dtype=autocast_dtype, enabled=autocast):
         logits = model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"]).logits
     logits = logits[:, :-1]
@@ -437,12 +490,13 @@ def _full_logits_loss(model, batch: dict, autocast: bool, device,
     for start in range(0, positions, chunk):
         part = logits[:, start:start + chunk].float().reshape(-1, logits.shape[-1])
         target = targets[:, start:start + chunk].reshape(-1)
-        total = total + F.cross_entropy(part, target, ignore_index=IGNORE_INDEX, reduction="sum")
+        total = total + torch.nn.functional.cross_entropy(
+            part, target, ignore_index=IGNORE_INDEX, reduction="sum")
     return total / supervised, supervised
 
 
 def compute_loss(model, batch: dict, autocast: bool, device,
-                 autocast_dtype: torch.dtype = torch.bfloat16,
+                 autocast_dtype: torch.dtype | None = None,
                  chunk_tokens: int = 256, chunked: bool | None = None) -> tuple[torch.Tensor, int]:
     """Next-token cross-entropy in float32, computed one slice at a time.
 
@@ -452,6 +506,8 @@ def compute_loss(model, batch: dict, autocast: bool, device,
     its own logit transform (softcap, scale, multimodal wrapper) keeps the
     portable full-logits path, as does any failure in the fast path.
     """
+    if autocast_dtype is None:
+        autocast_dtype = torch.bfloat16
     if chunked is not False and model not in _CHUNKED_HEAD_UNSUPPORTED:
         parts = _chunked_head(model)
         if parts is not None:
@@ -467,11 +523,18 @@ def compute_loss(model, batch: dict, autocast: bool, device,
     return _full_logits_loss(model, batch, autocast, device, autocast_dtype, chunk_tokens)
 
 
-@torch.no_grad()
 def evaluate(model, examples, config: dict, pad_id: int, autocast: bool, device,
-             autocast_dtype: torch.dtype = torch.bfloat16) -> float | None:
+             autocast_dtype: torch.dtype | None = None) -> float | None:
+    with torch.no_grad():
+        return _evaluate(model, examples, config, pad_id, autocast, device, autocast_dtype)
+
+
+def _evaluate(model, examples, config: dict, pad_id: int, autocast: bool, device,
+              autocast_dtype: torch.dtype | None) -> float | None:
     if not examples:
         return None
+    if autocast_dtype is None:
+        autocast_dtype = torch.bfloat16
     model.eval()
     total = weight = 0.0
     size = max(1, config["batch"])
@@ -594,6 +657,22 @@ def _oom_error(quantization: str = "none", dora: bool = False) -> TrainerError:
 
 def run(config: dict) -> int:
     base, output = check_paths(config)
+    # Cheap preflight checks run before Transformers/tokenizer loading so a
+    # mistyped path or an empty corpus fails in a fraction of a second.
+    data = config.get("data") or {}
+    chat_files = data.get("chat_files") or []
+    corpus = data.get("corpus")
+    if not config.get("allow_download") and not Path(base).exists():
+        raise TrainerError(
+            f"Cannot load the base model {base}: no such folder. Check the path or download it first")
+    if not chat_files and corpus:
+        corpus_path = Path(corpus)
+        if not corpus_path.is_file():
+            raise TrainerError(f"The prepared corpus {corpus} does not exist")
+        if corpus_path.stat().st_size == 0:
+            raise TrainerError(
+                "No training examples were found. Provide a folder with text files, or JSONL chat "
+                "data with messages / prompt+completion / instruction+output rows")
     transformers = import_transformers()
     from ...device import configure_training, describe, empty_cache, pick_device
 
@@ -744,6 +823,10 @@ def run(config: dict) -> int:
             f"({len(training):,} training / {len(validation):,} validation examples)")
     model.config.use_cache = False
 
+    from .lora import (
+        count_parameters, inject_lora, load_adapter, merge_adapter, save_adapter,
+    )
+
     lora_names: list[str] = []
     if method == "lora":
         try:
@@ -792,14 +875,11 @@ def run(config: dict) -> int:
     optimizer_options = dict(
         lr=config["lr"], weight_decay=config["weight_decay"], betas=(0.9, 0.999),
     )
-    try:
-        # Fused AdamW keeps its moments in one kernel and needs less temporary
-        # memory than the foreach path, which matters on a small card.
-        optimizer = torch.optim.AdamW(
-            parameters, fused=device.type == "cuda", **optimizer_options,
-        )
-    except (TypeError, RuntimeError):
-        optimizer = torch.optim.AdamW(parameters, **optimizer_options)
+    # Fused AdamW keeps its moments in one kernel and needs less temporary
+    # memory than the foreach path, which matters on a small card.
+    optimizer = adamw(
+        parameters, fused=device.type == "cuda", **optimizer_options,
+    )
     scaler = torch.amp.GradScaler(
         "cuda", enabled=(device.type == "cuda" and amp_needs_scaling(
             precision, quantization, compute_dtype)),
@@ -812,6 +892,8 @@ def run(config: dict) -> int:
     window_loss = window_count = window_tokens = 0
     window_started = time.time()
     train_loss = val_loss = None
+    from .dataset import iter_batches
+
     completed = 0
     paused = False
     oom_events = 0

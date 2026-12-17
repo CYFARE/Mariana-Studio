@@ -164,15 +164,55 @@
     return "queued";
   }
 
+  const AGENT_DONE = new Set(["done", "failed"]);
+  const FINISHED_STATUSES = new Set(["completed", "failed", "cancelled"]);
+  const MESSAGE_IDS = new WeakMap();
+  const REVIEW_KEYS = new WeakMap();
+
+  function messageIdSet(list) {
+    let ids = MESSAGE_IDS.get(list);
+    if (!ids) {
+      ids = new Set();
+      for (const item of list) if (item && item.id) ids.add(item.id);
+      MESSAGE_IDS.set(list, ids);
+    }
+    return ids;
+  }
+
+  function reviewKey(item) {
+    const tag = value => `${typeof value}:${String(value)}`;
+    return `${tag(item.reviewer)}|${tag(item.target)}|${tag(item.round)}`;
+  }
+
+  function reviewKeySet(list) {
+    let keys = REVIEW_KEYS.get(list);
+    if (!keys) {
+      keys = new Set();
+      for (const item of list) if (item) keys.add(reviewKey(item));
+      REVIEW_KEYS.set(list, keys);
+    }
+    return keys;
+  }
+
+  function appendTail(text, chunk, limit) {
+    const addition = String(chunk || "");
+    if (!addition) return text || "";
+    const next = `${text || ""}${addition}`;
+    return next.length > limit ? next.slice(-limit) : next;
+  }
+
   function outcome(meta, entryOk, agents) {
     const state = meta && typeof meta === "object" ? meta : {};
     const list = Array.isArray(agents) ? agents : [];
-    const finishedCount = list.filter(agent => ["done", "failed"]
-      .includes(agentState(agent))).length;
-    const agentFailed = list.filter(agent => agentState(agent) === "failed").length;
+    let finishedCount = 0;
+    let agentFailed = 0;
+    for (const agent of list) {
+      const value = agentState(agent);
+      if (AGENT_DONE.has(value)) finishedCount += 1;
+      if (value === "failed") agentFailed += 1;
+    }
     return {
-      finished: Boolean(state.finished)
-        || ["completed", "failed", "cancelled"].includes(state.status),
+      finished: Boolean(state.finished) || FINISHED_STATUSES.has(state.status),
       finishedCount,
       agentFailed,
       cancelled: state.status === "cancelled" || state.cancelled === true,
@@ -395,7 +435,7 @@
         const agent = ensureAgent(swarm, event);
         agent.status = event.phase === "review" ? "reviewing"
           : event.phase === "revise" ? "revising" : "writing";
-        agent.text = `${agent.text || ""}${event.text || ""}`.slice(-8000);
+        agent.text = appendTail(agent.text, event.text, 8000);
         break;
       }
       case "swarm_agent_tool": {
@@ -420,9 +460,10 @@
         break;
       }
       case "swarm_review": {
-        const exists = swarm.reviews.some(item => item.reviewer === event.reviewer
-          && item.target === event.target && item.round === event.round);
-        if (!exists) {
+        const keys = reviewKeySet(swarm.reviews);
+        const key = reviewKey(event);
+        if (!keys.has(key)) {
+          keys.add(key);
           swarm.reviews.push({
             round: event.round, reviewer: event.reviewer, target: event.target,
             score: event.score, issues: event.issues || [], summary: "",
@@ -432,8 +473,12 @@
         break;
       }
       case "swarm_message": {
-        const seen = event.message_id
-          && swarm.messages.some(item => item.id === event.message_id);
+        let seen = false;
+        if (event.message_id) {
+          const ids = messageIdSet(swarm.messages);
+          seen = ids.has(event.message_id);
+          if (!seen) ids.add(event.message_id);
+        }
         if (!seen) {
           swarm.messages.push({
             id: event.message_id, from: event.from, to: event.to,
@@ -714,8 +759,13 @@
     const finished = Boolean(meta.finished)
       || ["completed", "failed", "cancelled"].includes(meta.status);
     const active = live && !finished;
-    const failed = swarm.agents.filter(agent => agentState(agent) === "failed").length;
-    const settled = swarm.agents.filter(agent => ["done", "failed"].includes(agentState(agent))).length;
+    let failed = 0;
+    let settled = 0;
+    for (const agent of swarm.agents) {
+      const value = agentState(agent);
+      if (value === "failed") failed += 1;
+      if (value === "done" || value === "failed") settled += 1;
+    }
     const cancelled = meta.status === "cancelled";
     const ok = meta.ok !== false;
     const partial = failed > 0 && ok && finished;
@@ -748,7 +798,8 @@
     const mission = missionStats(todos, swarm.progress);
     const todoDone = mission.done;
     const criteria = criterionNodes(swarm);
-    const criteriaMet = criteria.filter(node => node.status === "done").length;
+    let criteriaMet = 0;
+    for (const node of criteria) if (node.status === "done") criteriaMet += 1;
     const criteriaCount = criteria.length
       || (Array.isArray(meta.criteria) ? meta.criteria.length : 0);
     const graphCounts = (swarm.graph && swarm.graph.counts) || {};
@@ -898,7 +949,8 @@
           Studio.icon(state === "failed" ? "alert" : state === "done" ? "check" : "sparkle", "small"));
       const label = agent.label || agentId(agent) || "Agent";
       const plan = Array.isArray(agent.plan) ? agent.plan : [];
-      const planDone = plan.filter(step => step.status === "done").length;
+      let planDone = 0;
+      for (const step of plan) if (step.status === "done") planDone += 1;
       const facts = [];
       if (agent.role) facts.push(agent.role);
       if (isLead) facts.push("team lead");

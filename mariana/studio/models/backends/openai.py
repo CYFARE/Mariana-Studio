@@ -32,6 +32,10 @@ DEEPSEEK_EFFORT_MAP = {
     "minimal": "low", "low": "low", "medium": "high", "high": "high",
     "xhigh": "high", "max": "max", "ultra": "max",
 }
+KIMI_EFFORT_MAP = {
+    "minimal": "low", "low": "low", "medium": "high", "high": "high",
+    "xhigh": "max", "max": "max", "ultra": "max",
+}
 
 
 def is_deepseek(model: str, options: dict | None = None) -> bool:
@@ -39,6 +43,60 @@ def is_deepseek(model: str, options: dict | None = None) -> bool:
     options = options if isinstance(options, dict) else {}
     provider = str(options.get("provider") or "").strip().lower()
     return provider == "deepseek" or str(model or "").strip().lower().startswith("deepseek-")
+
+
+def is_kimi(model: str, options: dict | None = None) -> bool:
+    """Whether a request targets a Kimi platform or Kimi Code model."""
+    options = options if isinstance(options, dict) else {}
+    provider = str(options.get("provider") or "").strip().lower()
+    lower = str(model or "").strip().lower()
+    return (provider == "kimi" or lower.startswith(("kimi-", "moonshot-"))
+            or lower == "k3" or lower.startswith(("k3.", "k3-")))
+
+
+def _kimi_name(model: str) -> str:
+    lower = str(model or "").strip().lower()
+    return lower[5:] if lower.startswith("kimi-") else lower
+
+
+def _kimi_reasoning_options(model: str, options: dict, payload: dict) -> None:
+    """Kimi K3/K3.1/K2.8 use reasoning_effort; K2.6/K2.7 use thinking."""
+    effort = str(options.get("reasoning_effort") or options.get("effort") or "").strip().lower()
+    name = _kimi_name(model)
+    if name.startswith("k2.6"):
+        if effort == "none":
+            payload["thinking"] = {"type": "disabled"}
+        else:
+            payload["thinking"] = {"type": "enabled", "keep": "all"}
+        return
+    if name.startswith("k2.7") or "for-coding-highspeed" in name:
+        # K2.7 always thinks and accepts no effort or disabled toggle.
+        return
+    mapped = KIMI_EFFORT_MAP.get(effort)
+    if mapped:
+        payload["reasoning_effort"] = mapped
+
+
+def _kimi_messages(model: str, messages: list[dict], options: dict) -> list[dict]:
+    """Replay reasoning_content on assistant turns; K2.6 drops it when thinking is off."""
+    effort = str(options.get("reasoning_effort") or options.get("effort") or "").strip().lower()
+    keep = not (_kimi_name(model).startswith("k2.6") and effort == "none")
+    prepared = []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        item = dict(message)
+        if item.get("role") != "assistant" or not keep:
+            item.pop("reasoning_content", None)
+        prepared.append(item)
+    return prepared
+
+
+def _openai_uses_developer_role(model: str) -> bool:
+    """OpenAI's reasoning families prefer the developer role over system."""
+    lower = str(model or "").strip().lower()
+    return (lower.startswith(("o1", "o3", "o4")) or "gpt-5" in lower
+            or "gpt5" in lower or "gpt-6" in lower or "gpt6" in lower)
 
 
 def _deepseek_reasoning_options(options: dict, payload: dict) -> None:
@@ -101,8 +159,10 @@ def _without_reasoning(messages: list[dict]) -> list[dict]:
 def chat_url(base_url: str, api_path: str = "") -> str:
     base = base_url.rstrip("/")
     path = api_path or "/chat/completions"
-    if path.startswith("http"):
-        return path
+    parsed = urllib.parse.urlparse(path)
+    if (parsed.scheme or parsed.netloc or path.startswith("//") or "\\" in path
+            or any(ord(char) < 0x20 or ord(char) == 0x7f for char in path)):
+        raise ValueError("Endpoint api_path must be a relative path on the endpoint server")
     if base.endswith("/chat/completions"):
         return base
     return base + ("" if path.startswith("/") else "/") + path
@@ -185,6 +245,10 @@ def adapt_payload(payload: dict, error: UpstreamError) -> dict | None:
         adapted.pop("seed")
     elif "reasoning_effort" in text and "reasoning_effort" in adapted:
         adapted.pop("reasoning_effort")
+    elif "thinking" in text and "thinking" in adapted:
+        adapted.pop("thinking")
+    elif "google" in text and "google" in adapted:
+        adapted.pop("google")
     elif "prompt_cache_key" in text and "prompt_cache_key" in adapted:
         adapted.pop("prompt_cache_key")
     elif "cache_prompt" in text and "cache_prompt" in adapted:
@@ -215,23 +279,44 @@ def build_payload(model: str, request, local: bool) -> dict:
     options = request.options
     capabilities = options.get("endpoint_capabilities")
     capabilities = capabilities if isinstance(capabilities, dict) else {}
+    provider = str(options.get("provider") or "").strip().lower()
     deepseek = is_deepseek(model, options)
+    kimi = is_kimi(model, options)
     tools, _ = native_tools(options.get("tools"))
     use_tools = bool(tools and capabilities.get("tools", True))
-    # DeepSeek's Chat Completions API documents max_tokens only; keep that
-    # field even for endpoints saved before the profile was corrected.
-    token_field = ("max_tokens" if deepseek or capabilities.get("max_tokens_parameter", True)
-                   else "max_completion_tokens")
-    messages = (_deepseek_messages(request.messages, use_tools) if deepseek
-                else _without_reasoning(request.messages))
+    # DeepSeek's Chat Completions API documents max_tokens only (keep it even
+    # for endpoints saved before the profile existed); Kimi deprecates
+    # max_tokens in favour of max_completion_tokens.
+    if deepseek:
+        token_field = "max_tokens"
+    elif kimi or not capabilities.get("max_tokens_parameter", True):
+        token_field = "max_completion_tokens"
+    else:
+        token_field = "max_tokens"
+    if deepseek:
+        messages = _deepseek_messages(request.messages, use_tools)
+    elif kimi:
+        messages = _kimi_messages(model, request.messages, options)
+    else:
+        messages = _without_reasoning(request.messages)
+    if provider == "openai" and _openai_uses_developer_role(model):
+        messages = [
+            {**message, "role": "developer"}
+            if isinstance(message, dict) and message.get("role") == "system" else message
+            for message in messages
+        ]
     payload = {
-        "model": model, "messages": messages, "temperature": request.temperature,
-        "top_p": request.top_p, token_field: request.max_tokens, "stream": True,
-        "stream_options": {"include_usage": True},
+        "model": model, "messages": messages, token_field: request.max_tokens,
+        "stream": True, "stream_options": {"include_usage": True},
     }
+    if not kimi:
+        # Kimi fixes sampling values (K3: temperature 1.0, top_p 0.95) and
+        # rejects any other value.
+        payload["temperature"] = request.temperature
+        payload["top_p"] = request.top_p
     if local and request.top_k:
         payload["top_k"] = request.top_k  # not part of the OpenAI API; local servers accept it
-    if not deepseek and options.get("seed") not in (None, ""):
+    if not deepseek and not kimi and options.get("seed") not in (None, ""):
         try:
             payload["seed"] = int(options["seed"])
         except (TypeError, ValueError):
@@ -248,13 +333,21 @@ def build_payload(model: str, request, local: bool) -> dict:
         payload["response_format"] = {"type": "json_object"}
     if deepseek:
         _deepseek_reasoning_options(options, payload)
+    elif kimi:
+        _kimi_reasoning_options(model, options, payload)
     else:
         effort = str(options.get("reasoning_effort") or options.get("effort") or "").strip().lower()
         if effort in {"minimal", "low", "medium", "high", "xhigh", "max"}:
             # Reasoning endpoints honour this; adapt_payload drops it when rejected.
             payload["reasoning_effort"] = effort
+        elif effort == "none" and provider == "openrouter":
+            payload["reasoning_effort"] = "none"
+    if (provider == "gemini" or str(model or "").strip().lower().startswith("gemini-")) \
+            and options.get("show_reasoning"):
+        # Gemini's OpenAI-compatible endpoint only returns thought summaries when
+        # include_thoughts is set under its google extension field.
+        payload["google"] = {"thinking_config": {"include_thoughts": True}}
     if options.get("prompt_cache") and not deepseek:
-        provider = str(options.get("provider") or "").strip().lower()
         cache_key_allowed = capabilities.get("prompt_cache_key", provider == "openai")
         if local:
             # llama.cpp keeps the longest matching prefix hot across requests.
@@ -283,8 +376,10 @@ def usage_counts(raw: dict) -> dict:
     details = raw.get("prompt_tokens_details") if isinstance(raw, dict) else None
     details = details if isinstance(details, dict) else {}
     raw = raw if isinstance(raw, dict) else {}
-    cached = raw.get("prompt_cache_hit_tokens") or details.get("cached_tokens")
-    written = details.get("cache_creation_tokens") or raw.get("cache_creation_input_tokens")
+    cached = (raw.get("prompt_cache_hit_tokens") or details.get("cached_tokens")
+              or raw.get("cached_tokens"))
+    written = (details.get("cache_creation_tokens") or details.get("cache_write_tokens")
+               or raw.get("cache_creation_input_tokens"))
     counts = {
         "prompt_tokens": _count(raw.get("prompt_tokens")),
         "completion_tokens": _count(raw.get("completion_tokens")),
@@ -499,7 +594,9 @@ def connection(gateway, entry: dict) -> tuple[str, str, dict, bool]:
             if auth is None:
                 raise UnavailableError(
                     "This endpoint uses a provider sign-in, but Studio has no sign-in service")
-            headers.setdefault("Authorization", f"Bearer {auth.access_token(provider)}")
+            resolver = getattr(gateway, "_oauth_token", None)
+            token = resolver(endpoint) if callable(resolver) else auth.access_token(provider)
+            headers.setdefault("Authorization", f"Bearer {token}")
         else:
             key = resolve_key(endpoint)
             if key:
@@ -538,7 +635,8 @@ def _model_metadata(item: dict) -> dict:
             fields["reasoning_effort"] = value.strip().lower()
     if isinstance(item.get("capabilities"), dict):
         fields["capabilities"] = item["capabilities"]
-    for key in ("supported_parameters", "architecture", "input_modalities", "modalities"):
+    for key in ("supported_parameters", "architecture", "input_modalities", "modalities",
+                "reasoning"):
         if isinstance(item.get(key), (list, dict)):
             fields[key] = item[key]
     return fields

@@ -571,7 +571,7 @@ def run(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True,
     close_server = server.server_close
     atexit.register(close_server)
     try:
-        server.serve_forever()
+        server.serve_forever(poll_interval=0.05)
     except KeyboardInterrupt:
         pass
     finally:

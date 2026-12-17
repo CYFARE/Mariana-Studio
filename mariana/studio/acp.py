@@ -51,6 +51,17 @@ def _text_of(container) -> str:
     return ""
 
 
+def _allow_option(options) -> str:
+    """Pick the least-privilege allow option from a permission request."""
+    allows = [option for option in options if isinstance(option, dict)
+              and str(option.get("kind") or "").startswith("allow")]
+    if not allows:
+        return ""
+    once = [option for option in allows if str(option.get("kind") or "") == "allow_once"]
+    chosen = (once or allows)[0]
+    return str(chosen.get("optionId") or "")
+
+
 class AcpManager:
     """Run configured ACP agents and turn their sessions into IDE-reachable text."""
 
@@ -138,19 +149,21 @@ class AcpManager:
 
             def approve(method: str, params: dict):
                 if method != "session/request_permission":
-                    raise McpError(f"Unsupported ACP request: {method}")
+                    raise McpError(f"Unsupported ACP request: {method}", -32601)
                 options = params.get("options") if isinstance(params.get("options"), list) else []
-                allows = [option for option in options if isinstance(option, dict)
-                          and str(option.get("kind") or "").startswith("allow")]
-                if auto_approve and allows:
-                    return {"outcome": {"outcome": "selected",
-                                        "optionId": allows[0].get("optionId")}}
+                option_id = _allow_option(options)
+                if auto_approve and option_id:
+                    return {"outcome": {"outcome": "selected", "optionId": option_id}}
                 return {"outcome": {"outcome": "cancelled"}}
 
-            peer = StdioPeer(
-                str(config.get("command") or ""), config.get("args") or [],
-                env=config.get("env") or {}, cwd=config.get("cwd") or None,
-                name=f"acp-{agent_id}", on_notification=record, on_request=approve)
+            try:
+                peer = StdioPeer(
+                    str(config.get("command") or ""), config.get("args") or [],
+                    env=config.get("env") or {}, cwd=config.get("cwd") or None,
+                    name=f"acp-{agent_id}", on_notification=record, on_request=approve)
+            except Exception as failure:
+                entry["error"] = str(failure)
+                raise
             entry["peer"] = peer
             entry["started_at"] = time.time()
         try:
@@ -265,6 +278,11 @@ class AcpManager:
                 "prompt": [{"type": "text", "text": task}],
             }, timeout=max(1.0, min(float(timeout), 900.0))) or {}
         except McpError as failure:
+            if "did not answer" in str(failure):
+                try:
+                    peer.notify("session/cancel", {"sessionId": session})
+                except McpError:
+                    pass
             raise UnavailableError(f"ACP agent {agent_id!r} failed: {failure}") from None
         finally:
             with self._lock:
@@ -288,17 +306,19 @@ class AcpManager:
             "usage": (result.get("usage") if isinstance(result, dict) else None),
         }
 
-    def cancel(self, agent_id: str) -> None:
+    def cancel(self, agent_id: str) -> dict:
         """Tell an agent to stop the current turn, if it is running."""
+        self.config(agent_id)
         state = self._state(agent_id)
         peer = state["peer"]
         session = state["session"]
         if peer is None or not session:
-            return
+            return {"agent": agent_id, "cancelled": False}
         try:
             peer.notify("session/cancel", {"sessionId": session})
         except McpError:
-            pass
+            return {"agent": agent_id, "cancelled": False}
+        return {"agent": agent_id, "cancelled": True}
 
     def stream(self, agent_id: str, text: str, cancelled: threading.Event):
         """Server-sent-event objects for one prompt: status, deltas, done/error."""
@@ -368,18 +388,21 @@ class AcpServer:
     time, no shell and no implicit filesystem access.
     """
 
-    def __init__(self, gateway, root: Path, skills=None):
+    def __init__(self, gateway, root: Path, skills=None, model: str = ""):
         self.gateway = gateway
         self.root = Path(root).resolve()
         self.skills = skills
+        self.model = str(model or "").strip()
         self._lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._sessions: dict[str, dict] = {}
         self._threads: set[threading.Thread] = set()
         self._stdout = None
 
-    def _system(self) -> str:
+    def _system(self, cwd=None) -> str:
         sections = [AGENT_GUIDANCE, f"Project root: {self.root}"]
+        if cwd is not None and Path(cwd) != self.root:
+            sections.append(f"Working directory: {cwd}")
         if self.skills is not None:
             try:
                 prompt = self.skills.prompt()
@@ -495,10 +518,14 @@ class AcpServer:
         messages = session["messages"]
         messages.append({"role": "user", "content": prompt})
         config = {
-            "messages": [{"role": "system", "content": self._system()}, *messages[-20:]],
+            "messages": [{"role": "system", "content": self._system(session.get("cwd"))},
+                         *messages[-20:]],
             "max_tokens": 2048,
         }
+        if self.model:
+            config["model"] = self.model
         text = ""
+        reasoning_seen = False
         try:
             stream = getattr(self.gateway, "stream", None)
             if callable(stream):
@@ -507,12 +534,20 @@ class AcpServer:
                         break
                     if not isinstance(event, dict):
                         continue
-                    if event.get("type") == "delta" and event.get("text"):
+                    if event.get("type") == "reasoning" and event.get("text"):
+                        reasoning_seen = True
+                        self._notify(session_id, "agent_thought_chunk", str(event["text"]))
+                    elif event.get("type") == "delta" and event.get("text"):
                         text += str(event["text"])
                         self._notify(session_id, "agent_message_chunk", str(event["text"]))
-                    elif event.get("type") == "done" and not text:
-                        text = str(event.get("reply") or "")
-                        self._notify(session_id, "agent_message_chunk", text)
+                    elif event.get("type") == "done":
+                        if not reasoning_seen and event.get("reasoning"):
+                            reasoning_seen = True
+                            self._notify(session_id, "agent_thought_chunk",
+                                         str(event["reasoning"]))
+                        if not text:
+                            text = str(event.get("reply") or "")
+                            self._notify(session_id, "agent_message_chunk", text)
             else:
                 result = self.gateway.chat(config)
                 text = str((result or {}).get("reply") or "")

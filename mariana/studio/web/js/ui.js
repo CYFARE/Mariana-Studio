@@ -10,16 +10,27 @@
   /* Wire a [role=tablist] whose tabs carry data-tab and aria-controls. */
   function tabs(list, onSelect) {
     const buttons = $$('[role="tab"]', list);
+    const byName = new Map();
+    const panels = new Map();
+    const indexes = new Map();
+    for (let index = 0; index < buttons.length; index += 1) {
+      const button = buttons[index];
+      const name = button.dataset.tab;
+      if (!byName.has(name)) byName.set(name, button);
+      indexes.set(button, index);
+      panels.set(button, document.getElementById(button.getAttribute("aria-controls")));
+    }
+    const keys = new Set(["ArrowLeft", "ArrowRight", "Home", "End"]);
     const control = {
       current: null,
       select(name, notify = true) {
-        const target = buttons.find(button => button.dataset.tab === name) || buttons[0];
+        const target = byName.get(name) || buttons[0];
         if (!target) return;
         for (const button of buttons) {
           const active = button === target;
           button.setAttribute("aria-selected", String(active));
           button.tabIndex = active ? 0 : -1;
-          const panel = document.getElementById(button.getAttribute("aria-controls"));
+          const panel = panels.get(button);
           if (panel) panel.classList.toggle("hidden", !active);
         }
         const changed = control.current !== target.dataset.tab;
@@ -32,8 +43,9 @@
       if (button && list.contains(button)) control.select(button.dataset.tab);
     });
     list.addEventListener("keydown", event => {
-      const index = buttons.indexOf(document.activeElement);
-      if (index < 0 || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+      if (!keys.has(event.key)) return;
+      const index = indexes.get(document.activeElement);
+      if (index === undefined) return;
       event.preventDefault();
       const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1
         : (index + (event.key === "ArrowRight" ? 1 : -1) + buttons.length) % buttons.length;
@@ -45,11 +57,17 @@
 
   /* Wire a .segmented group of buttons that carry data-value. */
   function segmented(group, onSelect) {
+    const buttons = $$("button", group);
     const control = {
       value: null,
       select(value, notify = false) {
         control.value = value;
-        for (const button of $$("button", group)) button.setAttribute("aria-pressed", String(button.dataset.value === value));
+        for (const button of buttons) {
+          const pressed = button.dataset.value === value;
+          if (button.getAttribute("aria-pressed") !== String(pressed)) {
+            button.setAttribute("aria-pressed", String(pressed));
+          }
+        }
         if (notify && onSelect) onSelect(value);
       },
     };
@@ -57,8 +75,9 @@
       const button = event.target.closest("button");
       if (button && group.contains(button) && button.dataset.value !== control.value) control.select(button.dataset.value, true);
     });
-    const pressed = group.querySelector('button[aria-pressed="true"]');
-    if (pressed) control.value = pressed.dataset.value;
+    for (const button of buttons) {
+      if (button.getAttribute("aria-pressed") === "true") { control.value = button.dataset.value; break; }
+    }
     return control;
   }
 
@@ -167,9 +186,13 @@
 
   /* Replace a select's choices, keeping the current value when it still exists. */
   function selectOptions(select, values, current) {
-    select.replaceChildren(...(values || []).map(([value, label]) => h("option", {
-      value: String(value), text: label, selected: String(value) === String(current),
-    })));
+    const currentText = String(current);
+    const options = [];
+    for (const [value, label] of values || []) {
+      const text = String(value);
+      options.push(h("option", { value: text, text: label, selected: text === currentText }));
+    }
+    select.replaceChildren(...options);
     return select;
   }
 
@@ -215,6 +238,7 @@
   /* -- model select --------------------------------------------------------- */
   const SOURCE_ORDER = ["workspace", "ollama", "huggingface", "llama.cpp", "lm-studio", "gpt4all", "jan",
     "text-generation-webui", "folder", "server", "endpoint"];
+  const SOURCE_RANK = new Map(SOURCE_ORDER.map((name, index) => [name, index]));
 
   /* Fill a <select> with catalog models grouped by where they live.  The current
      choice is kept when it still exists. */
@@ -229,24 +253,32 @@
     Studio.clear(select);
     if (options.placeholder) select.append(h("option", { value: "", text: options.placeholder }));
     const sources = Array.from(groups.keys()).sort((left, right) => {
-      const a = SOURCE_ORDER.indexOf(left);
-      const b = SOURCE_ORDER.indexOf(right);
-      return (a < 0 ? 99 : a) - (b < 0 ? 99 : b);
+      const a = SOURCE_RANK.has(left) ? SOURCE_RANK.get(left) : 99;
+      const b = SOURCE_RANK.has(right) ? SOURCE_RANK.get(right) : 99;
+      return a - b;
     });
     for (const source of sources) {
       const items = groups.get(source);
       const group = h("optgroup", { label: items[0].source_label || source });
+      const choices = [];
       for (const entry of items) {
         const usable = entry.available || options.includeUnavailable;
-        group.append(h("option", {
+        choices.push(h("option", {
           value: entry.id, disabled: !usable,
           text: `${entry.name}${entry.available ? "" : " (unavailable)"}`,
         }));
       }
+      group.append(...choices);
       select.append(group);
     }
-    const values = Array.from(select.options).filter(option => !option.disabled).map(option => option.value);
-    if (previous && values.includes(previous)) select.value = previous;
+    const values = [];
+    let hasPrevious = false;
+    for (const option of select.options) {
+      if (option.disabled) continue;
+      values.push(option.value);
+      if (previous && option.value === previous) hasPrevious = true;
+    }
+    if (previous && hasPrevious) select.value = previous;
     else if (options.placeholder) select.value = "";
     else if (values.length) select.value = values[0];
     return select.value;

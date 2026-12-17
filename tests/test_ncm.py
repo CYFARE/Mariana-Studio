@@ -1224,6 +1224,144 @@ def test_flex_rejects_devices_without_a_backward_kernel():
         generator.enable_flex(torch.device("cpu"))
 
 
+def test_segmented_attention_matches_dense_hierarchy_mask():
+    from mariana.ncm.layers import segmented_attention
+
+    torch.manual_seed(0)
+    q = torch.randn(2, 3, 17, 8)
+    k = torch.randn(2, 3, 17, 8)
+    v = torch.randn(2, 3, 17, 8)
+    lengths = [5, 3, 9]
+    dense = torch.zeros(1, 1, 17, 17, dtype=torch.bool)
+    dense[:, :, :5, :5] = True
+    dense[:, :, 5:8, :5] = True
+    dense[:, :, 5:8, 5:8] = True
+    dense[:, :, 8:17, :5] = True
+    dense[:, :, 8:17, 8:17] = True
+    expected = F.scaled_dot_product_attention(q, k, v, attn_mask=dense)
+    actual = segmented_attention(q, k, v, [(length, None) for length in lengths])
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+
+    valid = torch.tensor([[True, False, True, True, False],
+                          [True, True, True, False, True]])
+    prompt_mask = valid[:, None, None, :]
+    segments = [
+        (5, prompt_mask),
+        (3, F.pad(prompt_mask, (0, 3), value=True)),
+        (9, F.pad(prompt_mask, (0, 9), value=True)),
+    ]
+    dense = dense & F.pad(valid, (0, 12), value=True)[:, None, None, :]
+    expected = F.scaled_dot_product_attention(q, k, v, attn_mask=dense)
+    actual = segmented_attention(q, k, v, segments)
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+
+
+def test_block_segments_match_dense_hierarchy_mask():
+    from mariana.ncm.layers import Block
+
+    torch.manual_seed(0)
+    block = Block(32, 4, 2, 0.0, 10000.0).eval()
+    x = torch.randn(2, 12, 32)
+    positions = torch.arange(12).expand(2, 12)
+    dense = torch.zeros(1, 1, 12, 12, dtype=torch.bool)
+    dense[:, :, :4, :4] = True
+    for start, end in ((4, 6), (6, 12)):
+        dense[:, :, start:end, :4] = True
+        dense[:, :, start:end, start:end] = True
+    with torch.no_grad():
+        tables = block.rope.tables(positions)
+        expected = block(x, positions, dense, rope_tables=tables)
+        actual = block(
+            x, positions, None, rope_tables=tables,
+            segments=[(4, None), (2, None), (6, None)],
+        )
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+
+
+def test_reconstruct_full_matches_last_prefix():
+    cfg, tokenizer, _ = make_models()
+    tokenizer.eval()
+    _, target = make_batch(cfg)
+    codes = tokenizer.encode(target)
+    quantizer = tokenizer.quantizer
+    prefixes = quantizer.reconstruct_prefixes(codes)
+    torch.testing.assert_close(quantizer.reconstruct_full(codes), prefixes[:, -1])
+    torch.testing.assert_close(quantizer.reconstruct(codes), prefixes[:, -1])
+    torch.testing.assert_close(
+        quantizer.reconstruct(codes, upto=2), prefixes[:, 1],
+    )
+
+
+def test_quantizer_counts_and_update_counter_survive_a_reload():
+    cfg, tokenizer, _ = make_models(tiny_cfg(nested_dropout=0.0, refiner_layers=0))
+    quantizer = tokenizer.quantizer
+    indices = torch.randint(0, cfg.codebook_size, (23,))
+    expected = torch.bincount(indices, minlength=cfg.codebook_size).float()
+    torch.testing.assert_close(quantizer._counts(indices), expected)
+    _, target = make_batch(cfg)
+    z, _ = tokenizer.encode_z(target)
+    quantizer._quantize(z, True)
+    quantizer._quantize(z, True)
+    assert quantizer._updates_so_far() == 2
+    assert int(quantizer.updates) == 2
+    quantizer.updates.fill_(10)
+    other = MultiscaleTokenizer(cfg)
+    other.load_state_dict(tokenizer.state_dict())
+    assert other.quantizer._update_count is None
+    assert other.quantizer._updates_so_far() == 10
+    calls = []
+    original = other.quantizer._update
+
+    def capture(level, vectors, indices, distances, recover, counts=None, seed=False):
+        calls.append((recover, seed))
+        return original(level, vectors, indices, distances, recover, counts=counts, seed=seed)
+
+    with patch.object(other.quantizer, "_update", side_effect=capture):
+        other.quantizer._quantize(z, True)
+    assert calls == [(True, False)] * cfg.n_levels
+    assert other.quantizer._updates_so_far() == 11
+    assert int(other.quantizer.updates) == 11
+
+
+def test_grouped_refiner_weight_cache_invalidates_after_an_update():
+    cfg, tokenizer, _ = make_models(tiny_cfg(refiner_layers=0))
+    quantizer = tokenizer.quantizer
+    with torch.no_grad():
+        first = quantizer._grouped_refiners(2)
+        second = quantizer._grouped_refiners(2)
+        assert first[0] is second[0] and first[1] is second[1]
+        quantizer.up_refiners[0].conv.weight.add_(0.5)
+        third = quantizer._grouped_refiners(2)
+        assert third[0] is not first[0]
+
+
+def test_training_padding_hints_match_automatic_detection():
+    cfg, tokenizer, generator = make_models(tiny_cfg(
+        self_condition=0.0, prompt_dropout=0.0,
+    ))
+    tokenizer.eval()
+    generator.eval()
+    prompt, target = make_batch(cfg)
+    codes = tokenizer.encode(target)
+    automatic = tokenizer(target)
+    hinted = tokenizer(target, has_padding=False)
+    for key in automatic:
+        torch.testing.assert_close(automatic[key], hinted[key])
+    padded = prompt.clone()
+    padded[0, :-1] = cfg.pad_token
+    padded[0, -1] = 65
+    with torch.no_grad():
+        automatic = generator.loss(prompt, codes)
+        hinted = generator.loss(prompt, codes, has_padding=False)
+        padded_automatic = generator.loss(padded, codes)
+        padded_hint = generator.loss(padded, codes, has_padding=True)
+    for left, right in (
+        (automatic, hinted), (padded_automatic, padded_hint),
+    ):
+        for key in left:
+            torch.testing.assert_close(left[key], right[key])
+
+
 def test_integrated_resume_preserves_saved_objective_settings(monkeypatch):
     args = build_parser().parse_args([
         "train", "--resume", "--checkpoint", "saved.pt", "--no-gen",

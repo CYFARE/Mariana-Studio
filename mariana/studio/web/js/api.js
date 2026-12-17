@@ -83,30 +83,44 @@
     let buffer = "";
     let terminal = false;
     const consume = frame => {
-      for (const line of frame.split("\n")) {
-        if (!line.startsWith("data:")) continue;
-        const payload = line.slice(5).trim();
-        if (!payload || payload === "[DONE]") continue;
-        let event = null;
-        try {
-          event = JSON.parse(payload);
-        } catch (error) {
-          continue;
+      /* Frames usually contain one data line.  Walk newline offsets instead of
+         splitting a new array for every event. */
+      let start = 0;
+      for (;;) {
+        const newline = frame.indexOf("\n", start);
+        const end = newline < 0 ? frame.length : newline;
+        if (frame.startsWith("data:", start)) {
+          const payload = frame.slice(start + 5, end).trim();
+          if (payload && payload !== "[DONE]") {
+            let event = null;
+            let parsed = false;
+            try {
+              event = JSON.parse(payload);
+              parsed = true;
+            } catch (error) {
+              parsed = false;
+            }
+            if (parsed) {
+              if (event && (event.type === "done" || event.type === "error")) terminal = true;
+              if (options.onEvent) options.onEvent(event);
+            }
+          }
         }
-        if (event && (event.type === "done" || event.type === "error")) terminal = true;
-        if (options.onEvent) options.onEvent(event);
+        if (newline < 0) break;
+        start = newline + 1;
       }
     };
     for (;;) {
       const { value, done } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
+      let start = 0;
       let end;
-      while ((end = buffer.indexOf("\n\n")) >= 0) {
-        const frame = buffer.slice(0, end);
-        buffer = buffer.slice(end + 2);
-        consume(frame);
+      while ((end = buffer.indexOf("\n\n", start)) >= 0) {
+        consume(buffer.slice(start, end));
+        start = end + 2;
       }
+      if (start) buffer = buffer.slice(start);
     }
     buffer += decoder.decode();
     if (buffer.trim()) consume(buffer);

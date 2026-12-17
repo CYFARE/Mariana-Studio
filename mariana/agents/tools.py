@@ -7,9 +7,12 @@ allowed to touch files, the network, or the shell.
 
 from __future__ import annotations
 
+import ast
 import base64
+import calendar
 import csv
 import difflib
+import fnmatch
 import hashlib
 import http.client
 import importlib.util
@@ -27,21 +30,25 @@ import stat
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zipfile
 
 from . import coding
 from . import transfer
 from .coding import IGNORED_DIRS
+from .schema import MAX_ERRORS as MAX_SCHEMA_ERRORS, schema_errors, validate_value
 from .toolcalls import clean_tool_text, clean_tool_value
 from .web_search import (
     WebSearchError, html_to_text, run_news_headlines, run_web_search,
 )
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from collections import OrderedDict, deque
 from pathlib import Path
 
@@ -78,6 +85,29 @@ MAX_READ_CHUNK_CHARS = 20_000
 MAX_READ_RANGES = 12
 MAX_DIAGNOSTIC_FILES = 200
 MAX_DIAGNOSTIC_ISSUES = 1000
+# Patching, diffing and structured data tools stay bounded so a model cannot
+# exhaust memory or rewrite a whole tree in one call.
+MAX_PATCH_FILES = 50
+MAX_PATCH_EDITS = 100
+MAX_DIFF_CHARS = 40_000
+MAX_JSON_BYTES = 8 * 1024 * 1024
+MAX_JSON_NODES = 200_000
+MAX_JSON_DEPTH = 64
+MAX_JSON_RESULTS = 5_000
+MAX_JSON_CHARS = 40_000
+MAX_CSV_WRITE_ROWS = 100_000
+MAX_COPY_FILES = 2_000
+MAX_COPY_BYTES = 100 * 1024 * 1024
+MAX_SYMBOL_FILES = 5_000
+MAX_SYMBOL_RESULTS = 300
+MAX_SYMBOL_FILE_BYTES = 2_000_000
+MAX_ARCHIVE_ENTRIES = 10_000
+MAX_ARCHIVE_MEMBERS = 2_000
+MAX_ARCHIVE_MEMBER_BYTES = 64 * 1024 * 1024
+MAX_ARCHIVE_EXTRACT_BYTES = 200 * 1024 * 1024
+MAX_ARCHIVE_RATIO = 200
+MAX_ARCHIVE_CREATE_BYTES = 256 * 1024 * 1024
+_LINE_ENDINGS = "\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029"
 # A file that did not change cannot produce different issues.  Keep a bounded
 # content-addressed cache so the IDE's repeated checks are CPU-free on a hit.
 DIAGNOSTIC_CACHE_ENTRIES = 256
@@ -184,8 +214,9 @@ class ToolError(ValueError):
 # Tools that change state.  They are never retried automatically: a timeout after
 # a write may still have applied the change, and repeating it could duplicate it.
 WRITE_ABILITY_TYPES = frozenset({
-    "file.write", "file.edit", "file.delete", "shell.exec", "env.create", "env.run",
-    "script.run",
+    "file.write", "file.edit", "file.delete", "file.patch", "file.move", "file.copy",
+    "csv.write", "archive.extract", "archive.create",
+    "shell.exec", "env.create", "env.run", "script.run",
     "browser.act", "browser.screenshot", "browser.dom", "browser.eval",
     "browser.context", "browser.session", "code.verify", "download.fetch",
 })
@@ -268,8 +299,8 @@ def nearest_tool_id(value: str, known) -> str:
     candidates = [str(item) for item in known]
     if not wanted or not candidates:
         return ""
-    by_key = {re.sub(r"[^a-z0-9]", "", item.lower()): item for item in candidates}
-    key = re.sub(r"[^a-z0-9]", "", wanted)
+    by_key = {_TOOL_KEY_NORMALIZE.sub("", item.lower()): item for item in candidates}
+    key = _TOOL_KEY_NORMALIZE.sub("", wanted)
     if key in by_key:
         return by_key[key]
     matches = difflib.get_close_matches(key, list(by_key), n=1, cutoff=0.62)
@@ -288,15 +319,18 @@ def resolve_tool_id(value: str, known) -> str:
     candidates = [str(item) for item in known]
     if wanted in candidates:
         return wanted
-    key = re.sub(r"[^a-z0-9]", "", wanted.lower())
+    key = _TOOL_KEY_NORMALIZE.sub("", wanted.lower())
     if not key:
         return ""
     for candidate in candidates:
-        if re.sub(r"[^a-z0-9]", "", candidate.lower()) == key:
+        if _TOOL_KEY_NORMALIZE.sub("", candidate.lower()) == key:
             return candidate
     return ""
 
 
+_KEY_NORMALIZE = re.compile(r"[-_\s]")
+_TOOL_KEY_NORMALIZE = re.compile(r"[^a-z0-9]")
+_NUMBER_PREFIX = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 _PATH_ALIASES = frozenset({"path", "file", "filename", "filepath", "file_path", "target",
                            "location", "dir", "folder"})
 
@@ -334,6 +368,23 @@ _TOOL_ALIASES = {
         "language": {"language", "lang"},
         "limit": {"limit", "count", "max", "max_results", "maxresults"},
         "date": {"date", "day", "published"},
+        "domains": {"domains", "domain", "site", "sites", "include_domains",
+                    "includedomains"},
+        "exclude_domains": {"exclude_domains", "excludedomains", "exclude_sites",
+                            "excludesites", "excluded_domains", "blocked_domains"},
+        "since": {"since", "after", "from_date", "start_date"},
+        "until": {"until", "before", "to_date", "end_date"},
+        "recency": {"recency", "freshness", "recent", "time_range", "timerange"},
+        "offset": {"offset", "skip", "start", "page_offset", "pageoffset"},
+        "sort": {"sort", "order_by", "orderby", "sort_by", "sortby", "rank_by",
+                 "ranking"},
+        "max_per_domain": {"max_per_domain", "maxperdomain", "per_domain", "perdomain",
+                           "max_per_site", "maxpersite"},
+        "fetch_pages": {"fetch_pages", "fetchpages", "content_pages", "contentpages",
+                        "extract_pages", "extractpages", "read_pages", "readpages",
+                        "pages"},
+        "max_page_chars": {"max_page_chars", "maxpagechars", "page_chars", "pagechars",
+                           "max_chars", "maxchars"},
         "include_summary": {"include_summary", "includesummary", "summary", "summaries",
                             "include_snippets", "includesnippets", "snippets"},
         "timeout": {"timeout", "timeout_seconds", "seconds"},
@@ -507,6 +558,97 @@ _TOOL_ALIASES = {
         "ranges": {"ranges", "spans", "slices", "line_ranges"},
     },
 
+    "file.patch": {
+        "path": _PATH_ALIASES,
+        "diff": {"diff", "patch", "unified", "unified_diff", "unifieddiff",
+                 "patch_text", "diff_text"},
+        "edits": {"edits", "changes", "replacements", "operations"},
+        "expected_sha256": {"expected_sha256", "expectedsha256", "sha256", "hash",
+                            "expected_hash"},
+    },
+    "file.move": {
+        "from": {"from", "src", "source", "old_path", "oldpath", "source_path",
+                 "sourcepath", "path"},
+        "to": {"to", "dest", "destination", "target", "new_path", "newpath",
+               "destination_path", "destinationpath"},
+        "overwrite": {"overwrite", "replace", "force"},
+    },
+    "file.copy": {
+        "from": {"from", "src", "source", "old_path", "oldpath", "source_path",
+                 "sourcepath", "path"},
+        "to": {"to", "dest", "destination", "target", "new_path", "newpath",
+               "destination_path", "destinationpath"},
+        "overwrite": {"overwrite", "replace", "force"},
+    },
+    "text.diff": {
+        "left": {"left", "a", "from", "old", "original", "path", "left_path",
+                 "leftpath", "file_a", "filea"},
+        "right": {"right", "b", "to", "new", "other", "right_path", "rightpath",
+                  "file_b", "fileb"},
+        "left_text": {"left_text", "lefttext", "text_a", "texta", "a_text"},
+        "right_text": {"right_text", "righttext", "text_b", "textb", "b_text"},
+        "context": {"context", "context_lines", "contextlines", "surround", "around",
+                    "n"},
+        "ignore_whitespace": {"ignore_whitespace", "ignorewhitespace", "whitespace",
+                              "ignore_ws", "ignorews"},
+        "max_chars": {"max_chars", "maxchars", "maxlength", "max_length"},
+    },
+    "json.query": {
+        "path": _PATH_ALIASES,
+        "data": {"data", "json", "content", "document", "input_json", "payload"},
+        "query": {"query", "q", "json_path", "jsonpath", "expression", "expr",
+                  "select", "selector", "pointer"},
+        "format": {"format", "kind"},
+        "limit": {"limit", "count", "max", "max_results", "maxresults"},
+        "max_chars": {"max_chars", "maxchars", "maxlength", "max_length"},
+    },
+    "json.validate": {
+        "path": _PATH_ALIASES,
+        "data": {"data", "json", "content", "document", "input_json", "payload"},
+        "schema": {"schema", "input_schema", "inputschema", "json_schema",
+                   "jsonschema"},
+        "schema_path": {"schema_path", "schemapath", "schema_file", "schemafile"},
+        "format": {"format", "kind"},
+        "max_errors": {"max_errors", "maxerrors", "limit", "count", "max"},
+    },
+    "code.symbols": {
+        "query": {"query", "q", "symbol", "name", "term", "search", "needle"},
+        "path": _PATH_ALIASES,
+        "mode": {"mode", "scope", "action"},
+        "kind": {"kind", "kinds", "symbol_kind", "symbolkind"},
+        "exact": {"exact", "exact_match", "exactmatch"},
+        "max_results": {"max_results", "maxresults", "limit", "count", "max"},
+    },
+    "time.calc": {
+        "action": {"action", "op", "operation", "mode"},
+        "value": {"value", "input", "at", "datetime", "date", "time", "when",
+                  "timestamp"},
+        "start": {"start", "from", "a", "earlier", "since"},
+        "end": {"end", "to", "b", "later", "until"},
+        "amount": {"amount", "delta", "by", "number", "count", "n"},
+        "unit": {"unit", "units", "granularity", "period"},
+        "timezone": {"timezone", "tz", "zone", "time_zone", "timezone_name"},
+        "format": {"format", "fmt", "pattern", "strftime"},
+    },
+    "archive.list": {
+        "path": _PATH_ALIASES,
+        "limit": {"limit", "count", "max", "max_entries", "maxentries"},
+    },
+    "archive.extract": {
+        "path": _PATH_ALIASES,
+        "destination": {"destination", "dest", "to", "output", "target", "folder"},
+        "members": {"members", "files", "only", "include", "entries"},
+        "overwrite": {"overwrite", "replace", "force"},
+        "max_files": {"max_files", "maxfiles", "limit", "count", "max"},
+        "max_bytes": {"max_bytes", "maxbytes", "limit_bytes", "limitbytes"},
+    },
+    "archive.create": {
+        "path": _PATH_ALIASES,
+        "sources": {"sources", "files", "inputs", "paths", "from", "include"},
+        "format": {"format", "kind", "type"},
+        "overwrite": {"overwrite", "replace", "force"},
+        "base": {"base", "root", "prefix"},
+    },
     "file.delete": {"path": _PATH_ALIASES},
     "file.list": {
         "path": _PATH_ALIASES,
@@ -525,6 +667,9 @@ _TOOL_ALIASES = {
                     "filepattern", "file_pattern", "path_glob", "filter"},
         "max_results": {"maxresults", "maxresult", "max_results", "max", "limit", "count",
                         "take"},
+        "context": {"context", "context_lines", "contextlines", "before_after", "surround"},
+        "files_only": {"files_only", "filesonly", "names_only", "namesonly",
+                       "filenames_only", "filenamesonly", "files"},
     },
     "code.diagnostics": {"path": _PATH_ALIASES},
     "git.inspect": {
@@ -538,6 +683,18 @@ _TOOL_ALIASES = {
         "delimiter": {"delimiter", "sep", "separator"},
         "header": {"header", "headers", "has_header"},
         "max_rows": {"maxrows", "max_rows", "limit", "rows"},
+        "columns": {"columns", "column", "fields", "select", "projection"},
+        "offset": {"offset", "skip", "start"},
+    },
+    "csv.write": {
+        "path": _PATH_ALIASES,
+        "rows": {"rows", "records", "data", "values", "items"},
+        "columns": {"columns", "column", "fields"},
+        "delimiter": {"delimiter", "sep", "separator"},
+        "header": {"header", "has_header", "hasheader"},
+        "append": {"append", "extend"},
+        "expected_sha256": {"expected_sha256", "expectedsha256", "sha256", "hash",
+                            "expected_hash"},
     },
     "sqlite.query": {
         "path": _PATH_ALIASES,
@@ -592,6 +749,16 @@ _TOOL_ALIASES = {
         "session_id": {"session_id", "session", "thread", "conversation_id"},
     },
 }
+# Pre-normalise the alias spellings once: normalise_tool_arguments runs on every
+# model tool call and previously rebuilt these regex-derived keys each time.
+_TOOL_ALIAS_KEYS = {
+    tool_id: tuple(
+        (canonical, tuple(_KEY_NORMALIZE.sub("", str(spelling)).lower()
+                          for spelling in spellings))
+        for canonical, spellings in aliases.items()
+    )
+    for tool_id, aliases in _TOOL_ALIASES.items()
+}
 
 # The key a bare string argument means for each tool ({"tool": "file.read",
 # "input": "src/main.py"} is a common model shortcut).
@@ -604,8 +771,13 @@ _TOOL_PRIMARY_ARGUMENT = {
     "browser.context": "action", "browser.session": "action",
     "file.read": "path", "file.write": "path", "file.edit": "path",
     "file.delete": "path", "file.list": "path", "file.tree": "path",
+    "file.patch": "diff", "file.move": "from", "file.copy": "from",
     "file.search": "query", "code.diagnostics": "path", "git.inspect": "path",
-    "csv.read": "path", "sqlite.query": "sql", "shell.exec": "command",
+    "csv.read": "path", "csv.write": "path", "sqlite.query": "sql",
+    "text.diff": "left", "json.query": "path", "json.validate": "path",
+    "code.symbols": "query", "time.calc": "value",
+    "archive.list": "path", "archive.extract": "path", "archive.create": "path",
+    "shell.exec": "command",
     "math.eval": "expression", "skill.read": "name", "file.inspect": "path",
     "image.inspect": "path", "vision.analyze": "path",
     "env.inspect": "path", "env.create": "path", "env.run": "command",
@@ -628,9 +800,13 @@ _REQUIRED_TOOL_INPUTS = {
     "browser.context": ("action",), "browser.session": ("action",),
     "file.read": ("path",), "file.write": ("path", "content"),
     "file.edit": ("path", "old", "new"), "file.delete": ("path",),
+    "file.move": ("from", "to"), "file.copy": ("from", "to"),
     "file.search": ("query",), "sqlite.query": ("sql",),
     "shell.exec": ("command",), "math.eval": ("expression",),
-    "csv.read": ("path",), "skill.read": ("name",), "file.inspect": ("path",),
+    "csv.read": ("path",), "csv.write": ("path", "rows"),
+    "archive.list": ("path",), "archive.extract": ("path",),
+    "archive.create": ("path", "sources"), "code.symbols": ("query",),
+    "skill.read": ("name",), "file.inspect": ("path",),
     "image.inspect": ("path",), "vision.analyze": ("path", "question"),
     "env.run": ("command",),
     "script.run": ("path",),
@@ -667,27 +843,36 @@ _TOOL_INT_ARGUMENTS = frozenset({
     "timeout", "max_chars", "max_rows", "max_agents", "max_steps", "max_seconds",
     "rounds", "max_tokens", "rows", "count", "max_files", "preview_chars",
     "width", "height", "ms", "max_symbols", "max_commands", "index", "expires",
+    "offset", "max_per_domain", "fetch_pages", "max_page_chars",
+    "context", "max_errors", "max_files", "max_bytes",
 })
 _TOOL_FLAG_ARGUMENTS = frozenset({
     "regex", "case_sensitive", "recursive", "replace_all", "staged", "header",
     "include_summary", "write", "memory", "ipc", "translate", "allow_free_text",
     "ocr", "full_page", "include_links", "include_forms", "include_aria",
     "install", "upgrade_pip", "shell", "screenshot", "fail_fast",
-    "all", "offline", "http_only", "secure", "enter",
+    "all", "offline", "http_only", "secure", "enter", "files_only",
+    "ignore_whitespace", "exact", "append", "overwrite",
 })
 _TOOL_LIST_ARGUMENTS = frozenset({"tasks", "agents", "tools", "writes", "headers", "params",
-                                  "options", "actions", "commands", "ranges"})
+                                  "options", "actions", "commands", "ranges",
+                                  "domains", "exclude_domains", "edits", "columns",
+                                  "sources", "members", "rows"})
 _STRIPPED_STRING_ARGUMENTS = frozenset({
     "path", "query", "include", "pattern", "command", "url", "sql", "expression",
     "name", "action", "question", "endpoint", "model", "api_key_env", "venv",
     "kind", "screenshot_path", "expected_sha256", "cwd", "symbol", "window",
+    "domains", "exclude_domains", "since", "until", "recency", "sort",
+    "destination", "from", "to", "left", "right", "schema_path", "timezone",
+    "unit", "format", "mode",
 })
 
 # Keys whose value is always a single scalar.  When a model nests a wrapper
 # ({"command": {"input": {"command": "ls"}}}) under one of these, unwrap it.
 _SCALAR_TOOL_ARGUMENTS = frozenset({
     "command", "path", "query", "url", "name", "expression", "sql", "question",
-    "cwd", "symbol", "window",
+    "cwd", "symbol", "window", "from", "to", "destination", "value", "start",
+    "end", "timezone", "unit", "mode", "kind", "left", "right", "schema_path",
 })
 
 
@@ -743,8 +928,7 @@ def _requested_seconds(value) -> float | None:
     """The timeout a model asked for before capping, for an honest result."""
     if value in (None, ""):
         return None
-    match = re.match(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?",
-                     clean_tool_text(str(value)).strip())
+    match = _NUMBER_PREFIX.match(clean_tool_text(str(value)).strip())
     if not match:
         return None
     try:
@@ -761,7 +945,7 @@ def _seconds_argument(value, default: float, maximum: float, label: str) -> floa
         text = clean_tool_text(raw).strip()
         # A leaked sentinel or a unit suffix must not turn a valid number into a
         # failed call: accept the leading numeric token (``30``, ``30s``).
-        match = re.match(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", text)
+        match = _NUMBER_PREFIX.match(text)
         if match:
             raw = match.group(0)
     try:
@@ -1042,8 +1226,8 @@ def _explicit_tool_keys(tool_id: str, params=None) -> set[str]:
     return keys
 
 
-def _declared_tool_keys(tool_id: str, params=None) -> set[str]:
-    keys = _explicit_tool_keys(tool_id, params)
+def _declared_tool_keys(tool_id: str, params=None, explicit=None) -> set[str]:
+    keys = set(explicit) if explicit is not None else _explicit_tool_keys(tool_id, params)
     for canonical, spellings in _TOOL_ALIASES.get(tool_id, {}).items():
         keys.add(canonical)
         keys.update(str(item) for item in spellings)
@@ -1063,8 +1247,8 @@ def _unwrap_input_wrappers(tool_id: str, result: dict, params=None) -> dict:
     parameter keeps its value.
     """
     explicit = _explicit_tool_keys(tool_id, params)
-    declared = _declared_tool_keys(tool_id, params)
-    known = set(declared)
+    declared = _declared_tool_keys(tool_id, params, explicit)
+    known = declared
     for _ in range(3):
         changed = False
         for key in _INPUT_WRAPPER_KEYS:
@@ -1117,12 +1301,12 @@ def normalise_tool_arguments(tool_id: str, arguments, params=None) -> dict:
     result = clean_tool_value(dict(arguments))
     result = _unwrap_input_wrappers(tool_id, result, params)
     result = _unwrap_nested_argument(tool_id, result)
-    key_lookup = {re.sub(r"[-_\s]", "", str(key)).lower(): key for key in result}
-    for canonical, spellings in _TOOL_ALIASES.get(tool_id, {}).items():
+    key_lookup = {_KEY_NORMALIZE.sub("", str(key)).lower(): key for key in result}
+    for canonical, spellings in _TOOL_ALIAS_KEYS.get(tool_id, ()):
         if canonical in result:
             continue
         for spelling in spellings:
-            original = key_lookup.get(re.sub(r"[-_\s]", "", str(spelling)).lower())
+            original = key_lookup.get(spelling)
             if original is not None and original in result:
                 result[canonical] = result.pop(original)
                 break
@@ -1485,6 +1669,998 @@ def _write_text_atomic(path: Path, text: str, encoding: str = "utf-8") -> None:
     finally:
         temporary.unlink(missing_ok=True)
     HOT_CACHE.invalidate(str(path))
+
+
+def _write_bytes_atomic(path: Path, data: bytes) -> None:
+    """Write bytes atomically: a crash leaves the old file or the complete new one."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        temporary.write_bytes(data)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    HOT_CACHE.invalidate(str(path))
+
+
+def _copy_file_atomic(source: Path, destination: Path) -> None:
+    """Copy one file atomically without loading its bytes into memory."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        shutil.copy2(source, temporary)
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+    HOT_CACHE.invalidate(str(destination))
+
+
+def _decode_text_bytes(raw: bytes) -> str | None:
+    """Decode UTF-8 or BOM-marked UTF-16 text; ``None`` for binary or other bytes."""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            return None
+    if b"\x00" in raw[:4096] and not raw.startswith(b"\xef\xbb\xbf"):
+        return None
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return None
+
+
+def _normalised_relative(value) -> str:
+    """A model-supplied relative path without quotes, ``./``, or Windows slashes."""
+    text = str(value or "").strip().strip("`'\"")
+    if text.startswith("file://"):
+        text = urllib.parse.unquote(text[7:])
+    text = text.replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    return text
+
+
+def _patch_diff_paths(diff: str, limit: int = 64) -> list[str]:
+    """The target paths named by a unified diff's ``+++`` headers, bounded."""
+    paths: list[str] = []
+    for line in str(diff or "").splitlines():
+        if not line.startswith("+++ "):
+            continue
+        token = line[4:]
+        if "\t" in token:
+            token = token.split("\t", 1)[0]
+        token = token.strip()
+        if token.startswith('"') and token.endswith('"') and len(token) >= 2:
+            try:
+                token = json.loads(token)
+            except ValueError:
+                token = token[1:-1]
+        token = token.replace("\\", "/")
+        if token.startswith("b/"):
+            token = token[2:]
+        if not token or token == "/dev/null":
+            continue
+        token = _normalised_relative(token)
+        if token and token not in paths:
+            paths.append(token)
+        if len(paths) >= max(1, int(limit)):
+            break
+    return paths
+
+
+def _archive_default_destination(path: str) -> str:
+    """The folder an archive extracts into when no destination is given."""
+    text = _normalised_relative(path)
+    if not text:
+        return "."
+    lower = text.lower()
+    for suffix, _fmt in _ARCHIVE_FORMATS:
+        if lower.endswith(suffix):
+            stripped = text[: len(text) - len(suffix)]
+            return stripped or "."
+    return f"{text}.extracted"
+
+
+def tool_write_targets(tool_type: str, arguments: dict, limit: int = 64) -> list[str]:
+    """Relative paths a write-like tool call is expected to change.
+
+    This is a planning helper shared by swarm write-scope checks and the IDE's
+    per-file snapshots; the executor still enforces the sandbox itself.
+    """
+    args = arguments if isinstance(arguments, dict) else {}
+    kind = str(tool_type or "")
+
+    def add(value, output: list[str]) -> None:
+        path = _normalised_relative(value)
+        if path and path not in output and len(output) < limit:
+            output.append(path)
+
+    if kind in {"file.write", "file.edit", "file.delete", "csv.write", "archive.create"}:
+        output: list[str] = []
+        add(args.get("path"), output)
+        return output
+    if kind == "file.patch":
+        output = []
+        diff = args.get("diff")
+        if isinstance(diff, str) and diff.strip():
+            for path in _patch_diff_paths(diff, limit):
+                add(path, output)
+        if not output:
+            add(args.get("path"), output)
+        return output
+    if kind == "file.move":
+        output = []
+        add(args.get("from"), output)
+        add(args.get("to"), output)
+        return output
+    if kind == "file.copy":
+        output = []
+        add(args.get("to"), output)
+        return output
+    if kind == "archive.extract":
+        destination = args.get("destination")
+        if not destination:
+            destination = _archive_default_destination(str(args.get("path") or ""))
+        output = []
+        add(destination, output)
+        return output
+    if kind == "download.fetch":
+        output = []
+        add(args.get("path"), output)
+        return output
+    return []
+
+
+_HUNK_HEADER = re.compile(
+    r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$")
+
+
+def _diff_header_path(value: str, prefix: str) -> str:
+    """The path from a ``---``/``+++`` header, without a timestamp or ``a/`` prefix."""
+    text = str(value or "").strip()
+    if "\t" in text:
+        text = text.split("\t", 1)[0].strip()
+    if text.startswith('"') and text.endswith('"') and len(text) >= 2:
+        try:
+            text = json.loads(text)
+        except ValueError:
+            text = text[1:-1]
+    text = text.replace("\\", "/")
+    if text == "/dev/null":
+        return text
+    if text.startswith(prefix):
+        text = text[len(prefix):]
+    while text.startswith("./"):
+        text = text[2:]
+    return text
+
+
+def _parse_unified_diff(diff: str) -> list[dict]:
+    """Parse a unified diff into file sections with validated hunks."""
+    if not isinstance(diff, str) or not diff.strip():
+        raise ToolError("The unified diff is empty")
+    lines = diff.splitlines()
+    files: list[dict] = []
+    current: dict | None = None
+    index = 0
+
+    def malformed(message: str, line_number: int) -> ToolError:
+        return ToolError(f"Malformed unified diff at line {line_number}: {message}")
+
+    while index < len(lines):
+        raw = lines[index].rstrip("\r")
+        if raw.startswith("--- "):
+            old = _diff_header_path(raw[4:], "a/")
+            if index + 1 >= len(lines) or not lines[index + 1].startswith("+++ "):
+                raise malformed("'---' must be followed by a '+++' header", index + 1)
+            new = _diff_header_path(lines[index + 1][4:], "b/")
+            current = {"old": old, "new": new, "hunks": []}
+            files.append(current)
+            index += 2
+            continue
+        match = _HUNK_HEADER.match(raw)
+        if match:
+            if current is None:
+                raise malformed("hunk appears before any '---'/'+++' headers", index + 1)
+            old_start = int(match.group(1))
+            old_count = int(match.group(2)) if match.group(2) is not None else 1
+            new_start = int(match.group(3))
+            new_count = int(match.group(4)) if match.group(4) is not None else 1
+            header_line = index + 1
+            index += 1
+            entries: list[dict] = []
+            old_seen = 0
+            new_seen = 0
+            while old_seen < old_count or new_seen < new_count:
+                if index >= len(lines):
+                    raise malformed(
+                        f"hunk starting at line {header_line} ends before its "
+                        f"declared {old_count} old and {new_count} new lines",
+                        len(lines))
+                text = lines[index].rstrip("\r")
+                if text.startswith("\\ No newline at end of file"):
+                    if entries:
+                        entries[-1]["no_newline"] = True
+                    index += 1
+                    continue
+                if text == "":
+                    tag, content = " ", ""
+                else:
+                    tag, content = text[0], text[1:]
+                if tag == " ":
+                    if old_seen >= old_count or new_seen >= new_count:
+                        raise malformed(
+                            "context line exceeds the hunk line counts", index + 1)
+                    old_seen += 1
+                    new_seen += 1
+                elif tag == "-":
+                    if old_seen >= old_count:
+                        raise malformed(
+                            "deletion exceeds the hunk old-line count", index + 1)
+                    old_seen += 1
+                elif tag == "+":
+                    if new_seen >= new_count:
+                        raise malformed(
+                            "addition exceeds the hunk new-line count", index + 1)
+                    new_seen += 1
+                else:
+                    raise malformed(
+                        "expected a context, '+' or '-' line", index + 1)
+                entries.append({"tag": tag, "text": content, "no_newline": False})
+                index += 1
+            if index < len(lines) and lines[index].startswith("\\ No newline"):
+                if entries:
+                    entries[-1]["no_newline"] = True
+                index += 1
+            current["hunks"].append({
+                "old_start": old_start, "old_count": old_count,
+                "new_start": new_start, "new_count": new_count,
+                "entries": entries, "line": header_line,
+            })
+            continue
+        index += 1
+    if not files:
+        raise ToolError(
+            "No file headers found in the diff; expected unified diff lines starting "
+            "with '---' and '+++'")
+    for item in files:
+        if not item["hunks"]:
+            raise ToolError(f"The diff for {item['new'] or item['old']} has no hunks")
+    return files
+
+
+def _apply_unified_hunks(text: str, hunks: list[dict], label: str
+                         ) -> tuple[str, int, int]:
+    """Apply validated hunks to text with exact context matching."""
+    original = text.splitlines(keepends=True)
+    line_ending = "\r\n" if any(line.endswith("\r\n") for line in original[:20]) else "\n"
+    output: list[str] = []
+    cursor = 0
+    added = 0
+    removed = 0
+    for hunk in hunks:
+        old_start = hunk["old_start"]
+        old_count = hunk["old_count"]
+        start = old_start - 1 if old_count > 0 else old_start
+        if start < cursor:
+            raise ToolError(
+                f"Hunks overlap in {label} near line {old_start}; regenerate the diff "
+                "from the current file")
+        if start > len(original):
+            raise ToolError(
+                f"Hunk in {label} starts at line {old_start}, past the end of the file "
+                f"({len(original)} lines); read the file again")
+        output.extend(original[cursor:start])
+        position = start
+        for entry in hunk["entries"]:
+            tag = entry["tag"]
+            expected = entry["text"]
+            if tag in {" ", "-"}:
+                if position >= len(original):
+                    raise ToolError(
+                        f"Hunk in {label} at line {position + 1} expects {expected!r} "
+                        "but the file ended; read the file again and regenerate the diff")
+                current = original[position]
+                actual = current.rstrip("\r\n")
+                if actual != expected:
+                    raise ToolError(
+                        f"Hunk in {label} near line {position + 1} does not match the "
+                        f"current file: expected {expected!r}, found {actual!r}. Read "
+                        "the file again and regenerate the diff.")
+                if tag == " ":
+                    output.append(actual if entry["no_newline"] else current)
+                else:
+                    removed += 1
+                position += 1
+            else:
+                if output and not output[-1].endswith(("\n", "\r")):
+                    output.append(line_ending)
+                output.append(expected if entry["no_newline"] else expected + line_ending)
+                added += 1
+        cursor = position
+    output.extend(original[cursor:])
+    return "".join(output), added, removed
+
+
+def _diff_line_counts(before: str, after: str) -> tuple[int, int]:
+    """Added and removed line counts between two texts."""
+    left = before.splitlines()
+    right = after.splitlines()
+    added = 0
+    removed = 0
+    matcher = difflib.SequenceMatcher(None, left, right)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag in {"replace", "delete"}:
+            removed += i2 - i1
+        if tag in {"replace", "insert"}:
+            added += j2 - j1
+    return added, removed
+
+
+_JSON_IDENTIFIER = re.compile(r"[A-Za-z_$][A-Za-z0-9_$-]*")
+_JSON_INDEX = re.compile(r"-?\d+")
+_JSON_FILTER = re.compile(
+    r"^@((?:\.[A-Za-z_$][A-Za-z0-9_$-]*|\[(?:\d+|'[^']*'|\"[^\"]*\")\])*)\s*"
+    r"(?:(==|!=|>=|<=|>|<)\s*(.+))?$")
+
+
+def _json_path_label(base: str, key) -> str:
+    """A readable JSON path for one key or list index."""
+    if isinstance(key, int):
+        return f"{base}[{key}]"
+    text = str(key)
+    if _JSON_IDENTIFIER.fullmatch(text):
+        return f"{base}.{text}"
+    return f"{base}[{json.dumps(text, ensure_ascii=False)}]"
+
+
+def _json_unquote(text: str) -> str:
+    """A Python/JSON string literal from a query expression."""
+    try:
+        value = ast.literal_eval(text)
+    except (SyntaxError, ValueError):
+        raise ToolError(f"Invalid quoted string {text!r} in json.query") from None
+    if not isinstance(value, str):
+        raise ToolError(f"Expected a quoted string in json.query, got {text!r}")
+    return value
+
+
+def _split_json_path(text: str, start: int) -> tuple[str, int]:
+    """Read a quoted key starting at ``start``; return value and next index."""
+    quote = text[start]
+    index = start + 1
+    escaped = False
+    while index < len(text):
+        char = text[index]
+        if escaped:
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif char == quote:
+            return _json_unquote(text[start:index + 1]), index + 1
+        index += 1
+    raise ToolError(f"Unclosed quote in json.query expression {text!r}")
+
+
+def _parse_json_filter(raw: str) -> dict:
+    """Parse ``@.field <op> literal`` from a JSONPath-style filter."""
+    match = _JSON_FILTER.match(str(raw or "").strip())
+    if not match:
+        raise ToolError(
+            "Unsupported filter in json.query; use [?(<expr>)] with @.path, an "
+            "optional comparison (==, !=, >, >=, <, <=) and a literal")
+    path_text = match.group(1) or ""
+    operator = match.group(2) or ""
+    literal_text = (match.group(3) or "").strip()
+    fields: list = []
+    index = 0
+    while index < len(path_text):
+        if path_text[index] == ".":
+            index += 1
+            name_match = re.match(r"[A-Za-z_$][A-Za-z0-9_$-]*", path_text[index:])
+            if not name_match:
+                raise ToolError("Invalid field path in a json.query filter")
+            fields.append(name_match.group(0))
+            index += len(name_match.group(0))
+            continue
+        scan = index + 1
+        quote = ""
+        escaped = False
+        end = -1
+        while scan < len(path_text):
+            char = path_text[scan]
+            if quote:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == quote:
+                    quote = ""
+            elif char in "'\"":
+                quote = char
+            elif char == "]":
+                end = scan
+                break
+            scan += 1
+        if end < 0:
+            raise ToolError("Invalid bracket step in a json.query filter")
+        token = path_text[index + 1:end].strip()
+        if token.startswith(("'", '"')):
+            fields.append(_json_unquote(token))
+        elif _JSON_INDEX.fullmatch(token):
+            fields.append(int(token))
+        else:
+            raise ToolError("Invalid bracket step in a json.query filter")
+        index = end + 1
+    value = None
+    if operator:
+        try:
+            value = json.loads(literal_text)
+        except (TypeError, ValueError):
+            text = literal_text.strip()
+            if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
+                value = _json_unquote(text)
+            elif re.fullmatch(r"-?\d+(?:\.\d+)?", text):
+                value = float(text) if "." in text else int(text)
+            else:
+                value = text
+    return {"fields": fields, "operator": operator, "value": value}
+
+
+def _parse_json_query(expression: str) -> list[tuple]:
+    """Parse the bounded JSON path language used by ``json.query``."""
+    text = str(expression or "").strip()
+    if not text or text == "$":
+        return []
+    if text.startswith("/"):
+        steps: list[tuple] = []
+        for part in text.split("/")[1:]:
+            decoded = part.replace("~1", "/").replace("~0", "~")
+            steps.append(("pointer", decoded))
+        return steps
+    if text.startswith("$"):
+        text = text[1:]
+    elif not text.startswith((".", "[")):
+        text = "." + text
+    steps = []
+    index = 0
+    length = len(text)
+    pending_recursive = False
+    while index < length:
+        char = text[index]
+        if char.isspace():
+            index += 1
+            continue
+        if char == ".":
+            if index + 1 < length and text[index + 1] == ".":
+                pending_recursive = True
+                index += 2
+                if index < length and text[index] == "*":
+                    steps.append(("descend_wild",))
+                    pending_recursive = False
+                    index += 1
+                elif index < length and text[index] == "[":
+                    continue
+                else:
+                    name_match = _JSON_IDENTIFIER.match(text, index)
+                    if not name_match:
+                        raise ToolError(
+                            "Expected a key name after '..' in json.query; use $..name "
+                            "or $..['name']")
+                    steps.append(("descend_key", name_match.group(0)))
+                    pending_recursive = False
+                    index = name_match.end()
+                continue
+            index += 1
+            name_match = _JSON_IDENTIFIER.match(text, index)
+            if not name_match:
+                raise ToolError(
+                    "Expected a key name after '.' in json.query; use bracket notation "
+                    "$['odd key'] for other keys")
+            steps.append(("key", name_match.group(0)))
+            index = name_match.end()
+            continue
+        if char == "[":
+            index += 1
+            while index < length and text[index].isspace():
+                index += 1
+            if index >= length:
+                raise ToolError("Unclosed '[' in json.query expression")
+            if text[index] in "'\"":
+                key, index = _split_json_path(text, index)
+                while index < length and text[index].isspace():
+                    index += 1
+                if index >= length or text[index] != "]":
+                    raise ToolError("Expected ']' after a quoted key in json.query")
+                index += 1
+                steps.append(("descend_key", key) if pending_recursive else ("key", key))
+                pending_recursive = False
+                continue
+            if text[index] == "*":
+                index += 1
+                while index < length and text[index].isspace():
+                    index += 1
+                if index >= length or text[index] != "]":
+                    raise ToolError("Expected ']' after '*' in json.query")
+                index += 1
+                steps.append(("descend_wild",) if pending_recursive else ("wildcard",))
+                pending_recursive = False
+                continue
+            if text[index] == "?":
+                start = index
+                depth = 0
+                quote = ""
+                escaped = False
+                while index < length:
+                    char = text[index]
+                    if quote:
+                        if escaped:
+                            escaped = False
+                        elif char == "\\":
+                            escaped = True
+                        elif char == quote:
+                            quote = ""
+                    elif char in "'\"":
+                        quote = char
+                    elif char == "(":
+                        depth += 1
+                    elif char == ")":
+                        depth -= 1
+                    elif char == "]" and depth <= 0:
+                        break
+                    index += 1
+                if index >= length:
+                    raise ToolError("Unclosed filter in json.query; expected ']'")
+                raw = text[start:index].strip()
+                if raw.startswith("?(") and raw.endswith(")"):
+                    raw = raw[2:-1].strip()
+                elif raw.startswith("?"):
+                    raw = raw[1:].strip()
+                index += 1
+                steps.append(("filter", _parse_json_filter(raw)))
+                pending_recursive = False
+                continue
+            end = text.find("]", index)
+            if end < 0:
+                raise ToolError("Unclosed '[' in json.query expression")
+            token = text[index:end].strip()
+            index = end + 1
+            if not token:
+                raise ToolError("Empty '[]' step in json.query")
+            if ":" in token:
+                parts = [part.strip() for part in token.split(":")]
+                if len(parts) > 3:
+                    raise ToolError(
+                        f"Invalid slice [{token}] in json.query; use [start:end:step]")
+                values: list = []
+                for part in parts:
+                    if part == "":
+                        values.append(None)
+                    else:
+                        try:
+                            values.append(int(part))
+                        except ValueError:
+                            raise ToolError(
+                                f"Invalid slice [{token}] in json.query; bounds must be "
+                                "integers") from None
+                while len(values) < 3:
+                    values.append(None)
+                steps.append(("slice", values[0], values[1], values[2]))
+            elif _JSON_INDEX.fullmatch(token):
+                steps.append(("index", int(token)))
+            else:
+                raise ToolError(
+                    f"Unsupported bracket step [{token}] in json.query; use an index, "
+                    "[slice], [*], ['key'] or a filter [?(...)]")
+            pending_recursive = False
+            continue
+        raise ToolError(
+            f"Unexpected character {char!r} in json.query at position {index}")
+    return steps
+
+
+def _json_equal(left, right, depth: int = 0) -> bool:
+    """JSON equality that does not confuse ``True`` with ``1`` at any depth."""
+    if depth > MAX_JSON_DEPTH:
+        return False
+    if isinstance(left, bool) or isinstance(right, bool):
+        return isinstance(left, bool) and isinstance(right, bool) and left is right
+    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+        return left == right
+    if isinstance(left, list) and isinstance(right, list):
+        return (len(left) == len(right)
+                and all(_json_equal(first, second, depth + 1)
+                        for first, second in zip(left, right)))
+    if isinstance(left, dict) and isinstance(right, dict):
+        return (left.keys() == right.keys()
+                and all(_json_equal(left[key], right[key], depth + 1)
+                        for key in left))
+    if type(left) is not type(right):
+        return False
+    return left == right
+
+
+def _json_filter_value(item, fields: list):
+    """Walk a filter's field path; return ``(found, value)``."""
+    current = item
+    for field in fields:
+        if isinstance(field, int):
+            if not isinstance(current, list):
+                return False, None
+            try:
+                current = current[field]
+            except IndexError:
+                return False, None
+        else:
+            if not isinstance(current, dict) or field not in current:
+                return False, None
+            current = current[field]
+    return True, current
+
+
+def _json_compare(actual, operator: str, expected) -> bool:
+    """Evaluate one filter comparison."""
+    if operator == "==":
+        return _json_equal(actual, expected)
+    if operator == "!=":
+        return not _json_equal(actual, expected)
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return False
+    if isinstance(actual, (int, float)) and isinstance(expected, (int, float)):
+        left, right = actual, expected
+    elif isinstance(actual, str) and isinstance(expected, str):
+        left, right = actual, expected
+    else:
+        return False
+    if operator == ">":
+        return left > right
+    if operator == ">=":
+        return left >= right
+    if operator == "<":
+        return left < right
+    if operator == "<=":
+        return left <= right
+    return False
+
+
+def _json_query_matches(document, expression: str, limit: int = 100) -> dict:
+    """Evaluate a parsed JSON path against a decoded JSON value."""
+    steps = _parse_json_query(expression)
+    result_limit = max(1, min(MAX_JSON_RESULTS, int(limit or 100)))
+    states: list[tuple[str, object]] = [("$", document)]
+    truncated = False
+    visited = len(states)
+
+    def stop() -> bool:
+        nonlocal truncated
+        if visited > MAX_JSON_NODES:
+            truncated = True
+            return True
+        return False
+
+    def descend(start_path: str, start_value, target, wild: bool,
+                output: list[tuple[str, object]]) -> None:
+        nonlocal visited, truncated
+        stack = [(start_path, start_value, 0)]
+        while stack:
+            if len(output) >= result_limit:
+                truncated = True
+                return
+            path, value, depth = stack.pop()
+            visited += 1
+            if stop():
+                return
+            if depth > MAX_JSON_DEPTH:
+                continue
+            if wild:
+                if isinstance(value, dict):
+                    for key, child in value.items():
+                        output.append((_json_path_label(path, key), child))
+                        if len(output) >= result_limit:
+                            truncated = True
+                            break
+                elif isinstance(value, list):
+                    for index, child in enumerate(value):
+                        output.append((_json_path_label(path, index), child))
+                        if len(output) >= result_limit:
+                            truncated = True
+                            break
+            elif isinstance(value, dict) and target in value:
+                output.append((_json_path_label(path, target), value[target]))
+            children = []
+            if isinstance(value, dict):
+                children = [(key, child) for key, child in value.items()]
+            elif isinstance(value, list):
+                children = list(enumerate(value))
+            for key, child in reversed(children):
+                stack.append((_json_path_label(path, key), child, depth + 1))
+
+    for step in steps:
+        if not states:
+            break
+        kind = step[0]
+        following: list[tuple[str, object]] = []
+        if kind in {"key", "pointer"}:
+            key = step[1]
+            for path, value in states:
+                if isinstance(value, dict) and key in value:
+                    following.append((_json_path_label(path, key), value[key]))
+                elif (kind == "pointer" and isinstance(value, list)
+                      and str(key).isdigit() and int(key) < len(value)):
+                    following.append((_json_path_label(path, int(key)), value[int(key)]))
+        elif kind == "index":
+            index = step[1]
+            for path, value in states:
+                if isinstance(value, list):
+                    actual = index if index >= 0 else len(value) + index
+                    if 0 <= actual < len(value):
+                        following.append((_json_path_label(path, actual), value[actual]))
+        elif kind == "wildcard":
+            for path, value in states:
+                if isinstance(value, dict):
+                    for key, child in value.items():
+                        following.append((_json_path_label(path, key), child))
+                        if len(following) >= result_limit:
+                            truncated = True
+                            break
+                elif isinstance(value, list):
+                    for index, child in enumerate(value):
+                        following.append((_json_path_label(path, index), child))
+                        if len(following) >= result_limit:
+                            truncated = True
+                            break
+                if truncated:
+                    break
+        elif kind == "slice":
+            start, stop_index, step_value = step[1], step[2], step[3]
+            if step_value == 0:
+                raise ToolError("json.query slice step cannot be 0")
+            for path, value in states:
+                if not isinstance(value, list):
+                    continue
+                for index in range(*slice(start, stop_index, step_value).indices(len(value))):
+                    following.append((_json_path_label(path, index), value[index]))
+                    if len(following) >= result_limit:
+                        truncated = True
+                        break
+                if truncated:
+                    break
+        elif kind in {"descend_key", "descend_wild"}:
+            wild = kind == "descend_wild"
+            target = None if wild else step[1]
+            for path, value in states:
+                descend(path, value, target, wild, following)
+                if len(following) >= result_limit or truncated:
+                    truncated = True
+                    break
+        elif kind == "filter":
+            parsed = step[1]
+            for path, value in states:
+                if isinstance(value, list):
+                    items = list(enumerate(value))
+                elif isinstance(value, dict):
+                    items = list(value.items())
+                else:
+                    continue
+                for key, item in items:
+                    found, actual = _json_filter_value(item, parsed["fields"])
+                    if not found:
+                        continue
+                    operator = parsed["operator"]
+                    passed = (bool(actual) if not operator
+                              else _json_compare(actual, operator, parsed["value"]))
+                    if passed:
+                        following.append((_json_path_label(path, key), item))
+                        if len(following) >= result_limit:
+                            truncated = True
+                            break
+                if truncated:
+                    break
+        visited += len(following)
+        if stop():
+            states = []
+            break
+        if len(following) > result_limit:
+            following = following[:result_limit]
+            truncated = True
+        states = following
+    matches = states[:result_limit]
+    if len(states) > result_limit:
+        truncated = True
+    return {"matches": matches, "truncated": truncated}
+
+
+_TIME_OFFSET = re.compile(r"^(?:UTC|GMT)?([+-])(\d{1,2})(?::?(\d{2}))?$")
+_DATE_ONLY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _timezone_from_name(value):
+    """An IANA zone or fixed offset; returns ``(tzinfo, label)``."""
+    text = str(value or "").strip()
+    if not text:
+        return None, ""
+    if text.lower() in {"utc", "z", "gmt"}:
+        return timezone.utc, "UTC"
+    match = _TIME_OFFSET.fullmatch(text)
+    if match:
+        sign = 1 if match.group(1) == "+" else -1
+        hours = int(match.group(2))
+        minutes = int(match.group(3) or 0)
+        if hours > 14 or minutes > 59:
+            raise ToolError(f"Invalid timezone offset {text!r}; use -12:00 to +14:00")
+        return timezone(sign * timedelta(hours=hours, minutes=minutes)), text
+    try:
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+    except ImportError:  # pragma: no cover - Python without zoneinfo
+        raise ToolError(
+            "IANA timezones need the zoneinfo module; use UTC or an offset such as "
+            "+05:30") from None
+    try:
+        return ZoneInfo(text), text
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        raise ToolError(
+            f"Unknown timezone {text!r}; use an IANA name such as UTC, Asia/Kolkata "
+            "or Europe/London, or an offset like +05:30") from None
+
+
+def _parse_time_value(value, default_tz=None, label: str = "value"
+                      ) -> tuple[datetime, bool]:
+    """Parse ISO-8601, a common date spelling, or a unix timestamp."""
+    if isinstance(value, bool) or value is None:
+        raise ToolError(f"{label} must be a date/time string or unix timestamp")
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ToolError(f"{label} is not a finite timestamp")
+        try:
+            moment = datetime.fromtimestamp(float(value), tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            raise ToolError(f"{label} is outside the supported timestamp range") from None
+        if default_tz is not None:
+            moment = moment.astimezone(default_tz)
+        return moment, True
+    text = str(value).strip()
+    if not text:
+        raise ToolError(f"{label} is empty")
+    lowered = text.lower()
+    if lowered == "now":
+        moment = datetime.now(timezone.utc)
+        return (moment.astimezone(default_tz) if default_tz is not None else moment), True
+    if lowered == "today":
+        moment = datetime.now(default_tz or timezone.utc).replace(
+            hour=0, minute=0, second=0, microsecond=0)
+        return moment, False
+    has_time = not _DATE_ONLY.fullmatch(text)
+    normalized = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    moment = None
+    try:
+        moment = datetime.fromisoformat(normalized)
+    except ValueError:
+        for fmt in ("%Y/%m/%d %H:%M:%S", "%Y/%m/%d", "%d %b %Y", "%b %d %Y",
+                    "%Y%m%d"):
+            try:
+                moment = datetime.strptime(text, fmt)
+                has_time = "%H" in fmt
+                break
+            except ValueError:
+                continue
+    if moment is None:
+        try:
+            moment = parsedate_to_datetime(text)
+        except (TypeError, ValueError, IndexError):
+            moment = None
+    if moment is None:
+        raise ToolError(
+            f"Could not parse {label} {text!r}; use ISO 8601 such as "
+            "2026-01-31T09:00:00Z or 2026-01-31")
+    if moment.tzinfo is None or moment.utcoffset() is None:
+        moment = moment.replace(tzinfo=default_tz or timezone.utc)
+    elif default_tz is not None:
+        moment = moment.astimezone(default_tz)
+    return moment, has_time
+
+
+def _add_calendar_months(moment: datetime, months: int) -> datetime:
+    """Add calendar months, clamping the day to the target month's length."""
+    total = moment.year * 12 + (moment.month - 1) + months
+    year, month_index = divmod(total, 12)
+    month = month_index + 1
+    day = min(moment.day, calendar.monthrange(year, month)[1])
+    return moment.replace(year=year, month=month, day=day)
+
+
+def _time_payload(moment: datetime, has_time: bool = True,
+                  timezone_label: str = "") -> dict:
+    """A stable JSON view of one aware datetime."""
+    utc = moment.astimezone(timezone.utc)
+    offset = moment.utcoffset() or timedelta(0)
+    epoch = moment.timestamp()
+    return {
+        "iso": moment.isoformat(timespec="seconds"),
+        "utc": utc.isoformat(timespec="seconds"),
+        "epoch": int(epoch) if float(epoch).is_integer() else round(epoch, 3),
+        "timezone": timezone_label or moment.tzname() or "UTC",
+        "utc_offset_seconds": int(offset.total_seconds()),
+        "date": moment.date().isoformat(),
+        "time": moment.strftime("%H:%M:%S"),
+        "has_time": bool(has_time),
+        "weekday": moment.strftime("%A"),
+        "weekday_number": moment.isoweekday(),
+        "day_of_year": moment.timetuple().tm_yday,
+    }
+
+
+_ARCHIVE_FORMATS = (
+    (".tar.gz", "tar.gz"), (".tgz", "tar.gz"), (".tar.bz2", "tar.bz2"),
+    (".tbz2", "tar.bz2"), (".tbz", "tar.bz2"), (".tar.xz", "tar.xz"),
+    (".txz", "tar.xz"), (".tar", "tar"), (".zip", "zip"), (".jar", "zip"),
+    (".war", "zip"), (".whl", "zip"),
+)
+_ARCHIVE_FORMAT_ALIASES = {
+    "zip": "zip", "jar": "zip", "war": "zip", "whl": "zip", "tar": "tar",
+    "tgz": "tar.gz", "gz": "tar.gz", "tar.gz": "tar.gz", "gzip": "tar.gz",
+    "tbz2": "tar.bz2", "bz2": "tar.bz2", "tar.bz2": "tar.bz2",
+    "txz": "tar.xz", "xz": "tar.xz", "tar.xz": "tar.xz",
+}
+_TAR_MODES = {"tar": "w", "tar.gz": "w:gz", "tar.bz2": "w:bz2", "tar.xz": "w:xz"}
+
+
+def _archive_format(path: Path, explicit: str = "") -> str:
+    """The archive format from an explicit name, the suffix, or file magic."""
+    name = str(explicit or "").strip().lower()
+    if name:
+        fmt = _ARCHIVE_FORMAT_ALIASES.get(name)
+        if not fmt:
+            raise ToolError(
+                "Unsupported archive format; use zip, tar, tar.gz, tar.bz2 or tar.xz")
+        return fmt
+    lower = path.name.lower()
+    for suffix, fmt in _ARCHIVE_FORMATS:
+        if lower.endswith(suffix):
+            return fmt
+    try:
+        if path.is_file() and zipfile.is_zipfile(path):
+            return "zip"
+        if path.is_file() and tarfile.is_tarfile(path):
+            return "tar"
+    except OSError:
+        pass
+    raise ToolError(
+        f"Could not infer the archive format from {path.name!r}; use a .zip, .tar, "
+        ".tar.gz, .tar.bz2 or .tar.xz file, or pass format")
+
+
+def _safe_archive_member(name: str) -> str:
+    """A normalised relative member path, refusing traversal and absolute names."""
+    raw = str(name or "").replace("\\", "/")
+    if not raw or "\x00" in raw:
+        raise ToolError("Archive contains an entry with an invalid name")
+    if raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
+        raise ToolError(
+            f"Archive entry {name!r} is an absolute path; refusing to extract it")
+    cleaned = []
+    for part in raw.split("/"):
+        if part in {"", "."}:
+            continue
+        if part == "..":
+            raise ToolError(
+                f"Archive entry {name!r} escapes the destination; refusing to extract it")
+        cleaned.append(part)
+    if not cleaned:
+        raise ToolError(f"Archive entry {name!r} has an empty path")
+    return "/".join(cleaned)
+
+
+def _sha256_file(path: Path) -> str:
+    """Streaming SHA-256 for an archive or copied file of any bounded size."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 _MEMORY_LOCKS: dict[str, threading.Lock] = {}
@@ -2113,7 +3289,10 @@ class _AbilityRunner:
         a group such as ``india`` or ``academic``, or a comma-separated list.  A
         provider failure falls through to the next source and is reported in
         ``fallbacks`` instead of failing the whole search; total failure raises
-        an actionable error.
+        an actionable error.  Optional domain, date-range and recency filters narrow
+        results, and ``sort``, ``offset`` and ``max_per_domain`` control ranking and
+        paging.  ``fetch_pages`` reads readable text from the top results through the
+        same guarded HTTP fetcher, bounded by ``max_page_chars``.
         """
         self._check_cancelled()
         try:
@@ -3898,9 +5077,15 @@ class _AbilityRunner:
         except (TypeError, ValueError, OverflowError):
             limit = 100
         include = str(params.get("include") or "").replace("\\", "/").strip()
+        try:
+            context = max(0, min(5, int(params.get("context") or 0)))
+        except (TypeError, ValueError, OverflowError):
+            context = 0
+        files_only = _truthy(params.get("files_only"), False)
         self._check_cancelled()
         fast = (self._git_grep(query, use_regex, case_sensitive, include, limit)
-                if not use_regex or _git_regex_compatible(query) else None)
+                if context == 0 and (not use_regex or _git_regex_compatible(query))
+                else None)
         if fast is not None:
             if regex_fallback:
                 fast.update({"regex_fallback": True, "regex_error": regex_error,
@@ -3908,7 +5093,7 @@ class _AbilityRunner:
                                       f"({regex_error}); it was searched as literal text. "
                                       "Fix the pattern (escape a literal parenthesis as "
                                       "App\\( ) or pass regex=false to search literally.")})
-            return fast
+            return self._search_summary(fast, files_only)
         matches, scanned, truncated = [], 0, False
         visited = 0
         includes = [item.strip() for item in include.split(",") if item.strip()]
@@ -3932,15 +5117,27 @@ class _AbilityRunner:
             if decoded is None:
                 continue
             scanned += 1
-            for number, line in enumerate(decoded.iter_lines(), 1):
-                line = line.rstrip("\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029")
+            for number, raw_line in enumerate(decoded.lines, 1):
+                line = raw_line.rstrip(_LINE_ENDINGS)
                 if not match_line(line):
                     continue
-                matches.append({
+                match = {
                     "path": str(path.relative_to(self.files)),
                     "line": number,
                     "text": line.strip()[:300],
-                })
+                }
+                if context:
+                    start = max(1, number - context)
+                    end = min(decoded.total_lines, number + context)
+                    match["before"] = [
+                        {"line": index,
+                         "text": decoded.line(index).rstrip(_LINE_ENDINGS).strip()[:300]}
+                        for index in range(start, number)]
+                    match["after"] = [
+                        {"line": index,
+                         "text": decoded.line(index).rstrip(_LINE_ENDINGS).strip()[:300]}
+                        for index in range(number + 1, end + 1)]
+                matches.append(match)
                 if len(matches) >= limit:
                     truncated = True
                     break
@@ -3948,12 +5145,32 @@ class _AbilityRunner:
                 break
         result = {"query": query, "matches": matches, "files_scanned": scanned,
                   "truncated": truncated, "engine": "python"}
+        if context:
+            result["context"] = context
         if regex_fallback:
             result.update({"regex_fallback": True, "regex_error": regex_error,
                            "hint": ("The query was not a valid regular expression "
                                     f"({regex_error}); it was searched as literal text. "
                                     "Fix the pattern (escape a literal parenthesis as "
                                     "App\\( ) or pass regex=false to search literally.")})
+        return self._search_summary(result, files_only)
+
+    @staticmethod
+    def _search_summary(result: dict, files_only: bool) -> dict:
+        """Add a unique-file summary when file.search ran in files_only mode."""
+        if not files_only:
+            return result
+        counts: OrderedDict[str, int] = OrderedDict()
+        for match in result.get("matches") or []:
+            path = match.get("path")
+            if not path:
+                continue
+            counts[path] = counts.get(path, 0) + 1
+        result["files"] = [{"path": path, "matches": count}
+                           for path, count in counts.items()]
+        result["file_count"] = len(result["files"])
+        result["files_only"] = True
+        result.setdefault("hint", "Use file.read on a listed path for full context.")
         return result
 
     def file_tree(self, params: dict, context: dict) -> dict:
@@ -4061,6 +5278,524 @@ class _AbilityRunner:
             raise ToolError(f"Cannot delete {relative}: {error}") from error
         HOT_CACHE.invalidate(str(path))
         return {"path": relative, "deleted": True}
+
+    def file_patch(self, params: dict, context: dict) -> dict:
+        """Apply a unified diff or ordered exact edits atomically inside the sandbox."""
+        diff_text = params.get("diff", params.get("patch"))
+        edits = params.get("edits", params.get("changes"))
+        if isinstance(edits, str) and edits.strip()[:1] in "[{":
+            try:
+                edits = json.loads(edits)
+            except ValueError:
+                raise ToolError(
+                    "file.patch edits must be a JSON list of {old, new} objects") from None
+        plan: dict[Path, dict] = {}
+        expected_hash = str(params.get("expected_sha256") or "").strip()
+
+        def read_text(path: Path, relative: str) -> tuple[str, bytes, bool]:
+            if path.stat().st_size > MAX_FILE_BYTES:
+                raise ToolError(f"{relative} exceeds the 2 MB ability limit")
+            raw = path.read_bytes()
+            has_bom = raw.startswith(b"\xef\xbb\xbf")
+            try:
+                content = raw.decode("utf-8-sig" if has_bom else "utf-8")
+            except UnicodeDecodeError:
+                raise ToolError(
+                    f"{relative} is not UTF-8 text; file.patch refuses to rewrite it "
+                    "and lose bytes") from None
+            return content, raw, has_bom
+
+        if isinstance(diff_text, str) and diff_text.strip():
+            sections = _parse_unified_diff(diff_text)
+            if len(sections) > MAX_PATCH_FILES:
+                raise ToolError(
+                    f"A patch may change at most {MAX_PATCH_FILES} files; split it into "
+                    "smaller patches")
+            if expected_hash and len(sections) != 1:
+                raise ToolError(
+                    "expected_sha256 applies to a single-file patch; remove it or "
+                    "patch one file at a time")
+            for section in sections:
+                old_name = section["old"]
+                new_name = section["new"]
+                if new_name == "/dev/null":
+                    raise ToolError(
+                        f"The diff deletes {old_name}; file.patch does not delete files. "
+                        "Use file.delete for that file.")
+                if not new_name:
+                    raise ToolError(
+                        "A diff file section has no target path; add a '+++ b/path' header")
+                if old_name not in {new_name, "/dev/null"}:
+                    raise ToolError(
+                        f"The diff renames {old_name} to {new_name}; file.patch does not "
+                        "rename files. Use file.move and regenerate the diff.")
+                creating = old_name == "/dev/null"
+                path = self._sandbox_path(new_name, for_write=True, create_parents=False)
+                relative = self._relative(path)
+                if path in plan:
+                    raise ToolError(
+                        f"The diff patches {relative} more than once; combine its hunks")
+                if path.is_dir():
+                    raise ToolError(
+                        f"File path is a directory: {relative}; choose a file name")
+                existed = path.is_file()
+                if existed and creating:
+                    raise ToolError(
+                        f"file.patch will not overwrite existing file {relative} with a "
+                        "new-file diff; choose another path or use a regular diff")
+                if existed:
+                    before, before_bytes, has_bom = read_text(path, relative)
+                    self._check_expected_hash(path, expected_hash, data=before_bytes)
+                elif creating:
+                    self._check_expected_hash(path, expected_hash)
+                    before, before_bytes, has_bom = "", b"", False
+                else:
+                    raise ToolError(
+                        self._missing_path_message(path)
+                        + " To create a new file, use --- /dev/null in the diff or file.write.")
+                after, added, removed = _apply_unified_hunks(
+                    before, section["hunks"], relative)
+                if not existed and not after:
+                    raise ToolError(f"The diff creates {relative} with no content")
+                plan[path] = {
+                    "relative": relative, "before": before, "before_bytes": before_bytes,
+                    "after": after, "existed": existed, "created": not existed,
+                    "encoding": "utf-8-sig" if has_bom else "utf-8",
+                    "hunks": len(section["hunks"]), "added": added, "removed": removed,
+                }
+        elif edits is not None:
+            path_value = str(params.get("path") or params.get("input") or "").strip()
+            if not path_value:
+                raise ToolError("file.patch with edits needs a path")
+            if not isinstance(edits, list) or not edits:
+                raise ToolError(
+                    "file.patch needs a unified diff in 'diff' or a non-empty 'edits' list")
+            if len(edits) > MAX_PATCH_EDITS:
+                raise ToolError(
+                    f"file.patch accepts at most {MAX_PATCH_EDITS} edits per call")
+            path = self._sandbox_path(path_value, for_write=True, create_parents=False)
+            relative = self._relative(path)
+            if not path.is_file():
+                raise ToolError(self._missing_path_message(path))
+            before, before_bytes, has_bom = read_text(path, relative)
+            self._check_expected_hash(path, expected_hash, data=before_bytes)
+            after = before
+            replacements = 0
+            for index, edit in enumerate(edits, 1):
+                if not isinstance(edit, dict):
+                    raise ToolError(
+                        f"Edit {index} in file.patch must be an object with old and new")
+                old = edit.get("old", edit.get("find"))
+                new = edit.get("new", edit.get("replace", ""))
+                if not isinstance(old, str) or old == "":
+                    raise ToolError(f"Edit {index} in file.patch needs non-empty 'old' text")
+                if not isinstance(new, str):
+                    new = json.dumps(new, indent=2, ensure_ascii=False)
+                count = after.count(old)
+                if count == 0:
+                    message = f"Edit {index} text to replace was not found in {relative}."
+                    matches = coding.closest_blocks(after, old)
+                    if matches:
+                        best = matches[0]
+                        message += (
+                            f" Closest match: lines {best['start_line']}-{best['end_line']} "
+                            f"(similarity {best['score']:.2f}; whitespace may differ):\n"
+                            f"{best['preview']}\nCopy the exact current text from file.read "
+                            "and retry.")
+                    else:
+                        message += " Read the file again and use its exact current text."
+                    raise ToolError(message)
+                replace_all = _truthy(edit.get("replace_all"), False)
+                if count > 1 and not replace_all:
+                    locations = self._occurrence_lines(after, old)
+                    where = ", ".join(str(line) for line in locations) or "unknown lines"
+                    raise ToolError(
+                        f"Edit {index} text occurs {count} times in {relative} (near lines "
+                        f"{where}); include more surrounding text, or set replace_all")
+                after = (after.replace(old, new) if replace_all
+                         else after.replace(old, new, 1))
+                replacements += count if replace_all else 1
+            added, removed = _diff_line_counts(before, after)
+            plan[path] = {
+                "relative": relative, "before": before, "before_bytes": before_bytes,
+                "after": after, "existed": True, "created": False,
+                "encoding": "utf-8-sig" if has_bom else "utf-8",
+                "hunks": len(edits), "added": added, "removed": removed,
+                "replacements": replacements,
+            }
+        else:
+            raise ToolError(
+                "file.patch needs a unified diff in 'diff' or path plus an 'edits' list")
+
+        files: list[dict] = []
+        total_added = total_removed = total_hunks = 0
+        for path, item in plan.items():
+            try:
+                encoded = item["after"].encode(item["encoding"])
+            except UnicodeEncodeError:
+                raise ToolError(
+                    f"The patched result for {item['relative']} is not valid UTF-8; "
+                    "remove unpaired surrogate characters") from None
+            if len(encoded) > MAX_FILE_BYTES:
+                raise ToolError(
+                    f"The patched result for {item['relative']} exceeds the 2 MB "
+                    "ability limit")
+            item["encoded"] = encoded
+            item["changed"] = encoded != item["before_bytes"]
+            item["bytes"] = len(encoded)
+            item["sha256"] = hashlib.sha256(encoded).hexdigest()
+            total_added += item["added"]
+            total_removed += item["removed"]
+            total_hunks += item["hunks"]
+            entry = {
+                "path": item["relative"], "hunks": item["hunks"],
+                "added": item["added"], "removed": item["removed"],
+                "changed": item["changed"], "created": item["created"],
+                "bytes": item["bytes"], "sha256": item["sha256"],
+            }
+            if "replacements" in item:
+                entry["replacements"] = item["replacements"]
+            files.append(entry)
+        changed_paths = [entry["path"] for entry in files
+                         if entry["changed"] or entry["created"]]
+        result = {
+            "files": files, "file_count": len(files), "hunks": total_hunks,
+            "added": total_added, "removed": total_removed,
+            "changed": bool(changed_paths), "changed_files": changed_paths,
+        }
+        if len(files) == 1:
+            result["path"] = files[0]["path"]
+            result["sha256"] = files[0]["sha256"]
+        if self.dry_run:
+            return {"dry_run": True, **result}
+        written: list[tuple[Path, bool, bytes]] = []
+        try:
+            for path, item in plan.items():
+                if not item["changed"] and not item["created"]:
+                    continue
+                _write_bytes_atomic(path, item["encoded"])
+                written.append((path, item["existed"], item["before_bytes"]))
+        except OSError as error:
+            for path, existed, before_bytes in reversed(written):
+                try:
+                    if existed:
+                        _write_bytes_atomic(path, before_bytes)
+                    else:
+                        path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise ToolError(f"Cannot write the patch: {error}") from error
+        if changed_paths:
+            result["written"] = True
+        return result
+
+    def _source_symlink_check(self, value: str) -> Path:
+        """Resolve a source path and refuse a symlink in its lexical spelling."""
+        raw = self._clean_path(value)
+        if not raw:
+            raise ToolError("A source path is required")
+        lexical = Path(raw).expanduser()
+        if not lexical.is_absolute():
+            lexical = self.files / lexical
+        try:
+            relative = lexical.relative_to(self.files)
+        except ValueError:
+            relative = None
+        if relative is not None:
+            current = self.files
+            for part in relative.parts:
+                current = current / part
+                if current.is_symlink():
+                    raise ToolError(
+                        f"Cannot use the symlink {self._relative(current)!r} as a move or "
+                        "copy source; use the real path")
+        return self._sandbox_path(value)
+
+    def file_move(self, params: dict, context: dict) -> dict:
+        """Move or rename one file or folder inside the sandbox."""
+        source_value = str(params.get("from") or "").strip()
+        target_value = str(params.get("to") or "").strip()
+        if not source_value or not target_value:
+            raise ToolError("file.move needs from and to paths")
+        source = self._source_symlink_check(source_value)
+        target = self._sandbox_path(target_value, for_write=True, create_parents=False)
+        source_relative = self._relative(source)
+        target_relative = self._relative(target)
+        if source == self.files:
+            raise ToolError("The workspace root cannot be moved")
+        if not source.exists():
+            raise ToolError(self._missing_path_message(source))
+        if source == target:
+            raise ToolError("Source and destination are the same path")
+        kind = "dir" if source.is_dir() else "file"
+        if kind == "dir":
+            inside = True
+            try:
+                target.relative_to(source)
+            except ValueError:
+                inside = False
+            if inside:
+                raise ToolError("Cannot move a folder into itself or its descendant")
+        overwrite = _truthy(params.get("overwrite"), False)
+        existed = target.exists()
+        if existed:
+            if not overwrite:
+                raise ToolError(
+                    f"Destination already exists: {target_relative}; choose another path "
+                    "or set overwrite")
+            if kind == "dir" or target.is_dir():
+                raise ToolError(
+                    "file.move will not replace an existing folder; choose a new destination")
+        moved_files: list[str] = []
+        removed_files: list[str] = [source_relative]
+        files_truncated = False
+        if kind == "dir":
+            removed_files = []
+            for folder, names, filenames in os.walk(source, followlinks=False):
+                base = Path(folder)
+                names[:] = [name for name in names if not (base / name).is_symlink()]
+                for name in sorted(filenames):
+                    child = base / name
+                    if child.is_symlink():
+                        continue
+                    suffix = child.relative_to(source).as_posix()
+                    moved_files.append(self._relative(target / suffix))
+                    removed_files.append(self._relative(child))
+                    if len(moved_files) >= 500:
+                        files_truncated = True
+                        break
+                if files_truncated:
+                    break
+        if self.dry_run:
+            return {"dry_run": True, "from": source_relative, "to": target_relative,
+                    "moved": True, "kind": kind}
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if kind == "file" and existed:
+                os.replace(source, target)
+            else:
+                shutil.move(str(source), str(target))
+        except OSError as error:
+            raise ToolError(
+                f"Cannot move {source_relative} to {target_relative}: {error}") from error
+        HOT_CACHE.invalidate(str(source))
+        HOT_CACHE.invalidate(str(source) + os.sep)
+        HOT_CACHE.invalidate(str(target))
+        result = {
+            "from": source_relative, "to": target_relative, "moved": True,
+            "kind": kind, "overwritten": existed, "changed": True,
+            "written": True,
+            "changed_files": moved_files[:500] if kind == "dir" else [target_relative],
+            "removed_files": removed_files[:500],
+        }
+        if kind == "dir":
+            result["files"] = len(moved_files)
+            if files_truncated:
+                result["files_truncated"] = True
+        return result
+
+    def file_copy(self, params: dict, context: dict) -> dict:
+        """Copy one file or folder inside the sandbox with bounded recursion."""
+        source_value = str(params.get("from") or "").strip()
+        target_value = str(params.get("to") or "").strip()
+        if not source_value or not target_value:
+            raise ToolError("file.copy needs from and to paths")
+        source = self._source_symlink_check(source_value)
+        target = self._sandbox_path(target_value, for_write=True, create_parents=False)
+        source_relative = self._relative(source)
+        target_relative = self._relative(target)
+        if source == self.files:
+            raise ToolError("The workspace root cannot be copied as a folder; copy its subfolders")
+        if not source.exists():
+            raise ToolError(self._missing_path_message(source))
+        if source == target:
+            raise ToolError("Source and destination are the same path")
+        overwrite = _truthy(params.get("overwrite"), False)
+        if source.is_dir():
+            inside = True
+            try:
+                target.relative_to(source)
+            except ValueError:
+                inside = False
+            if inside:
+                raise ToolError("Cannot copy a folder into itself or its descendant")
+            if target.exists():
+                raise ToolError(
+                    f"Destination folder already exists: {target_relative}; choose a new path")
+            plan: list[tuple[Path, Path, int]] = []
+            directories: list[tuple[Path, Path]] = []
+            skipped = 0
+            total_bytes = 0
+            for folder, names, filenames in os.walk(source, followlinks=False):
+                base = Path(folder)
+                if self._denied(base):
+                    names[:] = []
+                    continue
+                kept_dirs = []
+                for name in sorted(names):
+                    child = base / name
+                    if child.is_symlink() or self._denied(child):
+                        skipped += 1
+                        continue
+                    kept_dirs.append(name)
+                    directories.append((child, target / child.relative_to(source)))
+                names[:] = kept_dirs
+                for name in sorted(filenames):
+                    child = base / name
+                    if child.is_symlink() or self._denied(child):
+                        skipped += 1
+                        continue
+                    try:
+                        size = child.stat().st_size
+                    except OSError:
+                        continue
+                    if len(plan) >= MAX_COPY_FILES:
+                        raise ToolError(
+                            f"Copy exceeds {MAX_COPY_FILES} files; copy a smaller folder "
+                            "or split the task")
+                    total_bytes += size
+                    if total_bytes > MAX_COPY_BYTES:
+                        raise ToolError(
+                            "Copy exceeds the 100 MB limit; copy a smaller folder")
+                    plan.append((child, target / child.relative_to(source), size))
+            copied_paths = [self._relative(destination)
+                            for _src, destination, _size in plan]
+            if self.dry_run:
+                return {"dry_run": True, "from": source_relative, "to": target_relative,
+                        "copied": True, "kind": "dir", "files": len(plan),
+                        "bytes": total_bytes, "skipped_symlinks": skipped}
+            try:
+                target.mkdir(parents=True, exist_ok=True)
+                for _src, destination in directories:
+                    destination.mkdir(parents=True, exist_ok=True)
+                for src, destination, _size in plan:
+                    _copy_file_atomic(src, destination)
+            except OSError as error:
+                raise ToolError(
+                    f"Cannot copy {source_relative} to {target_relative}: {error}") from error
+            result = {"from": source_relative, "to": target_relative, "copied": True,
+                      "kind": "dir", "files": len(plan), "bytes": total_bytes,
+                      "skipped_symlinks": skipped, "changed": True, "written": True,
+                      "changed_files": copied_paths[:500]}
+            if len(copied_paths) > 500:
+                result["files_truncated"] = True
+            return result
+        existed = target.exists()
+        if existed and not overwrite:
+            raise ToolError(
+                f"Destination already exists: {target_relative}; choose another path or "
+                "set overwrite")
+        if target.is_dir():
+            raise ToolError(
+                f"Destination is a folder: {target_relative}; choose a file path")
+        try:
+            size = source.stat().st_size
+        except OSError as error:
+            raise ToolError(f"Cannot read {source_relative}: {error}") from error
+        if size > MAX_COPY_BYTES:
+            raise ToolError("Copy exceeds the 100 MB limit; copy a smaller file")
+        if self.dry_run:
+            return {"dry_run": True, "from": source_relative, "to": target_relative,
+                    "copied": True, "kind": "file", "files": 1, "bytes": size}
+        try:
+            _copy_file_atomic(source, target)
+        except OSError as error:
+            raise ToolError(
+                f"Cannot copy {source_relative} to {target_relative}: {error}") from error
+        return {"from": source_relative, "to": target_relative, "copied": True,
+                "kind": "file", "files": 1, "bytes": size, "overwritten": existed,
+                "changed": True, "written": True,
+                "changed_files": [target_relative], "sha256": _sha256_file(target)}
+
+    def _diff_side(self, value, inline, label: str) -> tuple[str, str]:
+        """Read one side of a text.diff comparison from a file or inline text."""
+        if inline is not None:
+            if not isinstance(inline, str):
+                inline = json.dumps(inline, ensure_ascii=False)
+            if len(inline.encode("utf-8")) > MAX_FILE_BYTES:
+                raise ToolError(f"{label} exceeds the 2 MB limit")
+            return inline, label
+        path_value = str(value or "").strip()
+        if not path_value:
+            raise ToolError(
+                "text.diff needs left and right file paths, or left_text and right_text")
+        path = self._sandbox_path(path_value)
+        if not path.is_file():
+            raise ToolError(self._missing_path_message(path))
+        if path.stat().st_size > MAX_FILE_BYTES:
+            raise ToolError(f"{self._relative(path)} exceeds the 2 MB ability limit")
+        raw = path.read_bytes()
+        text = _decode_text_bytes(raw)
+        if text is None:
+            raise ToolError(
+                f"{self._relative(path)} appears to be binary or is not UTF-8/UTF-16 "
+                "text; text.diff compares text files")
+        return text, self._relative(path)
+
+    def text_diff(self, params: dict, context: dict) -> dict:
+        """Compare two sandbox files or two text strings as a bounded unified diff."""
+        using_inline = "left_text" in params or "right_text" in params
+        if using_inline:
+            left_text, left_label = self._diff_side(
+                params.get("left"), params.get("left_text"), "text A")
+            right_text, right_label = self._diff_side(
+                params.get("right"), params.get("right_text"), "text B")
+            mode = "text"
+        else:
+            left_text, left_label = self._diff_side(params.get("left"), None, "left")
+            right_text, right_label = self._diff_side(params.get("right"), None, "right")
+            mode = "files"
+        ignore_whitespace = _truthy(params.get("ignore_whitespace"), False)
+        try:
+            context_lines = max(0, min(10, int(params.get("context") or 3)))
+        except (TypeError, ValueError, OverflowError):
+            context_lines = 3
+        try:
+            max_chars = max(500, min(MAX_DIFF_CHARS, int(params.get("max_chars") or 20_000)))
+        except (TypeError, ValueError, OverflowError):
+            max_chars = 20_000
+
+        def lines_for(text: str) -> tuple[list[str], list[str]]:
+            raw = text.splitlines(keepends=True)
+            if not ignore_whitespace:
+                return raw, [line.rstrip("\r\n") for line in raw]
+            normalized = [" ".join(line.split()) for line in text.splitlines()]
+            return [line + "\n" for line in normalized], normalized
+
+        left_lines, left_plain = lines_for(left_text)
+        right_lines, right_plain = lines_for(right_text)
+        identical = left_plain == right_plain
+        matcher = difflib.SequenceMatcher(None, left_plain, right_plain)
+        added = 0
+        removed = 0
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if tag in {"replace", "delete"}:
+                removed += i2 - i1
+            if tag in {"replace", "insert"}:
+                added += j2 - j1
+        if not left_plain and not right_plain:
+            similarity = 1.0
+        elif not left_plain or not right_plain:
+            similarity = 0.0
+        else:
+            similarity = round(matcher.ratio(), 4)
+        full_diff = "".join(difflib.unified_diff(
+            left_lines, right_lines, fromfile=f"a/{left_label}",
+            tofile=f"b/{right_label}", n=context_lines,
+        ))
+        hunks = sum(1 for line in full_diff.splitlines() if line.startswith("@@ "))
+        truncated = len(full_diff) > max_chars
+        diff_text = full_diff[:max_chars] + ("…" if truncated else "")
+        return {
+            "mode": mode, "left": left_label, "right": right_label,
+            "identical": identical, "changed": not identical,
+            "similarity": similarity, "added_lines": added, "removed_lines": removed,
+            "hunks": hunks, "context": context_lines,
+            "ignore_whitespace": ignore_whitespace, "diff": diff_text,
+            "truncated": truncated,
+            "left_bytes": len(left_text.encode("utf-8")),
+            "right_bytes": len(right_text.encode("utf-8")),
+        }
 
     def code_outline(self, params: dict, context: dict) -> dict:
         """Named definitions and imports in one source file, without reading it all."""
@@ -4275,6 +6010,16 @@ class _AbilityRunner:
         except (TypeError, ValueError, OverflowError):
             limit = 1000
         try:
+            offset = max(0, min(1_000_000, int(params.get("offset") or 0)))
+        except (TypeError, ValueError, OverflowError):
+            offset = 0
+        selected = params.get("columns")
+        if isinstance(selected, str):
+            selected = [item.strip() for item in selected.split(",") if item.strip()]
+        if selected is not None and not isinstance(selected, list):
+            raise ToolError("csv.read columns must be a list of column names")
+        selected_columns = [str(item) for item in selected] if selected is not None else None
+        try:
             reader = csv.reader(io.StringIO(text), delimiter=delimiter)
             first = next(reader, None)
         except csv.Error as error:
@@ -4298,8 +6043,12 @@ class _AbilityRunner:
 
         rows: list[dict] = []
         truncated = False
+        skipped = 0
         try:
             for row in source_rows():
+                if skipped < offset:
+                    skipped += 1
+                    continue
                 if len(rows) >= limit:
                     truncated = True
                     break
@@ -4314,22 +6063,1172 @@ class _AbilityRunner:
                 rows.append(record)
         except csv.Error as error:
             raise ToolError(f"CSV error: {error}") from error
-        return {"path": str(path.relative_to(self.files)), "delimiter": delimiter,
-                "header": header, "columns": columns, "rows": rows,
-                "row_count": len(rows), "truncated": truncated}
+        missing_columns: list[str] = []
+        result_columns = columns
+        if selected_columns is not None:
+            available = set(columns)
+            missing_columns = [name for name in selected_columns if name not in available]
+            rows = [{name: record.get(name, "") for name in selected_columns}
+                    for record in rows]
+            result_columns = selected_columns
+        result = {"path": str(path.relative_to(self.files)), "delimiter": delimiter,
+                  "header": header, "columns": result_columns, "rows": rows,
+                  "row_count": len(rows), "truncated": truncated}
+        if offset:
+            result["offset"] = offset
+        if selected_columns is not None:
+            result["available_columns"] = columns
+            if missing_columns:
+                result["missing_columns"] = missing_columns
+        return result
+
+    def csv_write(self, params: dict, context: dict) -> dict:
+        """Write or append CSV/TSV rows inside the sandbox atomically."""
+        path_value = str(params.get("path") or params.get("input") or "").strip()
+        if not path_value:
+            raise ToolError("csv.write needs a destination path")
+        rows = params.get("rows", params.get("records", params.get("data")))
+        if isinstance(rows, str):
+            stripped = rows.strip()
+            if stripped[:1] != "[":
+                raise ToolError(
+                    "csv.write rows must be a JSON list of objects or lists")
+            try:
+                rows = json.loads(stripped)
+            except ValueError:
+                raise ToolError(
+                    "csv.write rows must be a JSON list of objects or lists") from None
+        if not isinstance(rows, list):
+            raise ToolError("csv.write needs rows: a JSON list of objects or lists")
+        if len(rows) > MAX_CSV_WRITE_ROWS:
+            raise ToolError(
+                f"csv.write accepts at most {MAX_CSV_WRITE_ROWS} rows per call")
+        path = self._sandbox_path(path_value, for_write=True, create_parents=False)
+        relative = self._relative(path)
+        if path.is_dir():
+            raise ToolError(f"File path is a directory: {relative}; choose a file name")
+        delimiter = str(params.get("delimiter") or "")
+        if not delimiter:
+            delimiter = "\t" if path.suffix.lower() in {".tsv", ".tab"} else ","
+        if len(delimiter) != 1:
+            raise ToolError("delimiter must be exactly one character")
+        header = _truthy(params.get("header"), True)
+        append = _truthy(params.get("append"), False)
+        requested = params.get("columns")
+        if isinstance(requested, str):
+            requested = [item.strip() for item in requested.split(",") if item.strip()]
+        if requested is not None and not isinstance(requested, list):
+            raise ToolError("csv.write columns must be a list of column names")
+        requested_columns = [str(item) for item in requested] if requested is not None else None
+        if requested_columns is not None and not requested_columns:
+            raise ToolError("csv.write columns must name at least one column")
+        if rows and any(isinstance(row, dict) for row in rows) and any(
+                not isinstance(row, dict) for row in rows):
+            raise ToolError("csv.write rows must all be objects or all be lists")
+        for index, row in enumerate(rows, 1):
+            if not isinstance(row, (dict, list, tuple)):
+                raise ToolError(
+                    f"Row {index} in csv.write must be an object or a list of values")
+        self._check_expected_hash(path, params.get("expected_sha256"))
+        existing_rows: list[list[str]] = []
+        existing_header: list[str] = []
+        if append and path.is_file():
+            if path.stat().st_size > MAX_FILE_BYTES:
+                raise ToolError(f"{relative} exceeds the 2 MB ability limit")
+            raw = path.read_bytes()
+            try:
+                existing_text = raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                raise ToolError(
+                    f"{relative} is not UTF-8 text; csv.write cannot append to it") from None
+            try:
+                existing_rows = [list(row) for row in csv.reader(
+                    io.StringIO(existing_text), delimiter=delimiter)]
+            except csv.Error as error:
+                raise ToolError(f"Existing CSV error in {relative}: {error}") from error
+            if header and existing_rows:
+                existing_header = [str(item) for item in existing_rows[0]]
+        if requested_columns is not None:
+            columns = requested_columns
+        elif append and existing_header:
+            columns = existing_header
+        elif any(isinstance(row, dict) for row in rows):
+            columns = []
+            for row in rows:
+                for key in row:
+                    name = str(key)
+                    if name not in columns:
+                        columns.append(name)
+        elif rows:
+            width = max(len(row) for row in rows)
+            columns = (["value"] if width == 1
+                       else [f"column_{index}" for index in range(1, width + 1)])
+        else:
+            columns = []
+        if append and existing_header and columns != existing_header:
+            raise ToolError(
+                f"Appending with columns {columns} would not match the existing columns "
+                f"{existing_header} in {relative}; set columns to match")
+
+        def cell(value) -> str:
+            if value is None:
+                return ""
+            if isinstance(value, bool):
+                return "true" if value else "false"
+            if isinstance(value, (dict, list)):
+                return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+            return str(value)
+
+        def row_values(row) -> list[str]:
+            if isinstance(row, dict):
+                return [cell(row.get(column, "")) for column in columns]
+            values = list(row)
+            if len(values) > len(columns):
+                if not columns:
+                    return [cell(value) for value in values]
+                raise ToolError(
+                    f"A CSV row has {len(values)} values but only {len(columns)} columns "
+                    "were defined")
+            return [cell(value) for value in values] + [""] * (len(columns) - len(values))
+
+        new_rows = [row_values(row) for row in rows]
+        if append and existing_rows:
+            output_rows = existing_rows + new_rows
+        else:
+            output_rows = ([columns] if header and columns else []) + new_rows
+        buffer = io.StringIO(newline="")
+        try:
+            writer = csv.writer(buffer, delimiter=delimiter, lineterminator="\n")
+            writer.writerows(output_rows)
+        except csv.Error as error:
+            raise ToolError(f"CSV error: {error}") from error
+        encoded = buffer.getvalue().encode("utf-8")
+        if len(encoded) > MAX_FILE_BYTES:
+            raise ToolError("The CSV result exceeds the 2 MB ability limit")
+        result = {
+            "path": relative, "rows_written": len(new_rows), "columns": columns,
+            "delimiter": delimiter, "header": header, "append": append,
+            "bytes": len(encoded), "sha256": hashlib.sha256(encoded).hexdigest(),
+            "changed": bool(new_rows) or not append,
+        }
+        if self.dry_run:
+            return {"dry_run": True, **result}
+        try:
+            _write_bytes_atomic(path, encoded)
+        except OSError as error:
+            raise ToolError(f"Cannot write {relative}: {error}") from error
+        result["written"] = True
+        result["changed_files"] = [relative]
+        return result
+
+    @staticmethod
+    def _decode_json_lines(text: str, source: str) -> list:
+        records = []
+        for number, line in enumerate(text.splitlines(), 1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                records.append(json.loads(stripped))
+            except ValueError as error:
+                raise ToolError(
+                    f"Invalid JSON on line {number} of {source}: {error}") from None
+        return records
+
+    def _json_input(self, params: dict, label: str) -> tuple[object, str, str]:
+        """Decode JSON or JSON Lines from inline data or a sandbox file."""
+        fmt = str(params.get("format") or "auto").strip().lower()
+        if fmt not in {"auto", "json", "jsonl", "ndjson", "lines"}:
+            raise ToolError("format must be auto, json or jsonl")
+        lines_mode = fmt in {"jsonl", "ndjson", "lines"}
+        if "data" in params:
+            data = params.get("data")
+            if isinstance(data, str):
+                text = data.strip()
+                if not text:
+                    raise ToolError(f"{label} data is empty")
+                if lines_mode:
+                    return self._decode_json_lines(text, "inline data"), "inline data", "jsonl"
+                try:
+                    return json.loads(text), "inline data", "json"
+                except ValueError as error:
+                    if fmt == "auto" and "\n" in text:
+                        try:
+                            return (self._decode_json_lines(text, "inline data"),
+                                    "inline data", "jsonl")
+                        except ToolError:
+                            pass
+                    raise ToolError(f"Invalid JSON in {label} data: {error}") from None
+            return data, "inline data", "jsonl" if lines_mode else "json"
+        path_value = str(params.get("path") or "").strip()
+        if not path_value:
+            raise ToolError(f"{label} needs a path to a JSON file or inline data")
+        path = self._sandbox_path(path_value)
+        if not path.is_file():
+            raise ToolError(self._missing_path_message(path))
+        relative = self._relative(path)
+        if path.stat().st_size > MAX_JSON_BYTES:
+            raise ToolError(
+                f"{relative} exceeds the {MAX_JSON_BYTES // (1024 * 1024)} MB JSON limit")
+        raw = path.read_bytes()
+        text = _decode_text_bytes(raw)
+        if text is None:
+            raise ToolError(
+                f"{relative} appears to be binary or is not UTF-8/UTF-16 text; "
+                f"{label} expects JSON text")
+        if lines_mode or (fmt == "auto"
+                          and path.suffix.lower() in {".jsonl", ".ndjson"}):
+            return self._decode_json_lines(text, relative), relative, "jsonl"
+        try:
+            return json.loads(text), relative, "json"
+        except ValueError as error:
+            if fmt == "auto":
+                try:
+                    return self._decode_json_lines(text, relative), relative, "jsonl"
+                except ToolError:
+                    pass
+            raise ToolError(f"Invalid JSON in {relative}: {error}") from None
+
+    def json_query(self, params: dict, context: dict) -> dict:
+        """Query a JSON or JSON Lines document with a bounded path expression."""
+        document, source, mode = self._json_input(params, "json.query")
+        expression = str(params.get("query") or "$")
+        try:
+            limit = max(1, min(MAX_JSON_RESULTS, int(params.get("limit") or 100)))
+        except (TypeError, ValueError, OverflowError):
+            limit = 100
+        try:
+            max_chars = max(200, min(MAX_JSON_CHARS,
+                                     int(params.get("max_chars") or 20_000)))
+        except (TypeError, ValueError, OverflowError):
+            max_chars = 20_000
+        self._check_cancelled()
+        outcome = _json_query_matches(document, expression, limit)
+        matches = []
+        values_truncated = False
+        for path, value in outcome["matches"]:
+            safe = json_safe(value, max_chars)
+            if (isinstance(safe, dict) and safe.get("truncated") is True
+                    and set(safe) == {"truncated", "chars", "preview"}):
+                values_truncated = True
+            matches.append({"path": path, "value": safe})
+        result = {
+            "source": source, "format": mode, "query": expression,
+            "count": len(matches), "matches": matches,
+            "truncated": bool(outcome["truncated"]),
+            "values_truncated": values_truncated,
+            "first": matches[0]["value"] if matches else None,
+        }
+        if not matches:
+            result["hint"] = (
+                "No value matched; check the path, for example $.items[0].name, "
+                "$..id, $[1:3] or $[?(@.status == \"open\")].")
+        return result
+
+    def json_validate(self, params: dict, context: dict) -> dict:
+        """Validate JSON or JSON Lines against the bounded schema subset."""
+        document, source, mode = self._json_input(params, "json.validate")
+        schema = params.get("schema")
+        schema_source = "inline"
+        if schema is None and params.get("schema_path"):
+            schema_path = self._sandbox_path(str(params.get("schema_path") or ""))
+            if not schema_path.is_file():
+                raise ToolError(self._missing_path_message(schema_path))
+            if schema_path.stat().st_size > 256 * 1024:
+                raise ToolError(
+                    f"{self._relative(schema_path)} exceeds the 256 KB schema limit")
+            try:
+                schema = json.loads(schema_path.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError) as error:
+                raise ToolError(
+                    f"Invalid JSON schema file {self._relative(schema_path)}: {error}") from error
+            schema_source = self._relative(schema_path)
+        if isinstance(schema, str):
+            try:
+                schema = json.loads(schema)
+            except ValueError as error:
+                raise ToolError(f"Invalid JSON in schema: {error}") from None
+        if not isinstance(schema, dict):
+            raise ToolError(
+                "json.validate needs a JSON Schema object in schema or a schema_path file")
+        try:
+            max_errors = max(1, min(MAX_SCHEMA_ERRORS,
+                                     int(params.get("max_errors") or 50)))
+        except (TypeError, ValueError, OverflowError):
+            max_errors = 50
+        definition_errors = schema_errors(schema)
+        result = {
+            "source": source, "mode": mode, "schema_source": schema_source,
+            "schema_valid": not definition_errors,
+            "schema_errors": definition_errors[:max_errors],
+            "valid": False, "errors": [], "error_count": 0,
+            "errors_truncated": False, "records": 0,
+        }
+        if definition_errors:
+            result["hint"] = (
+                "Fix the schema first: it uses a keyword outside the supported subset "
+                "or a malformed rule.")
+            return result
+        if mode == "jsonl":
+            records = document if isinstance(document, list) else []
+            all_errors: list[dict] = []
+            truncated = False
+            for index, record in enumerate(records):
+                if index % 500 == 0:
+                    self._check_cancelled()
+                found = validate_value(record, schema, path=f"$[{index}]")
+                if not found:
+                    continue
+                if len(all_errors) + len(found) > max_errors:
+                    all_errors.extend(found[:max_errors - len(all_errors)])
+                    truncated = True
+                    break
+                all_errors.extend(found)
+            result.update({
+                "records": len(records), "errors": all_errors,
+                "error_count": len(all_errors), "errors_truncated": truncated,
+                "valid": not all_errors,
+            })
+        else:
+            errors = validate_value(document, schema)
+            truncated = (len(errors) > max_errors
+                         or (len(errors) >= MAX_SCHEMA_ERRORS
+                             and max_errors >= MAX_SCHEMA_ERRORS))
+            errors = errors[:max_errors]
+            result.update({
+                "records": 1, "errors": errors, "error_count": len(errors),
+                "errors_truncated": truncated, "valid": not errors,
+            })
+        if result["valid"]:
+            result["hint"] = "The value matches the schema."
+        elif result["errors"]:
+            result["hint"] = (
+                "Fix the values at the reported paths, or adjust the schema if the data "
+                "is correct.")
+        return result
+
+    def code_symbols(self, params: dict, context: dict) -> dict:
+        """Find symbol definitions or references across files in the sandbox."""
+        query = str(params.get("query") or params.get("input") or "").strip()
+        if not query:
+            raise ToolError("code.symbols needs a query (a symbol name or pattern)")
+        if len(query) > 200:
+            raise ToolError("code.symbols query is limited to 200 characters")
+        mode = str(params.get("mode") or "definitions").strip().lower()
+        mode_aliases = {
+            "definition": "definitions", "defs": "definitions",
+            "declarations": "definitions", "reference": "references",
+            "refs": "references", "usages": "references",
+        }
+        mode = mode_aliases.get(mode, mode)
+        if mode not in {"definitions", "references"}:
+            raise ToolError("code.symbols mode must be definitions or references")
+        try:
+            max_results = max(1, min(MAX_SYMBOL_RESULTS,
+                                     int(params.get("max_results") or 100)))
+        except (TypeError, ValueError, OverflowError):
+            max_results = 100
+        use_regex = _truthy(params.get("regex"), False)
+        case_sensitive = _truthy(params.get("case_sensitive"), False)
+        exact = _truthy(params.get("exact"), False)
+        flags = 0 if case_sensitive else re.IGNORECASE
+        compiled = None
+        if use_regex:
+            try:
+                compiled = re.compile(query, flags)
+            except re.error as failure:
+                raise ToolError(f"Invalid regular expression: {failure}") from None
+            name_matches = lambda name: compiled.search(name) is not None  # noqa: E731
+        elif exact:
+            if case_sensitive:
+                name_matches = lambda name: name == query  # noqa: E731
+            else:
+                wanted = query.lower()
+                name_matches = lambda name: name.lower() == wanted  # noqa: E731
+        else:
+            needle = query if case_sensitive else query.lower()
+            name_matches = (lambda name: needle in name if case_sensitive  # noqa: E731
+                            else needle in name.lower())
+        kind_filter = str(params.get("kind") or "").strip().lower()
+        if kind_filter in {"", "any", "all", "*"}:
+            kind_filter = ""
+        path_value = str(params.get("path") or "").strip()
+        root = self.files
+        if path_value:
+            root = self._sandbox_path(path_value)
+            if not root.exists():
+                raise ToolError(self._missing_path_message(root))
+        reference_pattern = None
+        if mode == "references":
+            reference_pattern = (compiled if compiled is not None else re.compile(
+                r"(?<![A-Za-z0-9_])" + re.escape(query) + r"(?![A-Za-z0-9_])", flags))
+        iterator = [root] if root.is_file() else self._walk_files()
+        scanned = 0
+        results: list[dict] = []
+        truncated = False
+        self._check_cancelled()
+        for path in iterator:
+            scanned += 1
+            if scanned > MAX_SYMBOL_FILES:
+                truncated = True
+                break
+            if scanned % 100 == 0:
+                self._check_cancelled()
+            if mode == "references":
+                decoded, _ = read_text_cached(
+                    path, MAX_SYMBOL_FILE_BYTES,
+                    accept=lambda value: b"\x00" not in value[:4096])
+                if decoded is None:
+                    continue
+                for number, raw_line in enumerate(decoded.lines, 1):
+                    text = raw_line.rstrip(_LINE_ENDINGS)
+                    found = reference_pattern.search(text)
+                    if not found:
+                        continue
+                    results.append({
+                        "path": str(path.relative_to(self.files)), "line": number,
+                        "column": found.start() + 1, "text": text.strip()[:300],
+                    })
+                    if len(results) >= max_results:
+                        truncated = True
+                        break
+                if truncated:
+                    break
+                continue
+            if not coding.file_language(path):
+                continue
+            try:
+                if path.stat().st_size > MAX_SYMBOL_FILE_BYTES:
+                    continue
+                outline = coding.outline_file(path, max_symbols=coding.MAX_OUTLINE_SYMBOLS)
+            except OSError:
+                continue
+            if not outline.get("ok"):
+                continue
+            language = outline.get("language") or coding.file_language(path)
+            engine = outline.get("engine") or "regex"
+            for symbol in outline.get("symbols") or []:
+                name = str(symbol.get("name") or "")
+                kind = str(symbol.get("kind") or "")
+                if kind_filter and kind_filter not in kind.lower():
+                    continue
+                if not name_matches(name):
+                    continue
+                item = {
+                    "path": str(path.relative_to(self.files)), "name": name,
+                    "kind": kind, "line": symbol.get("line"),
+                    "language": language, "engine": engine,
+                }
+                for key in ("end_line", "signature", "decorators", "doc", "depth"):
+                    if symbol.get(key) is not None:
+                        item[key] = symbol[key]
+                results.append(item)
+                if len(results) >= max_results:
+                    truncated = True
+                    break
+            if truncated:
+                break
+        result = {
+            "query": query, "mode": mode,
+            "path": self._relative(root) if path_value else ".",
+            "count": len(results), "files_scanned": scanned,
+            "truncated": truncated,
+            "engine": "ast+regex" if mode == "definitions" else "text",
+        }
+        result["symbols" if mode == "definitions" else "matches"] = results
+        if not results:
+            result["hint"] = (
+                "No symbol matched; try a shorter name, another kind, or mode=references "
+                "to search usages.")
+        return result
+
+    def time_calc(self, params: dict, context: dict) -> dict:
+        """Parse, add to, compare, convert and format dates and times."""
+        action = str(params.get("action") or "parse").strip().lower()
+        action_aliases = {
+            "difference": "diff", "between": "diff", "duration": "diff",
+            "strftime": "format", "shift": "add", "inspect": "parse",
+        }
+        action = action_aliases.get(action, action)
+        if action not in {"parse", "add", "diff", "format", "convert"}:
+            raise ToolError(
+                "time.calc action must be parse, add, diff, format or convert")
+        tz, tz_label = _timezone_from_name(params.get("timezone"))
+        if action == "diff":
+            start_raw = params.get("start", params.get("value"))
+            end_raw = params.get("end")
+            if start_raw in (None, "") or end_raw in (None, ""):
+                raise ToolError("time.calc diff needs start and end values")
+            start, start_has_time = _parse_time_value(start_raw, tz, "start")
+            end, end_has_time = _parse_time_value(end_raw, tz, "end")
+            total = (end - start).total_seconds()
+            absolute = abs(total)
+            whole = int(absolute)
+            days, remainder = divmod(whole, 86_400)
+            hours, remainder = divmod(remainder, 3_600)
+            minutes, seconds = divmod(remainder, 60)
+            earlier = "start" if total > 0 else "end" if total < 0 else "same"
+            return {
+                "action": "diff",
+                "start": _time_payload(start, start_has_time, tz_label),
+                "end": _time_payload(end, end_has_time, tz_label),
+                "total_seconds": int(total) if float(total).is_integer() else round(total, 3),
+                "absolute_seconds": int(absolute) if float(absolute).is_integer()
+                else round(absolute, 3),
+                "days": days, "hours": hours, "minutes": minutes, "seconds": seconds,
+                "total_minutes": round(total / 60.0, 3),
+                "total_hours": round(total / 3_600.0, 3),
+                "total_days": round(total / 86_400.0, 3),
+                "calendar_days": (end.date() - start.date()).days,
+                "earlier": earlier,
+            }
+        raw = params.get("value")
+        if raw in (None, ""):
+            raise ToolError(f"time.calc {action} needs a value")
+        moment, has_time = _parse_time_value(raw, tz, "value")
+        if action == "parse":
+            return {"action": "parse", **_time_payload(moment, has_time, tz_label)}
+        if action == "convert":
+            if tz is None:
+                raise ToolError(
+                    "time.calc convert needs a timezone such as UTC, Asia/Kolkata or +05:30")
+            converted = moment.astimezone(tz)
+            return {"action": "convert", **_time_payload(converted, has_time, tz_label)}
+        if action == "format":
+            pattern = str(params.get("format") or "").strip()
+            if not pattern:
+                raise ToolError(
+                    "time.calc format needs a format string such as %Y-%m-%d %H:%M")
+            if len(pattern) > 200:
+                raise ToolError("time.calc format is limited to 200 characters")
+            try:
+                formatted = moment.strftime(pattern)
+            except (ValueError, OverflowError) as error:
+                raise ToolError(f"Invalid format string: {error}") from None
+            payload = _time_payload(moment, has_time, tz_label)
+            return {
+                "action": "format", "pattern": pattern, "formatted": formatted,
+                "iso": payload["iso"], "utc": payload["utc"],
+                "epoch": payload["epoch"], "timezone": payload["timezone"],
+            }
+        amount_raw = params.get("amount")
+        if amount_raw in (None, "") or isinstance(amount_raw, bool):
+            raise ToolError("time.calc add needs a numeric amount")
+        try:
+            amount = float(amount_raw)
+        except (TypeError, ValueError):
+            raise ToolError("time.calc add needs a numeric amount") from None
+        if not math.isfinite(amount):
+            raise ToolError("time.calc amount must be finite")
+        unit = str(params.get("unit") or "days").strip().lower()
+        unit_aliases = {
+            "sec": "seconds", "s": "seconds", "second": "seconds",
+            "min": "minutes", "m": "minutes", "minute": "minutes",
+            "h": "hours", "hr": "hours", "hour": "hours", "hours": "hours",
+            "d": "days", "day": "days", "days": "days",
+            "w": "weeks", "week": "weeks", "weeks": "weeks",
+            "mo": "months", "month": "months", "months": "months",
+            "y": "years", "yr": "years", "year": "years", "years": "years",
+        }
+        unit = unit_aliases.get(unit, unit)
+        if unit in {"months", "years"}:
+            if not amount.is_integer():
+                raise ToolError(f"time.calc {unit} amount must be a whole number")
+            months = int(amount) * (12 if unit == "years" else 1)
+            try:
+                updated = _add_calendar_months(moment, months)
+            except (ValueError, OverflowError):
+                raise ToolError(
+                    "The resulting date is outside the supported range") from None
+        elif unit in {"seconds", "minutes", "hours", "days", "weeks"}:
+            seconds = amount * {
+                "seconds": 1, "minutes": 60, "hours": 3_600,
+                "days": 86_400, "weeks": 604_800,
+            }[unit]
+            try:
+                updated = moment + timedelta(seconds=seconds)
+            except OverflowError:
+                raise ToolError(
+                    "The resulting date is outside the supported range") from None
+        else:
+            raise ToolError(
+                "time.calc unit must be seconds, minutes, hours, days, weeks, months "
+                "or years")
+        return {"action": "add", "amount": amount, "unit": unit,
+                **_time_payload(updated, has_time, tz_label)}
+
+    def _archive_path(self, params: dict) -> tuple[Path, str, str]:
+        """Resolve a sandbox archive path and detect its format."""
+        path_value = str(params.get("path") or params.get("input") or "").strip()
+        if not path_value:
+            raise ToolError("An archive path is required")
+        path = self._sandbox_path(path_value)
+        if not path.is_file():
+            raise ToolError(self._missing_path_message(path))
+        explicit = str(params.get("format") or "")
+        return path, self._relative(path), _archive_format(path, explicit)
+
+    def archive_list(self, params: dict, context: dict) -> dict:
+        """List entries in a zip or tar archive inside the sandbox."""
+        path, relative, fmt = self._archive_path(params)
+        try:
+            limit = max(1, min(MAX_ARCHIVE_ENTRIES, int(params.get("limit") or 200)))
+        except (TypeError, ValueError, OverflowError):
+            limit = 200
+        entries: list[dict] = []
+        total = 0
+        uncompressed = 0
+        truncated = False
+        self._check_cancelled()
+        if fmt == "zip":
+            try:
+                with zipfile.ZipFile(path) as archive:
+                    infos = archive.infolist()
+                    total = len(infos)
+                    for info in infos:
+                        if len(entries) >= limit or len(entries) >= MAX_ARCHIVE_ENTRIES:
+                            truncated = True
+                            break
+                        mode = (info.external_attr >> 16) & 0xFFFF
+                        if info.is_dir():
+                            kind = "dir"
+                        elif stat.S_ISLNK(mode):
+                            kind = "symlink"
+                        else:
+                            kind = "file"
+                        item = {
+                            "name": info.filename[:500], "type": kind,
+                            "size": int(info.file_size),
+                            "compressed_size": int(info.compress_size),
+                        }
+                        try:
+                            item["modified"] = datetime(*info.date_time).isoformat(
+                                timespec="seconds")
+                        except (TypeError, ValueError, OverflowError):
+                            pass
+                        if info.flag_bits & 0x1:
+                            item["encrypted"] = True
+                        try:
+                            safe = _safe_archive_member(info.filename)
+                            if safe != info.filename:
+                                item["path"] = safe[:500]
+                        except ToolError:
+                            item["unsafe"] = True
+                        if (kind == "file" and info.compress_size
+                                and info.file_size > 1024 * 1024
+                                and info.file_size / max(1, info.compress_size)
+                                > MAX_ARCHIVE_RATIO):
+                            item["suspicious"] = True
+                        if kind == "file":
+                            uncompressed += int(info.file_size)
+                        entries.append(item)
+                    if total > MAX_ARCHIVE_ENTRIES:
+                        truncated = True
+            except (zipfile.BadZipFile, OSError, RuntimeError) as error:
+                raise ToolError(
+                    f"Could not read zip archive {relative}: {error}") from error
+        else:
+            try:
+                with tarfile.open(path, "r:*") as archive:
+                    for member in archive:
+                        total += 1
+                        if total > MAX_ARCHIVE_ENTRIES or len(entries) >= limit:
+                            truncated = True
+                            break
+                        if member.isdir():
+                            kind = "dir"
+                        elif member.issym():
+                            kind = "symlink"
+                        elif member.islnk():
+                            kind = "hardlink"
+                        elif member.isreg():
+                            kind = "file"
+                        else:
+                            kind = "other"
+                        item = {"name": str(member.name)[:500], "type": kind,
+                                "size": int(member.size or 0)}
+                        try:
+                            item["modified"] = datetime.fromtimestamp(
+                                member.mtime, tz=timezone.utc).isoformat(timespec="seconds")
+                        except (TypeError, ValueError, OverflowError, OSError):
+                            pass
+                        try:
+                            safe = _safe_archive_member(member.name)
+                            if safe != member.name:
+                                item["path"] = safe[:500]
+                        except ToolError:
+                            item["unsafe"] = True
+                        if kind == "file":
+                            uncompressed += int(member.size or 0)
+                        entries.append(item)
+            except (tarfile.TarError, OSError, EOFError) as error:
+                raise ToolError(
+                    f"Could not read tar archive {relative}: {error}") from error
+        result = {
+            "path": relative, "format": fmt, "entries": entries,
+            "count": len(entries), "total": total, "truncated": truncated,
+            "uncompressed_bytes": uncompressed,
+        }
+        if truncated:
+            result["hint"] = (
+                f"The listing is bounded to {limit} entries; pass a higher limit "
+                "or select an archive member to inspect.")
+        if any(entry.get("suspicious") for entry in entries):
+            result["warning"] = (
+                "Some entries have a high compression ratio; extract only from a "
+                "trusted archive.")
+        return result
+
+    def archive_extract(self, params: dict, context: dict) -> dict:
+        """Safely extract bounded members of a zip or tar archive into the sandbox."""
+        path, relative, fmt = self._archive_path(params)
+        destination_value = str(params.get("destination") or "").strip()
+        if not destination_value:
+            destination_value = _archive_default_destination(relative)
+        destination = self._sandbox_path(destination_value, for_write=True,
+                                         create_parents=False)
+        if destination.exists() and not destination.is_dir():
+            raise ToolError(
+                f"Extraction destination is not a folder: "
+                f"{self._relative(destination)}")
+        destination_relative = self._relative(destination)
+        overwrite = _truthy(params.get("overwrite"), False)
+        try:
+            max_files = max(1, min(MAX_ARCHIVE_MEMBERS,
+                                   int(params.get("max_files") or 1000)))
+        except (TypeError, ValueError, OverflowError):
+            max_files = 1000
+        try:
+            max_bytes = max(1, min(
+                MAX_ARCHIVE_EXTRACT_BYTES,
+                int(params.get("max_bytes") or MAX_ARCHIVE_EXTRACT_BYTES)))
+        except (TypeError, ValueError, OverflowError):
+            max_bytes = MAX_ARCHIVE_EXTRACT_BYTES
+        raw_members = params.get("members")
+        patterns: list[str] = []
+        if raw_members not in (None, "", []):
+            if isinstance(raw_members, str):
+                stripped_members = raw_members.strip()
+                if stripped_members.startswith("["):
+                    try:
+                        raw_members = json.loads(stripped_members)
+                    except ValueError:
+                        raise ToolError(
+                            "archive.extract members must be a list of names or patterns") from None
+            if isinstance(raw_members, str):
+                patterns = [item.strip() for item in raw_members.split(",") if item.strip()]
+            elif isinstance(raw_members, list):
+                patterns = [str(item).strip() for item in raw_members if str(item).strip()]
+            else:
+                raise ToolError(
+                    "archive.extract members must be a list of names or patterns")
+
+        def wanted(name: str) -> bool:
+            if not patterns:
+                return True
+            return any(
+                fnmatch.fnmatchcase(name, pattern) or name == pattern
+                or name.startswith(pattern.rstrip("/") + "/")
+                for pattern in patterns)
+
+        files: list[dict] = []
+        directories: list[Path] = []
+        skipped: list[dict] = []
+        seen: set[str] = set()
+        total_bytes = 0
+        self._check_cancelled()
+
+        def plan_entry(raw_name: str, kind: str, size: int, compressed=None,
+                       encrypted: bool = False) -> None:
+            nonlocal total_bytes
+            if not wanted(raw_name):
+                return
+            name = _safe_archive_member(raw_name)
+            if name in seen:
+                raise ToolError(f"Archive contains duplicate entry {name!r}")
+            seen.add(name)
+            if kind in {"symlink", "hardlink", "other"}:
+                skipped.append({"name": name[:300], "reason": kind})
+                return
+            if encrypted:
+                skipped.append({"name": name[:300], "reason": "encrypted"})
+                return
+            target_value = (f"{destination_relative}/{name}"
+                            if destination_relative != "." else name)
+            target = self._sandbox_path(target_value, for_write=True,
+                                        create_parents=False)
+            try:
+                target.relative_to(destination)
+            except ValueError:
+                raise ToolError(
+                    f"Archive entry {name!r} resolves outside the destination") from None
+            if kind == "dir":
+                if target.exists() and not target.is_dir():
+                    raise ToolError(
+                        f"Cannot create folder {self._relative(target)}: a file exists there")
+                directories.append(target)
+                return
+            if size > MAX_ARCHIVE_MEMBER_BYTES:
+                raise ToolError(
+                    f"Archive entry {name!r} is larger than the "
+                    f"{MAX_ARCHIVE_MEMBER_BYTES // (1024 * 1024)} MB member limit")
+            if (compressed and size > 1024 * 1024
+                    and size / max(1, compressed) > MAX_ARCHIVE_RATIO):
+                raise ToolError(
+                    f"Archive entry {name!r} has a suspicious compression ratio; "
+                    "refusing to extract it")
+            if len(files) >= max_files:
+                raise ToolError(
+                    f"Archive has more than {max_files} files; raise max_files or "
+                    "select members")
+            total_bytes += size
+            if total_bytes > max_bytes:
+                raise ToolError(
+                    f"Archive expands past the {max_bytes} byte extraction limit")
+            if target.exists():
+                if not target.is_file():
+                    raise ToolError(
+                        f"Cannot extract {name!r}: destination path is not a regular file")
+                if not overwrite:
+                    raise ToolError(
+                        f"Destination file already exists: {self._relative(target)}; "
+                        "set overwrite or choose another destination")
+            files.append({
+                "raw": raw_name, "name": name, "size": int(size),
+                "target": target, "path": self._relative(target),
+                "existed": target.exists(),
+            })
+
+        if fmt == "zip":
+            try:
+                with zipfile.ZipFile(path) as archive:
+                    infos = archive.infolist()
+                    if len(infos) > MAX_ARCHIVE_ENTRIES:
+                        raise ToolError(
+                            f"Archive has more than {MAX_ARCHIVE_ENTRIES} entries")
+                    for info in infos:
+                        mode = (info.external_attr >> 16) & 0xFFFF
+                        if info.is_dir():
+                            kind = "dir"
+                        elif stat.S_ISLNK(mode):
+                            kind = "symlink"
+                        else:
+                            kind = "file"
+                        plan_entry(info.filename, kind, int(info.file_size),
+                                   int(info.compress_size),
+                                   bool(info.flag_bits & 0x1))
+            except (zipfile.BadZipFile, OSError, RuntimeError) as error:
+                raise ToolError(
+                    f"Could not read zip archive {relative}: {error}") from error
+        else:
+            try:
+                with tarfile.open(path, "r:*") as archive:
+                    count = 0
+                    for member in archive:
+                        count += 1
+                        if count > MAX_ARCHIVE_ENTRIES:
+                            raise ToolError(
+                                f"Archive has more than {MAX_ARCHIVE_ENTRIES} entries")
+                        if member.isdir():
+                            kind = "dir"
+                        elif member.issym():
+                            kind = "symlink"
+                        elif member.islnk():
+                            kind = "hardlink"
+                        elif member.isreg():
+                            kind = "file"
+                        else:
+                            kind = "other"
+                        plan_entry(member.name, kind, int(member.size or 0))
+            except (tarfile.TarError, OSError, EOFError) as error:
+                raise ToolError(
+                    f"Could not read tar archive {relative}: {error}") from error
+        if self.dry_run:
+            return {
+                "dry_run": True, "path": relative, "format": fmt,
+                "destination": destination_relative,
+                "files": [item["path"] for item in files],
+                "extracted": len(files), "directories": len(set(directories)),
+                "bytes": total_bytes, "skipped": skipped[:50],
+                "skipped_count": len(skipped),
+            }
+
+        def extract_to(target: Path, item: dict, stream) -> None:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temporary = target.with_name(
+                f".{target.name}.{uuid.uuid4().hex[:8]}.tmp")
+            written_bytes = 0
+            try:
+                with temporary.open("wb") as output:
+                    while True:
+                        budget = item["size"] + 1 - written_bytes
+                        if budget <= 0:
+                            break
+                        chunk = stream.read(min(1024 * 1024, budget))
+                        if not chunk:
+                            break
+                        written_bytes += len(chunk)
+                        if written_bytes > item["size"]:
+                            raise ToolError(
+                                f"Archive entry {item['name']!r} is larger than its "
+                                "recorded size")
+                        output.write(chunk)
+                if written_bytes != item["size"]:
+                    raise ToolError(
+                        f"Archive entry {item['name']!r} ended early "
+                        f"({written_bytes} of {item['size']} bytes)")
+                os.replace(temporary, target)
+            finally:
+                temporary.unlink(missing_ok=True)
+            HOT_CACHE.invalidate(str(target))
+
+        written: list[str] = []
+        overwritten = 0
+        try:
+            destination.mkdir(parents=True, exist_ok=True)
+            for directory in sorted(set(directories), key=lambda path: len(path.parts)):
+                directory.mkdir(parents=True, exist_ok=True)
+            if fmt == "zip":
+                with zipfile.ZipFile(path) as archive:
+                    by_name = {info.filename: info for info in archive.infolist()}
+                    for item in files:
+                        info = by_name.get(item["raw"])
+                        if info is None:
+                            raise ToolError(
+                                f"Archive changed while extracting {item['name']!r}")
+                        with archive.open(info) as handle:
+                            extract_to(item["target"], item, handle)
+                        if item["existed"]:
+                            overwritten += 1
+                        written.append(item["path"])
+            else:
+                with tarfile.open(path, "r:*") as archive:
+                    by_name = {}
+                    for member in archive:
+                        by_name.setdefault(member.name, member)
+                    for item in files:
+                        member = by_name.get(item["raw"])
+                        if member is None:
+                            raise ToolError(
+                                f"Archive changed while extracting {item['name']!r}")
+                        handle = archive.extractfile(member)
+                        if handle is None:
+                            raise ToolError(
+                                f"Cannot read archive member {item['name']!r}")
+                        with handle:
+                            extract_to(item["target"], item, handle)
+                        if item["existed"]:
+                            overwritten += 1
+                        written.append(item["path"])
+        except (OSError, zipfile.BadZipFile, tarfile.TarError, EOFError) as error:
+            raise ToolError(
+                f"Cannot extract {relative} to {destination_relative}: {error}") from error
+        result = {
+            "path": relative, "format": fmt, "destination": destination_relative,
+            "extracted": len(written), "files": written,
+            "directories": len(set(directories)),
+            "bytes": sum(item["size"] for item in files),
+            "skipped": skipped[:50], "skipped_count": len(skipped),
+            "overwritten": overwritten, "changed": bool(written),
+            "changed_files": written,
+        }
+        if written:
+            result["written"] = True
+        elif not files and not directories:
+            result["hint"] = (
+                "No archive members matched the requested names or patterns.")
+        elif skipped:
+            result["hint"] = (
+                "Matching archive members were skipped (symlinks, hardlinks, devices "
+                "or encrypted entries); nothing was extracted.")
+        return result
+
+    def archive_create(self, params: dict, context: dict) -> dict:
+        """Create a zip or tar archive from sandbox files or folders."""
+        path_value = str(params.get("path") or params.get("input") or "").strip()
+        if not path_value:
+            raise ToolError("archive.create needs a destination archive path")
+        path = self._sandbox_path(path_value, for_write=True, create_parents=False)
+        relative = self._relative(path)
+        if path.is_dir():
+            raise ToolError(
+                f"Archive path is a directory: {relative}; choose a file name")
+        fmt = _archive_format(path, str(params.get("format") or ""))
+        raw_sources = params.get("sources", params.get("files"))
+        if isinstance(raw_sources, str):
+            stripped = raw_sources.strip()
+            if stripped.startswith("["):
+                try:
+                    raw_sources = json.loads(stripped)
+                except ValueError:
+                    raw_sources = [raw_sources]
+            else:
+                raw_sources = [item.strip() for item in stripped.split(",") if item.strip()]
+        if not isinstance(raw_sources, list) or not raw_sources:
+            raise ToolError(
+                "archive.create needs sources: a list of sandbox files or folders")
+        if len(raw_sources) > 200:
+            raise ToolError("archive.create accepts at most 200 sources per call")
+        existed_before = path.exists()
+        overwrite = _truthy(params.get("overwrite"), False)
+        if existed_before and not overwrite:
+            raise ToolError(
+                f"Archive already exists: {relative}; choose a new path or set overwrite")
+        base_value = str(params.get("base") or "").strip()
+        base = self._sandbox_path(base_value) if base_value else self.files
+        if base_value and not base.is_dir():
+            raise ToolError(f"Base path is not a folder: {self._relative(base)}")
+        sources: list[Path] = []
+        for raw in raw_sources:
+            if not isinstance(raw, str) or not raw.strip():
+                raise ToolError("Every archive.create source must be a non-empty path")
+            source = self._source_symlink_check(raw.strip())
+            if source == path:
+                continue
+            if not source.exists():
+                raise ToolError(self._missing_path_message(source))
+            try:
+                source.relative_to(base)
+            except ValueError:
+                raise ToolError(
+                    f"Source {self._relative(source)} is outside base "
+                    f"{self._relative(base)}; adjust base or sources") from None
+            sources.append(source)
+        entries: list[tuple[Path, str, str]] = []
+        skipped: list[dict] = []
+        seen_arcnames: set[str] = set()
+        total_bytes = 0
+        file_count = 0
+        self._check_cancelled()
+
+        def add_entry(item: Path, arcname: str, kind: str) -> None:
+            nonlocal total_bytes, file_count
+            if not arcname or arcname in seen_arcnames:
+                return
+            if kind == "file":
+                try:
+                    size = item.stat().st_size
+                except OSError:
+                    return
+                file_count += 1
+                if file_count > MAX_ARCHIVE_MEMBERS:
+                    raise ToolError(
+                        f"Archive sources exceed {MAX_ARCHIVE_MEMBERS} files; archive a "
+                        "smaller set or split the task")
+                total_bytes += size
+                if total_bytes > MAX_ARCHIVE_CREATE_BYTES:
+                    raise ToolError(
+                        "Archive sources exceed the "
+                        f"{MAX_ARCHIVE_CREATE_BYTES // (1024 * 1024)} MB limit")
+            seen_arcnames.add(arcname)
+            entries.append((item, arcname, kind))
+
+        for source in sources:
+            if source == path:
+                continue
+            if source.is_file():
+                add_entry(source, source.relative_to(base).as_posix(), "file")
+                continue
+            arc_root = source.relative_to(base).as_posix()
+            if arc_root and arc_root != ".":
+                add_entry(source, arc_root, "dir")
+            for folder, names, filenames in os.walk(source, followlinks=False):
+                base_dir = Path(folder)
+                if self._denied(base_dir):
+                    names[:] = []
+                    continue
+                kept = []
+                for name in sorted(names):
+                    child = base_dir / name
+                    if child.is_symlink() or self._denied(child):
+                        skipped.append({"path": self._relative(child),
+                                        "reason": "symlink or private"})
+                        continue
+                    kept.append(name)
+                    add_entry(child, child.relative_to(base).as_posix(), "dir")
+                names[:] = kept
+                for name in sorted(filenames):
+                    child = base_dir / name
+                    if child == path:
+                        continue
+                    if child.is_symlink() or self._denied(child):
+                        skipped.append({"path": self._relative(child),
+                                        "reason": "symlink or private"})
+                        continue
+                    if not child.is_file():
+                        continue
+                    add_entry(child, child.relative_to(base).as_posix(), "file")
+        entries = [item for item in entries if item[0] != path]
+        if not any(kind == "file" for _item, _arc, kind in entries):
+            raise ToolError(
+                "No files matched the archive.create sources; check the paths and base")
+        entries.sort(key=lambda item: item[1])
+        file_entries = [item for item in entries if item[2] == "file"]
+        result = {
+            "path": relative, "format": fmt, "entries": len(entries),
+            "files": len(file_entries), "source_bytes": total_bytes,
+            "skipped": skipped[:50], "skipped_count": len(skipped),
+        }
+        if self.dry_run:
+            return {"dry_run": True, **result}
+        temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if fmt == "zip":
+                with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as archive:
+                    for item, arcname, kind in entries:
+                        if kind == "dir":
+                            info = zipfile.ZipInfo(arcname.rstrip("/") + "/")
+                            info.external_attr = (0o40755 << 16)
+                            archive.writestr(info, b"")
+                        else:
+                            archive.write(item, arcname)
+            else:
+                with tarfile.open(temporary, _TAR_MODES[fmt]) as archive:
+                    for item, arcname, kind in entries:
+                        info = archive.gettarinfo(
+                            str(item), arcname=arcname.rstrip("/") if kind == "dir" else arcname)
+                        if kind == "dir":
+                            archive.addfile(info)
+                        else:
+                            with item.open("rb") as handle:
+                                archive.addfile(info, handle)
+            os.replace(temporary, path)
+        except (OSError, tarfile.TarError, zipfile.BadZipFile, ValueError) as error:
+            raise ToolError(f"Cannot create {relative}: {error}") from error
+        finally:
+            temporary.unlink(missing_ok=True)
+        HOT_CACHE.invalidate(str(path))
+        result.update({
+            "bytes": path.stat().st_size, "sha256": _sha256_file(path),
+            "created": True, "overwritten": existed_before, "written": True,
+            "changed": True, "changed_files": [relative],
+        })
+        return result
 
     def git_inspect(self, params: dict, context: dict) -> dict:
-        """Read-only git status, diff or log with fixed arguments and a sanitized environment."""
+        """Read-only git status, diff, log, show or branches without a shell."""
         action = str(params.get("action") or "status").strip().lower()
         action = action.split()[0] if action else "status"
         aliases = {
             "changes": "status", "working": "status", "short": "status",
             "files": "status", "staged": "diff", "history": "log",
-            "commits": "log", "show": "log", "head": "log", "last": "log",
+            "commits": "log", "head": "log", "last": "log", "branch": "branches",
+            "refs": "branches",
         }
         action = aliases.get(action, action)
-        if action not in {"status", "diff", "log"}:
-            raise ToolError("git.inspect action must be status, diff, or log")
+        if action not in {"status", "diff", "log", "show", "branches"}:
+            raise ToolError(
+                "git.inspect action must be status, diff, log, show or branches")
+        ref = str(params.get("ref") or "HEAD").strip()
+        if action == "show" and (
+                not ref or ref.startswith("-")
+                or not re.fullmatch(r"[A-Za-z0-9._/@{}~^+-]+", ref)):
+            raise ToolError(
+                "git.inspect show needs a valid commit ref such as HEAD, main or a "
+                "commit hash")
+        if action == "branches":
+            ref = ""
         git_dir = self.files / ".git"
         if not git_dir.exists() or git_dir.is_symlink():
             # A missing repository is a normal property of a project, not a tool
@@ -4373,6 +7272,19 @@ class _AbilityRunner:
                 arguments.append("--cached")
             if relative_filter:
                 arguments += ["--", relative_filter]
+        elif action == "branches":
+            arguments += [
+                "for-each-ref", "--sort=-committerdate", f"--count={limit}",
+                "--format=%(HEAD)%09%(refname:short)%09%(objectname:short)%09"
+                "%(committerdate:short)%09%(subject)", "refs/heads/",
+            ]
+        elif action == "show":
+            arguments += [
+                "show", "--no-ext-diff", "--no-textconv", "--no-color",
+                "--date=iso", "--stat", "--patch", ref,
+            ]
+            if relative_filter:
+                arguments += ["--", relative_filter]
         else:
             arguments += ["log", "--no-decorate", "--no-color", "--date=short",
                           "--pretty=format:%h%x09%ad%x09%s", "-n", str(limit)]
@@ -4402,7 +7314,7 @@ class _AbilityRunner:
                         "hint": "The repository has no commits yet."}
             raise ToolError(f"Git {action} failed: {detail or 'unknown error'}")
         output = completed.stdout
-        if action == "diff":
+        if action in {"diff", "show"}:
             output = self._filter_git_diff(output)
         truncated = len(output) > max_chars
         output = output[:max_chars].rstrip()
@@ -4424,6 +7336,24 @@ class _AbilityRunner:
             return {"action": "diff", "repository": True, "diff": output,
                     "staged": _truthy(params.get("staged"), False),
                     "path": relative_filter, "truncated": truncated}
+        if action == "show":
+            return {"action": "show", "repository": True, "git": True, "ref": ref,
+                    "path": relative_filter, "text": output, "truncated": truncated}
+        if action == "branches":
+            branches = []
+            for line in output.splitlines():
+                parts = line.split("\t", 4)
+                if len(parts) < 2:
+                    continue
+                branches.append({
+                    "name": parts[1], "current": parts[0].strip() == "*",
+                    "hash": parts[2] if len(parts) > 2 else "",
+                    "date": parts[3] if len(parts) > 3 else "",
+                    "subject": parts[4] if len(parts) > 4 else "",
+                })
+            return {"action": "branches", "repository": True, "git": True,
+                    "branches": branches, "count": len(branches),
+                    "truncated": truncated}
         commits = []
         for line in output.splitlines():
             parts = line.split("\t", 2)
@@ -5877,6 +8807,12 @@ def json_safe(value, limit: int = MAX_OUTPUT_CHARS):
         encoded = json.dumps(str(value), ensure_ascii=False)
     if len(encoded) > limit:
         return {"truncated": True, "chars": len(encoded), "preview": encoded[:limit]}
+    # Scalars survive a JSON round trip unchanged (except non-finite floats),
+    # so skip decoding the text this function just encoded.
+    if value is None or type(value) in (str, int, bool):
+        return value
+    if type(value) is float:
+        return value if math.isfinite(value) else None
     # Python's encoder writes NaN/Infinity, which are not valid JSON and break
     # strict clients.  Decode our own text with a constant hook that nulls them.
     return json.loads(encoded, parse_constant=lambda _token: None)

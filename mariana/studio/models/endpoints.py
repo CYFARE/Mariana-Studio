@@ -13,6 +13,7 @@ import threading
 import urllib.parse
 from pathlib import Path
 
+from ...agents.envguard import is_secret_name
 from ...workspace import endpoints_path, read_json, write_json
 from ..vault import SecretVault
 from .catalog import KIND_LABELS, ModelError, has_module
@@ -38,8 +39,8 @@ _ID_PATTERN = re.compile(r"endpoint:[a-z0-9][a-z0-9-]{0,80}")
 
 # ``local`` presets need no key.  Cloud presets name the conventional environment
 # variable so a key that is already exported works without being stored.  Model
-# lists are fetched live from the provider ("Fetch models"); only Anthropic
-# ships suggestions because its catalogue is small and stable.
+# lists are fetched live from the provider ("Fetch models"); Anthropic, Kimi
+# and DeepSeek also ship suggestions for their current line-ups.
 PROVIDERS = [
     {"id": "ollama", "name": "Ollama", "kind": "ollama", "local": True,
      "base_url": DEFAULT_OLLAMA_URL, "key_env": "",
@@ -64,8 +65,11 @@ PROVIDERS = [
      "note": "Uses the official SDK. Sampling controls do not apply; set effort instead."},
     {"id": "kimi", "name": "Kimi", "kind": "openai", "local": False,
      "base_url": "https://api.kimi.com/coding/v1", "key_env": "KIMI_API_KEY",
-     "default_model": "kimi-k2-turbo-preview",
-     "note": "Kimi Code plans work with either an API key or the Kimi sign-in."},
+     "default_model": "k3.1-pro",
+     "models": ["k3.1-pro", "k3.1-pro-highspeed",
+                "kimi-for-coding", "kimi-for-coding-highspeed"],
+     "note": "Kimi Code plans accept an API key or the Kimi sign-in; overseas "
+             "accounts use https://api.kimi.ai/coding/v1."},
     {"id": "openai", "name": "OpenAI", "kind": "openai", "local": False,
      "base_url": "https://api.openai.com/v1", "key_env": "OPENAI_API_KEY"},
     {"id": "gemini", "name": "Google Gemini", "kind": "openai", "local": False,
@@ -78,7 +82,7 @@ PROVIDERS = [
     {"id": "openrouter", "name": "OpenRouter", "kind": "openai", "local": False,
      "base_url": "https://openrouter.ai/api/v1", "key_env": "OPENROUTER_API_KEY"},
     {"id": "together", "name": "Together AI", "kind": "openai", "local": False,
-     "base_url": "https://api.together.xyz/v1", "key_env": "TOGETHER_API_KEY"},
+     "base_url": "https://api.together.ai/v1", "key_env": "TOGETHER_API_KEY"},
     {"id": "fireworks", "name": "Fireworks AI", "kind": "openai", "local": False,
      "base_url": "https://api.fireworks.ai/inference/v1", "key_env": "FIREWORKS_API_KEY"},
     {"id": "deepseek", "name": "DeepSeek", "kind": "openai", "local": False,
@@ -95,6 +99,54 @@ PROVIDERS = [
     {"id": "custom", "name": "Custom OpenAI-compatible", "kind": "openai", "local": False,
      "base_url": "", "key_env": ""},
 ]
+_SECRET_ENDPOINT_HEADERS = frozenset({
+    "authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key",
+    "api-key", "x-auth-token", "x-goog-api-key",
+})
+DEFAULT_BASE_URLS = {
+    "anthropic": "https://api.anthropic.com",
+    "gemini": "https://cloudcode-pa.googleapis.com",
+    "ollama": DEFAULT_OLLAMA_URL,
+}
+
+
+def endpoint_origin(kind: str, base_url: str) -> tuple[str, str, int] | None:
+    """The scheme/host/port an endpoint talks to, resolving provider defaults."""
+    value = str(base_url or "").strip() or DEFAULT_BASE_URLS.get(str(kind or ""), "")
+    try:
+        parsed = urllib.parse.urlparse(value)
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return None
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return None
+    return (parsed.scheme.lower(), parsed.hostname.lower().rstrip("."), port)
+
+
+def same_endpoint_origin(old_kind: str, old_url: str, new_kind: str, new_url: str) -> bool:
+    old = endpoint_origin(old_kind, old_url)
+    return old is not None and old == endpoint_origin(new_kind, new_url)
+
+
+def _secret_endpoint_header(name: str) -> bool:
+    key = str(name or "").strip().lower()
+    return key in _SECRET_ENDPOINT_HEADERS or is_secret_name(key)
+
+
+def _provider_key_origins() -> dict[str, set[tuple[str, str, int]]]:
+    origins: dict[str, set[tuple[str, str, int]]] = {}
+    for preset in PROVIDERS:
+        name = str(preset.get("key_env") or "")
+        if not name:
+            continue
+        origin = endpoint_origin(str(preset.get("kind") or ""),
+                                 str(preset.get("base_url") or ""))
+        if origin is not None:
+            origins.setdefault(name, set()).add(origin)
+    return origins
+
+
+_PROVIDER_KEY_ORIGINS = _provider_key_origins()
 
 
 def _as_bool(value, default: bool) -> bool:
@@ -125,6 +177,30 @@ def normalize_reasoning_effort(value, *, strict: bool = False) -> str:
     return ""
 
 
+KIMI_CONTEXT_TOKENS = 1_048_576
+KIMI_SHORT_CONTEXT_TOKENS = 262_144
+
+
+def _is_kimi_model(model: str, provider: str = "") -> bool:
+    """Kimi platform ids (kimi-k3…, kimi-k2.6) and Kimi Code ids (k3.1-pro…)."""
+    lower = str(model or "").strip().lower()
+    return (
+        str(provider or "").strip().lower() == "kimi"
+        or lower.startswith(("kimi-", "moonshot-"))
+        or lower == "k3" or lower.startswith(("k3.", "k3-"))
+    )
+
+
+def _kimi_context(model: str) -> int:
+    lower = str(model or "").strip().lower()
+    short = (
+        "256k" in lower
+        or ("for-coding" in lower and "highspeed" in lower)
+        or "k2.6" in lower or "k2.7" in lower
+    )
+    return KIMI_SHORT_CONTEXT_TOKENS if short else KIMI_CONTEXT_TOKENS
+
+
 def _family_profile(model: str, kind: str, provider: str
                     ) -> tuple[int, str, dict[str, bool]]:
     """Known model-family defaults for output room and capabilities."""
@@ -140,12 +216,23 @@ def _family_profile(model: str, kind: str, provider: str
             "prompt_cache_key": False, "chat_completions": True,
             "interleaved_reasoning": True, "max_tokens_parameter": True,
         }
+    if _is_kimi_model(lower, provider_lower):
+        # Kimi K3/K3.1 and Kimi Code models always think with top-level
+        # reasoning_effort (low/high/max), prefer max_completion_tokens over the
+        # deprecated max_tokens, and reject custom sampling values.
+        return 131_072, "high", {
+            "tools": True, "images": True, "parallel_tool_calls": False,
+            "prompt_cache_key": True, "chat_completions": True,
+            "interleaved_reasoning": True, "max_tokens_parameter": False,
+        }
     if (lower.startswith(("o1", "o3", "o4")) or "gpt-5" in lower
-            or "gpt5" in lower):
+            or "gpt5" in lower or "gpt-6" in lower or "gpt6" in lower):
         return 100_000, "high", {
             "parallel_tool_calls": True, "prompt_cache_key": True,
             "interleaved_reasoning": True,
         }
+    if lower.startswith("gemini-"):
+        return 0, "", {"interleaved_reasoning": True}
     if "reasoner" in lower or "thinking" in lower or lower.endswith("-r1"):
         return REASONING_OUTPUT_TOKENS, "high", {
             "parallel_tool_calls": True, "interleaved_reasoning": True,
@@ -170,6 +257,9 @@ def _metadata_capabilities(metadata: dict) -> dict[str, bool]:
             found.setdefault("parallel_tool_calls", True)
         if names & {"reasoning", "include_reasoning", "reasoning_effort"}:
             found.setdefault("interleaved_reasoning", True)
+    reasoning = metadata.get("reasoning")
+    if isinstance(reasoning, dict) and reasoning:
+        found.setdefault("interleaved_reasoning", True)
     architecture = metadata.get("architecture") if isinstance(metadata.get("architecture"), dict) else {}
     for source in (architecture, metadata):
         for key in ("input_modalities", "modalities"):
@@ -214,6 +304,8 @@ def suggest_model_settings(model_id: str, *, kind: str = "openai", provider: str
     context = model_context(meta)
     if not context and ("deepseek" in lower or provider_lower == "deepseek"):
         context = DEEPSEEK_CONTEXT_TOKENS
+    elif not context and _is_kimi_model(lower, provider_lower):
+        context = _kimi_context(lower)
     if context:
         suggestion["context_length"] = context
     limits = {key: positive_int(meta.get(key)) for key in OUTPUT_TOKEN_FIELDS}
@@ -224,9 +316,11 @@ def suggest_model_settings(model_id: str, *, kind: str = "openai", provider: str
             if limits[key] > 0:
                 suggestion[key] = min(limits[key], MAX_ENDPOINT_OUTPUT_TOKENS)
     effort_meta = meta.get("effort") if isinstance(meta.get("effort"), dict) else {}
+    reasoning_meta = meta.get("reasoning") if isinstance(meta.get("reasoning"), dict) else {}
     effort = normalize_reasoning_effort(
         meta.get("reasoning_effort") or meta.get("default_reasoning_effort")
-        or effort_meta.get("default_level") or family_effort)
+        or effort_meta.get("default_level") or reasoning_meta.get("default_effort")
+        or family_effort)
     if effort:
         suggestion["reasoning_effort"] = effort
     explicit_caps = _metadata_capabilities(meta)
@@ -275,12 +369,44 @@ def normalize_base_url(kind: str, value: str) -> str:
     return base_url
 
 
+def _env_key_allowed(name: str, endpoint: dict) -> bool:
+    """Only send an environment key to the host it belongs to.
+
+    Provider presets bind their conventional environment variable to their own
+    origin.  Other secret-shaped variable names are never forwarded to a
+    caller-supplied endpoint URL, so configuring a base URL cannot exfiltrate
+    ``OPENAI_API_KEY``, ``AWS_SECRET_ACCESS_KEY`` and similar values.
+    """
+    origin = endpoint_origin(str(endpoint.get("kind") or ""),
+                             str(endpoint.get("base_url") or ""))
+    bound = _PROVIDER_KEY_ORIGINS.get(name)
+    if bound is not None:
+        return origin in bound
+    return not is_secret_name(name)
+
+
 def resolve_key(endpoint: dict) -> str:
     """The API key for an endpoint: stored key first, then its environment variable."""
     key = endpoint.get("api_key")
     if not key and endpoint.get("api_key_env"):
-        key = os.environ.get(endpoint["api_key_env"], "")
+        name = str(endpoint["api_key_env"])
+        if _env_key_allowed(name, endpoint):
+            key = os.environ.get(name, "")
     return key or ""
+
+
+def _clean_api_path(value) -> str:
+    """A chat-completions path relative to the configured endpoint origin."""
+    path = str(value or "").strip()
+    if not path:
+        return ""
+    if (len(path) > 1_000 or "\\" in path
+            or any(ord(char) < 0x20 or ord(char) == 0x7f for char in path)):
+        raise ModelError("api_path must be a relative path on the endpoint server")
+    parsed = urllib.parse.urlparse(path)
+    if parsed.scheme or parsed.netloc or path.startswith("//"):
+        raise ModelError("api_path must be a relative path, not a full URL")
+    return path
 
 
 class EndpointStore:
@@ -350,8 +476,11 @@ class EndpointStore:
         existing = self.load()
         identifier = endpoint_id(config.get("id") or name)
         previous = next((item for item in existing if item.get("id") == identifier), None)
+        keeps_origin = bool(previous and same_endpoint_origin(
+            str(previous.get("kind") or ""), str(previous.get("base_url") or ""),
+            kind, base_url))
         same_model = bool(previous and previous.get("model") == model)
-        provider = str(config.get("provider") or "").strip()[:40]
+        provider = str(config.get("provider") or config.get("auth_provider") or "").strip()[:40]
         host = urllib.parse.urlparse(base_url).hostname or ""
         if not provider and (host == "api.deepseek.com"
                              or host.endswith(".deepseek.com")):
@@ -365,10 +494,18 @@ class EndpointStore:
             "auth": auth_mode,
             "base_url": base_url,
             "model": model,
-            "api_path": str(config.get("api_path") or "").strip(),
+            "api_path": _clean_api_path(config.get("api_path")),
             "api_key_env": str(config.get("api_key_env") or "").strip(),
             "headers": {str(key): str(value) for key, value in headers.items()},
         }
+        if keeps_origin and isinstance(previous.get("headers"), dict):
+            # Secret headers are write-only to the browser: an update that omits
+            # them (or sends a blank value) keeps the stored credential only for
+            # the endpoint's original origin.
+            for header_name, header_value in previous["headers"].items():
+                if _secret_endpoint_header(header_name) \
+                        and not str(entry["headers"].get(header_name) or "").strip():
+                    entry["headers"][header_name] = str(header_value)
         if auth_mode == "oauth":
             entry["auth_provider"] = auth_provider
         context_value = positive_int(config.get("context_length"))
@@ -420,7 +557,10 @@ class EndpointStore:
         key = str(config.get("api_key") or "").strip()
         if key:
             entry["api_key"] = key
-        elif previous and previous.get("api_key") and not config.get("clear_api_key"):
+        elif previous and previous.get("api_key") and not config.get("clear_api_key") \
+                and keeps_origin:
+            # A stored key is bound to its origin: changing the base URL to a
+            # different host must not forward the old credential there.
             entry["api_key"] = previous["api_key"]
         entries = [item for item in existing if item.get("id") != entry["id"]]
         entries.append(entry)
@@ -438,7 +578,21 @@ class EndpointStore:
     def public(self) -> list[dict]:
         result = []
         for entry in self.load():
-            clean = {key: value for key, value in entry.items() if key != "api_key"}
+            clean = {key: value for key, value in entry.items()
+                     if key not in {"api_key", "headers"}}
+            headers = entry.get("headers")
+            clean["headers"] = {}
+            clean["has_secret_headers"] = False
+            if isinstance(headers, dict):
+                visible = {}
+                hidden = False
+                for name, value in headers.items():
+                    if _secret_endpoint_header(name):
+                        hidden = True
+                    else:
+                        visible[str(name)] = value
+                clean["headers"] = visible
+                clean["has_secret_headers"] = hidden
             clean["has_api_key"] = bool(entry.get("api_key"))
             result.append(clean)
         return result
@@ -453,7 +607,7 @@ def endpoint_entry(endpoint: dict, login: dict | None = None) -> dict:
     """
     kind = endpoint["kind"]
     key_env = endpoint.get("api_key_env")
-    has_key = bool(endpoint.get("api_key") or (key_env and os.environ.get(key_env)))
+    has_key = bool(resolve_key(endpoint))
     oauth = endpoint.get("auth") == "oauth"
     auth_provider = endpoint.get("auth_provider") or endpoint.get("provider") or ""
     provider_label = (login or {}).get("name") or auth_provider or "provider"

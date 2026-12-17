@@ -80,6 +80,11 @@ decoding are additional passes and are not included in the dense benchmark below
 - Native fused `RMSNorm` (explicit form retained during ONNX export).
 - RoPE cosine/sine computed once per model forward and shared by Q, K, and all
   blocks, instead of recomputed twice per block.
+- Time-bucket adaLN conditioning: the time MLP runs over the small
+  `n_time_buckets` table and each block projects that table once per forward,
+  then embeds the result per token. This replaces token-sized `dim -> 6*dim`
+  GEMMs (and their backward passes) with a lookup; bucket 0 remains the exact
+  zero identity. Both Sprint-DRV and legacy benefit.
 - Vectorized corruption and mask construction directly on the training device.
 - Clean causal passes (the legacy AR teacher, generation prefill and the latent
   summaries) use `causal_attn=True` instead of a materialised mask, so SDPA can
@@ -94,8 +99,12 @@ decoding are additional passes and are not included in the dense benchmark below
   otherwise the equivalent SDPA masks are used with a message.
 - Long dense or latent/SAINT CUDA runs enable `torch.compile` automatically
   (1000+ steps); `--no-compile` keeps eager execution and `--compile` forces it.
-  Sparse-MoE runs stay eager because the grouped kernel and custom autograd
-  cannot be traced.
+  For dense Sprint-DRV the compiled unit is the objective: corruption, mask
+  construction, forward and losses are traced as one graph, AOTAutograd compiles
+  the matching backward, and the mask-annealing threshold is a device scalar so
+  the graph does not recompile each step. Latent/SAINT, MoE, CF-LoopT and Flex
+  retain the compiled-model path. Sparse-MoE runs stay eager because the grouped
+  kernel and custom autograd cannot be traced.
 - Pinned CUDA batches and nonblocking host-to-device transfer.
 - Fixed-shape losses without variable-sized boolean indexing; a single CE
   computes both AR and diffusion terms.
@@ -127,9 +136,12 @@ was also measured but did not beat batch 16 after the fixed-shape loss change.
 These are throughput measurements,
 not a claim of identical sample efficiency or final quality. A later audit on
 PyTorch 2.15.0+cu132 re-measured 42.4 ms/step legacy and 21.2 ms/step
-Sprint-DRV with `--compile` on the same GPU class; see
-[cuda-training.md](cuda-training.md) for the protocol, kernel-level checks and
-why CUDA Graphs and eager FlexAttention are not used. Re-run:
+Sprint-DRV with `--compile` on the same GPU class; after adding bucket-addressed
+conditioning and the single compiled Sprint-DRV objective, the same GPU measured
+17.56 ms/step Sprint-DRV `--compile` (233,248 byte-tokens/s, 620 MiB peak) and
+37.11 ms/step legacy `--compile`; see [cuda-training.md](cuda-training.md) for
+the protocol, kernel-level checks and why CUDA Graphs and eager FlexAttention
+are not used. Re-run:
 
 ```bash
 python scripts/benchmark_training.py --device cuda --batch 16 --steps 25 --warmup 10 --compile

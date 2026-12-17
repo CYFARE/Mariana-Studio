@@ -63,6 +63,7 @@
     moveTimer: 0,
     pendingMove: null,
     scrollPoint: null,
+    scrollClient: null,
     error: "",
     errorToastAt: 0,
     destroyed: false,
@@ -520,10 +521,12 @@
     state.scrollTimer = 0;
     const dx = state.scrollDx;
     const dy = state.scrollDy;
-    const point = state.scrollPoint;
+    const client = state.scrollClient;
     state.scrollDx = 0;
     state.scrollDy = 0;
     state.scrollPoint = null;
+    state.scrollClient = null;
+    const point = client ? pointFromEvent(client) : null;
     if (dx || dy) sendInput({ kind: "scroll", dx, dy, ...(point || {}) });
   }
 
@@ -567,15 +570,16 @@
     });
     viewport.addEventListener("pointermove", event => {
       if (event.buttons || event.target !== el("frame")) return;
-      const point = pointFromEvent(event);
-      if (!point) return;
-      state.pendingMove = point;
+      // Mapping the event needs a layout read; coalesce it with the send so a
+      // fast pointer never forces a reflow on every raw move event.
+      state.pendingMove = { clientX: event.clientX, clientY: event.clientY };
       if (!state.moveTimer) {
         state.moveTimer = window.setTimeout(() => {
           state.moveTimer = 0;
           const next = state.pendingMove;
           state.pendingMove = null;
-          if (next) sendInput({ kind: "move", ...next });
+          const point = next ? pointFromEvent(next) : null;
+          if (point) sendInput({ kind: "move", ...point });
         }, 120);
       }
     });
@@ -587,8 +591,7 @@
         : event.deltaMode === 2 ? (window.innerHeight || 800) : 1;
       state.scrollDx += (event.deltaX || 0) * scale;
       state.scrollDy += (event.deltaY || 0) * scale;
-      const point = pointFromEvent(event);
-      if (point) state.scrollPoint = point;
+      state.scrollClient = { clientX: event.clientX, clientY: event.clientY };
       if (!state.scrollTimer) state.scrollTimer = setTimeout(flushScroll, SCROLL_FLUSH_MS);
     }, { passive: false });
     viewport.addEventListener("paste", event => {
@@ -1051,7 +1054,7 @@
       state.textTimer = state.scrollTimer = state.clickTimer = state.moveTimer = 0;
       state.textBuffer = "";
       state.scrollDx = state.scrollDy = 0;
-      state.pendingMove = state.clickPoint = state.scrollPoint = null;
+      state.pendingMove = state.clickPoint = state.scrollPoint = state.scrollClient = null;
       state.hasFrame = false;
     },
   };

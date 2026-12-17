@@ -102,3 +102,13 @@ def test_empty_json_cookie_values_are_left_intact():
     text = '{"auth": "", "cookie": "", "test": "one"}'
     assert redact_text(text) == text
     assert redact_text('{"cookie": "session=secret"}') == '{"cookie": "[redacted]"}'
+
+
+def test_redaction_guards_keep_plain_logs_untouched_and_catch_pem_keys():
+    plain = ("2026-01-01 INFO request path=/api/x status=200 user=alice " * 400)
+    assert redact_text(plain, limit=0) == plain
+    pem = ("before\n-----BEGIN PRIVATE KEY-----\nSECRETDATA\n"
+           "-----END PRIVATE KEY-----\nafter\n")
+    cleaned = redact_text(pem)
+    assert "SECRETDATA" not in cleaned and "[redacted-private-key]" in cleaned
+    assert cleaned.startswith("before\n") and cleaned.endswith("after\n")

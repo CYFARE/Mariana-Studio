@@ -2,6 +2,243 @@
 
 All notable changes to Mariana Studio are recorded here, newest first.
 
+## v2.4.0 — 2026-12-17
+
+### Security
+
+- Web/Studio security audit fixes: saved model-endpoint credentials stay bound
+  to their origin, so changing `base_url` to another host never forwards a
+  stored API key, secret header, OAuth token or provider-env key; `api_key_env`
+  resolves only on its provider preset origin (or for non-secret names), and
+  `api_path` rejects absolute or protocol-relative URLs. Endpoint secret headers
+  are write-only in API responses (`has_secret_headers`, filtered `headers`) and
+  preserved on update only while the origin is unchanged.
+- Notification settings redact nested secret keys (`access_token`, tokens,
+  passwords) as write-only `has_*` fields and preserve them on update.
+- Login runs a dummy PBKDF2 hash for unknown, disabled or malformed accounts to
+  blunt username-enumeration timing; the session cookie gains `Secure` behind a
+  TLS reverse proxy (`X-Forwarded-Proto` / `Forwarded: proto=https`).
+- Custom HTTP tools re-check the connected peer IP after DNS resolution, so a
+  hostname cannot rebind from public to loopback/private after validation.
+
+### Studio
+
+- Provider API refresh: the Kimi preset and Kimi sign-in use the current Kimi
+  Code models (`k3.1-pro`, `k3.1-pro-highspeed`, `kimi-for-coding`,
+  `kimi-for-coding-highspeed`) and send top-level `reasoning_effort`,
+  `max_completion_tokens`, preserved `reasoning_content`, `prompt_cache_key` and
+  Kimi K2.6 `thinking` controls while omitting fixed sampling fields. Together
+  uses `https://api.together.ai/v1`. OpenAI GPT-6 models get the reasoning family
+  profile and the `developer` role. Gemini Code Assist and Gemini sign-in use the
+  Gemini 4 and 3.8 Flash line-up with thinking levels, and the OpenAI-compatible
+  Gemini path enables thought summaries. Anthropic `pause_turn` and
+  `model_context_window_exceeded` stop reasons are handled; Ollama sends `think`,
+  JSON `format` and reports cached prompt tokens; OpenRouter reasoning defaults
+  and `none` effort plus flat/cache-write usage fields are read. The endpoint
+  dialog also offers the `ultra` reasoning effort.
+- MCP client improvements: capability discovery now treats declared empty
+  capability objects (for example `"resources": {}`) as supported, so resource and
+  prompt discovery works; resource templates are discovered and reported as
+  `resource_templates`; server status adds `protocol_version`, `updated_at` and
+  `notification_seq`. `notifications/tools/list_changed`,
+  `resources/list_changed` and `prompts/list_changed` refresh the catalog in the
+  background, and new routes `POST /api/mcp/servers/{id}/refresh`, `POST
+  /api/mcp/servers/{id}/ping` and `GET /api/mcp/servers/{id}/notifications`
+  expose refresh, latency checks and paged notification history. Tool results
+  include bounded `structured` data from `structuredContent` and
+  `resource_link` text; the tool catalog carries `output_schema`. Studio answers
+  server-to-client `ping`, `roots/list` and (when a sampler is configured)
+  `sampling/createMessage` with bounded model replies, unsupported requests
+  return JSON-RPC `-32601`, and a request timeout sends
+  `notifications/cancelled`.
+- ACP improvements: `auto_approve` now prefers the least-privilege `allow_once`
+  option, prompt timeouts send `session/cancel`, and `POST
+  /api/acp/agents/{id}/cancel` cancels on demand and reports whether a running
+  session was notified. The Mariana ACP agent (`scripts/acp_server.py`) streams
+  model reasoning as `agent_thought_chunk`, includes the session working
+  directory in its system context, and accepts `--model` to pin the model id.
+
+### Agents
+
+- AML 1.27 and AMP 1.27 add a full workspace, data and archive toolkit to the
+  agent tools. `file.patch` applies a unified diff (up to 50 files) or an ordered
+  `edits` list atomically with exact hunk matching and `expected_sha256`
+  protection; `file.move` and `file.copy` move, rename and copy files or folders
+  with symlink, containment and overwrite checks. `json.query` evaluates a
+  bounded path language (keys, indices, wildcards, slices, recursive descent,
+  filters and JSON Pointer) over JSON or JSON Lines; `json.validate` reports
+  path errors against the bounded schema subset; `csv.write` writes or appends
+  CSV/TSV atomically while `csv.read` adds `columns` projection and `offset`
+  paging; `text.diff` compares files or inline text. `archive.list`,
+  `archive.extract` and `archive.create` handle zip/tar archives with traversal,
+  link, encryption, size and compression-ratio guards. `code.symbols` finds
+  definitions and references across the project and `time.calc` parses, adds,
+  compares, converts and formats dates and times. `file.search` adds `context`
+  lines and a `files_only` summary; `git.inspect` adds read-only `show` and
+  `branches` actions. Chat exposes the read tools with files enabled and the
+  write tools with writes enabled; the IDE adds them to Ask, Edit and Auto and
+  snapshots every file touched by a multi-file write. Existing abilities,
+  routes, documents and response fields are unchanged.
+- Agent tool hardening and performance: unchanged files reuse a bounded,
+  signature-validated outline cache for `code.outline`/`code.symbols`,
+  directory copies stream atomically instead of loading files into memory,
+  and `file.search` context reads reuse decoded text lines. Bug fixes:
+  `file.patch` rejects creating over an existing file and honours
+  `expected_sha256` on creation; `text.diff` and JSON tools decode BOM-marked
+  UTF-16; JSON filter equality is recursive and filter literals may contain
+  brackets; `json.query` supports the empty-key JSON Pointer; `json.validate`
+  bounds errors to the schema limit; `time.calc` reports out-of-range dates as
+  tool errors; `archive.extract` accepts JSON-string member lists and gives a
+  hint when matching entries were all skipped; `archive.create` refuses
+  symlink sources.
+- `web.search` gains result controls that preserve existing calls and response
+  fields: domain include/exclude filters (also added as `site:`/`-site:` terms
+  for engines that support search operators, with per-provider fallthrough when
+  a filter empties a provider), exact-date plus `since`/`until` range and
+  `recency` (`24h`, `7d`, `2w`, `1m`, `1y`, `today`/`week`/`month`/`year`)
+  filtering with mismatch notes, deterministic relevance `score` and `sort`
+  (`provider`/`relevance`/`newest`), `offset` paging, `max_per_domain` caps,
+  absolute `rank`/`rN` references, `facets` (top domains, sources, providers and
+  kinds), and actionable validation errors. `offset`, domain and sort options
+  are normalised from the usual model spellings in the tool executor.
+- `web.search` adds bounded page-text extraction: `fetch_pages` (0–5) reads the
+  top results through the same guarded HTTP fetcher, converts HTML to readable
+  text and returns `content`, `content_chars`, `content_truncated`,
+  `content_type` or `content_error` per result plus `pages_requested`,
+  `pages_fetched` and `page_failures`; a page failure never fails the search,
+  and private addresses remain blocked unless the ability opts in. AML/AMP 1.26
+  publishes the new parameters and fields; existing abilities, routes and
+  documents are unchanged.
+
+### Performance
+
+- Sprint-DRV training (`mariana/model.py`, `mariana/train.py`,
+  `scripts/benchmark_training.py`): time-bucket adaLN conditioning now runs the
+  time MLP over the `n_time_buckets` table and projects that small table once
+  per block, embedding it by `times` instead of running token-sized
+  `dim -> 6*dim` modulation GEMMs and their backward passes; bucket 0 remains
+  the exact zero identity. Dense Sprint-DRV `--compile` (and the automatic
+  compile for long CUDA runs) now compiles corruption, mask construction,
+  forward and losses into one graph with AOTAutograd compiling the backward,
+  and passes the mask-annealing threshold as a device scalar so the graph does
+  not recompile each step. `train_step` routes through it, the benchmark script
+  uses it for `fast --compile`, and latent/SAINT, MoE, CF-LoopT and Flex keep
+  their existing compiled-model path. On the reference RTX 4060 Laptop GPU,
+  `--fast --compile` measured 17.56 ms/step, 233,248 byte-tokens/s and 620 MiB
+  peak (previously 21.2 ms/step, 193,543 byte-tokens/s and 675 MiB), and legacy
+  `--compile` 37.11 ms/step versus 42.4; eager throughput is unchanged.
+  `tests/test_model.py` covers bucket-table equivalence with token conditioning
+  and exact zero at bucket 0; `tests/test_train.py` covers tensor annealing
+  thresholds, objective tracing/fallbacks and the compiled fast step.
+- NCM training and inference (`mariana/ncm/layers.py`, `quantizer.py`,
+  `tokenizer.py`, `generator.py`, `train.py`): block-diagonal hierarchy
+  attention runs the prompt and each active level as independent SDPA segments
+  instead of one dense quadratic mask, and `torch.split` keeps backward to a
+  single concatenation of segment gradients instead of full-sequence zero fills
+  per slice (attention kernels ~44→~13 ms per generator step on the reference
+  GPU); RoPE tables are computed once per forward and shared by every block,
+  with small fp32 inference shapes skipping the Triton launch; training paths
+  remove host synchronizations (Python update counter and scatter-add histograms
+  replace CUDA `bincount`/buffer reads, CPU-derived padding hints replace
+  per-batch device reads, truncated rows use one index list instead of repeated
+  boolean-index `nonzero`, and one full cross-entropy pass feeds both full and
+  truncated nested reconstruction); robust code corruption is vectorized across
+  levels, final-latent reconstruction skips the prefix stack and cumsum,
+  nested reconstruction batches the truncated rows, grouped refiner weights are
+  cached while the frozen tokenizer is unchanged, and RMSNorm reuses its
+  autocast weight cast under no-grad. On the reference RTX 4060 Laptop GPU,
+  torch 2.15, CUDA bf16 AMP, batch 32 and the 12-level 128-byte ladder (two
+  alternating rounds), tokenizer step time 50.8–53.7→36.6–46.1 ms, generator
+  step time 207.3–224.2→179.9–189.8 ms at the default self-condition 0.5 /
+  prompt-dropout 0.1 (165.8–181.9→139.0–148.2 ms with self-conditioning off),
+  and cached greedy generation 62.2–66.6→58.8–59.9 ms. `tests/test_ncm.py` adds
+  segmented-attention/dense-mask parity (including padded prompt masks), block
+  segment parity, final-latent reconstruction, update-counter reload, grouped
+  refiner cache invalidation and padding-hint parity tests.
+- Studio frontend JavaScript hot paths across `mariana/studio/web/js/`:
+  `markdown.js` caches line classification, appends finished stream blocks
+  incrementally instead of rebuilding the stable prefix and skips inline passes
+  whose markers are absent; `highlight.js` replaces per-token slice and regex
+  construction with reused sticky/global patterns, in-place token range
+  shifting and character-code scans; `editor.js` adds lexer-state continuation,
+  allocation-free plain token rendering and offset-based bracket/decor checks;
+  `api.js` walks newline offsets in SSE frames; `dom.js`, `ui.js`, `events.js`,
+  `overlay.js`, `palette.js` and `boot.js` guard writes and cache lookup data;
+  `agent-graph.js` reuses spatial buckets, geometry, projections, gradients and
+  label buffers; `views/chat.js`, `views/agents.js`, `views/ide.js`,
+  `views/models.js`, `views/home.js`, `views/deploy.js`, `swarm.js`,
+  `workbench.js`, `jobs.js`, `catalog.js`, `browser-panel.js`, `accelerate.js`,
+  `training-viz.js`, `diagrams.js` and `artifacts.js` cache derived keys and
+  sets, coalesce paints, batch transcript appends and tail-truncate streaming
+  text. On the Node microbenchmark, Markdown `render` 0.98→0.88–0.91 ms, block
+  pass 0.82→0.70–0.73 ms and 400-block stream 12.1→9.1–10.0 ms; CSS highlight
+  1.25→0.37–0.63 ms, YAML 0.29→0.15 ms, JSON 0.20→0.14 ms, Markup 0.73→0.45 ms,
+  Python 0.69→0.47 ms and Markdown 0.21→0.14 ms. All modules pass `node --check`
+  and the asset suite (229 tests).
+- Test suite and training startup: `mariana/optim.py` strips PyTorch's lazy
+  Dynamo wrappers from eager optimizer methods and builds AdamW without
+  importing `torch._dynamo` or Inductor (about a second per training
+  subprocess); `model.py`, `ncm/layers.py` and `train.py` defer FlexAttention
+  and `torch.compiler.disable` imports until block-mask or compile use;
+  `finetune/__init__.py` and `finetune/trainer.py` load torch and dataset
+  modules lazily for CLI preflight. `tests/test_studio_assets.py` reuses one
+  Node VM worker instead of spawning a process per check, server and test
+  servers poll at 10–50 ms rather than 500 ms, remote fake shells run with `-S`,
+  SFTP directory creation batches commands, and the parquet training test runs
+  in-process. The CPU suite (2682 passed, 14 skipped) drops from about 325 s to
+  132 s; `tests/test_optim.py` guards the no-Dynamo/no-Inductor contract.
+- DOM construction (`dom.js`) flattens nested children into bounded batches of
+  128 and sends one native `append()` per batch instead of one per child, keeps
+  a direct fast path for a single child, iterates attribute and style keys with
+  indexed loops and reuses the CSSOM declaration in `setStyle()`. On the Node
+  DOM-stub benchmark, 2,000 appends of 1,000 children drop from 642.4 to
+  409.0 ms and make 16,000 append calls instead of 2,000,000, 40,000 nested
+  elements drop from 112.6 to 87.6 ms, and 100,000 four-property style updates
+  drop from 37.7 to 21.7 ms. Extreme stress workloads (100,000 flat children,
+  20 appends of 50,000 children, 100,000 nested arrays and 1,000,000 style
+  updates) produce identical output and also improve. The child-filtering,
+  fast-path and batching semantics are covered in `tests/test_studio_assets.py`.
+  See `docs/frontend-performance.md`.
+- Agent Python hot paths (`toolcalls.py`, `compression.py`, `untrusted.py`,
+  `permissions.py`, `tools.py`, `spill.py`, `mission.py`, `swarm.py`, `aml.py`):
+  tool-call parsing pre-screens JSON object/array candidates and calls
+  `raw_decode` at the index (no suffix copies or line/column scans for prose
+  braces), resolves DSML tag closers in one linear pass, repairs DSML residue
+  only when the marker appears and restores protected reasoning code in one
+  regex pass; CRAFT anchors deduplicate incrementally, collapse clean ASCII
+  whitespace without regexes and skip impossible path/URL/file/line searches;
+  untrusted framing and shell permission checks add marker and simple-command
+  fast paths; tool argument normalisation precomputes alias keys and compiled
+  regexes; `json_safe` skips the decode round trip for scalars and spill JSON
+  encoding uses one strict pass; mission graph search caches node haystacks by
+  revision and the swarm blackboard caches rendered and compressed values by
+  entry version. Measured on CPython 3.14: 210 KB `usable_text()` 5.4→0.18 ms,
+  200 KB DSML parse 11.8→1.1 ms, `strip_reasoning_markup()` 27.4→3.7 ms, 80 KB
+  `compress_text()` 46.5→7.1 ms, `compact_turns()` 40.5→12.1 ms, 600-node
+  graph search 0.69→0.29 ms, warmed blackboard recall 1.58→0.35 ms and digest
+  2.74→0.016 ms; tool argument normalisation 44→18 µs and simple shell
+  permission check 21→6 µs. Cache-invalidation and quoted-`rm` regression tests
+  were added.
+- Remaining agent Python modules (`web_search.py`, `envguard.py`, `coding.py`,
+  `runtime.py`, `schema.py`, `aml.py`, `hotcache.py`, `authoring.py`): HTML text
+  extraction uses a pre-screened regex pipeline for well-formed markup and an
+  exact parser-equivalent scan for unusual markup instead of per-tag
+  `HTMLParser` callbacks; secret redaction guards each regex with the literal
+  marker it needs; project scanning walks with `os.scandir`, caches MIME suffix
+  lookups and toolchain probes, reuses the classification head for small files
+  and avoids building a full line list for shebangs; runtime JSON extraction
+  pre-screens object/array starts and decodes at the index without suffix copies
+  or error line/column scans; schema validation caches compiled patterns and
+  identifier checks and skips per-value list/generator allocations; AML caches
+  parsed expressions and patterns and skips template regexes when no marker is
+  present; hot-cache reads avoid duplicate `stat` calls and authoring reference
+  prompts are cached. Measured on CPython 3.14: 300 KB HTML extraction
+  53.7→11.5 ms, 210 KB plain redaction 42.1→1.3 ms (secret-bearing 42.4→10.1 ms),
+  a 1,020-file project scan 75.0→28.6 ms, `classify_file` 38→21 µs,
+  `inspect_file` 99→51 µs, valid 200-item schema validation 3.1→1.9 ms and
+  cached AML expression evaluation 14→5 µs. HTML and runtime JSON changes were
+  differential-tested against the previous implementations.
+
 ## v2.3.9 — 2026-12-16
 
 ### Studio

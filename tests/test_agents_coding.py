@@ -11,6 +11,7 @@ import zipfile
 import zlib
 from pathlib import Path
 
+from mariana.agents import coding
 from mariana.agents.coding import (
     _toolchains,
     analyze_image,
@@ -467,6 +468,29 @@ def test_outline_file_marks_a_line_truncated_scan(tmp_path):
     path.write_text("\n" * (40_001) + "function end() {}\n", encoding="utf-8")
     result = outline_file(path)
     assert result["truncated"] is True
+
+
+def test_outline_file_caches_results_until_the_file_changes(tmp_path, monkeypatch):
+    path = tmp_path / "cached.py"
+    path.write_text("def first():\n    return 1\n", encoding="utf-8")
+    calls = {"count": 0}
+    original = coding._python_outline
+
+    def counted(text, limit):
+        calls["count"] += 1
+        return original(text, limit)
+
+    monkeypatch.setattr(coding, "_python_outline", counted)
+    first = outline_file(path)
+    assert first["symbols"][0]["name"] == "first"
+    first["symbols"].append({"name": "mutated"})
+    second = outline_file(path)
+    assert [item["name"] for item in second["symbols"]] == ["first"]
+    assert calls["count"] == 1
+    path.write_text("def second():\n    return 2\n", encoding="utf-8")
+    third = outline_file(path)
+    assert [item["name"] for item in third["symbols"]] == ["second"]
+    assert calls["count"] == 2
 
 
 def test_outline_file_reads_c_includes_and_typed_typescript_arrows(tmp_path):

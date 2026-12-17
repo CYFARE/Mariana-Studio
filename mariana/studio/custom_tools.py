@@ -10,6 +10,7 @@ and redacted before returning to a model.
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
 import os
@@ -129,7 +130,10 @@ def _coerce_params(definition: dict, arguments) -> dict:
 
 
 def _private_host(url: str) -> bool:
-    parsed = urllib.parse.urlparse(url)
+    text = str(url or "")
+    if "\\" in text or any(ord(char) < 0x20 or ord(char) == 0x7f for char in text):
+        return True
+    parsed = urllib.parse.urlparse(text)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         return True
     host = parsed.hostname.lower().rstrip(".")
@@ -227,6 +231,52 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
                     if key.lower() in _SENSITIVE_REDIRECT_HEADERS:
                         redirected.remove_header(key)
         return redirected
+
+
+class _GuardedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, connection):
+        super().__init__()
+        self._connection = connection
+
+    def http_open(self, req):
+        return self.do_open(self._connection, req)
+
+
+class _GuardedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, connection):
+        super().__init__()
+        self._connection = connection
+
+    def https_open(self, req):
+        return self.do_open(self._connection, req, context=self._context)
+
+
+def _guarded_connection(base, os_access: bool):
+    """Re-check the connected peer so DNS rebinding cannot reach private hosts."""
+
+    class Guarded(base):
+        def connect(self):
+            super().connect()
+            if os_access:
+                return
+            try:
+                address = self.sock.getpeername()[0]
+            except (AttributeError, OSError):
+                return
+            try:
+                ip = ipaddress.ip_address(address)
+                canonical = getattr(ip, "ipv4_mapped", None) or ip
+                blocked = (str(canonical) in _PRIVATE_META
+                           or not canonical.is_global or not ip.is_global)
+            except ValueError:
+                blocked = True
+            if blocked:
+                self.close()
+                raise urllib.error.URLError(
+                    "Private addresses are blocked; enable OS access to allow them")
+
+    Guarded.__name__ = f"Guarded{base.__name__}"
+    return Guarded
 
 
 class CustomToolStore:
@@ -673,7 +723,9 @@ class CustomToolStore:
         try:
             request = urllib.request.Request(url, data=data, headers=headers, method=method)
             opener = urllib.request.build_opener(
-                _SafeRedirectHandler(os_access, sandbox))
+                _SafeRedirectHandler(os_access, sandbox),
+                _GuardedHTTPHandler(_guarded_connection(http.client.HTTPConnection, os_access)),
+                _GuardedHTTPSHandler(_guarded_connection(http.client.HTTPSConnection, os_access)))
             with opener.open(request, timeout=config.get("timeout", DEFAULT_TIMEOUT)) as response:
                 raw = response.read(MAX_HTTP_BYTES + 1)
                 status = int(response.status or 200)

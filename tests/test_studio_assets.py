@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import atexit
 import gzip
 import json
+import queue
 import re
 import shutil
 import subprocess
+import threading
 import urllib.error
 import urllib.request
 from html.parser import HTMLParser
@@ -66,13 +69,116 @@ def parse_page() -> PageParser:
     return parser
 
 
+NODE_WORKER = r'''
+const vm = require("vm");
+const readline = require("readline");
+const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const scriptProcess = new Proxy(process, {
+  get(target, property) {
+    if (property === "exit") {
+      return (code) => { throw new Error(`process.exit(${code})`); };
+    }
+    if (property === "argv") return target.argv;
+    const value = Reflect.get(target, property, target);
+    return typeof value === "function" ? value.bind(target) : value;
+  },
+  set(target, property, value) {
+    return Reflect.set(target, property, value, target);
+  },
+});
+async function handle(line) {
+  let request;
+  try {
+    request = JSON.parse(line);
+  } catch (error) {
+    process.stdout.write(JSON.stringify({ ok: false, error: String(error) }) + "\n");
+    return;
+  }
+  const previous = process.argv;
+  process.argv = ["node", ...request.paths];
+  const lines = [];
+  const capture = (...args) => lines.push(args.map(
+    (value) => typeof value === "string" ? value : JSON.stringify(value)).join(" "));
+  const sandbox = Object.create(globalThis);
+  sandbox.require = require;
+  sandbox.process = scriptProcess;
+  sandbox.console = { log: capture, info: capture, warn: capture, error: capture, debug: capture };
+  try {
+    const result = vm.runInNewContext(request.source, sandbox, { filename: "harness.js" });
+    if (result && typeof result.then === "function") await result;
+    process.stdout.write(JSON.stringify({ ok: true, stdout: lines.join("\n") }) + "\n");
+  } catch (error) {
+    process.stdout.write(JSON.stringify({ ok: false, error: String((error && error.stack) || error) }) + "\n");
+  } finally {
+    process.argv = previous;
+  }
+}
+let chain = Promise.resolve();
+input.on("line", (line) => {
+  chain = chain.then(() => handle(line));
+});
+'''
+
+_node_lock = threading.Lock()
+_node_worker: dict = {}
+
+
+def _node_process() -> dict:
+    process = _node_worker.get("process")
+    if process is not None and process.poll() is None:
+        return _node_worker
+    process = subprocess.Popen(
+        ["node", "-e", NODE_WORKER], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, bufsize=1,
+    )
+    replies: queue.Queue = queue.Queue()
+
+    def read_replies() -> None:
+        for line in process.stdout:
+            replies.put(line)
+        replies.put(None)
+
+    threading.Thread(target=read_replies, name="node-worker-reader", daemon=True).start()
+    _node_worker.clear()
+    _node_worker.update({"process": process, "replies": replies})
+    return _node_worker
+
+
+def _stop_node_worker() -> None:
+    process = _node_worker.pop("process", None)
+    if process is not None and process.poll() is None:
+        try:
+            process.stdin.close()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+
+
+atexit.register(_stop_node_worker)
+
+
 def node_script(source: str, *paths: Path) -> dict:
     if not shutil.which("node"):
         pytest.skip("Node.js is not installed")
-    result = subprocess.run(
-        ["node", "-e", source, *map(str, paths)], capture_output=True, text=True, timeout=20, check=True,
-    )
-    return json.loads(result.stdout)
+    request = json.dumps({"source": source, "paths": [str(path) for path in paths]}) + "\n"
+    with _node_lock:
+        worker = _node_process()
+        try:
+            worker["process"].stdin.write(request)
+            worker["process"].stdin.flush()
+            reply = worker["replies"].get(timeout=20)
+        except (BrokenPipeError, OSError, queue.Empty):
+            reply = None
+        if reply is None:
+            _node_worker.clear()
+            raise AssertionError("Node worker stopped before answering")
+        response = json.loads(reply)
+        if not response.get("ok"):
+            raise AssertionError(response.get("error") or "Node script failed")
+        return json.loads(response["stdout"])
 
 
 def test_every_view_and_asset_is_assembled_without_inline_content():
@@ -1685,6 +1791,7 @@ def test_endpoint_dialog_exposes_model_settings_and_capabilities():
                   "chat_completions", "interleaved_reasoning",
                   "max_tokens_parameter", "applyModelProfile"):
         assert field in source, field
+    assert '"ultra"' in source  # matches REASONING_EFFORTS in endpoints.py
     assert "fillFromModel({ overwrite: true })" in source
 
 
@@ -4929,6 +5036,87 @@ console.log(JSON.stringify({
 
     ide = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
     assert "Studio.swarm.outcome(meta, entry.ok, agents)" in ide
+
+
+def test_dom_helpers_batch_appends_and_preserve_child_semantics():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+class Node {}
+class TextNode extends Node {
+  constructor(text) { super(); this.text = text; }
+}
+class Element extends Node {
+  constructor(tag) {
+    super(); this.tag = tag; this.children = []; this.appendCalls = 0;
+    this.dataset = {}; this.attributes = {}; this.listeners = {};
+    this.style = { setProperty(name, value) { this[name] = value; } };
+  }
+  append(...children) {
+    this.appendCalls++;
+    for (const child of children) {
+      this.children.push(typeof child === "string" ? new TextNode(child) : child);
+    }
+  }
+  addEventListener(type, listener) { this.listeners[type] = listener; }
+  setAttribute(name, value) { this.attributes[name] = value; }
+}
+const document = {
+  createElement: tag => new Element(tag),
+  createTextNode: text => new TextNode(text),
+};
+const sandbox = { window: { Studio: {} }, document, Node, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const { h, append, setStyle } = sandbox.window.Studio;
+const listener = () => {};
+const button = h("button", {
+  class: "button", disabled: true, hidden: false, value: 0,
+  dataset: { row: "7" }, style: { width: "12px", "--tone": "quiet" },
+  onclick: listener, "aria-label": "Save", "data-empty": true,
+}, "Save");
+const nested = h("span", { class: "nested", text: "child" });
+const parent = new Element("div");
+const returned = append(parent, "before", 0,
+  [nested, null, false, "", ["two", 3]], undefined, "after");
+const describe = node => node instanceof TextNode ? node.text : {
+  tag: node.tag, children: node.children.map(describe),
+};
+const many = new Element("div");
+append(many, Array.from({ length: 300 }, (_, index) => index % 2 ? `text${index}` : index));
+const empty = new Element("div");
+append(empty, null, [], false, "", undefined);
+setStyle(button, null);
+console.log(JSON.stringify({
+  button: {
+    className: button.className, disabled: button.disabled, hidden: button.hidden,
+    value: button.value, dataset: button.dataset, width: button.style.width,
+    tone: button.style["--tone"], click: button.listeners.click === listener,
+    attributes: button.attributes, children: button.children.map(describe),
+  },
+  nested: describe(nested), returned: returned === parent,
+  children: parent.children.map(describe), appendCalls: parent.appendCalls,
+  manyCalls: many.appendCalls, manyChildren: many.children.map(node => node.text),
+  emptyCalls: empty.appendCalls,
+}));
+"""
+    result = node_script(script, WEB / "js/dom.js")
+    assert result["button"] == {
+        "className": "button", "disabled": True, "value": 0,
+        "dataset": {"row": "7"}, "width": "12px", "tone": "quiet",
+        "click": True, "attributes": {"aria-label": "Save", "data-empty": ""},
+        "children": ["Save"],
+    }
+    assert result["nested"] == {"tag": "span", "children": []}
+    assert result["returned"] is True
+    assert result["children"] == [
+        "before", "0", {"tag": "span", "children": []}, "two", "3", "after",
+    ]
+    assert result["appendCalls"] == 1
+    assert result["manyCalls"] <= 3
+    assert result["manyChildren"] == [
+        f"text{index}" if index % 2 else str(index) for index in range(300)
+    ]
+    assert result["emptyCalls"] == 0
 
 
 def test_native_dom_append_never_receives_an_array_as_one_argument():
