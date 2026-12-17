@@ -5,6 +5,27 @@
   const Studio = window.Studio;
   const { api, emit } = Studio;
 
+  let indexSequence = -1;
+  let indexList = null;
+  let indexMap = new Map();
+  let chatSequence = -1;
+  let chatList = null;
+  let chatLength = -1;
+  let chatValue = [];
+
+  function ensureIndex() {
+    const models = Studio.models;
+    if (indexSequence === models.sequence && indexList === models.list
+        && indexMap.size === models.list.length) return indexMap;
+    indexSequence = models.sequence;
+    indexList = models.list;
+    indexMap = new Map();
+    for (const entry of models.list) {
+      if (entry && entry.id && !indexMap.has(entry.id)) indexMap.set(entry.id, entry);
+    }
+    return indexMap;
+  }
+
   Studio.models = {
     list: [],
     endpoints: [],
@@ -32,11 +53,19 @@
       return this.loaded ? Promise.resolve(this.list) : this.load();
     },
     get(id) {
-      return this.list.find(entry => entry.id === id) || null;
+      return ensureIndex().get(id) || null;
     },
     chat() {
-      return this.list.filter(entry => entry.capabilities && entry.capabilities.chat
-        && entry.kind !== "mariana-ncm-tokenizer");
+      const models = Studio.models;
+      if (chatSequence !== models.sequence || chatList !== models.list
+          || chatLength !== models.list.length) {
+        chatSequence = models.sequence;
+        chatList = models.list;
+        chatLength = models.list.length;
+        chatValue = models.list.filter(entry => entry.capabilities && entry.capabilities.chat
+          && entry.kind !== "mariana-ncm-tokenizer");
+      }
+      return chatValue;
     },
   };
 })();

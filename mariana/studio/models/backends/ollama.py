@@ -79,13 +79,35 @@ def stream(gateway, entry, request):
             pass
     payload = {"model": model, "messages": _messages(request.messages),
                "stream": True, "options": options}
+    effort = str(request.options.get("reasoning_effort")
+                 or request.options.get("effort") or "").strip().lower()
+    if effort == "none":
+        payload["think"] = False
+    elif effort or request.options.get("show_reasoning"):
+        payload["think"] = True
+    response_format = request.options.get("response_format")
+    if isinstance(response_format, str):
+        response_format = {"type": response_format}
+    if isinstance(response_format, dict):
+        if response_format.get("type") == "json_object":
+            payload["format"] = "json"
+        elif response_format.get("type") == "json_schema":
+            schema = response_format.get("json_schema")
+            if isinstance(schema, dict):
+                payload["format"] = schema.get("schema") or schema
+    elif request.options.get("json_mode"):
+        payload["format"] = "json"
     tools, aliases = native_tools(request.options.get("tools"))
     if tools:
         payload["tools"] = tools
     try:
         response = open_json(api_url(base_url, "chat"), payload, headers, timeout=TIMEOUT)
     except UpstreamError as error:
-        if tools and "tool" in str(error).lower():
+        message = str(error).lower()
+        if "think" in message and "think" in payload:
+            payload.pop("think", None)  # older Ollama servers do not know `think`
+            response = open_json(api_url(base_url, "chat"), payload, headers, timeout=TIMEOUT)
+        elif tools and "tool" in message:
             payload.pop("tools", None)  # older Ollama: keep the prompted JSON path
             response = open_json(api_url(base_url, "chat"), payload, headers, timeout=TIMEOUT)
         else:
@@ -136,9 +158,13 @@ def stream(gateway, entry, request):
     if calls and finish != "cancelled":
         yield delta(tool_calls_text(calls))
         finish = "tool_calls"
+    usage = {"prompt_tokens": int(final.get("prompt_eval_count") or 0),
+             "completion_tokens": int(final.get("eval_count") or 0)}
+    cached = int(final.get("prompt_eval_cached_count") or 0)
+    if cached:
+        usage["cached_tokens"] = cached
     yield done(
-        usage={"prompt_tokens": int(final.get("prompt_eval_count") or 0),
-               "completion_tokens": int(final.get("eval_count") or 0)},
+        usage=usage,
         prompt_format="ollama-chat",
         finish_reason=finish or ("length" if reason == "length" else "stop"),
     )

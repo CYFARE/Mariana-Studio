@@ -135,6 +135,12 @@
     gate: 10, memory: 10, swarm: 10, task: 10,
   };
 
+  const IDLE_PHASES = new Set(["idle", "complete", "failed", "cancelled"]);
+  const FLOW_KINDS = new Set(["member", "tool", "file", "message", "synergy", "contributes",
+    "synthesizes", "depends", "thought"]);
+  const DASH_PATTERN = [3, 6];
+  const SOLID_PATTERN = [];
+
   function clip(value, limit) {
     const text = String(value == null ? "" : value).replace(/\s+/g, " ").trim();
     if (!text) return "";
@@ -1338,6 +1344,17 @@
       nodesCache: [], edgesCache: [], edgePaths: [], cacheVersion: -1,
       settled: false, stillFrames: 0, maxSpeed: 0, flowCount: 0,
       sinceUpdate: 0, userZoom: false, pointsById: new Map(),
+      geometryById: new Map(), simGrid: new Map(), simBuckets: [],
+      conGrid: new Map(), conBuckets: [], orbit: [],
+      bgPoint: { x: 0, y: 0, scale: 0, depth: 0 },
+      arrowPoint: { x: 0, y: 0, scale: 0, depth: 0 },
+      packetPoint: { x: 0, y: 0, scale: 0, depth: 0 },
+      beforePoint: { x: 0, y: 0, scale: 0, depth: 0 },
+      flowPoint: { x: 0, y: 0, scale: 0, depth: 0 },
+      edgePoint: { x: 0, y: 0, scale: 0, depth: 0 },
+      labelBoxes: [], labelBoxPool: [], labelBoxUsed: 0,
+      labelBuckets: [[], [], [], []], activeFlows: [],
+      bgGlow: null, bgGlowKey: "", countNodes: -1, countEdges: -1, ariaKey: "",
       deltaQueue: new Map(), deltaTimer: 0, dust: [],
     };
     /* Deterministic parallax dust, so the scene gains depth without a random
@@ -1488,19 +1505,32 @@
       refreshMetrics();
     }
 
-    function project(x, y, z) {
+    function projectInto(x, y, z, out) {
       const rx = x * state.cosY - z * state.sinY;
       const rz = x * state.sinY + z * state.cosY;
       const ry = y * state.cosX - rz * state.sinX;
       const depth = y * state.sinX + rz * state.cosX;
       const fov = 660;
       const scale = fov / Math.max(80, fov + depth);
-      return {
-        x: state.ox + rx * scale * state.zoom,
-        y: state.oy + ry * scale * state.zoom,
-        scale: scale * state.zoom,
-        depth,
-      };
+      out.x = state.ox + rx * scale * state.zoom;
+      out.y = state.oy + ry * scale * state.zoom;
+      out.scale = scale * state.zoom;
+      out.depth = depth;
+      return out;
+    }
+
+    function project(x, y, z) {
+      return projectInto(x, y, z, { x: 0, y: 0, scale: 0, depth: 0 });
+    }
+
+    function spatialBucket(grid, pool, key) {
+      let bucket = grid.get(key);
+      if (bucket) return bucket;
+      bucket = pool[grid.size];
+      if (!bucket) { bucket = []; pool.push(bucket); }
+      else bucket.length = 0;
+      grid.set(key, bucket);
+      return bucket;
     }
 
     function nodeRadius(node, point) {
@@ -1570,17 +1600,13 @@
 
       /* Spatial hash: only nearby nodes exchange repulsion.  A 3D neighbour
          sweep keeps 180 nodes cheap enough to leave room for drawing. */
-      const grid = new Map();
+      const grid = state.simGrid;
+      grid.clear();
       for (let index = 0; index < nodes.length; index += 1) {
         const node = nodes[index];
         const key = gridHash(Math.floor(node.x / cell), Math.floor(node.y / cell),
           Math.floor(node.z / cell));
-        let bucket = grid.get(key);
-        if (!bucket) {
-          bucket = [];
-          grid.set(key, bucket);
-        }
-        bucket.push(index);
+        spatialBucket(grid, state.simBuckets, key).push(index);
       }
       for (let index = 0; index < nodes.length; index += 1) {
         const a = nodes[index];
@@ -1674,16 +1700,29 @@
       const nodes = state.nodesCache;
       if (!nodes.length) {
         state.projected = [];
-        state.pointsById = new Map();
+        state.pointsById.clear();
+        state.geometryById.clear();
         state.edgePaths = [];
         return;
       }
-      const points = [];
+      const points = state.projected;
+      points.length = 0;
+      const pointsById = state.pointsById;
       for (const node of nodes) {
-        const point = project(node.x, node.y, node.z);
+        let point = pointsById.get(node.id);
+        if (!point) {
+          point = { x: 0, y: 0, scale: 0, depth: 0 };
+          pointsById.set(node.id, point);
+        }
+        projectInto(node.x, node.y, node.z, point);
         point.node = node;
         point.radius = nodeRadius(node, point);
         points.push(point);
+      }
+      if (pointsById.size !== nodes.length) {
+        for (const key of pointsById.keys()) {
+          if (!model.nodes.has(key)) pointsById.delete(key);
+        }
       }
       const bounds = {
         left: metrics.bounds.left,
@@ -1708,16 +1747,12 @@
       for (const point of points) bound(point);
 
       const cell = Math.max(16, metrics.maxNodeRadius * 2 + 8);
-      const grid = new Map();
+      const grid = state.conGrid;
+      grid.clear();
       for (let index = 0; index < points.length; index += 1) {
         const point = points[index];
         const bucket = gridHash(Math.floor(point.x / cell), Math.floor(point.y / cell), 0);
-        let items = grid.get(bucket);
-        if (!items) {
-          items = [];
-          grid.set(bucket, items);
-        }
-        items.push(index);
+        spatialBucket(grid, state.conBuckets, bucket).push(index);
       }
       const passes = state.settled ? 1 : 2;
       for (let pass = 0; pass < passes; pass += 1) {
@@ -1754,15 +1789,24 @@
       }
       for (const point of points) bound(point);
       points.sort((a, b) => b.depth - a.depth);
-      state.projected = points;
-      state.pointsById = new Map(points.map(point => [point.node.id, point]));
 
       /* Cache the projected 3D arc once per frame for drawing, hit testing and
-         flow packets, and order links far-to-near for a stable depth read. */
-      const edgePaths = [];
+         flow packets, and order links far-to-near for a stable depth read.
+         Geometry and sample points are reused across frames. */
+      const edgePaths = state.edgePaths;
+      edgePaths.length = 0;
+      const geometries = state.geometryById;
       for (const edge of state.edgesCache) {
-        const geometry = edgeGeometry(edge);
-        if (geometry) edgePaths.push(geometry);
+        const geometry = edgeGeometry(edge, geometries.get(edge.id));
+        if (geometry) {
+          geometries.set(edge.id, geometry);
+          edgePaths.push(geometry);
+        } else geometries.delete(edge.id);
+      }
+      if (geometries.size > edgePaths.length + 64) {
+        for (const id of geometries.keys()) {
+          if (!model.edges.has(id)) geometries.delete(id);
+        }
       }
       edgePaths.sort((a, b) => b.depth - a.depth);
       state.edgePaths = edgePaths;
@@ -1772,36 +1816,49 @@
       const colors = palette();
       context.fillStyle = colors.bg;
       context.fillRect(0, 0, state.width, state.height);
-      const glow = context.createRadialGradient(
-        state.width * 0.3, state.height * 0.16, 8,
-        state.width * 0.3, state.height * 0.16, Math.max(state.width, state.height) * 0.86);
-      glow.addColorStop(0, colors.accentSoft);
-      glow.addColorStop(1, "transparent");
+      const glowKey = `${state.width}x${state.height}:${colors.accentSoft}`;
+      let glow = state.bgGlow;
+      if (!glow || state.bgGlowKey !== glowKey) {
+        glow = context.createRadialGradient(
+          state.width * 0.3, state.height * 0.16, 8,
+          state.width * 0.3, state.height * 0.16, Math.max(state.width, state.height) * 0.86);
+        glow.addColorStop(0, colors.accentSoft);
+        glow.addColorStop(1, "transparent");
+        state.bgGlow = glow;
+        state.bgGlowKey = glowKey;
+      }
       context.globalAlpha = 0.55;
       context.fillStyle = glow;
       context.fillRect(0, 0, state.width, state.height);
       context.fillStyle = colors.muted;
+      const scratch = state.bgPoint;
       for (const mote of state.dust) {
-        const point = project(mote.x, mote.y, mote.z);
-        if (point.scale <= 0.1) continue;
+        projectInto(mote.x, mote.y, mote.z, scratch);
+        if (scratch.scale <= 0.1) continue;
         const twinkle = reduceMotion ? 0.7 : 0.55 + 0.45 * Math.sin(now / 1400 + mote.phase);
-        context.globalAlpha = clamp(0.035 + point.scale * 0.14 * twinkle, 0, 0.22);
+        context.globalAlpha = clamp(0.035 + scratch.scale * 0.14 * twinkle, 0, 0.22);
         context.beginPath();
-        context.arc(point.x, point.y, Math.max(0.5, point.scale * 1.2), 0, Math.PI * 2);
+        context.arc(scratch.x, scratch.y, Math.max(0.5, scratch.scale * 1.2), 0, Math.PI * 2);
         context.fill();
       }
       context.globalAlpha = 0.28;
       context.strokeStyle = colors.border;
       context.lineWidth = 1;
       const orbitBase = Math.max(70, state.metrics.maxRadius);
+      if (!state.orbit.length) {
+        for (let index = 0; index <= 72; index += 1) {
+          const angle = (index / 72) * Math.PI * 2;
+          state.orbit.push({ x: Math.cos(angle), z: Math.sin(angle) });
+        }
+      }
       for (const factor of [0.34, 0.64, 0.98]) {
         const radius = orbitBase * factor;
         context.beginPath();
-        for (let index = 0; index <= 72; index += 1) {
-          const angle = (index / 72) * Math.PI * 2;
-          const point = project(Math.cos(angle) * radius, 0, Math.sin(angle) * radius);
-          if (index === 0) context.moveTo(point.x, point.y);
-          else context.lineTo(point.x, point.y);
+        for (let index = 0; index < state.orbit.length; index += 1) {
+          const point = state.orbit[index];
+          projectInto(point.x * radius, 0, point.z * radius, scratch);
+          if (index === 0) context.moveTo(scratch.x, scratch.y);
+          else context.lineTo(scratch.x, scratch.y);
         }
         context.stroke();
       }
@@ -1860,14 +1917,18 @@
         below = false;
         y = above;
       }
-      const box = {
-        left: x - half - 5, right: x + half + 5,
-        top: (below ? y : y - size) - 4, bottom: (below ? y + size : y) + 5,
-      };
-      if (!selected && boxes.some(other => !(box.right < other.left || box.left > other.right
-          || box.bottom < other.top || box.top > other.bottom))) {
-        return;
+      let box = state.labelBoxPool[state.labelBoxUsed];
+      if (!box) box = state.labelBoxPool[state.labelBoxUsed] = { left: 0, right: 0, top: 0, bottom: 0 };
+      box.left = x - half - 5; box.right = x + half + 5;
+      box.top = (below ? y : y - size) - 4; box.bottom = (below ? y + size : y) + 5;
+      if (!selected) {
+        for (let index = 0; index < boxes.length; index += 1) {
+          const other = boxes[index];
+          if (!(box.right < other.left || box.left > other.right
+              || box.bottom < other.top || box.top > other.bottom)) return;
+        }
       }
+      state.labelBoxUsed += 1;
       boxes.push(box);
       context.textAlign = "center";
       context.textBaseline = below ? "top" : "bottom";
@@ -1906,7 +1967,7 @@
     /* Build the quadratic arc in world space and cache its projected samples.
        A lateral offset in XZ plus a vertical lift makes the connector read as a
        real 3D pipeline: it curves and changes shape as the camera orbits. */
-    function edgeGeometry(edge) {
+    function edgeGeometry(edge, existing) {
       const source = state.pointsById.get(edge.source);
       const target = state.pointsById.get(edge.target);
       if (!source || !target) return null;
@@ -1928,14 +1989,14 @@
         pz /= planar;
       }
       const sign = edge.kind === "synergy" ? 1 : (edge.arcSign || 1);
-      const control = {
-        x: (a.x + b.x) / 2 + px * lateral * sign,
-        y: (a.y + b.y) / 2 + bend * sign,
-        z: (a.z + b.z) / 2 + pz * lateral * sign,
-      };
+      const control = existing && existing.control ? existing.control : { x: 0, y: 0, z: 0 };
+      control.x = (a.x + b.x) / 2 + px * lateral * sign;
+      control.y = (a.y + b.y) / 2 + bend * sign;
+      control.z = (a.z + b.z) / 2 + pz * lateral * sign;
       const steps = state.edgesCache.length > 300 ? 8
         : state.edgesCache.length > 160 ? 10 : 14;
-      const samples = [];
+      let samples = existing && existing.samples && existing.samples.length === steps + 1
+        ? existing.samples : new Array(steps + 1);
       let depth = 0;
       for (let index = 0; index <= steps; index += 1) {
         const t = index / steps;
@@ -1943,35 +2004,53 @@
         const x = inverse * inverse * a.x + 2 * inverse * t * control.x + t * t * b.x;
         const y = inverse * inverse * a.y + 2 * inverse * t * control.y + t * t * b.y;
         const z = inverse * inverse * a.z + 2 * inverse * t * control.z + t * t * b.z;
-        const point = project(x, y, z);
-        samples.push(point);
+        let point = samples[index];
+        if (!point) { point = samples[index] = { x: 0, y: 0, scale: 0, depth: 0 }; }
+        projectInto(x, y, z, point);
         depth += point.depth;
       }
-      return {
-        edge, source, target, control, samples,
-        mid: samples[Math.floor(samples.length / 2)],
-        depth: depth / samples.length,
-        fade: Math.min(1, (source.scale + target.scale) * 0.55),
-      };
+      const geometry = existing || {};
+      geometry.edge = edge;
+      geometry.source = source;
+      geometry.target = target;
+      geometry.control = control;
+      geometry.samples = samples;
+      geometry.mid = samples[Math.floor(samples.length / 2)];
+      geometry.depth = depth / samples.length;
+      geometry.fade = Math.min(1, (source.scale + target.scale) * 0.55);
+      return geometry;
     }
 
     /* Resolution follows the cached projected samples, so hit testing, flow
        packets and labels do not re-evaluate the quadratic curve. */
-    function sampleAt(geometry, t) {
+    function sampleInto(geometry, t, out) {
       const samples = geometry.samples;
-      if (!samples || !samples.length) return geometry.source;
-      if (samples.length === 1) return samples[0];
+      if (!samples || !samples.length) {
+        const source = geometry.source;
+        out.x = source.x; out.y = source.y;
+        out.scale = source.scale; out.depth = source.depth;
+        return out;
+      }
+      if (samples.length === 1) {
+        const sample = samples[0];
+        out.x = sample.x; out.y = sample.y;
+        out.scale = sample.scale; out.depth = sample.depth;
+        return out;
+      }
       const position = clamp(t, 0, 1) * (samples.length - 1);
       const index = Math.min(samples.length - 2, Math.floor(position));
       const fraction = position - index;
       const first = samples[index];
       const second = samples[index + 1];
-      return {
-        x: first.x + (second.x - first.x) * fraction,
-        y: first.y + (second.y - first.y) * fraction,
-        scale: first.scale + (second.scale - first.scale) * fraction,
-        depth: first.depth + (second.depth - first.depth) * fraction,
-      };
+      out.x = first.x + (second.x - first.x) * fraction;
+      out.y = first.y + (second.y - first.y) * fraction;
+      out.scale = first.scale + (second.scale - first.scale) * fraction;
+      out.depth = first.depth + (second.depth - first.depth) * fraction;
+      return out;
+    }
+
+    function sampleAt(geometry, t) {
+      return sampleInto(geometry, t, { x: 0, y: 0, scale: 0, depth: 0 });
     }
 
     /* New links draw themselves along the cached arc instead of popping in. */
@@ -1989,10 +2068,8 @@
       if (geometry.source.node.status === "running"
           || geometry.target.node.status === "running") return true;
       if (now - edge.pulseAt < 2400) return true;
-      const working = !["idle", "complete", "failed", "cancelled"].includes(model.phase);
-      if (!working) return false;
-      return ["member", "tool", "file", "message", "synergy", "contributes",
-        "synthesizes", "depends", "thought"].includes(edge.kind);
+      if (IDLE_PHASES.has(model.phase)) return false;
+      return FLOW_KINDS.has(edge.kind);
     }
 
     /* A narrow agent column gets fewer animated pipes, preserving the frame
@@ -2005,8 +2082,8 @@
     /* Packets use the pre-rendered radial glow sprites instead of per-frame
        shadow blur, which is the most expensive canvas operation here. */
     function drawPacket(geometry, t, color, strength) {
-      const packet = sampleAt(geometry, t);
-      const before = sampleAt(geometry, Math.max(0, t - 0.025));
+      const packet = sampleInto(geometry, t, state.packetPoint);
+      const before = sampleInto(geometry, Math.max(0, t - 0.025), state.beforePoint);
       const angle = Math.atan2(packet.y - before.y, packet.x - before.x);
       const sprite = glowSprite(color);
       const scale = clamp(packet.scale, 0.45, 1.45);
@@ -2056,21 +2133,22 @@
       context.lineWidth = Math.max(1.2, Math.min(2.4, state.metrics.spacing * 1.8));
       context.lineCap = "round";
       context.beginPath();
+      const linePoint = state.flowPoint;
       for (let index = 0; index <= 8; index += 1) {
-        const point = sampleAt(geometry, tail + (head - tail) * (index / 8));
-        if (index === 0) context.moveTo(point.x, point.y);
-        else context.lineTo(point.x, point.y);
+        sampleInto(geometry, tail + (head - tail) * (index / 8), linePoint);
+        if (index === 0) context.moveTo(linePoint.x, linePoint.y);
+        else context.lineTo(linePoint.x, linePoint.y);
       }
       context.stroke();
       context.lineCap = "butt";
       const sprite = glowSprite(color);
       if (sprite) {
         for (let index = 1; index <= 3; index += 1) {
-          const point = sampleAt(geometry, (head - index * 0.05 + 1) % 1);
-          const scale = clamp(point.scale, 0.45, 1.45);
+          sampleInto(geometry, (head - index * 0.05 + 1) % 1, linePoint);
+          const scale = clamp(linePoint.scale, 0.45, 1.45);
           const size = (10 + state.metrics.spacing * 5) * scale * (1 - index * 0.18);
           context.globalAlpha = 0.34 - index * 0.07;
-          context.drawImage(sprite, point.x - size / 2, point.y - size / 2, size, size);
+          context.drawImage(sprite, linePoint.x - size / 2, linePoint.y - size / 2, size, size);
         }
       }
       drawPacket(geometry, head, color, 1);
@@ -2084,7 +2162,7 @@
        dependency or synthesis from the undirected synergy link. */
     function drawArrow(edge, geometry, alpha) {
       const target = geometry.target;
-      const near = sampleAt(geometry, 0.9);
+      const near = sampleInto(geometry, 0.9, state.arrowPoint);
       let dx = target.x - near.x;
       let dy = target.y - near.y;
       let length = Math.hypot(dx, dy);
@@ -2128,7 +2206,6 @@
 
       const projected = state.projected;
       const now = Date.now();
-      const labelBoxes = [];
       const edgeWidth = Math.max(0.8, Math.min(1.8, state.metrics.spacing * 1.6));
 
       for (const geometry of state.edgePaths) {
@@ -2148,7 +2225,8 @@
         context.globalAlpha = alpha;
         context.lineWidth = edgeWidth * (edgeSelected ? 2.1 : linked ? 1.45 : 1)
           * (edge.kind === "member" || edge.kind === "synergy" ? 1.3 : 1);
-        context.setLineDash(edge.kind === "depends" || edge.kind === "message" ? [3, 6] : []);
+        context.setLineDash(edge.kind === "depends" || edge.kind === "message"
+          ? DASH_PATTERN : SOLID_PATTERN);
         context.lineDashOffset = -((now / 55 + edge.id.length) % 9);
         context.beginPath();
         context.moveTo(source.x, source.y);
@@ -2156,11 +2234,11 @@
           context.lineTo(samples[index].x, samples[index].y);
         }
         if (whole < samples.length - 1) {
-          const partial = sampleAt(geometry, reveal);
+          const partial = sampleInto(geometry, reveal, state.edgePoint);
           context.lineTo(partial.x, partial.y);
         }
         context.stroke();
-        context.setLineDash([]);
+        context.setLineDash(SOLID_PATTERN);
         context.globalAlpha = 1;
         if (edge.kind !== "synergy" && reveal > 0.97) {
           drawArrow(edge, geometry, Math.min(0.95, alpha + 0.12));
@@ -2168,7 +2246,8 @@
       }
 
       const budget = flowBudget();
-      const activeFlows = [];
+      const activeFlows = state.activeFlows;
+      activeFlows.length = 0;
       for (let index = state.edgePaths.length - 1;
         index >= 0 && activeFlows.length < budget; index -= 1) {
         const geometry = state.edgePaths[index];
@@ -2179,7 +2258,7 @@
         drawFlow(activeFlows[index], now);
       }
       if (state.selectedEdge && !state.paused && !reduceMotion) {
-        const selectedPath = state.edgePaths.find(item => item.edge.id === state.selectedEdge);
+        const selectedPath = state.geometryById.get(state.selectedEdge);
         if (selectedPath && !activeFlows.includes(selectedPath)) {
           drawFlow(selectedPath, now);
         }
@@ -2258,13 +2337,26 @@
         context.globalAlpha = 1;
       }
 
-      const labelTargets = projected.filter(point => point.node.id === state.selected
-        || point.node.id === state.hover
-        || shouldLabel(point.node, point, false));
-      labelTargets.sort((a, b) => labelPriority(a.node) - labelPriority(b.node));
-      for (const point of labelTargets) {
-        const chosen = point.node.id === state.selected || point.node.id === state.hover;
-        drawLabel(point.node, point, chosen, labelBoxes, now);
+      const labelBoxes = state.labelBoxes;
+      labelBoxes.length = 0;
+      state.labelBoxUsed = 0;
+      const buckets = state.labelBuckets;
+      for (const bucket of buckets) bucket.length = 0;
+      for (const point of projected) {
+        const id = point.node.id;
+        if (id === state.selected || id === state.hover) {
+          buckets[0].push(point);
+          continue;
+        }
+        if (!shouldLabel(point.node, point, false)) continue;
+        buckets[labelPriority(point.node)].push(point);
+      }
+      for (const bucket of buckets) {
+        for (const point of bucket) {
+          const node = point.node;
+          const chosen = node.id === state.selected || node.id === state.hover;
+          drawLabel(node, point, chosen, labelBoxes, now);
+        }
       }
       context.restore();
     }
@@ -2403,14 +2495,17 @@
 
     function updateChrome() {
       if (options.count) {
-        const text = `${model.nodes.size} node${model.nodes.size === 1 ? "" : "s"}`
-          + ` · ${model.edges.size} link${model.edges.size === 1 ? "" : "s"}`;
-        if (options.count.textContent !== text) options.count.textContent = text;
+        if (state.countNodes !== model.nodes.size || state.countEdges !== model.edges.size) {
+          state.countNodes = model.nodes.size;
+          state.countEdges = model.edges.size;
+          options.count.textContent = `${model.nodes.size} node${model.nodes.size === 1 ? "" : "s"}`
+            + ` · ${model.edges.size} link${model.edges.size === 1 ? "" : "s"}`;
+        }
       }
       if (options.phase) {
         const text = PHASE_LABELS[model.phase] || model.phase || "Idle";
         if (options.phase.textContent !== text) options.phase.textContent = text;
-        options.phase.dataset.phase = model.phase;
+        if (options.phase.dataset.phase !== model.phase) options.phase.dataset.phase = model.phase;
       }
       if (options.status && model.status !== state.announcedStatus) {
         const now = Date.now();
@@ -2421,11 +2516,13 @@
         }
       }
       if (typeof canvas.setAttribute === "function") {
-        const label = `Interactive 3D graph of the agent run; ${model.nodes.size}`
-          + ` node${model.nodes.size === 1 ? "" : "s"}, ${model.edges.size}`
-          + ` link${model.edges.size === 1 ? "" : "s"}, `
-          + `${PHASE_LABELS[model.phase] || model.phase || "idle"} phase`;
-        if (label !== state.ariaLabel) {
+        const ariaKey = `${model.nodes.size}:${model.edges.size}:${model.phase}`;
+        if (ariaKey !== state.ariaKey) {
+          state.ariaKey = ariaKey;
+          const label = `Interactive 3D graph of the agent run; ${model.nodes.size}`
+            + ` node${model.nodes.size === 1 ? "" : "s"}, ${model.edges.size}`
+            + ` link${model.edges.size === 1 ? "" : "s"}, `
+            + `${PHASE_LABELS[model.phase] || model.phase || "idle"} phase`;
           state.ariaLabel = label;
           canvas.setAttribute("aria-label", label);
         }
@@ -2898,6 +2995,8 @@
         state.pinched = false;
         state.pinch = null;
         state.edgePaths = [];
+        state.geometryById.clear();
+        state.pointsById.clear();
         state.settled = false;
         state.stillFrames = 0;
         state.sinceUpdate = 0;
@@ -2919,6 +3018,8 @@
         state.pinched = false;
         state.pinch = null;
         state.edgePaths = [];
+        state.geometryById.clear();
+        state.pointsById.clear();
         state.settled = false;
         state.stillFrames = 0;
         state.sinceUpdate = 0;

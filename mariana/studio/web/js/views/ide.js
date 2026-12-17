@@ -1557,7 +1557,13 @@
     }
     const value = String(draft === undefined ? ($("ide-message").value || "") : draft);
     const draftBase = budget.draft && Number(budget.draft.tokens) || 0;
-    const liveDraft = Studio.tokens.estimate(value, unit) + 4;
+    let liveDraft;
+    const cached = project && project.budgetDraftCache;
+    if (cached && cached.value === value && cached.unit === unit) liveDraft = cached.tokens;
+    else {
+      liveDraft = Studio.tokens.estimate(value, unit) + 4;
+      if (project) project.budgetDraftCache = { value, unit, tokens: liveDraft };
+    }
     const used = Math.max(0, (Number(budget.used_tokens) || 0) - draftBase + liveDraft);
     const window = Number(budget.context_window) || 0;
     return {
@@ -1586,7 +1592,9 @@
     const percentText = $("ide-budget-percent");
     const row = track ? track.closest(".ide-budget") : null;
     const live = project ? liveBudget(project, draft) : null;
-    if (fill) fill.setAttribute("stroke-dasharray", String(BUDGET_RING));
+    if (fill && fill.getAttribute("stroke-dasharray") !== String(BUDGET_RING)) {
+      fill.setAttribute("stroke-dasharray", String(BUDGET_RING));
+    }
     if (!live) {
       if (row) row.classList.remove("warning", "danger");
       if (fill) fill.setAttribute("stroke-dashoffset", String(BUDGET_RING));
@@ -1607,10 +1615,12 @@
     }
     if (fill) fill.setAttribute("stroke-dashoffset", String(BUDGET_RING * (1 - capped / 100)));
     const shownPercent = format.percent(percent);
-    if (percentText) percentText.textContent = shownPercent;
+    if (percentText && percentText.textContent !== shownPercent) percentText.textContent = shownPercent;
     const modelName = live.budget.model && (live.budget.model.name || live.budget.model.id);
-    const warning = (live.budget.warnings || []).find(item => item.tone === "danger")
-      || (live.budget.warnings || []).find(item => item.tone === "warning");
+    const warnings = live.budget.warnings || [];
+    let warning = null;
+    for (const item of warnings) if (item && item.tone === "danger") { warning = item; break; }
+    if (!warning) for (const item of warnings) if (item && item.tone === "warning") { warning = item; break; }
     const pinned = live.budget.pinned || null;
     const pinnedSelected = pinned ? Number(pinned.selected) || 0
       : Number(project && project.preview && project.preview.selected) || 0;
@@ -1618,15 +1628,19 @@
     const pinnedLabel = pinnedTotal
       ? `${pinnedSelected} of ${pinnedTotal} pinned file(s) included` : "No pinned files";
     if (text) {
-      text.textContent = `${format.number(Math.round(live.used))} of ${format.number(live.window)}`
+      const nextText = `${format.number(Math.round(live.used))} of ${format.number(live.window)}`
         + ` ${live.unit} used (${shownPercent})${modelName ? ` for ${modelName}` : ""} · ${pinnedLabel}.`
         + (warning ? ` ${warning.text}` : "");
+      if (text.textContent !== nextText) text.textContent = nextText;
     }
     if (button) {
-      button.setAttribute("aria-label", "Open context and token analysis");
-      button.title = `${pinnedLabel} · ${format.number(Math.round(live.used))} / `
+      if (button.getAttribute("aria-label") !== "Open context and token analysis") {
+        button.setAttribute("aria-label", "Open context and token analysis");
+      }
+      const nextTitle = `${pinnedLabel} · ${format.number(Math.round(live.used))} / `
         + `${format.number(live.window)} ${live.unit} used (${shownPercent})`
         + `${modelName ? ` · ${modelName}` : ""}${warning ? ` · ${warning.text}` : ""}`;
+      if (button.title !== nextTitle) button.title = nextTitle;
     }
     if (project) renderCompactBanner(project, draft, live);
   }
@@ -8064,7 +8078,8 @@
     if (!isActive(project)) return;
     const hidden = (project.settings.excluded || []).length;
     setThreadEmptyState(true);
-    Studio.ui.render($("ide-transcript"), Studio.ui.empty({
+    const root = $("ide-transcript");
+    Studio.ui.render(root, Studio.ui.empty({
       compact: true, icon: "sparkle", title: "Tell the agent what to build",
       text: hidden
         ? `It reads the project, makes snapshotted edits and checks diagnostics. ${hidden} hidden path(s) stay out of its context.`
@@ -8078,15 +8093,21 @@
           onclick: () => applyPrompt("Implement the feature described below, keeping the existing style and adding tests.\n\n", "edit") }),
       ],
     }));
+    root.__entryCount = 0;
     project.followOutput = true;
     updateJumpButton(project);
+  }
+
+  function shownEntries(root) {
+    if (typeof root.__entryCount === "number") return root.__entryCount;
+    return root.querySelectorAll(":scope > .ide-entry:not(.live)").length;
   }
 
   function transcriptNote(project) {
     if (!isActive(project)) return;
     const root = $("ide-transcript");
     const total = ((project.session && project.session.transcript) || []).length;
-    const shown = root.querySelectorAll(":scope > .ide-entry:not(.live)").length;
+    const shown = shownEntries(root);
     let note = root.querySelector(":scope > .ide-transcript-note");
     if (!total || shown >= total) {
       if (note) note.remove();
@@ -8108,7 +8129,7 @@
     if (!isActive(project)) return false;
     const root = $("ide-transcript");
     const total = ((project.session && project.session.transcript) || []).length;
-    const shown = root.querySelectorAll(":scope > .ide-entry:not(.live)").length;
+    const shown = shownEntries(root);
     if (shown >= total) return false;
     const metrics = {
       top: root.scrollTop,
@@ -8127,12 +8148,15 @@
     const root = $("ide-transcript");
     const limit = Math.max(MAX_TRANSCRIPT_DOM,
       Number(project.renderLimit) || MAX_RENDERED_ENTRIES);
+    const count = shownEntries(root);
+    if (count <= limit) return;
     const nodes = Array.from(root.querySelectorAll(":scope > .ide-entry:not(.live)"));
-    const excess = nodes.length - limit;
+    const excess = Math.min(count - limit, nodes.length);
     if (excess <= 0) return;
     const nearBottom = root.scrollHeight - root.scrollTop - root.clientHeight < SCROLL_SLACK * 2;
     const before = root.scrollHeight;
     for (const node of nodes.slice(0, excess)) node.remove();
+    root.__entryCount = Math.max(0, nodes.length - excess);
     if (!nearBottom) root.scrollTop = Math.max(0, root.scrollTop - (before - root.scrollHeight));
     transcriptNote(project);
   }
@@ -8168,16 +8192,22 @@
     for (let i = 0; i < visibleStart; i += 1) {
       if (entries[i] && entries[i].role === "user") { seenUser = true; break; }
     }
-    visible.forEach((entry, index) => {
+    const nodes = [];
+    for (let index = 0; index < visible.length; index += 1) {
+      const entry = visible[index];
       const node = renderEntry(project, entry, { lazy: index < eagerFrom, hasPreviousUser: seenUser });
       node.__entry = entry;
-      root.append(node);
+      nodes.push(node);
       if (entry && entry.role === "user") seenUser = true;
       if (entry && entry.role === "tool" && entry.pending) {
         const pending = project.pendingTools.get(entry.call);
         if (pending) pending.card = node;
       }
-    });
+    }
+    for (let start = 0; start < nodes.length; start += 128) {
+      root.append(...nodes.slice(start, start + 128));
+    }
+    root.__entryCount = nodes.length;
     project.followOutput = following;
     transcriptNote(project);
     if (hadLive) showLive(project);
@@ -8207,13 +8237,17 @@
     if (!isActive(project)) return null;
     const root = $("ide-transcript");
     const empty = root.querySelector(".empty");
-    if (empty) root.replaceChildren();
+    if (empty) { root.replaceChildren(); root.__entryCount = 0; }
     const node = renderEntry(project, entry);
     if (node) node.__entry = entry;
     setThreadEmptyState(false);
     if (project.live && project.live.node && project.live.node.parentNode === root) {
       root.insertBefore(node, project.live.node);
     } else root.append(node);
+    if (node) {
+      if (typeof root.__entryCount === "number") root.__entryCount += 1;
+      else root.__entryCount = shownEntries(root);
+    }
     trimTranscriptDom(project);
     transcriptNote(project);
     return node;
@@ -10535,7 +10569,7 @@
       status: thinking.summary, timer: null, thinkingTimer: null, thinkingStarted: 0 };
     const root = $("ide-transcript");
     const empty = root.querySelector(".empty");
-    if (empty) root.replaceChildren();
+    if (empty) { root.replaceChildren(); root.__entryCount = 0; }
     setThreadEmptyState(false);
     root.append(node);
     project.liveText = text;
@@ -10673,6 +10707,13 @@
     }, 100));
   }
 
+  function appendTail(text, chunk, limit) {
+    const addition = String(chunk || "");
+    if (!addition) return text || "";
+    const next = `${text || ""}${addition}`;
+    return next.length > limit ? next.slice(-limit) : next;
+  }
+
   function handleEvent(project, event) {
     if (graphView && project && graphKey(project) === graphProjectId) graphView.push(event);
     switch (event.type) {
@@ -10722,19 +10763,19 @@
       case "assistant_delta":
         if (isActive(project)) {
           if (!project.live) showLive(project);
-          project.liveText = `${project.liveText}${event.text || ""}`.slice(-40000);
+          project.liveText = appendTail(project.liveText, event.text, 40000);
           if (project.live) {
             project.live.output.classList.remove("hidden");
             scheduleLivePreview(project);
           }
         } else {
-          project.liveText = `${project.liveText}${event.text || ""}`.slice(-40000);
+          project.liveText = appendTail(project.liveText, event.text, 40000);
         }
         break;
       case "reasoning_delta":
         if (isActive(project)) {
           if (!project.live) showLive(project);
-          project.liveReasoning = `${project.liveReasoning}${event.text || ""}`.slice(-THINKING_LIVE_CHARS);
+          project.liveReasoning = appendTail(project.liveReasoning, event.text, THINKING_LIVE_CHARS);
           if (project.live) {
             if (!project.live.thinkingStarted) project.live.thinkingStarted = performance.now();
             project.live.status.textContent = "Thinking";
@@ -10742,7 +10783,7 @@
             scheduleThinkingPreview(project);
           }
         } else {
-          project.liveReasoning = `${project.liveReasoning}${event.text || ""}`.slice(-THINKING_LIVE_CHARS);
+          project.liveReasoning = appendTail(project.liveReasoning, event.text, THINKING_LIVE_CHARS);
         }
         break;
       case "assistant_end": {
@@ -10782,8 +10823,10 @@
           const card = renderToolEntry(entry, true);
           const root = $("ide-transcript");
           const empty = root.querySelector(".empty");
-          if (empty) root.replaceChildren();
+          if (empty) { root.replaceChildren(); root.__entryCount = 0; }
           root.append(card);
+          if (typeof root.__entryCount === "number") root.__entryCount += 1;
+          else root.__entryCount = shownEntries(root);
           scrollTranscript(project);
           project.pendingTools.set(event.call, { card, entry });
         }
@@ -10800,7 +10843,7 @@
         const pending = project.pendingTools.get(event.call);
         const entry = pending ? pending.entry : findPendingToolEntry(project, event.call);
         if (entry) {
-          entry.liveOutput = `${entry.liveOutput || ""}${event.text || ""}`.slice(-24000);
+          entry.liveOutput = appendTail(entry.liveOutput, event.text, 24000);
           if (pending && pending.card) paintToolLiveOutput(pending.card, entry);
         }
         if (isActive(project)) scrollTranscript(project);
@@ -11166,7 +11209,7 @@
         const state = swarmAgentState(project, event);
         if (state) {
           state.agent.status = "thinking";
-          state.agent.reasoning = `${state.agent.reasoning || ""}${event.text || ""}`.slice(-24000);
+          state.agent.reasoning = appendTail(state.agent.reasoning, event.text, 24000);
           const pending = project.pendingTools.get(event.swarm);
           const target = pending && pending.card
             ? [...pending.card.querySelectorAll("[data-agent-reasoning]")]
@@ -15232,10 +15275,12 @@
     if (search) search.classList.add("hidden");
     setThreadEmptyState(false);
     cancelTitleEdit();
-    Studio.ui.render($("ide-transcript"), Studio.ui.empty({
+    const transcript = $("ide-transcript");
+    Studio.ui.render(transcript, Studio.ui.empty({
       compact: true, icon: "folder", title: "No project open",
       text: "Open a project to give the agent a workspace.",
     }));
+    transcript.__entryCount = 0;
     $("ide-scroll-latest").classList.add("hidden");
     $("ide-scroll-top").classList.add("hidden");
     const user = $("ide-scroll-user");

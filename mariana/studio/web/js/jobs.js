@@ -4,13 +4,14 @@
   const Studio = window.Studio;
   const { $, h, icon, format, api } = Studio;
   const state = { jobs: [], feed: null, open: null, started: false, rows: new Map(), signature: null };
+  const ACTIVE_STATUSES = new Set(["queued", "preparing", "running", "paused"]);
 
   function sorted() {
     return state.jobs.slice().sort((a, b) => (b.created || 0) - (a.created || 0));
   }
 
   function activeJobs() {
-    return state.jobs.filter(job => job.active || ["queued", "preparing", "running", "paused"].includes(job.status));
+    return state.jobs.filter(job => job.active || ACTIVE_STATUSES.has(job.status));
   }
 
   function jobSignature(jobs) {
@@ -58,11 +59,14 @@
         status.dataset.status = statusKey;
         status.replaceChildren(Studio.ui.status(statusKey));
       }
-      stage.textContent = current.stage || format.title(current.kind);
+      const stageText = current.stage || format.title(current.kind);
+      if (stage.textContent !== stageText) stage.textContent = stageText;
       const progress = current.progress || { percent: 0 };
-      percent.textContent = `${Math.round(progress.percent || 0)}% · ${format.duration(current.elapsed)}`;
+      const percentText = `${Math.round(progress.percent || 0)}% · ${format.duration(current.elapsed)}`;
+      if (percent.textContent !== percentText) percent.textContent = percentText;
       if (bar) bar.update(progress.percent || 0, current.status === "failed" ? "failed" : current.status === "completed" ? "done" : "active");
-      error.textContent = current.error || "";
+      const errorText = current.error || "";
+      if (error.textContent !== errorText) error.textContent = errorText;
       error.classList.toggle("hidden", !current.error);
     }
 

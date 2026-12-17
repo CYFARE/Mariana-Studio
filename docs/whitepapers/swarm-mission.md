@@ -1,6 +1,6 @@
 # Swarm mission ledger: graph, criteria, traces, todolist and timeline
 
-**Whitepaper · Mariana v2.3.7 · 2026-12-15**
+**Whitepaper · Mariana v2.4.0 · 2026-12-17**
 
 A Mariana swarm is a leader model plus member models that run tools in
 parallel, exchange messages, review each other and return one synthesis. The
@@ -234,9 +234,11 @@ review round, keeping a re-review distinguishable from the first pass.
   use exact and normalised indexes rather than scanning every node; no-op
   anchors, edges and updates keep the graph revision unchanged so derived views
   stay cached, and todo progress/frontier, coverage, frontier, contributors and
-  digests are revision-cached with detached copies returned to callers. Anchor
-  eviction touches only the holders of the dropped anchor, and node eviction
-  removes incident edges in a single pass.
+  digests are revision-cached with detached copies returned to callers. Graph
+  search caches each node's lowercased haystack by revision and cold generation,
+  so repeated mission searches reuse the joined text while nothing changes.
+  Anchor eviction touches only the holders of the dropped anchor, and node
+  eviction removes incident edges in a single pass.
 - A ledger failure is swallowed at the tool boundary: it can never fail a tool
   call or the run.
 - Traces and graph text are untrusted model output. They stay in the run, carry
@@ -332,7 +334,7 @@ the payload stays small on a large repository.
   graph search/neighbourhood/contributors, criterion protection, claims,
   blockers, priority, progress, cycle breaking, append-only adds, bounded trace
   search/filters/statistics, timeline bounds, revision no-ops, claim indexes,
-  corroboration support and the report.
+  corroboration support, search-cache invalidation and the report.
 - `tests/test_agents_swarm.py` runs a two-member swarm where the second member
   discovers the first member's file observation through `trace search`, and a
   member that records a finding, claims a todo and completes it with evidence;
@@ -353,7 +355,7 @@ the payload stays small on a large repository.
   author      = {{Mariana contributors}},
   institution = {Mariana},
   year        = {2026},
-  version     = {2.3.7},
+  version     = {2.4.0},
   url         = {https://github.com/CYFARE/Mariana/blob/main/docs/whitepapers/swarm-mission.md}
 }
 ```

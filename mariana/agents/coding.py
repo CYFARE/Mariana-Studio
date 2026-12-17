@@ -30,7 +30,9 @@ import sqlite3
 import struct
 import sys
 import tarfile
+import threading
 import zipfile
+from collections import OrderedDict
 from pathlib import Path
 
 from .hotcache import read_cached
@@ -76,6 +78,9 @@ MAX_CLOSEST_BLOCKS = 3
 #: dimensions without risking the process memory budget.
 MAX_IMAGE_ANALYSIS_BYTES = 32 * 1024 * 1024
 IMAGE_HEADER_BYTES = 1_000_000
+#: Unchanged files keep their parsed outline; project-wide symbol search and
+#: repeated code.outline calls then skip the read, decode and AST parse.
+MAX_OUTLINE_CACHE = 512
 
 #: Executable suffix -> language, used for the survey and ``file.inspect``.
 LANGUAGES = {
@@ -205,9 +210,7 @@ def human_size(value) -> str:
     return f"{size:.1f} TB"
 
 
-def file_language(path: Path | str) -> str:
-    """The language of a file from its name, or an empty string."""
-    name = Path(path).name.lower()
+def _language_from_name(name: str, suffix: str) -> str:
     special = _SPECIAL_LANGUAGES.get(name)
     if special:
         return special
@@ -217,7 +220,31 @@ def file_language(path: Path | str) -> str:
         return "Dockerfile"
     if name.startswith("requirements") and name.endswith(".txt"):
         return "Python Requirements"
-    return LANGUAGES.get(Path(name).suffix, "")
+    return LANGUAGES.get(suffix, "")
+
+
+def file_language(path: Path | str) -> str:
+    """The language of a file from its name, or an empty string."""
+    item = Path(path)
+    name = item.name.lower()
+    return _language_from_name(name, Path(name).suffix)
+
+
+_MIME_SUFFIX_CACHE: dict[str, str] = {}
+
+
+def _guess_mime(name: str, suffix: str) -> str:
+    """``mimetypes.guess_type`` with a suffix cache for the common plain case."""
+    if (suffix and suffix not in mimetypes.encodings_map
+            and suffix not in mimetypes.suffix_map):
+        cached = _MIME_SUFFIX_CACHE.get(suffix)
+        if cached is not None:
+            return cached
+        guessed = mimetypes.guess_type("file" + suffix)[0] or ""
+        if len(_MIME_SUFFIX_CACHE) < 512:
+            _MIME_SUFFIX_CACHE[suffix] = guessed
+        return guessed
+    return mimetypes.guess_type(name)[0] or ""
 
 
 def _magic_mime(head: bytes) -> str:
@@ -296,18 +323,18 @@ def _looks_binary(head: bytes) -> bool:
 
 def classify_file(path: Path | str) -> dict:
     """MIME type, kind and language for one file, from its name and first bytes."""
-    path = Path(path)
+    if not isinstance(path, Path):
+        path = Path(path)
     suffix = path.suffix.lower()
     name = path.name.lower()
-    mime = ""
     try:
         with path.open("rb") as handle:
             head = handle.read(4096)
     except OSError:
         head = b""
-    guessed = mimetypes.guess_type(name)[0] or ""
+    guessed = _guess_mime(name, suffix)
     mime = _magic_mime(head) or guessed
-    language = file_language(path)
+    language = _language_from_name(name, suffix)
     if suffix == ".svg" or mime == "image/svg+xml":
         # SVG is XML text, not a raster image: reading it as pixels hides its
         # source and makes file.read/regex search useless for it.
@@ -850,22 +877,71 @@ def closest_blocks(content: str, old: str, limit: int = MAX_CLOSEST_BLOCKS) -> l
     return results[:max(1, int(limit or 1))]
 
 
+_OUTLINE_CACHE: "OrderedDict[tuple[str, int], tuple[tuple[int, int, int], dict]]" = OrderedDict()
+_OUTLINE_CACHE_LOCK = threading.Lock()
+
+
+def _outline_copy(result: dict) -> dict:
+    """A caller-owned copy so mutating one result never edits the cache."""
+    copied = dict(result)
+    copied["symbols"] = [dict(item) if isinstance(item, dict) else item
+                         for item in result.get("symbols") or []]
+    copied["imports"] = list(result.get("imports") or [])
+    if isinstance(result.get("parse_error"), dict):
+        copied["parse_error"] = dict(result["parse_error"])
+    return copied
+
+
+def _outline_cached(key: tuple[str, int], signature: tuple[int, int, int]) -> dict | None:
+    with _OUTLINE_CACHE_LOCK:
+        entry = _OUTLINE_CACHE.get(key)
+        if entry is None:
+            return None
+        stored_signature, result = entry
+        if stored_signature != signature:
+            _OUTLINE_CACHE.pop(key, None)
+            return None
+        _OUTLINE_CACHE.move_to_end(key)
+        return _outline_copy(result)
+
+
+def _store_outline(key: tuple[str, int], signature: tuple[int, int, int],
+                   result: dict) -> None:
+    with _OUTLINE_CACHE_LOCK:
+        _OUTLINE_CACHE[key] = (signature, _outline_copy(result))
+        _OUTLINE_CACHE.move_to_end(key)
+        while len(_OUTLINE_CACHE) > MAX_OUTLINE_CACHE:
+            _OUTLINE_CACHE.popitem(last=False)
+
+
 def outline_file(path: Path | str, max_symbols: int = MAX_OUTLINE_SYMBOLS) -> dict:
     """Named definitions and imports in one source file, without a model call.
 
     Python uses the real AST; other languages use bounded, line-oriented
     patterns.  The result is deliberately shallow: enough to choose a read
-    range or an edit anchor, not a second language server.
+    range or an edit anchor, not a second language server.  Unchanged files
+    reuse a bounded, signature-validated cache entry so project symbol searches
+    and repeated outline reads do not re-parse the same file.
     """
     path = Path(path)
-    info = classify_file(path)
     try:
-        size = path.stat().st_size
+        stat_info = path.stat()
     except OSError as failure:
         return {"ok": False, "error": str(failure)[:300]}
+    try:
+        limit = max(1, min(MAX_OUTLINE_SYMBOLS, int(max_symbols or MAX_OUTLINE_SYMBOLS)))
+    except (TypeError, ValueError, OverflowError):
+        limit = MAX_OUTLINE_SYMBOLS
+    key = (str(path), limit)
+    signature = (stat_info.st_mtime_ns, stat_info.st_size, stat_info.st_ino)
+    cached = _outline_cached(key, signature)
+    if cached is not None:
+        return cached
+    size = stat_info.st_size
     if size > MAX_OUTLINE_BYTES:
         return {"ok": False, "error": f"File is {human_size(size)}; outline is limited "
                                           f"to {human_size(MAX_OUTLINE_BYTES)}"}
+    info = classify_file(path)
     try:
         payload, _ = read_cached(path, MAX_OUTLINE_BYTES)
     except OSError as failure:
@@ -880,7 +956,6 @@ def outline_file(path: Path | str, max_symbols: int = MAX_OUTLINE_SYMBOLS) -> di
     text, encoding = _decode_text(payload)
     if text is None:
         return {"ok": False, "error": "File is binary; use file.inspect or file.search"}
-    limit = max(1, min(MAX_OUTLINE_SYMBOLS, int(max_symbols or MAX_OUTLINE_SYMBOLS)))
     result = {"ok": True, "language": info["language"], "encoding": encoding,
               "total_lines": text.count("\n")
               + (1 if text and not text.endswith("\n") else 0),
@@ -897,6 +972,7 @@ def outline_file(path: Path | str, max_symbols: int = MAX_OUTLINE_SYMBOLS) -> di
         result["truncated"] = True
     result["hint"] = ("Use file.read with start_line/end_line around a symbol, then "
                       "file.edit with its exact current text.")
+    _store_outline(key, signature, result)
     return result
 
 
@@ -977,6 +1053,10 @@ def _python_outline(text: str, limit: int) -> dict:
     return {"symbols": symbols, "imports": imports}
 
 
+_MARKDOWN_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*$")
+_HTML_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+_WHITESPACE_RE = re.compile(r"\s+")
+_XML_ROOT_RE = re.compile(r"<([A-Za-z_][\w:.-]*)")
 _OUTLINE_PATTERNS = {
     "JavaScript": (
         (r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)",
@@ -1055,7 +1135,7 @@ def _regex_outline(text: str, language: str, limit: int) -> dict:
         patterns = ()  # generic patterns are appended below
     if language == "Markdown":
         for number, line in enumerate(lines, 1):
-            match = re.match(r"^(#{1,6})\s+(.+?)\s*#*$", line)
+            match = _MARKDOWN_HEADING_RE.match(line)
             if match:
                 symbols.append({"name": match.group(2)[:160], "kind": "heading",
                                 "line": number, "depth": len(match.group(1)) - 1})
@@ -1165,12 +1245,16 @@ def inspect_file(path: Path | str, *, preview_chars: int = 2_000,
     # prompt can use: a multi-gigabyte log must not be loaded into memory just
     # to report its first line.
     complete = stat.st_size <= MAX_TEXT_BYTES
-    try:
-        with path.open("rb") as handle:
-            head = handle.read(MAX_TEXT_BYTES)
-    except OSError as failure:
-        result["hint"] = f"Could not read the file: {failure}"
-        return result
+    known_head = info.get("_head") or b""
+    if stat.st_size <= len(known_head):
+        head = known_head
+    else:
+        try:
+            with path.open("rb") as handle:
+                head = handle.read(MAX_TEXT_BYTES)
+        except OSError as failure:
+            result["hint"] = f"Could not read the file: {failure}"
+            return result
     text, encoding = _decode_text(head)
     if text is None:
         result["binary"] = True
@@ -1186,9 +1270,8 @@ def inspect_file(path: Path | str, *, preview_chars: int = 2_000,
     result["preview"] = preview
     result["preview_chars"] = len(preview)
     result["truncated"] = complete is False or len(text) > len(preview)
-    first_line = text.splitlines()[0] if text else ""
-    if first_line.startswith("#!"):
-        result["shebang"] = first_line[:200]
+    if text.startswith("#!"):
+        result["shebang"] = text.splitlines()[0][:200]
     suffix = info["suffix"]
     structured = None
     if suffix in {".json", ".jsonc"} or (text.lstrip()[:1] in {"{", "["} and
@@ -1201,13 +1284,12 @@ def inspect_file(path: Path | str, *, preview_chars: int = 2_000,
     elif suffix in {".yaml", ".yml"}:
         structured = _yaml_summary(text)
     elif suffix in {".html", ".htm"}:
-        title = re.search(r"<title[^>]*>(.*?)</title>", text[:MAX_STRUCTURED_BYTES],
-                          re.IGNORECASE | re.DOTALL)
+        title = _HTML_TITLE_RE.search(text[:MAX_STRUCTURED_BYTES])
         structured = {"format": "html",
-                      "title": re.sub(r"\s+", " ", title.group(1)).strip()[:200]
+                      "title": _WHITESPACE_RE.sub(" ", title.group(1)).strip()[:200]
                       if title else ""}
     elif suffix in {".xml", ".svg"}:
-        root = re.search(r"<([A-Za-z_][\w:.-]*)", text[:4_096])
+        root = _XML_ROOT_RE.search(text[:4_096])
         structured = {"format": "xml", "root": root.group(1) if root else ""}
     if structured:
         result["structured"] = structured
@@ -1437,44 +1519,60 @@ def _scan_walk(root: Path, max_files: int) -> dict:
     scanned = 0
     directories_seen = 0
     truncated = False
+    root_text = str(root)
+    stack = [root_text]
     try:
-        walker = os.walk(root, followlinks=False)
-        for folder, directories, names in walker:
+        while stack:
+            folder = stack.pop()
             if directories_seen >= MAX_SCAN_DIRS:
                 truncated = True
                 break
             directories_seen += 1
-            base = Path(folder)
-            keep = []
-            for name in directories:
-                child = base / name
-                if child.is_symlink():
+            try:
+                with os.scandir(folder) as iterator:
+                    entries = list(iterator)
+            except OSError:
+                continue
+            directories = []
+            file_entries = []
+            for entry in entries:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        directories.append(entry)
+                    elif entry.is_file(follow_symlinks=False):
+                        file_entries.append(entry)
+                except OSError:
                     continue
-                if (child / "pyvenv.cfg").is_file():
-                    info = _venv_info(child, root)
+            keep = []
+            for entry in sorted(directories, key=lambda item: item.name):
+                name = entry.name
+                if entry.is_symlink():
+                    continue
+                if os.path.isfile(os.path.join(entry.path, "pyvenv.cfg")):
+                    info = _venv_info(Path(entry.path), root)
                     if info and len(venvs) < MAX_VENVS:
                         venvs.append(info)
                     continue
                 if name in IGNORED_DIRS:
                     continue
-                keep.append(name)
-            directories[:] = sorted(keep)
-            for name in sorted(names):
+                keep.append(entry.path)
+            for entry in sorted(file_entries, key=lambda item: item.name):
+                name = entry.name
                 if name in _SKIP_SCAN_NAMES:
-                    continue
-                path = base / name
-                if path.is_symlink() or not path.is_file():
                     continue
                 if scanned >= max_files:
                     truncated = True
                     break
                 scanned += 1
                 try:
-                    relative = path.relative_to(root).as_posix()
-                    size = path.stat().st_size
+                    relative = os.path.relpath(entry.path, root_text)
+                    if os.sep != "/":
+                        relative = relative.replace(os.sep, "/")
+                    size = entry.stat(follow_symlinks=False).st_size
                 except (OSError, ValueError):
                     continue
                 total_bytes += size
+                path = Path(entry.path)
                 info = classify_file(path)
                 language = info["language"]
                 if language:
@@ -1496,6 +1594,7 @@ def _scan_walk(root: Path, max_files: int) -> dict:
                     manifests.append(path)
             if truncated:
                 break
+            stack.extend(reversed(keep))
     except OSError:
         pass
     return {"files": files, "tests": tests, "manifests": manifests,
@@ -1733,13 +1832,22 @@ def scan_project(root: Path | str, *, max_files: int = MAX_SCAN_FILES) -> dict:
     return result
 
 
+_TOOLCHAIN_CACHE: tuple[tuple[str, object], dict[str, list[str]]] | None = None
+
+
 def _toolchains() -> dict:
     """Which common host tools are on PATH (a property of the machine, not the repo)."""
+    global _TOOLCHAIN_CACHE
+    key = (os.environ.get("PATH", ""), shutil.which)
+    cached = _TOOLCHAIN_CACHE
+    if cached is not None and cached[0] == key:
+        return {family: list(names) for family, names in cached[1].items()}
     found: dict[str, list[str]] = {}
     for name, family in TOOLCHAINS:
         if shutil.which(name):
             found.setdefault(family, []).append(name)
-    return found
+    _TOOLCHAIN_CACHE = (key, found)
+    return {family: list(names) for family, names in found.items()}
 
 
 def project_briefing(scan: dict, limit: int = MAX_PROMPT_CHARS) -> str:

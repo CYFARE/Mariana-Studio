@@ -82,7 +82,10 @@ CACHEABLE_TOOLS = frozenset({
 })
 MAX_CACHE_ENTRIES = 128
 MAX_CACHE_RESULT = 256_000
-CHAT_WRITE_TOOLS = frozenset({"file.write", "file.edit", "file.delete"})
+CHAT_WRITE_TOOLS = frozenset({
+    "file.write", "file.edit", "file.delete", "file.patch", "file.move",
+    "file.copy", "csv.write", "archive.extract", "archive.create",
+})
 PASSTHROUGH = (
     "checkpoint", "temperature", "top_p", "top_k", "max_tokens", "device",
     "prompt_format", "n_ctx", "seed", "stop", "effort", "reasoning_effort",
@@ -708,7 +711,7 @@ class ChatSolo:
                         pending.clear()
                         break
                     done, pending = wait(
-                        pending, timeout=1.0, return_when=FIRST_COMPLETED)
+                        pending, timeout=0.2, return_when=FIRST_COMPLETED)
                     if not done:
                         # Keep the SSE connection warm and let the server notice a
                         # disconnected Stop while a tool is still running.
@@ -748,7 +751,7 @@ class ChatSolo:
                                     item, "Stopped before this tool call finished.")
                                 break
                             try:
-                                outcome = future.result(timeout=1.0)
+                                outcome = future.result(timeout=0.2)
                                 break
                             except FutureTimeout:
                                 # A single slow tool must not freeze the stream;

@@ -4,7 +4,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .layers import ZeroConv, resize
+from .layers import ZeroConv, is_compiling, resize
 
 
 class ResidualQuantizer(nn.Module):
@@ -31,6 +31,31 @@ class ResidualQuantizer(nn.Module):
             self.register_buffer(f"cluster_{i}", torch.ones(codebook_size))
             self.register_buffer(f"ema_sum_{i}", emb.weight.detach().clone())
         self.register_buffer("updates", torch.zeros((), dtype=torch.long))
+        # Python mirror of the update counter.  Reading the buffer during the
+        # step forces a host sync on CUDA; only a checkpoint load resets it.
+        self._update_count = 0
+        self._refiner_cache = None
+
+    def _load_from_state_dict(self, *args, **kwargs):
+        super()._load_from_state_dict(*args, **kwargs)
+        self._update_count = None
+        self._refiner_cache = None
+
+    def _updates_so_far(self) -> int:
+        if self._update_count is None:
+            self._update_count = int(self.updates.item())
+        return self._update_count
+
+    def _counts(self, indices):
+        # ``torch.bincount`` synchronizes on CUDA to size its output; a
+        # scatter-add with an explicit codebook length stays asynchronous.
+        counts = torch.zeros(
+            self.codebook_size, device=indices.device, dtype=torch.float32,
+        )
+        counts.index_add_(0, indices, torch.ones(
+            indices.shape[0], device=indices.device, dtype=torch.float32,
+        ))
+        return counts
 
     def _distances(self, x, codebook):
         return (
@@ -40,11 +65,12 @@ class ResidualQuantizer(nn.Module):
         )
 
     @torch.no_grad()
-    def _update(self, level: int, vectors, indices, distances, recover: bool):
+    def _update(self, level: int, vectors, indices, distances, recover: bool,
+                counts=None, seed: bool = False):
         emb = self.embeddings[level]
         cluster = getattr(self, f"cluster_{level}")
         ema_sum = getattr(self, f"ema_sum_{level}")
-        if self.updates == 0 and vectors.shape[0] >= self.codebook_size:
+        if seed and vectors.shape[0] >= self.codebook_size:
             # Random N(0, 1) entries are far off the encoder's manifold and
             # leave most codes unused for hundreds of updates.  One batch of
             # residual vectors is a free, correctly scaled initialization.
@@ -53,7 +79,8 @@ class ResidualQuantizer(nn.Module):
             emb.weight.copy_(centers)
             ema_sum.copy_(centers)
             cluster.fill_(1.0)
-        counts = torch.bincount(indices, minlength=self.codebook_size).float()
+        if counts is None:
+            counts = self._counts(indices)
         sums = torch.zeros_like(ema_sum).index_add_(0, indices, vectors)
         cluster.mul_(self.decay).add_(counts, alpha=1.0 - self.decay)
         ema_sum.mul_(self.decay).add_(sums, alpha=1.0 - self.decay)
@@ -92,8 +119,10 @@ class ResidualQuantizer(nn.Module):
         B, L, D = z.shape
         residual = z.detach()
         cumulative = z.new_zeros(B, L, D)
-        codes, partials, usages, perplexities = [], [], [], []
-        recover = update and self.dead_threshold > 0 and bool(self.updates >= 10)
+        codes, partials, count_list = [], [], []
+        updates = self._updates_so_far() if update else 0
+        recover = update and self.dead_threshold > 0 and updates >= 10
+        seed = update and updates == 0
         for level, length in enumerate(self.levels):
             down, flat, distances, indices = self._nearest(residual, level)
             codes.append(indices.view(B, length))
@@ -110,14 +139,22 @@ class ResidualQuantizer(nn.Module):
             cumulative = cumulative + contribution
             partials.append(cumulative)
             residual = z.detach() - cumulative.detach()
-            counts = torch.bincount(indices, minlength=self.codebook_size).float()
-            usages.append((counts > 0).float().mean())
-            probs = counts / counts.sum().clamp_min(1.0)
-            perplexities.append(torch.exp(-(probs * probs.clamp_min(1e-9).log()).sum()))
+            counts = self._counts(indices)
+            count_list.append(counts)
             if update:
-                self._update(level, flat.detach(), indices, distances.detach(), recover)
+                self._update(
+                    level, flat.detach(), indices, distances.detach(), recover,
+                    counts=counts, seed=seed,
+                )
         if update:
             self.updates.add_(1)
+            self._update_count = updates + 1
+        table = torch.stack(count_list)
+        usages = list((table > 0).float().mean(dim=1).unbind())
+        probs = table / table.sum(dim=1, keepdim=True).clamp_min(1.0)
+        perplexities = list(
+            torch.exp(-(probs * probs.clamp_min(1e-9).log()).sum(dim=1)).unbind()
+        )
         return codes, partials, usages, perplexities
 
     def _contribution(self, codes, level: int, quantized=None):
@@ -191,23 +228,54 @@ class ResidualQuantizer(nn.Module):
                 residual = z.detach() - cumulative.detach()
         return codes
 
-    def reconstruct_prefixes(self, codes):
-        if not 0 < len(codes) <= len(self.levels):
-            raise ValueError("expected a non-empty prefix of the code hierarchy")
+    def _grouped_refiners(self, count):
+        refiners = self.up_refiners[:count]
+        if torch.is_grad_enabled() or is_compiling():
+            weight = torch.cat([refiner.conv.weight for refiner in refiners], dim=0)
+            bias = torch.cat([refiner.conv.bias for refiner in refiners], dim=0)
+            return weight, bias
+        versions = tuple(
+            (refiner.conv.weight.data_ptr(), refiner.conv.weight._version,
+             refiner.conv.bias.data_ptr(), refiner.conv.bias._version)
+            for refiner in refiners
+        )
+        cached = self._refiner_cache
+        if cached is not None and cached[0] == count and cached[1] == versions:
+            return cached[2], cached[3]
+        weight = torch.cat([refiner.conv.weight for refiner in refiners], dim=0)
+        bias = torch.cat([refiner.conv.bias for refiner in refiners], dim=0)
+        # Reused across every generator forward and decode pass while the
+        # frozen tokenizer's refiner weights (and versions) stay unchanged.
+        self._refiner_cache = (count, versions, weight, bias)
+        return weight, bias
+
+    def _reconstruct_values(self, codes):
         values = torch.stack([
             resize(self.embeddings[level](code), self.levels[-1], "linear")
             for level, code in enumerate(codes)
         ], dim=1)
         batch, count, length, dim = values.shape
-        refiners = self.up_refiners[:count]
-        weight = torch.cat([refiner.conv.weight for refiner in refiners], dim=0)
-        bias = torch.cat([refiner.conv.bias for refiner in refiners], dim=0)
+        weight, bias = self._grouped_refiners(count)
         correction = F.conv1d(
             values.permute(0, 1, 3, 2).reshape(batch, count * dim, length),
             weight, bias, padding=1, groups=count,
         )
-        correction = correction.view(batch, count, dim, length).permute(0, 1, 3, 2)
+        return values, correction.view(batch, count, dim, length)
+
+    def reconstruct_prefixes(self, codes):
+        if not 0 < len(codes) <= len(self.levels):
+            raise ValueError("expected a non-empty prefix of the code hierarchy")
+        values, correction = self._reconstruct_values(codes)
+        correction = correction.permute(0, 1, 3, 2)
         return (values + correction).cumsum(dim=1)
+
+    def reconstruct_full(self, codes):
+        """Final cumulative latent without materializing every prefix."""
+        if not 0 < len(codes) <= len(self.levels):
+            raise ValueError("expected a non-empty prefix of the code hierarchy")
+        values, correction = self._reconstruct_values(codes)
+        correction = correction.sum(dim=1).transpose(1, 2)
+        return values.sum(dim=1) + correction
 
     def reconstruct(self, codes, upto: int | None = None):
         if not 0 < len(codes) <= len(self.levels):
@@ -219,4 +287,6 @@ class ResidualQuantizer(nn.Module):
             return codes[0].new_zeros(
                 codes[0].shape[0], self.levels[-1], self.dim, dtype=torch.float
             )
+        if upto == len(codes):
+            return self.reconstruct_full(codes)
         return self.reconstruct_prefixes(codes[:upto])[:, -1]

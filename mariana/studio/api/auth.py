@@ -39,6 +39,16 @@ def _require_admin(app, request) -> dict | None:
     return user
 
 
+def _cookie_security(request) -> dict:
+    """Mark a session cookie Secure when a TLS reverse proxy forwarded the request."""
+    proto = request.header("X-Forwarded-Proto").split(",", 1)[0].strip().lower()
+    if not proto:
+        forwarded = request.header("Forwarded").lower()
+        if "proto=https" in forwarded:
+            proto = "https"
+    return {"secure": proto == "https"}
+
+
 def _signed_in(request, app):
     service = _service(app)
     token = _token(request)
@@ -69,7 +79,8 @@ def login(app, request):
     token, user = service.authenticate(username, password)
     return Response.json(
         {"auth": service.status(token), "user": user},
-        headers={"Set-Cookie": service.cookie(token), "Cache-Control": "no-store"})
+        headers={"Set-Cookie": service.cookie(token, **_cookie_security(request)),
+                 "Cache-Control": "no-store"})
 
 
 @router.post("/api/auth/logout")

@@ -1,6 +1,6 @@
 # Sprint-DRV: single-pass training for a hybrid diffusion–autoregressive language model
 
-**Whitepaper · Mariana v2.3.4 · 2026-12-08**
+**Whitepaper · Mariana v2.4.0 · 2026-12-17**
 
 | | |
 | --- | --- |
@@ -275,6 +275,8 @@ inference graph.
 | Vectorized corruption and mask construction on the training device | Removes the Python loop over the batch and the synchronous host-to-device handoff. |
 | Pinned CUDA batches and nonblocking copies | Hides host-to-device latency behind compute. |
 | One fixed-shape CE with masked reductions | Avoids variable-sized boolean indexing and GPU synchronization; compilation-friendly. |
+| Bucket-addressed adaLN conditioning | The time MLP evaluates the `n_time_buckets` table once per forward and every block projects that table once, then embeds it by `times`. Token-sized `dim -> 6*dim` modulation GEMMs and their backward passes become a tiny GEMM plus lookup; bucket 0 stays exactly zero. |
+| Compiled Sprint-DRV objective | For long dense CUDA runs, corruption, mask construction, forward and losses are traced as one `torch.compile` graph with AOTAutograd compiling the backward; a device-scalar annealing threshold keeps guards stable across steps. Latent/SAINT, MoE, CF-LoopT and Flex keep their compiled-model path. |
 | Detached on-device metrics | Metrics stay on the device; the scalar non-finite-gradient guard reads one value per optimizer step, and logging synchronizes once per interval instead of once per metric per micro-batch. |
 | Corpus buffer released after row construction | Large in-memory corpora are not retained while training. |
 | Optional grouped MoE GEMMs | Exact top-k grouped CUDA AMP GEMMs with a custom backward; dense and reference paths remain available. |
@@ -305,6 +307,14 @@ and about **50%** lower peak memory. With compilation it is **5.57×** and about
 **61%** lower.
 Compilation has startup cost and should be amortized over a long run. Batch 32
 was also measured but did not beat batch 16 after the fixed-shape loss change.
+
+A later pass on the same GPU class (RTX 4060 Laptop, PyTorch 2.15.0+cu132,
+Triton 3.9) added bucket-addressed adaLN conditioning and a single compiled
+objective that also traces corruption, masks and losses. The same protocol then
+measured Sprint-DRV `--fast --compile` at **17.56 ms/step**, **233,248
+byte-tokens/s** and **620 MiB** peak (about **7.8×** the original trainer) and
+legacy `--compile` at 37.11 ms/step and 110,375 byte-tokens/s; see
+[cuda-training.md](../cuda-training.md) for the full table and caveats.
 
 Reproduce with:
 
@@ -430,7 +440,7 @@ with a clearly bounded tradeoff in full-sequence alignment.
   author      = {{Mariana contributors}},
   institution = {Mariana},
   year        = {2026},
-  version     = {2.3.4},
+  version     = {2.4.0},
   url         = {https://github.com/CYFARE/Mariana/blob/main/docs/whitepapers/sprint-drv.md}
 }
 ```

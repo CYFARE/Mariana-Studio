@@ -19,6 +19,7 @@ from mariana.model import MarianaLM
 from mariana.train import (
     AUTO_COMPILE_MIN_STEPS,
     auto_compile,
+    compile_fast_objective,
     corrupt_batch,
     evaluate,
     hybrid_losses,
@@ -341,6 +342,85 @@ def test_full_causal_annealing_masks_every_row_with_the_triangle():
     expected = make_causal_mask(cfg.ctx_len)
     for b in range(x.shape[0]):
         assert torch.equal(masks[b, 0], expected)
+
+
+def test_corrupt_batch_accepts_a_tensor_annealing_threshold():
+    cfg = tiny_cfg(fast=True)
+    x = torch.randint(0, 256, (3, cfg.ctx_len + 1))
+    torch.manual_seed(7)
+    scalar = corrupt_batch(x, cfg, p_causal=0.5)
+    torch.manual_seed(7)
+    tensor = corrupt_batch(x, cfg, p_causal=torch.tensor(0.5))
+    for left, right in zip(scalar, tensor):
+        if left is not None:
+            assert torch.equal(left, right)
+
+
+def test_compile_fast_objective_traces_and_runs_sprint_drv(monkeypatch):
+    cfg = tiny_cfg(fast=True)
+    model = MarianaLM(cfg)
+    calls = []
+
+    def fake_compile(fn, mode="default"):
+        calls.append(mode)
+        return fn
+
+    monkeypatch.setattr("mariana.train.torch.compile", fake_compile)
+    objective = compile_fast_objective(
+        model, cfg, torch.device("cpu"), mode="max-autotune-no-cudagraphs"
+    )
+    assert objective is not None
+    assert calls == ["max-autotune-no-cudagraphs"]
+    x = torch.randint(0, 256, (2, cfg.ctx_len + 1))
+    losses = objective(x, cfg.max_loops, torch.tensor(0.0))
+    assert float(losses["align"].detach()) == 0.0
+    assert torch.isfinite(losses["total"])
+    losses["total"].backward()
+    assert model.tok_emb.weight.grad is not None
+
+
+def test_compile_fast_objective_declines_non_dense_fast_paths():
+    for change in (
+        {"fast_train": False},
+        {"use_latent": True},
+        {"use_moe": True},
+        {"cf_loopt": True},
+    ):
+        cfg = tiny_cfg(fast=True)
+        for name, value in change.items():
+            setattr(cfg, name, value)
+        assert compile_fast_objective(
+            MarianaLM(cfg), cfg, torch.device("cpu")
+        ) is None
+
+
+def test_train_step_routes_sprint_drv_through_the_compiled_objective():
+    cfg = tiny_cfg(fast=True)
+    cfg.loop_dropout = False
+    model = MarianaLM(cfg)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    x = torch.randint(0, 256, (2, cfg.ctx_len + 1))
+    calls = {}
+
+    def objective(xb, n_loops, threshold):
+        calls["shape"] = tuple(xb.shape)
+        calls["n_loops"] = n_loops
+        calls["threshold"] = float(threshold)
+        loss = model.tok_emb(xb[:, :-1]).float().pow(2).mean()
+        return {"total": loss, "ar": loss.detach(), "diff": loss.detach(),
+                "align": loss.detach(), "ver": loss.detach()}
+
+    with patch("mariana.train.corrupt_batch") as eager_corrupt:
+        losses = train_step(
+            model, x, torch.device("cpu"), cfg, Amp(torch.device("cpu")),
+            None, False, torch.tensor(0.25), 1, False, optimizer, 0, 1,
+            compiled_fast=objective,
+        )
+    eager_corrupt.assert_not_called()
+    assert calls["shape"] == (2, cfg.ctx_len + 1)
+    assert calls["n_loops"] == cfg.max_loops
+    assert calls["threshold"] == 0.25
+    assert torch.isfinite(losses["total"])
 
 
 def test_moe_reference_path_matches_the_explicit_expert_loop():

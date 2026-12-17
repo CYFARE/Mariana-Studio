@@ -7497,3 +7497,42 @@ def test_x11_active_window_falls_back_to_scrot_without_window_lookup_tools(tmp_p
     result = ide_module.capture_screen(tmp_path / "active.png", window="active")
     assert result["method"] == "scrot-active"
     assert calls[0][:3] == ["/usr/bin/scrot", "-o", "-u"]
+
+
+def test_data_archive_and_patch_tools_follow_ide_modes(service):
+    ask = {tool["id"] for tool in service._tools_for_mode("ask")}
+    edit = {tool["id"] for tool in service._tools_for_mode("edit")}
+    auto = {tool["id"] for tool in service._tools_for_mode("auto")}
+    reads = {"json.query", "json.validate", "text.diff", "code.symbols",
+             "archive.list", "time.calc"}
+    assert reads <= ask and reads <= edit and reads <= auto
+    assert "file.patch" not in ask and "file.patch" in edit
+    assert {"file.move", "file.copy", "csv.write", "archive.create"} <= edit
+    assert "archive.extract" not in edit and "archive.extract" in auto
+    assert "file.patch" in auto and "file.move" in auto
+
+
+def test_multi_file_patch_writes_are_snapshotted_and_revertible(service):
+    workspace = make_workspace(service)
+    root = service.workspace_path(workspace["id"])
+    (root / "a.txt").write_text("one\ntwo\n", encoding="utf-8")
+    (root / "b.txt").write_text("beta\n", encoding="utf-8")
+    diff = ("--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n one\n-two\n+TWO\n"
+            "--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-beta\n+BETA\n")
+    service.gateway = ScriptedGateway([
+        json.dumps({"tool": "file.patch", "input": {"diff": diff}}),
+        '{"final": "Patched both files."}',
+    ])
+    started = service.start_run(workspace["id"], {"message": "Patch both", "mode": "edit"})
+    final = run_until_finished(service, started["run"]["id"])
+    assert final["status"] == "completed", final.get("error")
+    results = [event for event in final["events"] if event["type"] == "tool_result"]
+    assert results and results[0]["ok"] is True, results
+    assert (root / "a.txt").read_text(encoding="utf-8") == "one\nTWO\n"
+    assert (root / "b.txt").read_text(encoding="utf-8") == "BETA\n"
+    review = service.review(started["session"]["id"])
+    assert {item["path"] for item in review["files"]} == {"a.txt", "b.txt"}
+    assert review["changed"] == 2
+    service.revert_session(started["session"]["id"])
+    assert (root / "a.txt").read_text(encoding="utf-8") == "one\ntwo\n"
+    assert (root / "b.txt").read_text(encoding="utf-8") == "beta\n"

@@ -85,7 +85,7 @@ class Studio:
         )
         self.finetune = FinetuneService(self.root, self.gateway, self.training, self.jobs)
         self.agents = AgentManager(self.root, self.gateway, settings=self.settings.get)
-        self.mcp = McpManager(self.root, self.settings)
+        self.mcp = McpManager(self.root, self.settings, sampler=self._mcp_sample)
         self.acp = AcpManager(self.root, self.settings)
         self.browser = BrowserService(self.root, settings=self.settings.get,
                                       traffic=self.traffic)
@@ -122,6 +122,17 @@ class Studio:
             self.root, self.jobs, self.settings.get,
             state_path=self.root / "agent-workspace" / "dependencies-state.json")
         self.updates = UpdateService(self.root, self.jobs, self.settings.get)
+
+    def _mcp_sample(self, messages, system_prompt: str, max_tokens: int) -> dict:
+        """Answer an MCP server's sampling request with the configured chat model."""
+        config = {
+            "messages": ([{"role": "system", "content": system_prompt}]
+                         if system_prompt else []) + list(messages),
+            "max_tokens": max(1, min(4096, int(max_tokens))),
+        }
+        result = self.gateway.chat(config) or {}
+        return {"text": str(result.get("reply") or ""),
+                "model": str(result.get("served_by") or "mariana")}
 
     def close(self) -> None:
         """Stop every thread and child process the services started, releasing GPU memory."""

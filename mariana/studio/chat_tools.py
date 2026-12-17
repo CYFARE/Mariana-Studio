@@ -39,10 +39,13 @@ MAX_REPLY_CHARS = 400_000
 CHAT_ID_PATTERN = re.compile(r"chat-[a-z0-9]{6,32}")
 READ_TOOLS = (
     "file.list", "file.tree", "file.read", "file.inspect", "file.search",
-    "code.outline", "code.diagnostics", "csv.read", "image.inspect", "env.inspect",
-    "system.inspect", "time.now", "spill.read",
+    "code.outline", "code.diagnostics", "code.symbols", "csv.read", "json.query",
+    "json.validate", "text.diff", "archive.list", "time.calc",
+    "image.inspect", "env.inspect", "system.inspect", "time.now", "spill.read",
 )
-WRITE_TOOLS = ("file.write", "file.edit", "file.delete", "download.fetch")
+WRITE_TOOLS = ("file.write", "file.edit", "file.delete", "file.patch", "file.move",
+               "file.copy", "csv.write", "archive.extract", "archive.create",
+               "download.fetch")
 FILE_TOOLS = frozenset((*READ_TOOLS, *WRITE_TOOLS))
 TRAFFIC_TOOLS = ("traffic.search", "traffic.get", "traffic.surface", "traffic.har",
                  "traffic.replay")
@@ -449,6 +452,25 @@ def tool_definitions(files: bool, write: bool, web: bool,
         elif tool_id == "file.delete":
             description = ("Delete a file from the conversation workspace. This cannot be "
                            "undone.")
+        elif tool_id == "file.patch":
+            description = ("Apply a unified diff or ordered exact edits to workspace files in "
+                           "one atomic call. Use file.edit for one small change; file.patch "
+                           "handles multi-hunk or multi-file diffs and refuses mismatched hunks.")
+        elif tool_id == "file.move":
+            description = ("Move or rename a file or folder inside the workspace; existing "
+                           "files need overwrite.")
+        elif tool_id == "file.copy":
+            description = ("Copy a file or folder inside the workspace; symlinks are skipped.")
+        elif tool_id == "json.query":
+            description = ("Query JSON or JSON Lines with a path expression such as "
+                           "$.items[*].name, $..id, $[1:3] or $[?(@.status == \"open\")].")
+        elif tool_id == "json.validate":
+            description = ("Validate JSON or JSON Lines against a bounded JSON Schema subset "
+                           "and return precise path errors.")
+        elif tool_id == "archive.extract":
+            description = ("Safely extract bounded members of a zip or tar archive into the "
+                           "workspace; refuses traversal, links, encrypted, oversized or "
+                           "suspicious entries.")
         tools.append({
             "id": tool_id, "type": tool_id, "label": meta.get("label") or tool_id,
             "description": description,

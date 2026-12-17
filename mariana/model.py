@@ -40,6 +40,8 @@ Architectural upgrades over the original single-file version (see
 
 from __future__ import annotations
 
+import importlib.util
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -49,18 +51,41 @@ from .config import Config
 from .kernels import fused_swiglu
 from .rope import apply_rope, build_rope_angles, precompute_rope
 
-try:  # FlexAttention is available in torch >= 2.5
-    from torch.nn.attention.flex_attention import flex_attention
 
-    HAS_FLEX = True
-except Exception:  # pragma: no cover
-    flex_attention = None
-    HAS_FLEX = False
+def _flex_attention_installed() -> bool:
+    try:
+        return importlib.util.find_spec("torch.nn.attention.flex_attention") is not None
+    except (ImportError, ValueError):  # pragma: no cover - broken/older torch
+        return False
 
-try:  # newer torch returns auxiliary outputs via AuxRequest
-    from torch.nn.attention.flex_attention import AuxRequest
-except Exception:  # pragma: no cover - older torch uses return_lse=True
-    AuxRequest = None
+
+# Importing ``flex_attention`` pulls in the torch.compile stack (Dynamo and
+# Inductor), which costs about a second on every training subprocess.  Probe
+# the module without executing it and load it only when a block mask is used.
+HAS_FLEX = _flex_attention_installed()
+flex_attention = None
+AuxRequest = None
+
+
+def _flex_attention_kernel():
+    """Return the FlexAttention callable, importing it on first use."""
+    global flex_attention, AuxRequest, HAS_FLEX
+    if flex_attention is not None:
+        return flex_attention
+    if not HAS_FLEX:
+        return None
+    try:
+        from torch.nn.attention.flex_attention import flex_attention as kernel
+    except Exception:  # pragma: no cover - torch without the kernel
+        HAS_FLEX = False
+        return None
+    try:  # newer torch returns auxiliary outputs via AuxRequest
+        from torch.nn.attention.flex_attention import AuxRequest as request
+    except Exception:  # pragma: no cover - older torch uses return_lse=True
+        request = None
+    AuxRequest = request
+    flex_attention = kernel
+    return kernel
 
 
 # ---------------------------------------------------------------------------
@@ -337,8 +362,8 @@ class SparseMoEFFN(nn.Module):
     # Tracing the grouped-GEMM custom autograd into a compiled graph breaks its
     # backward on this torch build.  A graph break keeps the grouped CUDA
     # kernels eager while Inductor still compiles attention, norms and the
-    # residual path around them.
-    @torch.compiler.disable
+    # residual path around them.  See ``disable_sparse_moe_compilation``: the
+    # decorator imports Dynamo/Inductor, so it is attached only before compile.
     def forward(self, x):
         B, T, D = x.shape
         flat = x.reshape(-1, D)
@@ -436,17 +461,40 @@ class SparseMoEFFN(nn.Module):
         return out.view(B, T, D), lb
 
 
+_SPARSE_MOE_COMPILE_DISABLED = False
+
+
+def disable_sparse_moe_compilation() -> None:
+    """Keep the grouped-GEMM MoE forward eager inside ``torch.compile`` graphs.
+
+    ``torch.compiler.disable`` imports Dynamo/Inductor, which eager training
+    never needs; call this right before compiling a model that uses MoE.
+    """
+    global _SPARSE_MOE_COMPILE_DISABLED
+    if _SPARSE_MOE_COMPILE_DISABLED:
+        return
+    SparseMoEFFN.forward = torch.compiler.disable(SparseMoEFFN.forward)
+    _SPARSE_MOE_COMPILE_DISABLED = True
+
+
 # ---------------------------------------------------------------------------
 # Transformer block with adaLN-zero conditioning
 # ---------------------------------------------------------------------------
 def _flex_attention_lse(q, k, v, block_mask):
     """FlexAttention output plus its logsumexp, across torch versions."""
+    kernel = _flex_attention_kernel()
+    if kernel is None:
+        raise ValueError(
+            "quiet attention received a FlexAttention block mask but "
+            "flex_attention is unavailable; pass the explicit boolean "
+            "attention mask instead"
+        )
     if AuxRequest is not None:
-        out, aux = flex_attention(
+        out, aux = kernel(
             q, k, v, block_mask=block_mask, return_aux=AuxRequest(lse=True)
         )
         return out, aux.lse
-    out, lse = flex_attention(q, k, v, block_mask=block_mask, return_lse=True)
+    out, lse = kernel(q, k, v, block_mask=block_mask, return_lse=True)
     return out, lse
 
 
@@ -468,12 +516,6 @@ def _quiet_attention(q, k, v, mask, block_mask=None):
     output, where vanilla softmax attention would produce NaN.
     """
     if block_mask is not None:
-        if not HAS_FLEX:
-            raise ValueError(
-                "quiet attention received a FlexAttention block mask but "
-                "flex_attention is unavailable; pass the explicit boolean "
-                "attention mask instead"
-            )
         out, lse = _flex_attention_lse(q, k, v, block_mask)
         return out * torch.sigmoid(lse.to(out.dtype)).unsqueeze(-1)
 
@@ -550,11 +592,21 @@ class Block(nn.Module):
         latent_memory_mask=None,
         draft_mask=None,
         causal_attn: bool = False,
+        cond_table=None,      # (n_time_buckets, dim) shared per-bucket delta
     ):
         B, T, _ = x.shape
         lb = None
+        conditioned = cond is not None or cond_table is not None
 
-        if cond is not None:
+        if cond_table is not None:
+            # ``times`` selects one of a small number of bucket vectors, so
+            # projecting the bucket table once per block replaces a token-sized
+            # dim -> 6*dim GEMM (and its backward) with a tiny GEMM plus lookup.
+            mod_table = F.linear(cond_table, self.adaln.weight)
+            index = times.clamp(0, mod_table.shape[0] - 1)
+            mod = F.embedding(index, mod_table)
+            s1, b1, g1, s2, b2, g2 = mod.chunk(6, dim=-1)
+        elif cond is not None:
             # ``cond`` is already relative to the t=0 baseline, so the linear
             # bias cancels and is omitted: ``adaln(cond) - bias`` equals
             # ``cond @ W.T``.  When the caller asserts zero conditioning the
@@ -565,7 +617,7 @@ class Block(nn.Module):
             s1 = b1 = g1 = s2 = b2 = g2 = 0.0
 
         residual = x
-        h = self._modulate(self.ln1(x), s1, b1) if cond is not None else self.ln1(x)
+        h = self._modulate(self.ln1(x), s1, b1) if conditioned else self.ln1(x)
 
         qkv = self.qkv(h).view(B, T, 3, self.nh, self.head_dim).permute(2, 0, 3, 1, 4)
         q, k, v = qkv[0], qkv[1], qkv[2]
@@ -599,8 +651,8 @@ class Block(nn.Module):
 
         if self.cfg.quiet_attention:
             out = _quiet_attention(q, k, v, mask, block_mask)
-        elif block_mask is not None and HAS_FLEX:
-            out = flex_attention(q, k, v, block_mask=block_mask)
+        elif block_mask is not None and (kernel := _flex_attention_kernel()) is not None:
+            out = kernel(q, k, v, block_mask=block_mask)
         elif causal_attn and cached_length == 0:
             # No mask tensor at all: SDPA can dispatch this to the fused
             # FlashAttention kernel instead of the memory-efficient mask path.
@@ -618,7 +670,7 @@ class Block(nn.Module):
         gated = self.dropout(out)
         x = (
             torch.addcmul(residual, gated, 1.0 + g1)
-            if cond is not None else residual + gated
+            if conditioned else residual + gated
         )
 
         if latent_memory is not None:
@@ -629,7 +681,7 @@ class Block(nn.Module):
             x = self.latent_attn(x, latent_memory, latent_memory_mask, draft_mask)
 
         residual = x
-        h = self._modulate(self.ln2(x), s2, b2) if cond is not None else self.ln2(x)
+        h = self._modulate(self.ln2(x), s2, b2) if conditioned else self.ln2(x)
         if isinstance(self.mlp, SparseMoEFFN):
             mlp_out, lb = self.mlp(h)
         else:
@@ -637,7 +689,7 @@ class Block(nn.Module):
         gated = self.dropout(mlp_out)
         x = (
             torch.addcmul(residual, gated, 1.0 + g2)
-            if cond is not None else residual + gated
+            if conditioned else residual + gated
         )
 
         if return_kv:
@@ -807,6 +859,19 @@ class MarianaLM(nn.Module):
         emb = self.time_emb(times.clamp(0, self.cfg.n_time_buckets - 1))
         return self.time_mlp(emb) - self._baseline_time_features()
 
+    def _cond_table(self):
+        """Per-bucket adaLN input relative to the t=0 baseline.
+
+        The conditioning depends only on the discrete time bucket, so evaluating
+        the time MLP once over the bucket table and indexing by ``times`` is
+        equivalent to evaluating it on every token and avoids a token-sized
+        GEMM (plus its backward) on every step.
+        """
+        baseline = self._baseline_time_features()
+        table = self.time_mlp(self.time_emb.weight) - baseline
+        # Bucket 0 is the t=0 baseline, which must be an exact identity.
+        return torch.cat((table.new_zeros(1, table.shape[-1]), table[1:]), dim=0)
+
     # -- forward ------------------------------------------------------------------
     def blocks_for_loops(self, n_loops: int):
         return list(self.pre) + list(self.core) * n_loops + list(self.post)
@@ -924,6 +989,7 @@ class MarianaLM(nn.Module):
         # tied LM head is exact.  This is what makes the AR path losslessly
         # exportable as a vanilla LLaMA-architecture model.
         base = self.tok_emb(tokens) if tokens is not None else input_embeds
+        cond_table = None
         if zero_conditioning:
             # Relative embeddings are exactly zero for the clean AR path.
             x = base
@@ -938,7 +1004,8 @@ class MarianaLM(nn.Module):
                 + F.embedding(times.clamp(0, self.cfg.n_time_buckets - 1), time_delta)
                 + F.embedding(region, region_delta)
             )
-            cond = self._cond_delta(times) if self.cfg.use_adaln else None
+            cond = None
+            cond_table = self._cond_table() if self.cfg.use_adaln else None
 
         if self.cfg.quiet_attention and causal_attn:
             # ``is_causal=True`` cannot reserve the extra null-key column, so
@@ -990,7 +1057,7 @@ class MarianaLM(nn.Module):
                     x, cond, angles_pos, self.angles_time, times,
                     mask, cache, True, block_mask, rope,
                     latent_memory, latent_memory_mask, draft_mask,
-                    causal_attn,
+                    causal_attn, cond_table,
                 )
                 if not isinstance(new_cache, GrowingKVCache):
                     new_cache.append(kv)
@@ -999,7 +1066,7 @@ class MarianaLM(nn.Module):
                     x, cond, angles_pos, self.angles_time, times,
                     mask, cache, False, block_mask, rope,
                     latent_memory, latent_memory_mask, draft_mask,
-                    causal_attn,
+                    causal_attn, cond_table,
                 )
             if lb is not None:
                 moe_lb = moe_lb + lb

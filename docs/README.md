@@ -52,7 +52,7 @@ See [`whitepapers/`](whitepapers/) for the index and citation details.
 | [syntax-highlighting.md](syntax-highlighting.md) | Nested-language tokenization for HTML, JavaScript templates, JSX/TSX and Markdown. |
 | [architecture.md](architecture.md) | Studio runtime topology, request lifecycle, trust boundaries, persistence, concurrency and observability. |
 | [web-acceleration.md](web-acceleration.md) | Optional WebGPU/WASM chart acceleration, the static asset cache, and how to rebuild `chart.wasm`. |
-| [frontend-performance.md](frontend-performance.md) | Streaming Markdown, token estimation, chart painting and highlighter hot paths: measured results and the rules that keep them fast. |
+| [frontend-performance.md](frontend-performance.md) | Streaming Markdown, token estimation, DOM construction, chart painting and highlighter hot paths: measured results and the rules that keep them fast. |
 | [../architecture.txt](../architecture.txt) | The full implemented DRV-LM architecture tree. |
 | [../README_training.md](../README_training.md) | Training quickstart and Studio training workflow. |
 

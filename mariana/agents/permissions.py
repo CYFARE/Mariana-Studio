@@ -380,10 +380,10 @@ def _rule_matches(rule, values: list[str], *, commands: list[str], allow: bool,
                                       case_sensitive=case_sensitive)
                       for value in source)
         return matched, " ".join(argv), False
-    matched, pattern = _matches(rule, rule_values)
-    compiled, _ = _pattern(rule)
-    if pattern and compiled is None:
-        return False, pattern, True
+    compiled, pattern = _pattern(rule)
+    if compiled is None:
+        return False, pattern, bool(pattern)
+    matched = any(compiled.search(value) for value in rule_values)
     return matched, pattern, False
 
 
@@ -482,6 +482,36 @@ def _primary_values(tool_type: str, arguments: dict) -> list[str]:
         if tool_type == "browser.context" and isinstance(arguments.get("headers"), dict):
             values.extend(str(key) for key in arguments["headers"])
         return [value for value in values if value]
+    if tool_type == "file.patch":
+        values = []
+        path = arguments.get("path")
+        if path:
+            values.append(_permission_path(path))
+        diff = arguments.get("diff")
+        if isinstance(diff, str):
+            for line in diff.splitlines():
+                if not line.startswith("+++ "):
+                    continue
+                target = line[4:].split("\t", 1)[0].strip().strip('"')
+                if target.startswith("b/"):
+                    target = target[2:]
+                if target and target != "/dev/null":
+                    values.append(_permission_path(target))
+                    if len(values) >= 60:
+                        break
+        return [value for value in values if value]
+    if tool_type == "archive.create":
+        values = []
+        for key in ("path", "base"):
+            if arguments.get(key):
+                values.append(_permission_path(arguments[key]))
+        sources = arguments.get("sources")
+        if isinstance(sources, (list, tuple)):
+            values.extend(_permission_path(item) for item in sources[:40]
+                          if isinstance(item, str))
+        elif isinstance(sources, str) and sources.strip():
+            values.append(_permission_path(sources))
+        return [value for value in values if value]
     keys = {
         "shell.exec": ("command",),
         "env.run": ("command", "venv"),
@@ -497,7 +527,8 @@ def _primary_values(tool_type: str, arguments: dict) -> list[str]:
         "browser.screenshot": ("url",),
         "vision.analyze": ("path",),
         "news.headlines": ("url", "query"),
-        "web.search": ("query", "url", "source", "scope"),
+        "web.search": ("query", "url", "source", "scope", "domains",
+                       "exclude_domains", "since", "until", "recency", "sort"),
         "file.read": ("path",),
         "file.inspect": ("path",),
         "image.inspect": ("path",),
@@ -513,6 +544,14 @@ def _primary_values(tool_type: str, arguments: dict) -> list[str]:
         "file.move": ("from", "to"),
         "file.copy": ("from", "to"),
         "file.rename": ("from", "to"),
+        "text.diff": ("left", "right"),
+        "json.query": ("path",),
+        "json.validate": ("path", "schema_path"),
+        "csv.write": ("path",),
+        "archive.list": ("path",),
+        "archive.extract": ("path", "destination"),
+        "code.symbols": ("path", "query"),
+        "time.calc": ("value", "start", "end"),
     }.get(tool_type)
     if keys:
         values = [str(arguments.get(key) or "") for key in keys]
@@ -533,6 +572,9 @@ def shell_segments(command: str) -> list[str]:
     quoted ``;`` or ``(`` is data, not a second command.
     """
     text = str(command or "")
+    if text and not any(char in text for char in "();|&\n{}'\"\\$"):
+        stripped = text.strip()
+        return [stripped] if stripped else []
     segments: list[str] = []
     buf: list[str] = []
     quote = None
@@ -704,7 +746,10 @@ def _rm_targets(segment: str) -> bool:
 
 def _command_substitutions(command: str) -> list[str]:
     """The bodies of ``$(...)`` and backtick substitutions outside single quotes."""
-    text = _SINGLE_QUOTED.sub("''", str(command or ""))
+    raw = str(command or "")
+    if "$(" not in raw and "`" not in raw:
+        return []
+    text = _SINGLE_QUOTED.sub("''", raw)
     bodies = []
     for match in _COMMAND_SUBSTITUTION.finditer(text):
         body = match.group(1) or match.group(2) or ""
@@ -721,8 +766,14 @@ def dangerous_shell_command(command: str) -> bool:
     quotes are literals to the shell and stay exempt.
     """
     text = str(command or "")
+    # A catastrophic command needs an eventual ``rm`` and cannot be built from
+    # quoting, escapes or substitutions that this text does not contain.
+    if "rm" not in text and not any(char in text for char in "'\"\\$`"):
+        return False
     if any(_rm_targets(segment) for segment in shell_segments(text)):
         return True
+    if "$(" not in text and "`" not in text:
+        return False
     return any(dangerous_shell_command(body) for body in _command_substitutions(text))
 
 

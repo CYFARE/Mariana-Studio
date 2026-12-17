@@ -201,11 +201,14 @@
                     ["GPU", system.device.gpu ? system.device.gpu.name : "Unavailable"],
                     ["CPU threads", system.device.threads], ["Uptime", uptime],
                   ]),
-                  runtimes.length ? runtimes.map(([id, runtime]) => listRow({
-                    title: runtime.label || runtime.name || format.title(id),
-                    subtitle: runtime.hint || runtime.detail || runtime.path || runtime.url || runtime.status || "Detected",
-                    trailing: Studio.ui.badge(runtimeReady(runtime) ? "Ready" : "Stopped", runtimeReady(runtime) ? "completed" : ""),
-                  })) : Studio.ui.empty({ compact: true, text: "No optional runtimes detected." }))),
+                  runtimes.length ? runtimes.map(([id, runtime]) => {
+                    const ready = runtimeReady(runtime);
+                    return listRow({
+                      title: runtime.label || runtime.name || format.title(id),
+                      subtitle: runtime.hint || runtime.detail || runtime.path || runtime.url || runtime.status || "Detected",
+                      trailing: Studio.ui.badge(ready ? "Ready" : "Stopped", ready ? "completed" : ""),
+                    });
+                  }) : Studio.ui.empty({ compact: true, text: "No optional runtimes detected." }))),
             ],
           })));
     } catch (error) {

@@ -1009,3 +1009,27 @@ def test_replacing_a_cold_node_invalidates_the_digest_cache():
     graph.add_node("fact", "Fresh", "replacement", node_id=old["id"])
     refreshed = graph.cold_digests(chars=4_000)
     assert all(old["id"] not in item["members"] for item in refreshed)
+
+
+def test_graph_search_cache_reflects_node_updates_anchors_and_restores():
+    graph = SwarmGraph()
+    goal = graph.add_node("goal", "Goal")
+    node = graph.add_node("fact", "Alpha label", "alpha evidence", parent=goal["id"])
+    assert graph.search("alpha")
+    assert graph.search("alpha")
+    graph.update(node["id"], label="Beta label", text="beta evidence")
+    assert graph.search("beta")
+    assert not graph.search("alpha")
+    graph.anchor(node["id"], "path:src/feature.py")
+    assert graph.search("feature.py")
+
+    cold = SwarmGraph(max_nodes=2)
+    cold_goal = cold.add_node("goal", "Goal")
+    archived = cold.add_node("fact", "Archived", "coldneedle text",
+                             parent=cold_goal["id"])
+    cold.add_node("fact", "Two", "two", parent=cold_goal["id"])
+    cold.add_node("fact", "Three", "three", parent=cold_goal["id"])
+    assert cold.search("coldneedle")
+    assert cold.search("coldneedle")
+    cold.restore_node(archived["id"])
+    assert cold.search("coldneedle", include_cold=False)

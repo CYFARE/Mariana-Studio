@@ -276,7 +276,7 @@ def test_concurrent_updates_keep_both_patches(tmp_path, monkeypatch):
     # reads the same snapshot immediately and both patches race; with the
     # transaction lock it cannot read until the first one commits, so this wait
     # only bounds the pause and the final state is decided by the lock.
-    second_read.wait(timeout=1)
+    second_read.wait(timeout=0.2)
     release_first.set()
     first.join(timeout=5)
     second.join(timeout=5)
@@ -692,6 +692,7 @@ def test_notification_secrets_are_redacted_and_kept_on_update(tmp_path):
             "id": "ops", "name": "Ops", "kind": "slack", "enabled": True,
             "events": ["run_finished", "approval_requested"],
             "config": {"webhook_url": "https://hooks.example/secret",
+                       "access_token": "access-secret",
                        "channel": "#builds"},
         }],
         "telegram_bridge": {"enabled": True, "token": "bot-token-123",
@@ -702,15 +703,20 @@ def test_notification_secrets_are_redacted_and_kept_on_update(tmp_path):
     assert "webhook_url" not in channel["config"]
     assert channel["has_webhook_url"] is True
     assert channel["config"]["channel"] == "#builds"
+    assert "access_token" not in channel["config"]
+    assert channel["has_access_token"] is True
     assert visible["notifications"]["telegram_bridge"]["has_token"] is True
     assert "token" not in visible["notifications"]["telegram_bridge"]
     assert "bot-token-123" not in json.dumps(visible)
+    assert "access-secret" not in json.dumps(visible)
     # Echoing the redacted document back keeps the stored secrets.
     echoed = visible["notifications"]
     echoed["channels"][0]["config"]["channel"] = "#renamed"
     updated = store.update({"notifications": echoed})
     assert updated["notifications"]["channels"][0]["config"]["webhook_url"] == \
         "https://hooks.example/secret"
+    assert updated["notifications"]["channels"][0]["config"]["access_token"] == \
+        "access-secret"
     assert updated["notifications"]["telegram_bridge"]["token"] == "bot-token-123"
 
 

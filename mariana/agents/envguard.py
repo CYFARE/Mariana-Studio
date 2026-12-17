@@ -58,6 +58,14 @@ _PAIR = re.compile(
     r"""client[_-]?secret|credential|private[_-]?key)\b\\?["']?\s*[:=]\s*)(\\?["']?)"""
     r"""([^"'\s,}&]+)""")
 _REDACTED = "[redacted]"
+_TELEGRAM_PREFIX = re.compile(r"\d{6,12}:")
+_SENSITIVE_CONTAINERS = frozenset({
+    "headers", "env", "authorization", "cookie", "set-cookie",
+    "proxy-authorization", "x-api-key",
+})
+_COMMON_KEY_PREFIXES = (
+    "sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "xox", "AKIA", "AIza",
+)
 
 
 def is_secret_name(name: str) -> bool:
@@ -129,17 +137,29 @@ def redact_text(value, limit: int = 4_000) -> str:
     text = str(value if value is not None else "")
     if not text:
         return ""
-    text = _PEM.sub("[redacted-private-key]", text)
-    text = _AUTH_HEADER.sub(_redact_auth, text)
-    text = _COOKIE_HEADER.sub(lambda match: f"{match.group(1)}{_REDACTED}", text)
-    text = _COOKIE_JSON.sub(
-        lambda match: f"{match.group(1)}{match.group(2)}{_REDACTED}", text)
-    text = _URL_CREDENTIAL.sub(lambda match: f"{match.group(1)}{_REDACTED}@", text)
-    text = _JWT.sub("[redacted-jwt]", text)
-    text = _COMMON_KEY.sub(_REDACTED, text)
-    text = _TELEGRAM_TOKEN.sub(_REDACTED, text)
-    text = _PAIR.sub(
-        lambda match: f"{match.group(1)}{match.group(2)}{_REDACTED}", text)
+    lowered = text.lower()
+    if "PRIVATE KEY-----" in text and "-----BEGIN " in text:
+        text = _PEM.sub("[redacted-private-key]", text)
+    if "authorization" in lowered:
+        text = _AUTH_HEADER.sub(_redact_auth, text)
+    if "cookie" in lowered:
+        text = _COOKIE_HEADER.sub(lambda match: f"{match.group(1)}{_REDACTED}", text)
+        text = _COOKIE_JSON.sub(
+            lambda match: f"{match.group(1)}{match.group(2)}{_REDACTED}", text)
+    if "://" in text and "@" in text:
+        text = _URL_CREDENTIAL.sub(lambda match: f"{match.group(1)}{_REDACTED}@", text)
+    if "eyJ" in text:
+        text = _JWT.sub("[redacted-jwt]", text)
+    if any(prefix in text for prefix in _COMMON_KEY_PREFIXES):
+        text = _COMMON_KEY.sub(_REDACTED, text)
+    if ":" in text and _TELEGRAM_PREFIX.search(text):
+        text = _TELEGRAM_TOKEN.sub(_REDACTED, text)
+    if ("password" in lowered or "passwd" in lowered or "secret" in lowered
+            or "token" in lowered or "credential" in lowered
+            or ("api" in lowered and "key" in lowered)
+            or ("private" in lowered and "key" in lowered)):
+        text = _PAIR.sub(
+            lambda match: f"{match.group(1)}{match.group(2)}{_REDACTED}", text)
     if limit and len(text) > limit:
         text = text[:max(0, int(limit))] + "\n… (truncated)"
     return text
@@ -158,10 +178,7 @@ def redact_value(value, *, limit: int = 4_000, depth: int = 4, sensitive: bool =
                 out["…"] = "bounded"
                 break
             name = str(key)
-            nested_sensitive = sensitive or name.lower() in {
-                "headers", "env", "authorization", "cookie", "set-cookie",
-                "proxy-authorization", "x-api-key",
-            }
+            nested_sensitive = sensitive or name.lower() in _SENSITIVE_CONTAINERS
             if is_secret_name(name) and not isinstance(item, bool):
                 out[name[:80]] = _REDACTED if item not in (None, "") else item
             else:

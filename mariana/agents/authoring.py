@@ -8,6 +8,7 @@ rounds.  The result is returned for review and is never saved here.
 from __future__ import annotations
 
 import json
+from functools import lru_cache
 
 from . import aml
 from .runtime import extract_json_object
@@ -34,6 +35,7 @@ EXAMPLE = {
 }
 
 
+@lru_cache(maxsize=1)
 def _reference() -> str:
     lines = ["Node types (type: purpose; data keys):"]
     for key, meta in aml.NODE_TYPES.items():
@@ -49,6 +51,7 @@ def _reference() -> str:
     return "\n".join(lines)
 
 
+@lru_cache(maxsize=1)
 def system_prompt() -> str:
     return "\n\n".join([
         "You design automation agents in AML, a JSON flowchart format. Reply with ONE JSON "

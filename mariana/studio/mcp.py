@@ -37,6 +37,10 @@ MAX_PAGES = 20
 class McpError(RuntimeError):
     """A JSON-RPC or transport failure from an MCP server."""
 
+    def __init__(self, message: str = "", code: int = -32603):
+        super().__init__(message)
+        self.code = int(code)
+
 
 class _Waiter:
     __slots__ = ("event", "result", "error")
@@ -45,6 +49,12 @@ class _Waiter:
         self.event = threading.Event()
         self.result = None
         self.error = None
+
+
+def _capability(capabilities, name: str) -> bool:
+    """A declared MCP capability is usually an empty object, which is falsy."""
+    return (isinstance(capabilities, dict) and name in capabilities
+            and capabilities[name] is not None and capabilities[name] is not False)
 
 
 def _bounded(value, limit: int = MAX_RESULT_CHARS):
@@ -56,6 +66,26 @@ def _bounded(value, limit: int = MAX_RESULT_CHARS):
     if len(text) > limit:
         return text[:limit] + "\n… (truncated)"
     return value
+
+
+def _sampling_text(container) -> str:
+    """Join the text blocks an MCP sampling message can contain."""
+    if isinstance(container, str):
+        return container
+    if isinstance(container, list):
+        parts = []
+        for item in container:
+            if isinstance(item, dict):
+                if isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+                elif isinstance(item.get("content"), (str, list)):
+                    parts.append(_sampling_text(item["content"]))
+            elif isinstance(item, str):
+                parts.append(item)
+        return "".join(parts)
+    if isinstance(container, dict):
+        return _sampling_text(container.get("content") or container.get("text") or "")
+    return ""
 
 
 class StdioPeer:
@@ -142,9 +172,14 @@ class StdioPeer:
                     waiter.error = message.get("error")
                     waiter.event.set()
             elif "id" in message and message.get("method"):
-                # A server-to-client request (ACP permission prompts and similar).
-                self._answer_request(message.get("id"), message.get("method"),
-                                     message.get("params") or {})
+                # A server-to-client request (ACP permission prompts, MCP sampling and
+                # similar).  Answer off the reader thread so a slow handler cannot
+                # stall responses for pending client requests.
+                threading.Thread(
+                    target=self._answer_request,
+                    args=(message.get("id"), message.get("method"),
+                          message.get("params") or {}),
+                    name=f"{self.name}-request", daemon=True).start()
             elif message.get("method"):
                 with self._lock:
                     self._notification_seq += 1
@@ -179,7 +214,8 @@ class StdioPeer:
             try:
                 result = self._on_request(method, params)
             except Exception as failure:  # noqa: BLE001 - answer with an error, keep reading
-                error = {"code": -32603, "message": str(failure) or type(failure).__name__}
+                error = {"code": int(getattr(failure, "code", -32603)),
+                         "message": str(failure) or type(failure).__name__}
         else:
             error = {"code": -32601, "message": f"Unsupported request: {method}"}
         message = {"jsonrpc": "2.0", "id": request_id}
@@ -230,6 +266,11 @@ class StdioPeer:
         if not waiter.event.wait(timeout):
             with self._lock:
                 self._pending.pop(request_id, None)
+            try:
+                self._write({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                             "params": {"requestId": request_id, "reason": "timeout"}})
+            except McpError:
+                pass
             raise McpError(
                 f"The MCP server did not answer {method!r} within {int(timeout)} seconds")
         if waiter.error:
@@ -283,11 +324,13 @@ class StdioPeer:
 class McpManager:
     """Lifecycle and tool catalog for every configured MCP server."""
 
-    def __init__(self, root: Path, settings: SettingsStore):
+    def __init__(self, root: Path, settings: SettingsStore, sampler=None):
         self.root = Path(root).resolve()
         self.settings = settings
+        self.sampler = sampler
         self._lock = threading.RLock()
         self._clients: dict[str, dict] = {}
+        self._refreshing: set[str] = set()
         self._closed = False
 
     # -- configuration ----------------------------------------------------
@@ -311,15 +354,19 @@ class McpManager:
                 entry["peer"] = None
                 entry["tools"] = []
                 entry["resources"] = []
+                entry["resource_templates"] = []
                 entry["prompts"] = []
             return {
                 "running": peer is not None and peer.alive,
                 "peer": peer,
                 "tools": entry.get("tools") or [],
                 "resources": entry.get("resources") or [],
+                "resource_templates": entry.get("resource_templates") or [],
                 "prompts": entry.get("prompts") or [],
                 "server_info": entry.get("server_info") or {},
                 "capabilities": entry.get("capabilities") or {},
+                "protocol_version": entry.get("protocol_version") or "",
+                "updated_at": entry.get("updated_at"),
                 "error": entry.get("error") or "",
                 "started_at": entry.get("started_at"),
             }
@@ -335,6 +382,7 @@ class McpManager:
             **state,
             "tools_count": len(state["tools"]),
             "stderr": peer.stderr_text if peer is not None else "",
+            "notification_seq": peer.notification_seq() if peer is not None else 0,
         }
 
     def list_servers(self) -> list[dict]:
@@ -353,7 +401,7 @@ class McpManager:
                 name = str(tool.get("name") or "").strip()
                 if not name:
                     continue
-                tools.append({
+                entry = {
                     "id": f"mcp:{config['id']}:{name}",
                     "type": f"mcp:{config['id']}:{name}",
                     "label": tool.get("title") or tool.get("name") or name,
@@ -364,7 +412,10 @@ class McpManager:
                     "name": name,
                     "enabled": True,
                     "config": {},
-                })
+                }
+                if isinstance(tool.get("outputSchema"), dict):
+                    entry["output_schema"] = tool["outputSchema"]
+                tools.append(entry)
         return tools
 
     # -- lifecycle --------------------------------------------------------
@@ -381,50 +432,92 @@ class McpManager:
                 return self.status(server_id)
             entry = self._clients.setdefault(server_id, {})
             entry["error"] = ""
-            peer = StdioPeer(
-                str(config.get("command") or ""), config.get("args") or [],
-                env=config.get("env") or {}, cwd=config.get("cwd") or None,
-                name=server_id)
+            entry["tools"] = []
+            entry["resources"] = []
+            entry["resource_templates"] = []
+            entry["prompts"] = []
+            entry["server_info"] = {}
+            entry["capabilities"] = {}
+            entry["protocol_version"] = ""
+            entry["updated_at"] = None
+
+            def on_notification(method, params):
+                self._handle_notification(server_id, method, params)
+
+            def on_request(method, params):
+                return self._handle_request(server_id, method, params)
+
+            capabilities = {"roots": {"listChanged": True}}
+            if self.sampler is not None:
+                capabilities["sampling"] = {}
+            try:
+                peer = StdioPeer(
+                    str(config.get("command") or ""), config.get("args") or [],
+                    env=config.get("env") or {}, cwd=config.get("cwd") or None,
+                    name=server_id, on_notification=on_notification,
+                    on_request=on_request)
+            except Exception as failure:
+                entry["error"] = str(failure)
+                raise
             entry["peer"] = peer
             entry["started_at"] = time.time()
         try:
             result = peer.request("initialize", {
                 "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {
-                    "roots": {"listChanged": True},
-                    "sampling": {},
-                },
+                "capabilities": capabilities,
                 "clientInfo": {"name": CLIENT_NAME, "version": CLIENT_VERSION},
             }, timeout=START_TIMEOUT)
             peer.notify("notifications/initialized")
             entry["server_info"] = (result or {}).get("serverInfo") or {}
             entry["capabilities"] = (result or {}).get("capabilities") or {}
-            entry["tools"] = self._paginate(peer, "tools/list", "tools")
-            if entry["capabilities"].get("resources"):
-                try:
-                    entry["resources"] = self._paginate(peer, "resources/list", "resources")
-                except McpError:
-                    entry["resources"] = []
-            if entry["capabilities"].get("prompts"):
-                try:
-                    entry["prompts"] = self._paginate(peer, "prompts/list", "prompts")
-                except McpError:
-                    entry["prompts"] = []
+            entry["protocol_version"] = str((result or {}).get("protocolVersion") or "")
+            self._discover(entry, peer)
+            entry["updated_at"] = time.time()
             return self.status(server_id)
         except McpError as failure:
             entry["error"] = str(failure)
             entry["peer"] = None
             entry["tools"] = []
             entry["resources"] = []
+            entry["resource_templates"] = []
             entry["prompts"] = []
+            entry["updated_at"] = None
             peer.close()
             raise UnavailableError(
                 f"MCP server {server_id!r} did not start: {failure}. Check its command and "
                 "stderr in Settings → Integrations.") from None
         except Exception:
             entry["peer"] = None
+            entry["tools"] = []
+            entry["resources"] = []
+            entry["resource_templates"] = []
+            entry["prompts"] = []
+            entry["updated_at"] = None
             peer.close()
             raise
+
+    def _discover(self, entry: dict, peer: StdioPeer) -> None:
+        """Fetch every catalog family declared by the server capabilities."""
+        capabilities = entry.get("capabilities") or {}
+        entry["tools"] = self._paginate(peer, "tools/list", "tools")
+        entry["resources"] = []
+        entry["resource_templates"] = []
+        entry["prompts"] = []
+        if _capability(capabilities, "resources"):
+            try:
+                entry["resources"] = self._paginate(peer, "resources/list", "resources")
+            except McpError:
+                pass
+            try:
+                entry["resource_templates"] = self._paginate(
+                    peer, "resources/templates/list", "resourceTemplates")
+            except McpError:
+                pass
+        if _capability(capabilities, "prompts"):
+            try:
+                entry["prompts"] = self._paginate(peer, "prompts/list", "prompts")
+            except McpError:
+                pass
 
     @staticmethod
     def _paginate(peer: StdioPeer, method: str, key: str) -> list[dict]:
@@ -441,6 +534,150 @@ class McpManager:
                 break
         return items
 
+    def _refresh_lists(self, server_id: str, peer: StdioPeer) -> dict:
+        state = self._state(server_id)
+        if state["peer"] is not peer or not peer.alive:
+            return self.status(server_id)
+        capabilities = state["capabilities"]
+        tools = self._paginate(peer, "tools/list", "tools")
+        resources = state["resources"]
+        templates = state["resource_templates"]
+        prompts = state["prompts"]
+        if _capability(capabilities, "resources"):
+            try:
+                resources = self._paginate(peer, "resources/list", "resources")
+            except McpError:
+                pass
+            try:
+                templates = self._paginate(peer, "resources/templates/list", "resourceTemplates")
+            except McpError:
+                pass
+        if _capability(capabilities, "prompts"):
+            try:
+                prompts = self._paginate(peer, "prompts/list", "prompts")
+            except McpError:
+                pass
+        with self._lock:
+            entry = self._clients.get(server_id)
+            if entry is None or entry.get("peer") is not peer:
+                return self.status(server_id)
+            entry["tools"] = tools
+            entry["resources"] = resources
+            entry["resource_templates"] = templates
+            entry["prompts"] = prompts
+            entry["updated_at"] = time.time()
+        return self.status(server_id)
+
+    def refresh(self, server_id: str) -> dict:
+        """Rediscover a server's tools, resources, templates and prompts."""
+        self.config(server_id)
+        peer = self._peer_for(server_id)
+        try:
+            return self._refresh_lists(server_id, peer)
+        except McpError as failure:
+            raise UnavailableError(
+                f"MCP server {server_id!r} could not refresh its catalog: {failure}") from None
+
+    def _schedule_refresh(self, server_id: str, peer: StdioPeer) -> None:
+        with self._lock:
+            if self._closed or server_id in self._refreshing:
+                return
+            self._refreshing.add(server_id)
+
+        def work() -> None:
+            try:
+                if peer.alive:
+                    self._refresh_lists(server_id, peer)
+            except Exception:  # noqa: BLE001 - a background refresh must not crash
+                pass
+            finally:
+                with self._lock:
+                    self._refreshing.discard(server_id)
+
+        threading.Thread(
+            target=work, name=f"mcp-refresh-{server_id}", daemon=True).start()
+
+    def _handle_notification(self, server_id: str, method: str, params: dict) -> None:
+        if method not in {"notifications/tools/list_changed",
+                          "notifications/resources/list_changed",
+                          "notifications/prompts/list_changed"}:
+            return
+        with self._lock:
+            entry = self._clients.get(server_id) or {}
+            peer = entry.get("peer")
+            if peer is None or not peer.alive:
+                return
+        self._schedule_refresh(server_id, peer)
+
+    def _handle_request(self, server_id: str, method: str, params: dict):
+        if method == "ping":
+            return {}
+        if method == "roots/list":
+            return {"roots": [{"uri": self.root.as_uri(),
+                               "name": self.root.name or "workspace"}]}
+        if method == "sampling/createMessage":
+            return self._sample(params)
+        raise McpError(f"Unsupported MCP request: {method}", -32601)
+
+    def _sample(self, params: dict) -> dict:
+        if self.sampler is None:
+            raise McpError(
+                "MCP sampling is not enabled; configure a model sampler first", -32601)
+        messages = []
+        raw_messages = params.get("messages") if isinstance(params, dict) else []
+        for item in raw_messages if isinstance(raw_messages, list) else []:
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role") or "user").lower()
+            if role not in {"user", "assistant"}:
+                role = "user"
+            content = _sampling_text(item.get("content"))
+            if content:
+                messages.append({"role": role, "content": content})
+        if not messages:
+            raise McpError("MCP sampling request has no messages", -32602)
+        system_prompt = _sampling_text(params.get("systemPrompt") or "")
+        try:
+            max_tokens = int(params.get("maxTokens") or params.get("max_tokens") or 512)
+        except (TypeError, ValueError, OverflowError):
+            max_tokens = 512
+        max_tokens = max(1, min(4096, max_tokens))
+        try:
+            result = self.sampler(messages, system_prompt, max_tokens)
+        except Exception as failure:  # noqa: BLE001 - report through JSON-RPC error
+            raise McpError(f"MCP sampling failed: {failure}") from failure
+        model = "mariana"
+        if isinstance(result, dict):
+            text = str(result.get("text") or result.get("reply") or "")
+            model = str(result.get("model") or model)
+        else:
+            text = str(result or "")
+        return {"role": "assistant", "model": model, "stopReason": "endTurn",
+                "content": {"type": "text", "text": text[:MAX_RESULT_CHARS]}}
+
+    def ping(self, server_id: str, timeout: float = 5.0) -> dict:
+        """Check that a server answers the MCP ping request."""
+        self.config(server_id)
+        peer = self._peer_for(server_id)
+        started = time.monotonic()
+        try:
+            peer.request("ping", {}, timeout=max(0.5, min(float(timeout), 30.0)))
+        except (McpError, TypeError, ValueError) as failure:
+            raise UnavailableError(
+                f"MCP server {server_id!r} did not answer ping: {failure}") from None
+        return {"server": server_id, "ok": True,
+                "latency_ms": round((time.monotonic() - started) * 1000, 1)}
+
+    def notifications(self, server_id: str, since: int = 0) -> dict:
+        """Recent server notifications, paged by their monotonic sequence number."""
+        self.config(server_id)
+        state = self._state(server_id)
+        peer = state["peer"]
+        if peer is None:
+            return {"server": server_id, "seq": 0, "notifications": []}
+        return {"server": server_id, "seq": peer.notification_seq(),
+                "notifications": peer.notifications(max(0, int(since or 0)))}
+
     def stop(self, server_id: str) -> dict:
         self.config(server_id)
         with self._lock:
@@ -452,7 +689,9 @@ class McpManager:
             entry = self._clients.get(server_id) or {}
             entry["tools"] = []
             entry["resources"] = []
+            entry["resource_templates"] = []
             entry["prompts"] = []
+            entry["updated_at"] = None
         return self.status(server_id)
 
     def restart(self, server_id: str) -> dict:
@@ -539,13 +778,19 @@ def _tool_result(qualified: str, result) -> dict:
             elif item.get("type") == "resource" and isinstance(item.get("resource"), dict):
                 resource = item["resource"]
                 texts.append(str(resource.get("text") or resource.get("uri") or ""))
+            elif item.get("type") == "resource_link":
+                texts.append(str(item.get("title") or item.get("name")
+                                 or item.get("uri") or ""))
     text = "\n".join(texts)[:MAX_RESULT_CHARS]
-    return {
+    output = {
         "tool": qualified,
         "content": _bounded(content if content is not None else result),
         "text": text,
         "is_error": bool(result.get("isError")),
     }
+    if "structuredContent" in result:
+        output["structured"] = _bounded(result.get("structuredContent"))
+    return output
 
 
 def _schema_params(schema: dict) -> list[dict]:

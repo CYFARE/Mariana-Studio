@@ -55,6 +55,28 @@
   let libraryTimer = 0;
   let librarySourceKey = "";
   let libraryKey = "";
+  let librarySequence = -1;
+  let libraryList = null;
+  let libraryEntries = [];
+  let libraryLabels = new Map();
+
+  function libraryIndex() {
+    if (librarySequence === Studio.models.sequence && libraryList === Studio.models.list
+        && libraryEntries.length === Studio.models.list.length) return libraryEntries;
+    librarySequence = Studio.models.sequence;
+    libraryList = Studio.models.list;
+    libraryLabels = new Map();
+    libraryEntries = Studio.models.list.map(entry => {
+      if (!libraryLabels.has(entry.source)) {
+        libraryLabels.set(entry.source, entry.source_label || entry.source);
+      }
+      return {
+        entry,
+        haystack: `${entry.name} ${entry.kind_label} ${entry.source_label} ${entry.path}`.toLowerCase(),
+      };
+    });
+    return libraryEntries;
+  }
 
   /* Filter typing used to rebuild every card and the source <select> per key. */
   function scheduleLibrary() {
@@ -69,20 +91,30 @@
     const query = $("models-search").value.trim().toLowerCase();
     const source = $("models-source").value;
     const capability = $("models-capability").value;
-    const entries = Studio.models.list.filter(entry => {
-      const haystack = `${entry.name} ${entry.kind_label} ${entry.source_label} ${entry.path}`.toLowerCase();
-      return (!query || query.split(/\s+/).every(word => haystack.includes(word))) && (!source || entry.source === source)
-        && (!capability || entry.capabilities[capability]);
-    });
-    $("models-count").textContent = entries.length === Studio.models.list.length ? String(entries.length) : `${entries.length}/${Studio.models.list.length}`;
-    $("models-count").title = `${entries.length} of ${Studio.models.list.length} models`;
+    const words = query ? query.split(/\s+/) : [];
+    const indexed = libraryIndex();
+    const entries = [];
+    for (const item of indexed) {
+      const entry = item.entry;
+      if (source && entry.source !== source) continue;
+      if (capability && !entry.capabilities[capability]) continue;
+      if (words.length) {
+        let matches = true;
+        for (const word of words) if (!item.haystack.includes(word)) { matches = false; break; }
+        if (!matches) continue;
+      }
+      entries.push(entry);
+    }
+    const countNode = $("models-count");
+    const countText = entries.length === Studio.models.list.length ? String(entries.length) : `${entries.length}/${Studio.models.list.length}`;
+    if (countNode.textContent !== countText) countNode.textContent = countText;
+    countNode.title = `${entries.length} of ${Studio.models.list.length} models`;
     const totals = new Map();
     for (const entry of Studio.models.list) totals.set(entry.source, (totals.get(entry.source) || 0) + 1);
-    const sources = Array.from(new Set(Studio.models.list.map(entry => entry.source)));
-    const sourceValues = [["", `All sources (${Studio.models.list.length})`], ...sources.map(name => {
-      const entry = Studio.models.list.find(item => item.source === name);
-      return [name, `${entry.source_label} (${totals.get(name)})`];
-    })];
+    const sourceValues = [["", `All sources (${Studio.models.list.length})`]];
+    for (const [name, total] of totals) {
+      sourceValues.push([name, `${libraryLabels.get(name) || name} (${total})`]);
+    }
     const sourceKey = JSON.stringify(sourceValues);
     if (sourceKey !== librarySourceKey) {
       librarySourceKey = sourceKey;

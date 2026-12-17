@@ -190,7 +190,7 @@ class LlamaServer:
                     raise UnavailableError(f"llama.cpp took too long to load {name}")
                 if on_status:
                     on_status(f"Loading {name} into llama.cpp… {waited:.0f}s")
-                time.sleep(0.4)
+                time.sleep(0.05 if waited < 1.0 else 0.4)
         except BaseException:
             with self._lock:
                 self._loading = ""
@@ -247,13 +247,14 @@ class OllamaServer:
                         stdin=subprocess.DEVNULL,
                     )
             process = self._process
-        deadline = time.time() + timeout
+        started = time.time()
+        deadline = started + timeout
         while time.time() < deadline:
             if self.running():
                 return self.status()
             if process.poll() is not None:
                 raise UnavailableError(f"Ollama exited while starting:\n{_tail(log) or 'no output'}")
-            time.sleep(0.3)
+            time.sleep(0.05 if time.time() - started < 1.0 else 0.3)
         raise UnavailableError("Ollama did not become ready in time; check agent-workspace/logs/ollama.log")
 
     def stop(self) -> bool:

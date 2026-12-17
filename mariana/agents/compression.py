@@ -51,6 +51,7 @@ _TOOL_LINE = re.compile(r"^([\w.-]+)\s+(returned|failed):\s*$", re.IGNORECASE)
 _BOILERPLATE = re.compile(
     r"^(?:[-*#\s]*)(?:ok|done|success|continue|working|started|returned|using)\b",
     re.IGNORECASE)
+_SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9`\"'])")
 
 
 def _text(value) -> str:
@@ -62,12 +63,23 @@ def _text(value) -> str:
         return str(value)
 
 
+def _collapse(text: str) -> str:
+    """Collapse whitespace runs without paying for a regex on clean ASCII."""
+    if not text:
+        return text
+    if text.isascii() and not any(char in text for char in ("  ", "\t", "\n", "\r", "\f", "\v")):
+        return text
+    return _SPACE.sub(" ", text)
+
+
 def _dedupe(values) -> list[str]:
     result, seen = [], set()
     for value in values:
         text = str(value or "").strip()
-        key = _SPACE.sub(" ", text).strip().lower()
-        if not text or key in seen:
+        if not text:
+            continue
+        key = _collapse(text).strip().lower()
+        if key in seen:
             continue
         seen.add(key)
         result.append(text)
@@ -81,33 +93,59 @@ def extract_anchors(value, limit: int = MAX_ANCHORS) -> list[str]:
         return []
     limit = max(1, int(limit))
     anchors: list[str] = []
+    seen: set[str] = set()
+    raw = 0
 
-    def add(item: str, cap: int = 180) -> None:
-        item = _SPACE.sub(" ", str(item or "")).strip(" \t-*#>")
-        if 2 <= len(item) <= cap:
-            anchors.append(item)
+    def add(item: str, cap: int = 180) -> bool:
+        nonlocal raw
+        item = _collapse(str(item or "")).strip(" \t-*#>")
+        if not (2 <= len(item) <= cap):
+            return False
+        raw += 1
+        text_item = item.strip()
+        if not text_item:
+            return len(anchors) >= limit
+        key = text_item.lower()
+        if key not in seen:
+            seen.add(key)
+            anchors.append(text_item)
+        return len(anchors) >= limit
 
-    for match in _URL.finditer(text):
-        add(match.group(0), 220)
-    for pattern in (_PATH, _FILE):
-        for match in pattern.finditer(text):
-            add(match.group(0), 160)
+    if "://" in text:
+        for match in _URL.finditer(text):
+            if add(match.group(0), 220):
+                return anchors
+    if "." in text:
+        if "/" in text:
+            for match in _PATH.finditer(text):
+                if add(match.group(0), 160):
+                    return anchors
+        for match in _FILE.finditer(text):
+            if add(match.group(0), 160):
+                return anchors
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped:
             continue
         if _ERROR.search(stripped):
-            add(stripped, 180)
-        command = _COMMAND.match(stripped)
-        if command:
-            add(command.group(1), 180)
-        if len(anchors) >= limit * 2:
+            if add(stripped, 180):
+                return anchors
+        if stripped[0] in "$>" or stripped.startswith("PS>"):
+            command = _COMMAND.match(stripped)
+            if command:
+                if add(command.group(1), 180):
+                    return anchors
+        if raw >= limit * 2:
             break
-    for match in _QUOTED.finditer(text):
-        add(match.group(1), 100)
-    for match in _LINE.finditer(text):
-        add(match.group(0), 40)
-    return _dedupe(anchors)[:limit]
+    if "`" in text:
+        for match in _QUOTED.finditer(text):
+            if add(match.group(1), 100):
+                return anchors
+    if "line" in text.lower():
+        for match in _LINE.finditer(text):
+            if add(match.group(0), 40):
+                return anchors
+    return anchors
 
 
 def anchor_line(value, limit: int = 18, chars: int = 900) -> str:
@@ -124,7 +162,7 @@ def _units(text: str) -> list[str]:
     if text.count("\n") >= 2 or text.lstrip().startswith(("{", "[", "```")):
         raw = text.splitlines()
     else:
-        raw = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9`\"'])", text)
+        raw = _SENTENCE_SPLIT.split(text)
     units = []
     for item in raw:
         cleaned = str(item or "").strip()
@@ -143,10 +181,14 @@ def _goal_terms(goal: str) -> list[str]:
 def _score(unit: str, terms: list[str], index: int, total: int) -> float:
     lowered = unit.lower()
     score = 0.0
-    score += 4.0 * (_PATH.search(unit) is not None or _FILE.search(unit) is not None)
+    if "." in unit:
+        has_path = "/" in unit and _PATH.search(unit) is not None
+        if has_path or _FILE.search(unit) is not None:
+            score += 4.0
     score += 4.0 * (_ERROR.search(unit) is not None)
     score += 3.0 * (_DECISION.search(unit) is not None)
-    score += 2.0 * (sum(lowered.count(term) for term in terms))
+    if terms:
+        score += 2.0 * sum(lowered.count(term) for term in terms)
     score += 1.5 * (_DIGIT.search(unit) is not None)
     if total > 1:
         score += 2.0 * (index / max(1, total - 1))
@@ -327,10 +369,12 @@ def compact_turns(messages, budget: int, goal: str = "") -> str:
         stripped = line.strip()
         if not stripped:
             continue
-        if _ERROR.search(stripped) and len(errors) < 5:
+        if len(errors) < 5 and _ERROR.search(stripped):
             errors.append(stripped[:180])
-        elif _DECISION.search(stripped) and len(decisions) < 5:
+        elif len(decisions) < 5 and _DECISION.search(stripped):
             decisions.append(stripped[:180])
+        if len(errors) >= 5 and len(decisions) >= 5:
+            break
     if tools:
         parts.append("Tools: " + ", ".join(tools))
     if anchors:

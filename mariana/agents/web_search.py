@@ -16,13 +16,13 @@ providers.
 
 from __future__ import annotations
 
+import html
 import json
 import re
 import urllib.parse
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
-from html.parser import HTMLParser
 from typing import Callable
 
 DEFAULT_TEXT_CHARS = 20_000
@@ -33,6 +33,13 @@ MAX_TITLE_CHARS = 300
 MAX_SNIPPET_CHARS = 400
 DEFAULT_TIMEOUT = 15.0
 MAX_TIMEOUT = 30.0
+MAX_OFFSET = 1_000
+MAX_DOMAINS = 20
+MAX_PER_DOMAIN = 50
+MAX_FETCH_PAGES = 5
+DEFAULT_MAX_PAGE_CHARS = 4_000
+MIN_PAGE_CHARS = 200
+MAX_PAGE_CHARS = 20_000
 
 _SKIPPED_TAGS = frozenset({"script", "style", "noscript", "svg", "head", "template", "iframe"})
 _BLOCK_TAGS = frozenset({
@@ -45,41 +52,200 @@ class WebSearchError(ValueError):
     """A search failure that names the provider and the next action."""
 
 
-class _ReadableText(HTMLParser):
-    """Collect the visible text of an HTML document, one block per line."""
+_RAW_TAGS = frozenset({"script", "style", "xmp", "iframe", "noembed", "noframes"})
+_RCDATA_TAGS = frozenset({"textarea", "title"})
+_SKIPPED_RAW_TAGS = frozenset({"script", "style", "iframe"})
+_SKIPPED_PLAIN_TAGS = frozenset({"head", "svg", "template", "noscript"})
+_HTML_ATTRS = r'''(?:"[^"]*"|'[^']*'|[^"'>])*'''
+_VISIBLE_RAW_RE = re.compile(
+    r"<(?P<tag>xmp|noembed|noframes|textarea|title)(?=[\s/>])(?P<attrs>" + _HTML_ATTRS + r")>"
+    r"(?P<body>.*?)</\s*(?P=tag)(?=[\t\n\r\f />])" + _HTML_ATTRS + r">",
+    re.IGNORECASE | re.DOTALL,
+)
+_SKIP_RAW_RE = re.compile(
+    r"<(?P<tag>script|style|iframe)(?=[\s/>])(?P<attrs>" + _HTML_ATTRS + r")>"
+    r"(?P<body>.*?)</\s*(?P=tag)(?=[\t\n\r\f />])" + _HTML_ATTRS + r">",
+    re.IGNORECASE | re.DOTALL,
+)
+_SKIP_PLAIN_RE = re.compile(
+    r"<(?P<tag>head|svg|template|noscript)(?=[\s/>])(?P<attrs>" + _HTML_ATTRS + r")>"
+    r"(?P<body>.*?)</\s*(?P=tag)(?=[\t\n\r\f />])" + _HTML_ATTRS + r">",
+    re.IGNORECASE | re.DOTALL,
+)
+_DECLARATION_RE = re.compile(r"<![^>]*>")
+_SIMPLE_ANY_TAG = re.compile(
+    r"<!--.*?(?:-->|$)|<!\[CDATA\[.*?(?:\]\]>|$)|<![^>]*>|<\?[^>]*>|"
+    r"</?[A-Za-z][A-Za-z0-9:_-]*[^>]*?>|</[^>]*>|</[^>]*$|<[A-Za-z][^>]*$",
+    re.DOTALL,
+)
+_FULL_ANY_TAG = re.compile(
+    r"<!--.*?(?:-->|$)|<!\[CDATA\[.*?(?:\]\]>|$)|<![^>]*>|<\?[^>]*>|"
+    r"</[A-Za-z][A-Za-z0-9:_-]*" + _HTML_ATTRS + r">|</[^>]*>|</[^>]*$|"
+    r"<[A-Za-z][A-Za-z0-9:_-]*" + _HTML_ATTRS + r">|<[A-Za-z][^>]*$",
+    re.DOTALL,
+)
+_QUOTED_GT = re.compile(r'''=["'][^"']*>''')
+_EXACT_TAG_RE = re.compile(
+    r"<!--.*?(?:-->|$)|<!\[CDATA\[.*?(?:\]\]>|$)|<![^>]*>|<\?[^>]*>|"
+    r"</(?P<endname>[A-Za-z][A-Za-z0-9:_-]*)" + _HTML_ATTRS + r">|</[^>]*>|</[^>]*$|"
+    r"<(?P<name>[A-Za-z][A-Za-z0-9:_-]*)(?P<attrs>" + _HTML_ATTRS + r")>|<[A-Za-z][^>]*$",
+    re.DOTALL,
+)
+_BLOCK_NAMES = "|".join(sorted(_BLOCK_TAGS))
+_BLOCK_TAG_RE = re.compile(
+    r"</?(?:" + _BLOCK_NAMES + r")(?=[\s/>])" + _HTML_ATTRS + r">", re.IGNORECASE)
+_SPECIAL_LEFT_RE = re.compile(
+    r"</?(?:script|style|xmp|iframe|noembed|noframes|textarea|title|head|svg|template|noscript)"
+    r"(?=[\s/>])", re.IGNORECASE)
+_BLOCK_ANYWHERE_RE = re.compile(
+    r"</?(?:" + _BLOCK_NAMES + r")(?=[\s/>])", re.IGNORECASE)
+_RAW_END_RE = {
+    name: re.compile(
+        r"</\s*" + name + r"(?=[\t\n\r\f />])" + _HTML_ATTRS + r">", re.IGNORECASE)
+    for name in _RAW_TAGS | _RCDATA_TAGS
+}
 
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.parts: list[str] = []
-        self.skipping = 0
 
-    def handle_starttag(self, tag, attrs):
-        if tag in _SKIPPED_TAGS:
-            self.skipping += 1
-        elif tag in _BLOCK_TAGS:
-            self.parts.append("\n")
+def _html_exact_parts(document: str) -> str:
+    """Exact HTMLParser-equivalent text pass for unusual/malformed markup."""
+    parts: list[str] = []
+    append = parts.append
+    skipping = 0
+    position = 0
+    length = len(document)
+    for match in _EXACT_TAG_RE.finditer(document):
+        end = match.end()
+        if end <= position:
+            continue
+        start = match.start()
+        name = match.group("name") or match.group("endname")
+        if not skipping and start > position:
+            chunk = document[position:start]
+            if chunk:
+                append(html.unescape(chunk) if "&" in chunk else chunk)
+        position = end
+        if name is None:
+            continue
+        name = name.lower()
+        closing = bool(match.group("endname"))
+        attrs = match.group("attrs") or ""
+        self_closing = attrs.rstrip().endswith("/")
+        if closing:
+            if name in _SKIPPED_TAGS:
+                skipping = max(0, skipping - 1)
+            elif name in _BLOCK_TAGS:
+                append("\n")
+            continue
+        if name in _RAW_TAGS or name in _RCDATA_TAGS:
+            if self_closing:
+                continue
+            end_match = _RAW_END_RE[name].search(document, end)
+            if end_match is None:
+                raw = document[end:]
+                position = length
+                if not skipping and name not in _SKIPPED_TAGS and raw:
+                    if name in _RCDATA_TAGS and "&" in raw:
+                        raw = html.unescape(raw)
+                    append(raw)
+                break
+            raw = document[end:end_match.start()]
+            position = end_match.end()
+            if not skipping and name not in _SKIPPED_TAGS and raw:
+                if name in _RCDATA_TAGS and "&" in raw:
+                    raw = html.unescape(raw)
+                append(raw)
+            continue
+        if name in _SKIPPED_TAGS:
+            if not self_closing:
+                skipping += 1
+            continue
+        if name in _BLOCK_TAGS:
+            append("\n")
+    if not skipping and position < length:
+        chunk = document[position:]
+        if chunk:
+            append(html.unescape(chunk) if "&" in chunk else chunk)
+    return "".join(parts)
 
-    def handle_endtag(self, tag):
-        if tag in _SKIPPED_TAGS:
-            self.skipping = max(0, self.skipping - 1)
-        elif tag in _BLOCK_TAGS:
-            self.parts.append("\n")
 
-    def handle_data(self, data):
-        if not self.skipping:
-            self.parts.append(data)
+def _html_fast_pipeline(document: str) -> str | None:
+    """C-level regex pipeline for well-formed HTML; ``None`` requests the exact pass."""
+    if "\x01" in document or "<!--" in document or "<?" in document:
+        return None
+    body = document
+    placeholders: list[tuple[str, str]] = []
+    failed = False
+
+    def keep(match):
+        nonlocal failed
+        if (match.group("attrs") or "").rstrip().endswith("/"):
+            failed = True
+            return match.group(0)
+        content = match.group("body")
+        if match.group("tag").lower() in ("textarea", "title") and "&" in content:
+            content = html.unescape(content)
+        token = f"\x01H{len(placeholders)}\x01"
+        placeholders.append((token, content))
+        return token
+
+    body = _VISIBLE_RAW_RE.sub(keep, body)
+    if failed:
+        return None
+
+    def skip_raw(match):
+        nonlocal failed
+        if (match.group("attrs") or "").rstrip().endswith("/"):
+            failed = True
+            return match.group(0)
+        return ""
+
+    body = _SKIP_RAW_RE.sub(skip_raw, body)
+    if failed:
+        return None
+
+    def skip_plain(match):
+        nonlocal failed
+        if (match.group("attrs") or "").rstrip().endswith("/"):
+            failed = True
+            return match.group(0)
+        content = match.group("body")
+        if _BLOCK_ANYWHERE_RE.search(content) or _SPECIAL_LEFT_RE.search(content):
+            failed = True
+            return match.group(0)
+        return ""
+
+    body = _SKIP_PLAIN_RE.sub(skip_plain, body)
+    if failed or _SPECIAL_LEFT_RE.search(body):
+        return None
+    body = _DECLARATION_RE.sub("", body)
+    body = _BLOCK_TAG_RE.sub("\n", body)
+    stripper = _SIMPLE_ANY_TAG if _QUOTED_GT.search(body) is None else _FULL_ANY_TAG
+    body = stripper.sub("", body)
+    if "&" in body:
+        body = html.unescape(body)
+    for token, content in reversed(placeholders):
+        if token in body:
+            body = body.replace(token, content)
+    return body
+
+
+def _readable_text(document: str) -> str:
+    """The complete readable text of an HTML document, without a length bound."""
+    if not isinstance(document, str):
+        document = str(document)
+    if "<" not in document:
+        body = html.unescape(document) if "&" in document else document
+    else:
+        body = _html_fast_pipeline(document)
+        if body is None:
+            body = _html_exact_parts(document)
+    lines = (" ".join(line.split()) for line in body.splitlines())
+    return "\n".join(line for line in lines if line)
 
 
 def html_to_text(document: str, max_chars: int = DEFAULT_TEXT_CHARS) -> str:
     """Readable text of an HTML page: no scripts or styles, whitespace collapsed."""
-    parser = _ReadableText()
-    try:
-        parser.feed(document)
-        parser.close()
-    except Exception:  # noqa: BLE001 - malformed markup still yields the text seen so far
-        pass
-    lines = (" ".join(line.split()) for line in "".join(parser.parts).splitlines())
-    text = "\n".join(line for line in lines if line)
+    text = _readable_text(document)
     return text if len(text) <= max_chars else text[:max_chars].rstrip() + "…"
 
 
@@ -449,6 +615,7 @@ class WebSearchProvider:
     label = ""
     description = ""
     groups: tuple[str, ...] = ()
+    supports_operators = False
 
     def build_url(self, query: str, options: dict) -> str:
         raise NotImplementedError
@@ -468,6 +635,7 @@ class BingWebProvider(WebSearchProvider):
     label = "Bing web"
     description = "Bing web search RSS feed."
     groups = ("core",)
+    supports_operators = True
 
     def build_url(self, query: str, options: dict) -> str:
         return _bing_web_url(query, options)
@@ -867,13 +1035,14 @@ class _FeedProvider(WebSearchProvider):
     def __init__(self, provider_id: str, label: str,
                  url_builder: Callable[[str, dict], str] | str, *, kind: str = "news",
                  groups: tuple[str, ...] = (), description: str = "",
-                 query_filter: bool = False):
+                 query_filter: bool = False, supports_operators: bool = False):
         self.id = provider_id
         self.label = label
         self.kind = kind
         self.groups = tuple(groups)
         self.description = description
         self.query_filter = query_filter
+        self.supports_operators = supports_operators
         self._url_builder = _static_url(url_builder) if isinstance(url_builder, str) else url_builder
 
     def build_url(self, query: str, options: dict) -> str:
@@ -895,25 +1064,28 @@ class _FeedProvider(WebSearchProvider):
 class GoogleNewsProvider(_FeedProvider):
     def __init__(self):
         super().__init__("google_news", "Google News", _google_news_url,
-                         groups=("core",),
+                         groups=("core",), supports_operators=True,
                          description="Google News search RSS for the region and language.")
 
 
 class BingNewsProvider(_FeedProvider):
     def __init__(self):
         super().__init__("bing_news", "Bing News", _bing_news_url,
-                         groups=("core",), description="Bing News search RSS.")
+                         groups=("core",), supports_operators=True,
+                         description="Bing News search RSS.")
 
 
 class YahooNewsProvider(_FeedProvider):
     def __init__(self):
         super().__init__("yahoo_news", "Yahoo News", _yahoo_news_url,
-                         groups=("core", "world"), description="Yahoo News search RSS.")
+                         groups=("core", "world"), supports_operators=True,
+                         description="Yahoo News search RSS.")
 
 
 class MojeekWebProvider(_FeedProvider):
     def __init__(self):
         super().__init__("mojeek", "Mojeek", _mojeek_url, kind="web", groups=("core",),
+                         supports_operators=True,
                          description="Independent Mojeek web index RSS results.")
 
 
@@ -1284,6 +1456,97 @@ def _normalise_scope(value) -> str:
     return scope
 
 
+def _parse_date_option(name: str, value) -> str:
+    """Validate an optional ``YYYY-MM-DD`` filter and return its date part."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    head = text[:10]
+    try:
+        datetime.strptime(head, "%Y-%m-%d")
+    except ValueError:
+        raise WebSearchError(
+            f"{name} must be a date in YYYY-MM-DD form (for example 2026-11-20)") from None
+    return head
+
+
+def _recency_since(value) -> str:
+    """Convert a recency token to the earliest UTC date that qualifies."""
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    words = {"today": 0, "now": 0, "day": 1, "week": 7, "month": 30, "year": 365}
+    if text in words:
+        days = words[text]
+        return (datetime.now(timezone.utc).date() - timedelta(days=days)).isoformat()
+    match = re.fullmatch(r"(\d+)\s*([hdwmy]?)", text)
+    if not match:
+        raise WebSearchError(
+            "recency must be a duration such as 24h, 7d, 2w, 1m or 1y "
+            "(or today, week, month, year)")
+    amount = int(match.group(1))
+    unit = match.group(2) or "d"
+    if amount <= 0 or amount > 10_000:
+        raise WebSearchError("recency must be between 1 and 10,000 units")
+    if unit == "h":
+        return (datetime.now(timezone.utc) - timedelta(hours=amount)).date().isoformat()
+    delta = {"d": timedelta(days=amount), "w": timedelta(weeks=amount),
+             "m": timedelta(days=amount * 30), "y": timedelta(days=amount * 365)}[unit]
+    return (datetime.now(timezone.utc).date() - delta).isoformat()
+
+
+def _normalise_domain(token: str) -> str:
+    text = str(token or "").strip().lower()
+    if not text:
+        return ""
+    if "://" in text:
+        try:
+            text = urllib.parse.urlsplit(text).netloc or text
+        except ValueError:
+            pass
+    text = text.split("/", 1)[0]
+    if "@" in text:
+        text = text.rsplit("@", 1)[1]
+    text = text.split(":", 1)[0].strip(".")
+    if text.startswith("www."):
+        text = text[4:]
+    if (not text or len(text) > 253 or ".." in text
+            or re.fullmatch(r"[a-z0-9.-]+", text) is None
+            or text[0] in ".-" or text[-1] in ".-"):
+        raise WebSearchError(
+            f"Invalid domain filter {token!r}; use a host name such as example.com")
+    return text
+
+
+def _domain_filters(value, name: str) -> list[str]:
+    if value is None:
+        return []
+    raw_parts = ([str(part) for part in value] if isinstance(value, (list, tuple, set))
+                 else re.split(r"[\s,]+", str(value)))
+    domains: list[str] = []
+    for raw in raw_parts:
+        for part in re.split(r"[\s,]+", raw):
+            domain = _normalise_domain(part)
+            if not domain or domain in domains:
+                continue
+            if len(domains) >= MAX_DOMAINS:
+                raise WebSearchError(
+                    f"{name} accepts at most {MAX_DOMAINS} domains; narrow the list")
+            domains.append(domain)
+    return domains
+
+
+def _normalise_sort(value) -> str:
+    key = re.sub(r"[\s\-]+", "_", str(value or "").strip().lower())
+    aliases = {"": "provider", "provider": "provider", "default": "provider",
+               "order": "provider", "none": "provider", "relevance": "relevance",
+               "score": "relevance", "best": "relevance", "newest": "newest",
+               "recent": "newest", "date": "newest", "latest": "newest"}
+    if key not in aliases:
+        raise WebSearchError("sort must be provider, relevance or newest")
+    return aliases[key]
+
+
 def _search_options(params: dict, *, default_summary: bool, legacy: bool = False) -> dict:
     query = " ".join(str(params.get("query") or params.get("q")
                            or params.get("input") or "").split())[:MAX_QUERY_CHARS]
@@ -1298,6 +1561,32 @@ def _search_options(params: dict, *, default_summary: bool, legacy: bool = False
         scope = _normalise_scope(params.get("scope", params.get("kind", "auto")))
     limit_value = _number(params.get("limit"), DEFAULT_LIMIT, 1, MAX_LIMIT)
     timeout_value = _number(params.get("timeout"), DEFAULT_TIMEOUT, 1.0, MAX_TIMEOUT)
+    offset_value = _number(params.get("offset"), 0, 0, MAX_OFFSET)
+    per_domain_value = _number(
+        params.get("max_per_domain", params.get("per_domain")),
+        0, 0, MAX_PER_DOMAIN)
+    fetch_pages_value = _number(
+        params.get("fetch_pages", params.get("content_pages", params.get("pages"))),
+        0, 0, MAX_FETCH_PAGES)
+    page_chars_value = _number(
+        params.get("max_page_chars", params.get("page_chars")),
+        DEFAULT_MAX_PAGE_CHARS, MIN_PAGE_CHARS, MAX_PAGE_CHARS)
+    date = _parse_date_option("date", params.get("date"))
+    since = _parse_date_option("since", params.get("since"))
+    until = _parse_date_option("until", params.get("until"))
+    recency_raw = str(params.get("recency") or "").strip()
+    if recency_raw:
+        recency_since = _recency_since(recency_raw)
+        if not since or recency_since > since:
+            since = recency_since
+    if since and until and since > until:
+        raise WebSearchError("since must be on or before until")
+    domains = _domain_filters(
+        params.get("domains", params.get("site", params.get("include_domains"))),
+        "domains")
+    exclude_domains = _domain_filters(
+        params.get("exclude_domains", params.get("exclude_sites")),
+        "exclude_domains")
     return {
         "query": query,
         "url": str(params.get("url") or params.get("feed_url") or "").strip(),
@@ -1306,7 +1595,17 @@ def _search_options(params: dict, *, default_summary: bool, legacy: bool = False
         "region": str(params.get("region") or "").strip().upper(),
         "language": str(params.get("language") or "en").strip().lower() or "en",
         "limit": int(limit_value),
-        "date": str(params.get("date") or "").strip(),
+        "date": date,
+        "since": since,
+        "until": until,
+        "recency": recency_raw,
+        "domains": domains,
+        "exclude_domains": exclude_domains,
+        "offset": int(offset_value),
+        "sort": _normalise_sort(params.get("sort")),
+        "max_per_domain": int(per_domain_value),
+        "fetch_pages": int(fetch_pages_value),
+        "max_page_chars": int(page_chars_value),
         "include_summary": _flag(params.get("include_summary"), default_summary),
         "timeout": float(timeout_value),
         "allow_private": _flag(params.get("allow_private"), False),
@@ -1395,10 +1694,44 @@ def _check_cancelled(cancelled) -> None:
         raise WebSearchError("Ability cancelled")
 
 
+def _provider_query(provider: WebSearchProvider, query: str, options: dict) -> str:
+    """Add site: and -site: operators for providers that understand them."""
+    if not getattr(provider, "supports_operators", False):
+        return query
+    domains = options.get("domains") or []
+    excluded = options.get("exclude_domains") or []
+    if not domains and not excluded:
+        return query
+    extra = [f"site:{domain}" for domain in domains]
+    extra.extend(f"-site:{domain}" for domain in excluded)
+    return " ".join([query, *extra]).strip()
+
+
+def _domain_allowed(url: str, domains: list[str], excluded: list[str]) -> bool:
+    host = _host(url)
+    if not host:
+        return not domains
+    if domains and not any(host == domain or host.endswith("." + domain)
+                          for domain in domains):
+        return False
+    if excluded and any(host == domain or host.endswith("." + domain)
+                        for domain in excluded):
+        return False
+    return True
+
+
+def _filter_domains(results: list[dict], domains: list[str],
+                    excluded: list[str]) -> list[dict]:
+    if not domains and not excluded:
+        return results
+    return [item for item in results
+            if _domain_allowed(str(item.get("url") or ""), domains, excluded)]
+
+
 def _provider_fetch(provider: WebSearchProvider, query: str, options: dict,
                     fetcher: Callable[[str, float, bool], dict], cancelled) -> tuple[list[dict], str]:
     _check_cancelled(cancelled)
-    url = provider.build_url(query, options)
+    url = provider.build_url(_provider_query(provider, query, options), options)
     try:
         fetched = fetcher(url, options["timeout"], options["allow_private"])
     except Exception as failure:  # noqa: BLE001 - provider errors become fallback notes
@@ -1471,16 +1804,93 @@ def _merge_results(groups: list[list[dict]]) -> list[dict]:
     return merged
 
 
+def _score_result(item: dict, query: str) -> float:
+    """A deterministic relevance score from query-word matches in title/snippet/source."""
+    words = _query_words(query)
+    if not words:
+        return 0.0
+    title = str(item.get("title") or "").lower()
+    snippet = str(item.get("snippet") or "").lower()
+    source = str(item.get("source") or "").lower()
+    score = 0.0
+    for word in dict.fromkeys(words):
+        if word in title:
+            score += 3.0
+        elif word in snippet:
+            score += 1.0
+        elif word in source:
+            score += 0.5
+    phrase = " ".join(str(query or "").lower().split())
+    if len(words) > 1 and phrase and phrase in title:
+        score += 2.0
+    return round(score, 2)
+
+
+def _date_in_range(value: str, since: str, until: str) -> bool:
+    if not value:
+        return False
+    if since and value < since:
+        return False
+    if until and value > until:
+        return False
+    return True
+
+
+def _range_label(since: str, until: str) -> str:
+    if since and until:
+        return f"{since} to {until}"
+    if since:
+        return f"since {since}"
+    return f"up to {until}"
+
+
+def _cap_per_domain(results: list[dict], cap: int) -> list[dict]:
+    if cap <= 0:
+        return results
+    counts: dict[str, int] = {}
+    kept: list[dict] = []
+    for item in results:
+        host = _host(str(item.get("url") or ""))
+        if counts.get(host, 0) >= cap:
+            continue
+        counts[host] = counts.get(host, 0) + 1
+        kept.append(item)
+    return kept
+
+
+def _facet_counts(values, limit: int = 10) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for value in values:
+        text = str(value or "").strip()
+        if text:
+            counts[text] = counts.get(text, 0) + 1
+    ordered = sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))[:limit]
+    return dict(ordered)
+
+
+def _sort_results(results: list[dict], sort: str) -> list[dict]:
+    if sort == "relevance":
+        return sorted(results, key=lambda item: -float(item.get("score") or 0))
+    if sort == "newest":
+        return sorted(results, key=lambda item: (str(item.get("date") or ""),
+                                                 float(item.get("score") or 0)),
+                      reverse=True)
+    return results
+
+
 def _finalise_results(results: list[dict], options: dict, *,
                       used: list[str], tried: list[str], failures: list[str],
                       feed_title: str = "") -> dict:
     requested_date = options["date"]
+    requested_since = options.get("since", "")
+    requested_until = options.get("until", "")
     dated = [item for item in results if item.get("date")]
     dates: dict[str, int] = {}
     for item in dated:
         dates[item["date"]] = dates.get(item["date"], 0) + 1
     latest_date = max(dates, default="")
     date_matched = None
+    date_range_matched = None
     notes = []
     if requested_date:
         if dated:
@@ -1497,10 +1907,46 @@ def _finalise_results(results: list[dict], options: dict, *,
             notes.append(
                 f"No dated items were returned for {requested_date}; state the date "
                 "mismatch in the answer.")
+    if requested_since or requested_until:
+        dated_now = [item for item in results if item.get("date")]
+        in_range = [item for item in dated_now
+                    if _date_in_range(item["date"], requested_since, requested_until)]
+        if in_range:
+            date_range_matched = True
+            results = in_range
+        else:
+            date_range_matched = False
+            newest = max((item["date"] for item in dated_now), default="")
+            label = _range_label(requested_since, requested_until)
+            if dated_now:
+                results = dated_now
+                notes.append(
+                    f"No items matched the date range {label}; the newest available "
+                    f"item is {newest or 'undated'}. Returned the newest dated items "
+                    "instead; state the date mismatch in the answer.")
+            else:
+                notes.append(
+                    f"No dated items were returned for the date range {label}; state "
+                    "the date mismatch in the answer.")
+    results = _cap_per_domain(results, int(options.get("max_per_domain") or 0))
+    query = options["query"]
+    for item in results:
+        item["score"] = _score_result(item, query)
+    results = _sort_results(results, str(options.get("sort") or "provider"))
+    facets = {
+        "domains": _facet_counts(_host(str(item.get("url") or "")) for item in results),
+        "sources": _facet_counts(item.get("source") for item in results),
+        "providers": _facet_counts(item.get("provider") for item in results),
+        "kinds": _facet_counts(item.get("kind") for item in results),
+    }
+    available = len(results)
+    offset = int(options.get("offset") or 0)
+    limited = results[offset:offset + options["limit"]]
+    for position, item in enumerate(limited, start=offset + 1):
+        item["rank"] = position
+        item["ref"] = f"r{position}"
     if failures and results:
         notes.append("Some providers were unavailable: " + "; ".join(failures) + ".")
-    available = len(results)
-    limited = results[:options["limit"]]
     return {
         "ok": True,
         "query": options["query"],
@@ -1513,11 +1959,21 @@ def _finalise_results(results: list[dict], options: dict, *,
         "results": limited,
         "count": len(limited),
         "total": available,
-        "truncated": len(limited) < available,
+        "truncated": offset + len(limited) < available,
+        "offset": offset,
+        "sort": str(options.get("sort") or "provider"),
+        "domains": list(options.get("domains") or []),
+        "exclude_domains": list(options.get("exclude_domains") or []),
+        "max_per_domain": int(options.get("max_per_domain") or 0),
         "requested_date": requested_date,
         "date_matched": date_matched,
+        "requested_since": requested_since,
+        "requested_until": requested_until,
+        "recency": str(options.get("recency") or ""),
+        "date_range_matched": date_range_matched,
         "latest_date": latest_date,
         "dates": dict(sorted(dates.items(), reverse=True)[:10]),
+        "facets": facets,
         "note": " ".join(notes),
     }
 
@@ -1550,14 +2006,23 @@ def run_web_search(params: dict, fetcher: Callable[[str, float, bool], dict], *,
                 if provider is None:
                     continue
                 providers.append(provider_id)
-                urls.append(provider.build_url(query, options))
+                urls.append(provider.build_url(
+                    _provider_query(provider, query, options), options))
         return {
             "ok": True, "dry_run": True, "query": query,
             "url": urls[0] if urls else "",
             "urls_tried": urls, "providers": providers,
             "source": options["source"], "scope": options["scope"],
             "region": options["region"], "requested_date": options["date"],
-            "date_matched": None, "results": [], "count": 0, "total": 0,
+            "requested_since": options["since"], "requested_until": options["until"],
+            "recency": options["recency"], "domains": options["domains"],
+            "exclude_domains": options["exclude_domains"],
+            "offset": options["offset"], "sort": options["sort"],
+            "max_per_domain": options["max_per_domain"],
+            "fetch_pages": options["fetch_pages"],
+            "max_page_chars": options["max_page_chars"],
+            "date_matched": None, "date_range_matched": None,
+            "results": [], "count": 0, "total": 0,
             "truncated": False, "note": "Web search skipped in test mode",
         }
     groups: list[list[dict]] = []
@@ -1581,6 +2046,12 @@ def run_web_search(params: dict, fetcher: Callable[[str, float, bool], dict], *,
             if not results:
                 failures.append(f"{provider_id}: no results")
                 continue
+            filtered = _filter_domains(results, options["domains"],
+                                       options["exclude_domains"])
+            if not filtered:
+                failures.append(f"{provider_id}: no results matched the domain filter")
+                continue
+            results = filtered
             groups.append(results)
             used.append(provider_id)
             if title:
@@ -1589,12 +2060,110 @@ def run_web_search(params: dict, fetcher: Callable[[str, float, bool], dict], *,
     results = _merge_results(groups)
     if not results:
         detail = "; ".join(failures) or "no providers were tried"
+        hint = ""
+        if options["domains"] or options["exclude_domains"] or options["since"] or options["until"]:
+            hint = " Or relax the domain or date filters."
         raise WebSearchError(
             f"No web search results for {query!r}. Tried {detail}. "
-            "Try a different source, scope or query.")
-    return _finalise_results(
+            f"Try a different source, scope or query.{hint}")
+    response = _finalise_results(
         results, options, used=used, tried=tried, failures=failures,
         feed_title=feed_titles[0] if feed_titles else "")
+    if options["fetch_pages"]:
+        response = _attach_pages(response, options, fetcher, cancelled)
+    return response
+
+
+def _page_content_type(fetched: dict) -> str:
+    headers = fetched.get("headers")
+    if isinstance(headers, dict):
+        for key, value in headers.items():
+            if str(key).lower() == "content-type":
+                return str(value or "").split(";", 1)[0].strip().lower()
+    return ""
+
+
+def _page_supported(content_type: str) -> bool:
+    if not content_type:
+        return True
+    return (content_type.startswith("text/")
+            or content_type in {"application/json", "application/xml",
+                                "application/xhtml+xml", "application/rss+xml",
+                                "application/atom+xml", "application/ld+json"}
+            or content_type.endswith(("+json", "+xml")))
+
+
+def _extract_page_text(body: str, content_type: str,
+                       max_chars: int) -> tuple[str, bool]:
+    markup = ("html" in content_type
+              or body.lstrip()[:15].lower().startswith(("<!doctype", "<html")))
+    full = _readable_text(body) if markup else body.strip()
+    if len(full) > max_chars:
+        return full[:max_chars].rstrip() + "…", True
+    return full, False
+
+
+def _attach_pages(response: dict, options: dict,
+                  fetcher: Callable[[str, float, bool], dict], cancelled) -> dict:
+    """Read the readable text of the top results through the same guarded fetcher."""
+    requested = int(options.get("fetch_pages") or 0)
+    results = response.get("results") or []
+    if requested <= 0:
+        return response
+    targets = results[:requested]
+    max_chars = int(options.get("max_page_chars") or DEFAULT_MAX_PAGE_CHARS)
+    failures: list[str] = []
+    fetched_count = 0
+    for item in targets:
+        _check_cancelled(cancelled)
+        url = str(item.get("url") or "")
+        if not _valid_url(url):
+            item["content_error"] = "result is not an http(s) URL"
+            failures.append(f"{url}: result is not an http(s) URL")
+            continue
+        try:
+            fetched = fetcher(url, options["timeout"], options["allow_private"])
+        except Exception as failure:  # noqa: BLE001 - page errors are reported, not fatal
+            _check_cancelled(cancelled)
+            message = str(failure) or type(failure).__name__
+            item["content_error"] = message
+            failures.append(f"{url}: {message}")
+            continue
+        _check_cancelled(cancelled)
+        try:
+            if not isinstance(fetched, dict):
+                raise WebSearchError("HTTP request returned an unexpected result")
+            if fetched.get("ok") is False:
+                detail = fetched.get("error") or fetched.get("status") or "HTTP request failed"
+                raise WebSearchError(str(detail))
+            content_type = _page_content_type(fetched)
+            if not _page_supported(content_type):
+                raise WebSearchError(f"unsupported content type {content_type}")
+            body = str(fetched.get("body") or fetched.get("text") or "")
+            if not body.strip():
+                raise WebSearchError("empty body")
+            text, truncated = _extract_page_text(body, content_type, max_chars)
+            if not text:
+                raise WebSearchError("no readable text")
+            markup = ("html" in content_type
+                      or body.lstrip()[:15].lower().startswith(("<!doctype", "<html")))
+            item["content"] = text
+            item["content_chars"] = len(text)
+            item["content_truncated"] = truncated
+            item["content_type"] = content_type or ("text/html" if markup else "text/plain")
+            fetched_count += 1
+        except WebSearchError as failure:
+            message = str(failure) or "page fetch failed"
+            item["content_error"] = message
+            failures.append(f"{url}: {message}")
+    response["pages_requested"] = len(targets)
+    response["pages_fetched"] = fetched_count
+    response["page_failures"] = failures
+    if failures:
+        note = str(response.get("note") or "")
+        response["note"] = (note + " " if note else "") + (
+            f"{len(failures)} page(s) could not be read; see page_failures.")
+    return response
 
 
 def _with_custom_provider(registry: WebSearchRegistry, url: str) -> WebSearchRegistry:

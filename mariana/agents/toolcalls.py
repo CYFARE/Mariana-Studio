@@ -110,12 +110,22 @@ _DSML_MARKER_TOKEN = re.compile(
 # protected while tags are removed, then restored unchanged.
 _REASONING_CODE = re.compile(r"```.*?```|`[^`\n]+`", re.DOTALL)
 _REASONING_CODE_TOKEN = "\x00REASONING_CODE_{}\x00"
+_REASONING_CODE_TOKEN_PATTERN = re.compile(r"\x00REASONING_CODE_(\d+)\x00")
+_TRAILING_SPACE = re.compile(r"[ \t]+\n")
+_BLANK_LINES = re.compile(r"\n{3,}")
+_THINK_OPEN = re.compile(r"<think\b", re.IGNORECASE)
+_CALL_OBJECT_KEYS = frozenset({
+    "tool", "input", "arguments", "args", "name", "id", "type", "function", "index",
+})
+_WRAPPER_OBJECT_KEYS = frozenset({"calls", "tools", "tool_calls"})
 
 
 def clean_tool_text(value) -> str:
     """Remove leaked chat-template sentinels from one string value."""
     text = str(value or "")
-    return _DSML_RESIDUE.sub("", text) if text else ""
+    if not text or "dsml" not in text.lower():
+        return text
+    return _DSML_RESIDUE.sub("", text)
 
 
 def clean_tool_value(value):
@@ -148,7 +158,8 @@ def clean_tool_id(value) -> str:
     text = clean_tool_text(value or "").strip()
     if not text:
         return ""
-    text = _LEAKED_ID_ATTRIBUTE.sub("", text)
+    if "=" in text:
+        text = _LEAKED_ID_ATTRIBUTE.sub("", text)
     cut = _ID_BREAK.search(text)
     if cut:
         text = text[:cut.start()]
@@ -222,7 +233,7 @@ def _attributes(raw: str) -> dict[str, str]:
         if not match:
             break
         value, end = _read_attribute_value(text, match.end())
-        found[match.group(1).lower()] = html.unescape(value)
+        found[match.group(1).lower()] = html.unescape(value) if "&" in value else value
         index = max(end, match.end())
     return found
 
@@ -250,10 +261,26 @@ def _iter_tags(text: str):
     for match in _BARE_DSML_CLOSER.finditer(text):
         found.append(_Tag("marker", True, False, {}, match.start(), match.end(), True))
     found.sort(key=lambda tag: tag.start)
+    count = len(found)
+    # Precompute the next closer once instead of scanning the tail of the tag
+    # list for every parameter.  A parameter value may contain thousands of
+    # literal tags, so rescanning made a large write quadratic.
+    next_any = [count] * (count + 1)
+    next_marked = [count] * (count + 1)
+    for probe in range(count - 1, -1, -1):
+        candidate = found[probe]
+        closer = candidate.kind == "marker" or (
+            candidate.kind == "parameter" and candidate.closing)
+        if closer:
+            next_any[probe] = probe
+            next_marked[probe] = probe if candidate.marked else next_marked[probe + 1]
+        else:
+            next_any[probe] = next_any[probe + 1]
+            next_marked[probe] = next_marked[probe + 1]
 
     in_invoke = False
     index = 0
-    while index < len(found):
+    while index < count:
         tag = found[index]
         if tag.kind in _CALL_TAGS:
             in_invoke = not tag.closing
@@ -262,20 +289,18 @@ def _iter_tags(text: str):
             yield tag
             # Skip every tag inside the value until its closer.  A bare marker
             # closer (``</｜｜DSML｜｜>``) also closes the current parameter.
-            closers = [probe for probe in range(index + 1, len(found))
-                       if found[probe].kind == "marker"
-                       or (found[probe].kind == "parameter" and found[probe].closing)]
             # In the documented format every structural tag carries the DSML
             # marker.  A bare ``</parameter>`` inside a string value is literal,
             # so prefer a marked closer and only fall back to a bare one for
             # damaged markup that has no markers at all.
-            close_at = next((probe for probe in closers if found[probe].marked),
-                            closers[0] if closers else len(found))
-            if close_at < len(found):
+            close_at = next_marked[index + 1]
+            if close_at >= count:
+                close_at = next_any[index + 1]
+            if close_at < count:
                 yield found[close_at]
                 index = close_at + 1
             else:
-                index = len(found)
+                index = count
             continue
         yield tag
         index += 1
@@ -293,7 +318,9 @@ def _value(text: str, is_string: bool = False):
     cleaned = clean_tool_text(raw)
     if is_string:
         return cleaned
-    stripped = html.unescape(cleaned).strip()
+    if "&" in cleaned:
+        cleaned = html.unescape(cleaned)
+    stripped = cleaned.strip()
     if not stripped:
         return stripped
     try:
@@ -394,18 +421,25 @@ def parse_dsml_action(text: str,
     """
     if not isinstance(text, str):
         return {}, []
+    if "<" not in text:
+        return {}, []
     # DeepSeek puts reasoning in a separate field for API calls, but raw local
     # completions include ``<think>``.  Calls quoted in reasoning are examples;
     # only the content after the final ``</think>`` is executable.
-    if "</think" in text.lower():
-        text = _THINK.sub("", text)
-    # An unterminated reasoning tail never became prose; its calls are examples.
-    unterminated = re.search(r"<think\b", text, re.IGNORECASE)
-    if unterminated:
-        text = text[:unterminated.start()]
     lowered = text.lower()
+    if "</think" in lowered:
+        text = _THINK.sub("", text)
+        lowered = text.lower()
+    # An unterminated reasoning tail never became prose; its calls are examples.
+    if "<think" in lowered:
+        unterminated = _THINK_OPEN.search(text)
+        if unterminated:
+            text = text[:unterminated.start()]
+            lowered = text.lower()
     if not any(marker in lowered for marker in
                ("invoke", "tool_call", "function_call", "parameter", "calls")):
+        if "<｜tool" not in text:
+            return {}, []
         calls = _v31_calls(text)
         return {}, calls
     v31 = _v31_calls(text)
@@ -616,7 +650,7 @@ def _calls_from_value(value, depth: int = 0) -> list[dict]:
     if not isinstance(value, (list, tuple)):
         return []
     calls: list[dict] = []
-    for item in list(value)[:MAX_CALLS * 2]:
+    for item in value[:MAX_CALLS * 2]:
         if isinstance(item, dict):
             item_name = clean_tool_id(item.get("tool") or item.get("name") or "").lower()
             if not item_name or item_name in _GENERIC_INVOKES:
@@ -666,6 +700,27 @@ def _call_from_object(item) -> dict | None:
     return {"tool": tool_id[:200], "input": clean_tool_value(payload)}
 
 
+_JSON_WHITESPACE = " \t\r\n"
+
+
+def _looks_like_json(text: str, start: int, opening: str) -> bool:
+    """Cheap pre-screen so prose braces do not build JSONDecodeError objects.
+
+    An object must continue with a quoted key or ``}``; an array must continue
+    with a value start or ``]``.  Skipping impossible starts avoids O(n) error
+    line/column calculation for every brace in a large prose reply.
+    """
+    position = start + 1
+    length = len(text)
+    while position < length and text[position] in _JSON_WHITESPACE:
+        position += 1
+    if position >= length:
+        return False
+    if opening == "{":
+        return text[position] in '"}'
+    return text[position] in '[]"{-0123456789tfn'
+
+
 def _call_array_in(text: str) -> list[dict]:
     """The first JSON array of call objects in the text, or ``[]``."""
     decoder = json.JSONDecoder()
@@ -674,15 +729,18 @@ def _call_array_in(text: str) -> list[dict]:
         start = text.find("[", index)
         if start < 0:
             return []
+        if not _looks_like_json(text, start, "["):
+            index = start + 1
+            continue
         try:
-            value, length = decoder.raw_decode(text[start:])
+            value, end = decoder.raw_decode(text, start)
         except json.JSONDecodeError:
             index = start + 1
             continue
         calls = _calls_from_value(value)
         if calls:
             return calls
-        index = start + length
+        index = max(end, start + 1)
     return []
 
 
@@ -695,12 +753,20 @@ def has_tool_markup(value) -> bool:
     """
     if not isinstance(value, str) or not value:
         return False
-    if _V31_TOKEN.search(value) or _V31_CALL.search(value):
+    if "<｜tool" in value and (_V31_TOKEN.search(value) or _V31_CALL.search(value)):
         return True
+    lowered = value.lower()
+    markers = ("invoke", "tool_call", "function_call", "parameter", "calls", "dsml")
+    if not any(marker in lowered for marker in markers):
+        return False
+    if "<" not in value:
+        return bool(_DSML_RESIDUE.search(value))
     for tag in _iter_tags(value):
         if tag.kind in _CALL_TAGS or tag.kind in _WRAPPERS or tag.kind == "parameter":
             return True
-    return bool(_DSML_FRAGMENT.search(value) or _DSML_RESIDUE.search(value))
+    if "dsml" in lowered:
+        return bool(_DSML_FRAGMENT.search(value) or _DSML_RESIDUE.search(value))
+    return False
 
 
 def _markup_spans(text: str) -> list[tuple[int, int]]:
@@ -773,25 +839,43 @@ def _markup_spans(text: str) -> list[tuple[int, int]]:
 
 
 def _strip_markup(text: str, *, keep_think: bool) -> str:
-    for start, end in reversed(_markup_spans(text)):
-        text = text[:start] + text[end:]
-    text = _V31_BLOCK.sub("", text)
-    text = _V31_TOKEN.sub("", text)
-    for _ in range(4):
-        updated = _MARKED_BLOCK.sub("", text)
-        if updated == text:
-            break
-        text = updated
-    text = _MARKED_OPEN.sub("", text)
-    text = _MARKED_TAG.sub("", text)
-    text = _TAG.sub("", text)
-    text = _BARE_DSML_CLOSER.sub("", text)
-    text = _TRUNCATED_TAG.sub("", text)
-    text = _DSML_RESIDUE.sub("", text)
+    spans = _markup_spans(text)
+    if spans:
+        parts: list[str] = []
+        cursor = 0
+        for start, end in spans:
+            if start > cursor:
+                parts.append(text[cursor:start])
+            if end > cursor:
+                cursor = end
+        parts.append(text[cursor:])
+        text = "".join(parts)
+    if "<｜tool" in text:
+        text = _V31_BLOCK.sub("", text)
+        text = _V31_TOKEN.sub("", text)
+    if "dsml" in text.lower():
+        for _ in range(4):
+            updated = _MARKED_BLOCK.sub("", text)
+            if updated == text:
+                break
+            text = updated
+        text = _MARKED_OPEN.sub("", text)
+        text = _MARKED_TAG.sub("", text)
+    if "<" in text:
+        text = _TAG.sub("", text)
+        text = _BARE_DSML_CLOSER.sub("", text)
+        text = _TRUNCATED_TAG.sub("", text)
+    if "dsml" in text.lower():
+        text = _DSML_RESIDUE.sub("", text)
     if not keep_think:
-        text = _THINK.sub("", text)
-    text = re.sub(r"[ \t]+\n", "\n", text)
-    return re.sub(r"\n{3,}", "\n\n", text).strip()
+        lowered = text.lower()
+        if "<think" in lowered and "</think" in lowered:
+            text = _THINK.sub("", text)
+    if " \n" in text or "\t\n" in text:
+        text = _TRAILING_SPACE.sub("\n", text)
+    if "\n\n\n" in text:
+        text = _BLANK_LINES.sub("\n\n", text)
+    return text.strip()
 
 
 def strip_tool_markup(value) -> str:
@@ -813,28 +897,38 @@ def strip_reasoning_markup(value) -> str:
     if not text:
         return ""
 
-    def drop_markup_code(match: re.Match) -> str:
-        block = match.group(0)
-        if not has_tool_markup(block) and not _DSML_MARKER_TOKEN.search(block):
-            return block
-        return "" if block.startswith("```") else " "
+    if "`" in text and ("<" in text or "dsml" in text.lower()):
+        def drop_markup_code(match: re.Match) -> str:
+            block = match.group(0)
+            if not has_tool_markup(block) and not _DSML_MARKER_TOKEN.search(block):
+                return block
+            return "" if block.startswith("```") else " "
 
-    text = _REASONING_CODE.sub(drop_markup_code, text)
+        text = _REASONING_CODE.sub(drop_markup_code, text)
     code: list[str] = []
+    if "`" in text:
+        def hold(match: re.Match) -> str:
+            code.append(match.group(0))
+            return _REASONING_CODE_TOKEN.format(len(code) - 1)
 
-    def hold(match: re.Match) -> str:
-        code.append(match.group(0))
-        return _REASONING_CODE_TOKEN.format(len(code) - 1)
-
-    protected = _REASONING_CODE.sub(hold, text)
+        protected = _REASONING_CODE.sub(hold, text)
+    else:
+        protected = text
     if has_tool_markup(protected):
         protected = _strip_markup(protected, keep_think=True)
-    if _DSML_MARKER_TOKEN.search(protected):
+    if "dsml" in protected.lower():
         protected = _DSML_MARKER_TOKEN.sub(" ", protected)
-    for index, block in enumerate(code):
-        protected = protected.replace(_REASONING_CODE_TOKEN.format(index), block)
-    protected = re.sub(r"[ \t]+\n", "\n", protected)
-    return re.sub(r"\n{3,}", "\n\n", protected).strip()
+    if code:
+        def restore(match: re.Match) -> str:
+            index = int(match.group(1))
+            return code[index] if index < len(code) else match.group(0)
+
+        protected = _REASONING_CODE_TOKEN_PATTERN.sub(restore, protected)
+    if " \n" in protected or "\t\n" in protected:
+        protected = _TRAILING_SPACE.sub("\n", protected)
+    if "\n\n\n" in protected:
+        protected = _BLANK_LINES.sub("\n\n", protected)
+    return protected.strip()
 
 
 MAX_HISTORY_REASONING_CHARS = 24_000
@@ -887,14 +981,17 @@ def _json_objects(text: str):
         start = text.find("{", index)
         if start < 0:
             return
+        if not _looks_like_json(text, start, "{"):
+            index = start + 1
+            continue
         try:
-            value, length = decoder.raw_decode(text[start:])
+            value, end = decoder.raw_decode(text, start)
         except json.JSONDecodeError:
             index = start + 1
             continue
         if isinstance(value, dict):
-            yield value, start, start + length
-        index = start + length
+            yield value, start, end
+        index = max(end, start + 1)
 
 
 def extract_action_span(text: str) -> tuple[dict, int, int] | None:
@@ -905,13 +1002,13 @@ def extract_action_span(text: str) -> tuple[dict, int, int] | None:
     """
     if not isinstance(text, str):
         return None
-    found = list(_json_objects(text))
-    if not found:
-        return None
-    for value, start, end in reversed(found):
-        if ACTION_KEYS & set(value):
-            return value, start, end
-    return found[-1]
+    last = None
+    last_action = None
+    for value, start, end in _json_objects(text):
+        last = (value, start, end)
+        if not ACTION_KEYS.isdisjoint(value):
+            last_action = last
+    return last_action or last
 
 
 def _canonical_tool_call(value) -> dict | None:
@@ -947,14 +1044,12 @@ def _tool_calls_in(value) -> list[dict] | None:
     if not isinstance(value, dict):
         return None
     if "tool" in value or "function" in value:
-        allowed = {"tool", "input", "arguments", "args", "name",
-                   "id", "type", "function", "index"}
-        if set(value) <= allowed:
+        if _CALL_OBJECT_KEYS.issuperset(value):
             call = _canonical_tool_call(value)
             return [call] if call else None
         return None
     raw = value.get("calls", value.get("tools", value.get("tool_calls")))
-    if (set(value) <= {"calls", "tools", "tool_calls"} and isinstance(raw, list) and raw):
+    if (_WRAPPER_OBJECT_KEYS.issuperset(value) and isinstance(raw, list) and raw):
         calls = [_canonical_tool_call(item) for item in raw]
         if all(calls):
             return calls

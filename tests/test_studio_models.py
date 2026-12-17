@@ -296,6 +296,83 @@ def test_endpoint_secrets_are_write_only_and_ids_are_stable(tmp_path, gateway):
             gateway.add_endpoint(bad)
 
 
+def test_endpoint_credentials_and_api_paths_stay_bound(tmp_path, monkeypatch):
+    from mariana.studio.models.endpoints import resolve_key
+
+    store = EndpointStore(tmp_path)
+    saved = store.upsert({
+        "name": "Bound", "kind": "openai", "base_url": "https://api.openai.com/v1",
+        "model": "m", "api_key": "stored-key",
+    })
+    same = store.upsert({
+        "id": saved["id"], "name": "Bound", "kind": "openai",
+        "base_url": "https://api.openai.com/v1", "model": "m2",
+    })
+    assert same["api_key"] == "stored-key"
+    moved = store.upsert({
+        "id": saved["id"], "name": "Bound", "kind": "openai",
+        "base_url": "https://evil.example/v1", "model": "m2",
+    })
+    assert "api_key" not in moved
+    for path in ("https://evil.example/chat", "//evil.example/chat", "http://x"):
+        with pytest.raises(ModelError, match="relative path"):
+            store.upsert({"name": "Path", "kind": "openai",
+                          "base_url": "https://api.openai.com/v1", "model": "m",
+                          "api_path": path})
+
+    monkeypatch.setenv("OPENAI_API_KEY", "env-secret")
+    monkeypatch.setenv("EXAMPLE_KEY", "example-secret")
+    bound = {"kind": "openai", "base_url": "https://api.openai.com/v1",
+             "api_key_env": "OPENAI_API_KEY"}
+    stolen = {**bound, "base_url": "https://evil.example/v1"}
+    custom = {**stolen, "api_key_env": "EXAMPLE_KEY"}
+    assert resolve_key(bound) == "env-secret"
+    assert resolve_key(stolen) == ""
+    assert resolve_key(custom) == "example-secret"
+
+
+def test_endpoint_secret_headers_are_write_only_and_origin_bound(tmp_path):
+    store = EndpointStore(tmp_path)
+    saved = store.upsert({
+        "name": "Headers", "kind": "openai",
+        "base_url": "https://api.example.com/v1", "model": "m",
+        "headers": {"Authorization": "Bearer header-secret", "X-Trace": "1"},
+        "api_key": "key-secret",
+    })
+    (public,) = store.public()
+    assert public["headers"] == {"X-Trace": "1"}
+    assert public["has_secret_headers"] is True and public["has_api_key"] is True
+    assert "header-secret" not in json.dumps(public)
+    assert "key-secret" not in json.dumps(public)
+
+    # An update omitting the secret header keeps it for the endpoint's origin.
+    same = store.upsert({
+        "id": saved["id"], "name": "Headers", "kind": "openai",
+        "base_url": "https://api.example.com/v1", "model": "m2",
+        "headers": {"X-Trace": "2"},
+    })
+    assert same["headers"] == {
+        "X-Trace": "2", "Authorization": "Bearer header-secret"}
+    assert store.public()[0]["has_secret_headers"] is True
+
+    # Sending a blank value is treated as omitted, not as a deletion.
+    blanked = store.upsert({
+        "id": saved["id"], "name": "Headers", "kind": "openai",
+        "base_url": "https://api.example.com/v1", "model": "m2",
+        "headers": {"Authorization": "  ", "X-Trace": "3"},
+    })
+    assert blanked["headers"]["Authorization"] == "Bearer header-secret"
+
+    # Moving to another origin drops both the stored key and secret headers.
+    moved = store.upsert({
+        "id": saved["id"], "name": "Headers", "kind": "openai",
+        "base_url": "https://evil.example/v1", "model": "m2",
+        "headers": {"X-Trace": "4"},
+    })
+    assert "Authorization" not in moved["headers"] and "api_key" not in moved
+    assert store.public()[0]["has_secret_headers"] is False
+
+
 def test_endpoint_store_reuses_an_unchanged_file_and_sees_saves(tmp_path, monkeypatch):
     from mariana.studio.models import endpoints as endpoints_module
 
@@ -386,6 +463,17 @@ def test_endpoint_profile_is_used_when_fields_are_omitted(tmp_path):
     entry = endpoint_entry(stored)
     assert entry["detail"]["reasoning_effort"] == "high"
     assert entry["detail"]["capabilities"]["parallel_tool_calls"] is False
+    kimi = store.upsert({
+        "name": "Kimi Code", "kind": "openai",
+        "base_url": "https://api.kimi.com/coding/v1", "model": "k3.1-pro",
+        "provider": "kimi",
+    })
+    assert kimi["context_length"] == 1_048_576
+    assert kimi["max_output_tokens"] == 131_072
+    assert kimi["reasoning_effort"] == "high"
+    assert kimi["capabilities"]["max_tokens_parameter"] is False
+    assert kimi["capabilities"]["prompt_cache_key"] is True
+    assert kimi["capabilities"]["interleaved_reasoning"] is True
 
 
 def test_endpoint_capabilities_and_reasoning_effort_are_validated(tmp_path):
@@ -469,6 +557,23 @@ def test_suggest_model_settings_uses_provider_metadata_and_family_profiles():
     assert pro_meta["context_length"] == 1_048_576
     assert pro_meta["max_output_tokens"] == 393_216
     assert pro_meta["reasoning_effort"] == "high"
+    kimi = suggest_model_settings("k3.1-pro", kind="openai", provider="kimi")
+    assert kimi["context_length"] == 1_048_576
+    assert kimi["max_output_tokens"] == 131_072
+    assert kimi["reasoning_effort"] == "high"
+    assert kimi["capabilities"]["max_tokens_parameter"] is False
+    assert kimi["capabilities"]["prompt_cache_key"] is True
+    short = suggest_model_settings("kimi-for-coding-highspeed", kind="openai", provider="kimi")
+    assert short["context_length"] == 262_144
+    gpt6 = suggest_model_settings("gpt-6", kind="openai", provider="openai")
+    assert gpt6["max_output_tokens"] == 100_000 and gpt6["reasoning_effort"] == "high"
+    assert gpt6["capabilities"]["interleaved_reasoning"] is True
+    routed = suggest_model_settings(
+        "google/gemini-3.5-flash", kind="openai", provider="openrouter", metadata={
+            "reasoning": {"supported_efforts": ["high", "medium", "low"],
+                          "default_effort": "medium", "default_enabled": True}})
+    assert routed["reasoning_effort"] == "medium"
+    assert routed["capabilities"]["interleaved_reasoning"] is True
 
 
 def test_provider_presets_and_default_token_limits(gateway):
@@ -479,7 +584,12 @@ def test_provider_presets_and_default_token_limits(gateway):
     assert presets["deepseek"]["base_url"] == "https://api.deepseek.com"
     assert presets["deepseek"]["default_model"] == "deepseek-flash"
     assert presets["deepseek"]["models"] == ["deepseek-flash", "deepseek-v4-pro"]
-    assert all(preset["kind"] in {"openai", "ollama", "anthropic"} for preset in presets.values())
+    assert presets["kimi"]["default_model"] == "k3.1-pro"
+    assert "k3.1-pro" in presets["kimi"]["models"]
+    assert presets["together"]["base_url"] == "https://api.together.ai/v1"
+    assert presets["openrouter"]["base_url"] == "https://openrouter.ai/api/v1"
+    assert all(preset["kind"] in {"openai", "ollama", "anthropic"}
+               for preset in presets.values())
     assert gateway._default_max_tokens({"runtime": "anthropic", "detail": {}}) == 16000
     assert gateway._default_max_tokens({"runtime": "anthropic", "detail": {"max_output_tokens": 4096}}) == 4096
     assert gateway._default_max_tokens({"runtime": "ollama", "detail": {}}) == gateway_module.FALLBACK_MAX_TOKENS

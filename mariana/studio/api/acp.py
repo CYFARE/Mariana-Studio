@@ -39,6 +39,12 @@ def restart_agent(app, request):
     return {"agent": app.acp.restart(request.params["agent_id"])}
 
 
+@router.post("/api/acp/agents/{agent_id}/cancel")
+def cancel_agent(app, request):
+    """Ask one ACP agent to cancel its current prompt."""
+    return {"cancel": app.acp.cancel(request.params["agent_id"])}
+
+
 @router.post("/api/acp/agents/{agent_id}/prompt")
 def prompt_agent(app, request):
     """Send one prompt to an ACP agent and wait for the reply."""

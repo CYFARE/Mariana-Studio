@@ -15,6 +15,9 @@
   const nodesById = { doc: null, list: null, length: 0, map: new Map() };
   const ACTIVE_RUNS = new Set(["queued", "running", "paused"]);
   const DELTA_EVENTS = new Set(["assistant_delta", "reasoning_delta", "swarm_agent_delta"]);
+  const TOKEN_EVENTS = new Set(["assistant_end", "swarm_agent_end", "node_finished"]);
+  const runTotals = new WeakMap();
+  const liveBlocksCache = new WeakMap();
 
   function cleanReasoning(value) {
     return Studio.agentOutput && Studio.agentOutput.reasoningText
@@ -79,7 +82,19 @@
     minimapTimer = 0;
   }
 
-  function copy(value) { return JSON.parse(JSON.stringify(value)); }
+  function copy(value) {
+    if (value === null || typeof value !== "object") return value;
+    if (Array.isArray(value)) {
+      const items = new Array(value.length);
+      for (let index = 0; index < value.length; index += 1) items[index] = copy(value[index]);
+      return items;
+    }
+    const result = {};
+    for (const key in value) {
+      if (Object.prototype.hasOwnProperty.call(value, key)) result[key] = copy(value[key]);
+    }
+    return result;
+  }
 
   /* Coalesce DOM updates to one callback per animation frame.  Pointer events
      arrive faster than the compositor can use them, so painting each one makes
@@ -2067,8 +2082,13 @@
       const node = nodes[0]; const meta = state.meta.node_types[node.type] || { label: node.type, description: "Unknown node type.", fields: [] };
       const positionValue = h("span", { text: `${Math.round(node.x)}, ${Math.round(node.y)}` });
       inspectorPosition = positionValue;
-      const outgoing = state.doc.edges.map((edge, index) => ({ edge, index })).filter(item => item.edge.from === node.id);
-      const incoming = state.doc.edges.map((edge, index) => ({ edge, index })).filter(item => item.edge.to === node.id);
+      const outgoing = [];
+      const incoming = [];
+      for (let index = 0; index < state.doc.edges.length; index += 1) {
+        const edge = state.doc.edges[index];
+        if (edge.from === node.id) outgoing.push({ edge, index });
+        if (edge.to === node.id) incoming.push({ edge, index });
+      }
       const rerenderOnChange = new Set(["kind", "action"]);
       const renderField = field => fieldControl(field, node.data[field.key], value => {
         mutate(() => { node.data[field.key] = value; }, rerenderOnChange.has(field.key), `Edit ${field.label}`);
@@ -2104,7 +2124,12 @@
       root.append(agentSection("errors", "Retries and errors", state.meta.common_fields.map(field => fieldControl(field, node.data[field.key], value => mutate(() => { node.data[field.key] = value; }, false, `Edit ${field.label}`), { node })), null, false));
       if (state.run) {
         const events = (state.run.events || []).filter(event => event.node === node.id);
-        const input = [...events].reverse().find(event => event.type === "node_input"); const output = [...events].reverse().find(event => event.type === "node_finished");
+        let input = null;
+        let output = null;
+        for (let index = events.length - 1; index >= 0 && (!input || !output); index -= 1) {
+          if (!input && events[index].type === "node_input") input = events[index];
+          if (!output && events[index].type === "node_finished") output = events[index];
+        }
         root.append(agentSection("last-run", "Last run", [
           input ? Studio.ui.code(JSON.stringify(input.input, null, 2), "Input") : h("p", { class: "help", text: "No input recorded for this node in the current run." }),
           output ? Studio.ui.code(JSON.stringify(output.output, null, 2), "Output") : null,
@@ -2209,6 +2234,8 @@
         .sort((a, b) => (a.seq || 0) - (b.seq || 0))
       : incoming;
     if (!previous.length) return batch;
+    const lastPrevious = previous[previous.length - 1].seq || 0;
+    if ((batch[0].seq || 0) > lastPrevious) return previous.concat(batch);
     const merged = [];
     let left = 0;
     let right = 0;
@@ -2238,8 +2265,25 @@
       nodePreviewMap = new Map();
     }
     if (state.run && state.run.id !== snapshot.id) state.lastRunNode = null;
-    const unique = mergeRunEvents(previous, snapshot.events || []);
+    const incoming = snapshot.events || [];
+    const unique = mergeRunEvents(previous, incoming);
+    const previousTokens = sameRun ? runTotals.get(state.run) || 0 : 0;
     state.run = { ...snapshot, events: unique };
+    let totalTokens = previousTokens;
+    if (!sameRun) {
+      for (const event of unique) totalTokens += eventTokenCount(event);
+    } else {
+      const lastPrevious = previous.length ? previous[previous.length - 1].seq : undefined;
+      if (lastPrevious === undefined || lastPrevious === 0) {
+        totalTokens = 0;
+        for (const event of unique) totalTokens += eventTokenCount(event);
+      } else {
+        for (const event of incoming) {
+          if ((event.seq || 0) > lastPrevious) totalTokens += eventTokenCount(event);
+        }
+      }
+    }
+    runTotals.set(state.run, totalTokens);
     const latestSeq = unique.length ? unique[unique.length - 1].seq || 0 : 0;
     state.eventSeq = Math.max(state.eventSeq, snapshot.event_count || 0, latestSeq);
     if (snapshot.debug) state.breakpoints = new Set(snapshot.breakpoints || []);
@@ -2521,7 +2565,17 @@
     return text.slice(-6000);
   }
 
+  function eventTokenCount(event) {
+    if (!event || !TOKEN_EVENTS.has(event.type)) return 0;
+    const usage = event.usage || (event.output && event.output.usage);
+    return Number(usage && usage.completion_tokens) || 0;
+  }
+
   function runLiveBlocks(run) {
+    const source = run && run.events || [];
+    const latest = source.length ? source[source.length - 1].seq || 0 : 0;
+    const cached = liveBlocksCache.get(source);
+    if (cached && cached.length === source.length && cached.latest === latest) return cached.blocks;
     const blocks = new Map();
     const labels = new Map();
     let order = 0;
@@ -2547,7 +2601,7 @@
       }
       return current;
     };
-    for (const event of run.events || []) {
+    for (const event of source) {
       const type = event.type;
       const node = String(event.node || "");
       const at = Date.parse(event.at || "");
@@ -2657,9 +2711,11 @@
       block.rate = block.firstTextAt && block.lastAt > block.firstTextAt && block.chars
         ? Math.round(block.chars / ((block.lastAt - block.firstTextAt) / 1000)) : 0;
     }
-    return rows
+    const result = rows
       .sort((left, right) => right.order - left.order)
       .slice(0, 6);
+    liveBlocksCache.set(source, { length: source.length, latest, blocks: result });
+    return result;
   }
 
   function nodeLivePreviews(run) {
@@ -2691,12 +2747,10 @@
   }
 
   function runTokenTotal(run) {
+    if (run && runTotals.has(run)) return runTotals.get(run);
     let total = 0;
-    for (const event of run.events || []) {
-      if (!["assistant_end", "swarm_agent_end", "node_finished"].includes(event.type)) continue;
-      const usage = event.usage || (event.output && event.output.usage);
-      total += Number(usage && usage.completion_tokens) || 0;
-    }
+    for (const event of run && run.events || []) total += eventTokenCount(event);
+    if (run) runTotals.set(run, total);
     return total;
   }
 
@@ -2715,13 +2769,15 @@
       view.liveBlocks = runLiveBlocks(run);
     }
     const blocks = view.liveBlocks || [];
-    const streaming = blocks.filter(block => block.live).length;
-    if (blocks.length) {
-      view.liveStatus.textContent = streaming ? `${streaming} streaming` : "Waiting for the next step…";
-    } else {
-      const last = events[events.length - 1];
-      view.liveStatus.textContent = last ? eventSummary(last) : "Waiting for model output…";
-    }
+    let streaming = 0;
+    for (const block of blocks) if (block.live) streaming += 1;
+    const statusText = blocks.length
+      ? (streaming ? `${streaming} streaming` : "Waiting for the next step…")
+      : (() => {
+        const last = events[events.length - 1];
+        return last ? eventSummary(last) : "Waiting for model output…";
+      })();
+    if (view.liveStatus.textContent !== statusText) view.liveStatus.textContent = statusText;
     view.liveSpinner.classList.toggle("hidden", !streaming);
     const key = blocks.map(block => [block.key, block.text.length, block.chars,
       block.reasoning.length, block.reasoningChars, block.live ? 1 : 0, block.note].join(":")).join("|");
@@ -2840,14 +2896,18 @@
       view.statusValue = run.status;
       view.statusHost.replaceChildren(Studio.ui.status(run.status));
     }
-    view.steps.textContent = `${run.steps || 0} steps`;
-    view.elapsed.textContent = format.duration(run.elapsed || 0);
+    const stepsText = `${run.steps || 0} steps`;
+    if (view.steps.textContent !== stepsText) view.steps.textContent = stepsText;
+    const elapsedText = format.duration(run.elapsed || 0);
+    if (view.elapsed.textContent !== elapsedText) view.elapsed.textContent = elapsedText;
     const totalTokens = runTokenTotal(run);
-    view.tokens.textContent = `${totalTokens.toLocaleString()} tokens`;
+    const tokenText = `${totalTokens.toLocaleString()} tokens`;
+    if (view.tokens.textContent !== tokenText) view.tokens.textContent = tokenText;
     view.tokens.classList.toggle("hidden", !totalTokens);
     view.liveIndicator.classList.toggle("hidden", !activeRun());
     view.stop.classList.toggle("hidden", !activeRun());
-    view.nodeLabel.textContent = run.error || run.current_node || "";
+    const nodeText = run.error || run.current_node || "";
+    if (view.nodeLabel.textContent !== nodeText) view.nodeLabel.textContent = nodeText;
     const request = run.awaiting_input || null;
     const extraKey = [run.error || "", run.status, run.debug ? "debug" : "", run.current_node || "",
       request ? JSON.stringify(request) : ""].join("\u0000");

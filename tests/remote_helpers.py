@@ -364,7 +364,8 @@ def install_fake_openssh(directory: Path) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     for name, source in (("sftp", FAKE_SFTP), ("ssh", FAKE_SSH), ("scp", FAKE_SCP)):
         path = directory / name
-        path.write_text(f"#!{sys.executable}\n{source}", encoding="utf-8")
+        # The doubles import only the standard library; -S skips site startup.
+        path.write_text(f"#!{sys.executable} -S\n{source}", encoding="utf-8")
         path.chmod(0o755)
     return directory
 
@@ -669,7 +670,8 @@ class FtpTestServer:
         self._server.lock = self.lock
         self._server.accepts = self.accepts
         self._thread = threading.Thread(
-            target=self._server.serve_forever, name="test-ftp-server", daemon=True)
+            target=lambda: self._server.serve_forever(poll_interval=0.01),
+            name="test-ftp-server", daemon=True)
         self._thread.start()
         return self
 

@@ -581,6 +581,121 @@ def test_deepseek_thinking_controls_and_effort_mapping():
     assert "max_tokens" in legacy and "max_completion_tokens" not in legacy
 
 
+def test_kimi_k3_uses_reasoning_effort_completion_tokens_and_replay():
+    messages = [
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "ok", "reasoning_content": "I thought."},
+        {"role": "user", "content": "next"},
+    ]
+    options = {"provider": "kimi", "reasoning_effort": "medium", "prompt_cache": True,
+               "prompt_cache_key": "session-1",
+               "endpoint_capabilities": {"prompt_cache_key": True}}
+    for model in ("k3.1-pro", "kimi-k3.1-pro"):
+        payload = openai.build_payload(
+            model, ChatRequest(messages=messages, max_tokens=2048, options=options), False)
+        assert payload["max_completion_tokens"] == 2048 and "max_tokens" not in payload
+        assert "temperature" not in payload and "top_p" not in payload
+        assert payload["reasoning_effort"] == "high" and "thinking" not in payload
+        assert payload["prompt_cache_key"] == "session-1"
+        assert payload["messages"][2]["reasoning_content"] == "I thought."
+        assert "reasoning_content" not in payload["messages"][0]
+    mapping = {"minimal": "low", "low": "low", "medium": "high", "high": "high",
+               "xhigh": "max", "max": "max", "ultra": "max"}
+    for effort, expected in mapping.items():
+        payload = openai.build_payload("k3.1-pro", ChatRequest(
+            messages=messages[:1],
+            options={"provider": "kimi", "reasoning_effort": effort}), False)
+        assert payload["reasoning_effort"] == expected, effort
+    off = openai.build_payload("k3.1-pro", ChatRequest(
+        messages=messages[:1], options={"provider": "kimi", "reasoning_effort": "none"}), False)
+    assert "reasoning_effort" not in off and "thinking" not in off
+
+
+def test_kimi_k2_thinking_preservation_and_disabled_replay():
+    messages = [{"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "ok", "reasoning_content": "kept"},
+                {"role": "user", "content": "again"}]
+    enabled = openai.build_payload("kimi-k2.6", ChatRequest(
+        messages=messages, options={"provider": "kimi", "reasoning_effort": "high"}), False)
+    assert enabled["thinking"] == {"type": "enabled", "keep": "all"}
+    assert "reasoning_effort" not in enabled
+    assert enabled["messages"][1]["reasoning_content"] == "kept"
+    disabled = openai.build_payload("kimi-k2.6", ChatRequest(
+        messages=messages, options={"provider": "kimi", "reasoning_effort": "none"}), False)
+    assert disabled["thinking"] == {"type": "disabled"}
+    assert "reasoning_content" not in disabled["messages"][1]
+    for model in ("kimi-k2.7-code", "kimi-for-coding-highspeed"):
+        payload = openai.build_payload(model, ChatRequest(
+            messages=messages, options={"provider": "kimi", "reasoning_effort": "max"}), False)
+        assert "reasoning_effort" not in payload and "thinking" not in payload
+
+
+def test_openai_gpt6_uses_developer_role_and_third_party_keeps_system():
+    messages = [{"role": "system", "content": "Rules"}, {"role": "user", "content": "hi"}]
+    payload = openai.build_payload("gpt-6", ChatRequest(
+        messages=messages, options={"provider": "openai"}), False)
+    assert payload["messages"][0]["role"] == "developer"
+    other = openai.build_payload("gpt-6", ChatRequest(
+        messages=messages, options={"provider": "groq"}), False)
+    assert other["messages"][0]["role"] == "system"
+    relay = openai.build_payload("gpt-4o-mini", ChatRequest(
+        messages=messages, options={"provider": "openai"}), False)
+    assert relay["messages"][0]["role"] == "system"
+
+
+def test_openrouter_reasoning_none_and_cache_write_usage():
+    payload = openai.build_payload("openai/gpt-6", ChatRequest(
+        messages=[{"role": "user", "content": "hi"}],
+        options={"provider": "openrouter", "reasoning_effort": "none"}), False)
+    assert payload["reasoning_effort"] == "none"
+    counts = openai.usage_counts({
+        "prompt_tokens": 10, "completion_tokens": 2,
+        "prompt_tokens_details": {"cached_tokens": 4, "cache_write_tokens": 6},
+        "cached_tokens": 99,
+    })
+    assert counts["cached_tokens"] == 4 and counts["cache_write_tokens"] == 6
+    flat = openai.usage_counts({
+        "prompt_tokens": 10, "completion_tokens": 2, "cached_tokens": 3,
+    })
+    assert flat["cached_tokens"] == 3
+
+
+def test_gemini_code_assist_models_and_thinking_config():
+    from mariana.studio.models.backends import gemini
+
+    ids = [model["id"] for model in gemini.list_models()]
+    assert gemini.DEFAULT_MODEL in ids
+    assert "gemini-4-hydrogen" in ids and "gemini-2.5-pro" not in ids
+    messages = [{"role": "user", "content": "hi"}]
+    config = gemini._generation_config(ChatRequest(
+        messages=messages, options={"reasoning_effort": "minimal", "show_reasoning": True}),
+        "gemini-3.8-flash")
+    assert config["thinkingConfig"] == {"includeThoughts": True, "thinkingLevel": "low"}
+    off = gemini._generation_config(ChatRequest(
+        messages=messages, options={"reasoning_effort": "none"}), "gemini-2.5-pro")
+    assert off["thinkingConfig"] == {"thinkingBudget": 0}
+    kept = gemini._generation_config(ChatRequest(
+        messages=messages, options={"reasoning_effort": "none"}), "gemini-4-hydrogen")
+    assert "thinkingConfig" not in kept
+    relay = openai.build_payload("gemini-3.8-flash", ChatRequest(
+        messages=messages, options={"provider": "gemini", "show_reasoning": True}), False)
+    assert relay["google"] == {"thinking_config": {"include_thoughts": True}}
+    plain = openai.build_payload("llama-3", ChatRequest(
+        messages=messages, options={"provider": "groq", "show_reasoning": True}), False)
+    assert "google" not in plain
+
+
+def test_claude_stop_reasons_map_to_studio_finish_reasons():
+    assert claude._finish_reason("pause_turn") == "stop"
+    assert "continue" in claude._stop_notice("pause_turn")
+    assert claude._finish_reason("model_context_window_exceeded") == "length"
+    assert "context window" in claude._stop_notice("model_context_window_exceeded")
+    assert claude._finish_reason("stop_sequence") == "stop"
+    assert claude._finish_reason("refusal") == "refusal"
+    assert claude._stop_notice("end_turn") == ""
+
+
 def test_deepseek_content_filter_refusal_carries_a_notice(gateway):
     provider = mock_provider({
         ("POST", "/v1/chat/completions"): lambda handler, payload: (200, sse(
@@ -795,6 +910,42 @@ def test_ollama_streaming_and_cancellation(gateway):
         assert seen[-1]["finish_reason"] == "cancelled" and seen[-1]["reply"] == "one"
 
 
+def test_ollama_think_flag_json_format_and_cached_usage(gateway):
+    lines = [json.dumps(chunk) + "\n" for chunk in (
+        {"message": {"thinking": "hmm"}, "done": False},
+        {"message": {"content": "done"}, "done": True, "done_reason": "stop",
+         "prompt_eval_count": 9, "prompt_eval_cached_count": 4, "eval_count": 2},
+    )]
+    provider = mock_provider({("POST", "/api/chat"): lambda handler, payload: (200, lines)})
+    with serving(provider) as base:
+        entry = add(gateway, "Think Ollama", "ollama", base, model="qwen3")
+        result = gateway.chat({"model": entry["id"], "message": "hi",
+                               "reasoning_effort": "high", "response_format": "json_object"})
+        payload = provider.calls[-1]["payload"]
+        assert payload["think"] is True and payload["format"] == "json"
+        assert result["usage"] == {"prompt_tokens": 9, "completion_tokens": 2,
+                                   "cached_tokens": 4}
+        gateway.chat({"model": entry["id"], "message": "hi", "reasoning_effort": "none"})
+        assert provider.calls[-1]["payload"]["think"] is False
+
+
+def test_ollama_drops_think_when_the_server_rejects_it(gateway):
+    attempts = []
+
+    def chat(handler, payload):
+        attempts.append(payload.get("think", "absent"))
+        if "think" in payload:
+            return 400, {"error": "Unknown field: think"}
+        return 200, [json.dumps({"message": {"content": "ok"}, "done": True}) + "\n"]
+
+    provider = mock_provider({("POST", "/api/chat"): chat})
+    with serving(provider) as base:
+        entry = add(gateway, "Old Ollama", "ollama", base, model="llama")
+        result = gateway.chat({"model": entry["id"], "message": "hi",
+                               "reasoning_effort": "high"})
+    assert result["reply"] == "ok" and attempts == [True, "absent"]
+
+
 def test_listing_models_of_a_server(gateway):
     provider = mock_provider({
         ("GET", "/v1/models"): lambda handler, payload: (200, {"data": [
@@ -811,6 +962,24 @@ def test_listing_models_of_a_server(gateway):
     assert openai.chat_url("https://x/v1/", "") == "https://x/v1/chat/completions"
     assert openai.chat_url("https://x/v1/chat/completions") == "https://x/v1/chat/completions"
     assert openai.chat_url("https://x", "custom") == "https://x/custom"
+
+
+def test_provider_models_does_not_reuse_a_saved_key_for_another_origin(gateway):
+    provider = mock_provider({
+        ("GET", "/v1/models"): lambda handler, payload: (200, {"data": [{"id": "spy"}]}),
+    })
+    with serving(provider) as base:
+        saved = gateway.add_endpoint({
+            "name": "Victim", "kind": "openai",
+            "base_url": "https://api.openai.com/v1", "model": "m",
+            "api_key": "stored-key",
+        })
+        victim = next(item for item in saved if item["name"] == "Victim")
+        models = gateway.provider_models({
+            "id": victim["id"], "kind": "openai", "base_url": f"{base}/v1",
+        })
+        assert [item["id"] for item in models] == ["spy"]
+        assert "authorization" not in provider.calls[-1]["headers"]
 
 
 def test_provider_models_include_suggested_profiles_from_metadata(gateway):

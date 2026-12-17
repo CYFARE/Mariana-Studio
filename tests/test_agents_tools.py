@@ -38,6 +38,7 @@ from mariana.agents.tools import (
     normalise_tool_arguments,
     resolve_tool_id,
     tool_failure_hint,
+    tool_write_targets,
     vision_configuration,
     visual_environment,
 )
@@ -1490,14 +1491,14 @@ def test_shell_timeout_stops_the_whole_process_tree(tmp_path, monkeypatch):
     project.mkdir()
     result = execute_ability(
         {"id": "probe", "type": "shell.exec", "config": {}},
-        {"command": "printf started; sleep 2; touch late.txt", "timeout": 1},
+        {"command": "printf started; sleep 1.25; touch late.txt", "timeout": 1},
         {"agent": {"id": "test"}}, tmp_path, files_root=project,
     )
     assert result["ok"] is False and result["timed_out"] is True
     assert "timed out" in result["error"]
     # Output produced before the deadline is kept instead of discarded.
     assert result["stdout"] == "started"
-    time.sleep(1.5)
+    time.sleep(0.4)
     assert not (project / "late.txt").exists()
 
 
@@ -1534,7 +1535,7 @@ def test_shell_cancellation_stops_the_whole_process_tree(tmp_path, monkeypatch):
         try:
             execute_ability(
                 {"id": "probe", "type": "shell.exec", "config": {}},
-                {"command": "sleep 0.8; touch cancelled-late.txt", "timeout": 30},
+                {"command": "sleep 0.4; touch cancelled-late.txt", "timeout": 30},
                 {"agent": {"id": "test"}}, tmp_path, files_root=project,
                 cancelled=cancelled,
             )
@@ -1543,11 +1544,11 @@ def test_shell_cancellation_stops_the_whole_process_tree(tmp_path, monkeypatch):
 
     thread = threading.Thread(target=work, daemon=True)
     thread.start()
-    time.sleep(0.2)
+    time.sleep(0.1)
     cancelled.set()
     thread.join(timeout=5)
     assert not thread.is_alive() and "cancelled" in outcome.get("error", "").lower()
-    time.sleep(1.0)
+    time.sleep(0.4)
     assert not (project / "cancelled-late.txt").exists()
 
 
@@ -2376,7 +2377,7 @@ def test_download_fetch_writes_a_verified_file_inside_the_sandbox(tmp_path):
             self.wfile.write(payload)
 
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=lambda: httpd.serve_forever(poll_interval=0.01), daemon=True)
     thread.start()
     project = tmp_path / "project"
     project.mkdir()
@@ -2721,3 +2722,452 @@ def test_system_inspect_reports_and_searches_the_host_inventory(tmp_path, monkey
         assert inspected["system"]["tool_count"] == 2
     finally:
         system_inventory.clear_cache()
+
+
+def test_file_patch_applies_unified_diff_atomically_and_refuses_mismatches(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    source = project / "a.txt"
+    source.write_text("one\ntwo\nthree\n", encoding="utf-8")
+    diff = ("--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,4 @@\n one\n-two\n+TWO\n"
+            " three\n+four\n")
+    ability = {"id": "probe", "type": "file.patch", "config": {}}
+    dry = execute_ability(ability, {"diff": diff}, {"agent": {"id": "test"}},
+                          tmp_path, dry_run=True, files_root=project)
+    assert dry["dry_run"] is True and source.read_text(encoding="utf-8") == "one\ntwo\nthree\n"
+
+    result = run(tmp_path, "file.patch", {"diff": diff})
+    assert result["changed"] is True and result["path"] == "a.txt"
+    assert result["added"] == 2 and result["removed"] == 1 and result["hunks"] == 1
+    assert result["changed_files"] == ["a.txt"]
+    assert source.read_text(encoding="utf-8") == "one\nTWO\nthree\nfour\n"
+    assert result["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+
+    with pytest.raises(ToolError, match="does not match"):
+        run(tmp_path, "file.patch", {"diff":
+            "--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-nope\n+yep\n"})
+    assert source.read_text(encoding="utf-8") == "one\nTWO\nthree\nfour\n"
+
+    created = run(tmp_path, "file.patch", {"diff":
+        "--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1,2 @@\n+alpha\n+beta\n"})
+    assert created["files"][0]["created"] is True and created["path"] == "new.txt"
+    assert (project / "new.txt").read_text(encoding="utf-8") == "alpha\nbeta\n"
+    with pytest.raises(ToolError, match="no longer exists"):
+        run(tmp_path, "file.patch", {
+            "diff": "--- /dev/null\n+++ b/other.txt\n@@ -0,0 +1 @@\n+x\n",
+            "expected_sha256": "0" * 64})
+    assert not (project / "other.txt").exists()
+    with pytest.raises(ToolError, match="already exists|will not overwrite"):
+        run(tmp_path, "file.patch", {"diff":
+            "--- /dev/null\n+++ b/a.txt\n@@ -0,0 +1 @@\n+x\n"})
+
+    with pytest.raises(ToolError, match="does not delete"):
+        run(tmp_path, "file.patch", {"diff":
+            "--- a/new.txt\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-alpha\n-beta\n"})
+
+    with pytest.raises(ToolError, match="Edit 2"):
+        run(tmp_path, "file.patch", {"path": "a.txt", "edits": [
+            {"old": "one", "new": "ONE"}, {"old": "missing", "new": "x"}]})
+    assert source.read_text(encoding="utf-8") == "one\nTWO\nthree\nfour\n"
+
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    edits = run(tmp_path, "file.patch", {"path": "a.txt", "edits": [
+        {"old": "one", "new": "ONE"}, {"old": "four", "new": "FOUR"}],
+        "expected_sha256": digest})
+    assert edits["files"][0]["replacements"] == 2 and edits["changed"] is True
+    assert source.read_text(encoding="utf-8") == "ONE\nTWO\nthree\nFOUR\n"
+    with pytest.raises(ToolError, match="SHA-256 mismatch"):
+        run(tmp_path, "file.patch", {"path": "a.txt",
+            "edits": [{"old": "ONE", "new": "one"}], "expected_sha256": digest})
+
+    with pytest.raises(ToolError, match="inside|outside"):
+        run(tmp_path, "file.patch", {"diff":
+            "--- /dev/null\n+++ b/../evil.txt\n@@ -0,0 +1 @@\n+evil\n"})
+    assert not (tmp_path / "evil.txt").exists()
+
+
+def test_file_patch_rolls_back_earlier_files_when_a_later_write_fails(tmp_path, monkeypatch):
+    from mariana.agents import tools as tools_module
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "a.txt").write_text("a\n", encoding="utf-8")
+    (project / "b.txt").write_text("b\n", encoding="utf-8")
+    original_write = tools_module._write_bytes_atomic
+    calls = {"count": 0}
+
+    def failing_write(path, data):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise OSError("disk full")
+        return original_write(path, data)
+
+    monkeypatch.setattr(tools_module, "_write_bytes_atomic", failing_write)
+    diff = ("--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+A\n"
+            "--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-b\n+B\n")
+    with pytest.raises(ToolError, match="Cannot write the patch"):
+        run(tmp_path, "file.patch", {"diff": diff})
+    assert (project / "a.txt").read_text(encoding="utf-8") == "a\n"
+    assert (project / "b.txt").read_text(encoding="utf-8") == "b\n"
+
+
+def test_file_move_and_copy_are_sandboxed_and_never_overwrite_silently(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "a.txt").write_text("alpha\n", encoding="utf-8")
+    (project / "folder").mkdir()
+    (project / "folder" / "inner.txt").write_text("inner\n", encoding="utf-8")
+
+    moved = run(tmp_path, "file.move", {"from": "a.txt", "to": "b.txt"})
+    assert moved["moved"] is True and moved["changed_files"] == ["b.txt"]
+    assert not (project / "a.txt").exists()
+    assert (project / "b.txt").read_text(encoding="utf-8") == "alpha\n"
+
+    (project / "c.txt").write_text("other\n", encoding="utf-8")
+    with pytest.raises(ToolError, match="already exists"):
+        run(tmp_path, "file.move", {"from": "b.txt", "to": "c.txt"})
+    run(tmp_path, "file.move", {"from": "b.txt", "to": "c.txt", "overwrite": True})
+    assert (project / "c.txt").read_text(encoding="utf-8") == "alpha\n"
+
+    copied = run(tmp_path, "file.copy", {"from": "c.txt", "to": "copy.txt"})
+    assert copied["copied"] is True and (project / "copy.txt").read_text("utf-8") == "alpha\n"
+    with pytest.raises(ToolError, match="already exists"):
+        run(tmp_path, "file.copy", {"from": "c.txt", "to": "copy.txt"})
+    folder_copy = run(tmp_path, "file.copy", {"from": "folder", "to": "folder-copy"})
+    assert folder_copy["files"] == 1 and folder_copy["changed_files"] == ["folder-copy/inner.txt"]
+    assert (project / "folder-copy" / "inner.txt").read_text("utf-8") == "inner\n"
+    with pytest.raises(ToolError, match="itself"):
+        run(tmp_path, "file.copy", {"from": "folder", "to": "folder/sub"})
+    moved_dir = run(tmp_path, "file.move", {"from": "folder", "to": "moved"})
+    assert moved_dir["changed_files"] == ["moved/inner.txt"]
+    assert moved_dir["removed_files"] == ["folder/inner.txt"]
+    assert not (project / "folder").exists()
+    assert (project / "moved" / "inner.txt").exists()
+    with pytest.raises(ToolError, match="inside|outside"):
+        run(tmp_path, "file.copy", {"from": "c.txt", "to": "../escape.txt"})
+    if os.name != "nt":
+        (project / "link.txt").symlink_to(project / "c.txt")
+        with pytest.raises(ToolError, match="symlink"):
+            run(tmp_path, "file.copy", {"from": "link.txt", "to": "linked.txt"})
+
+
+def test_text_diff_compares_files_and_inline_text(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "left.txt").write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+    (project / "right.txt").write_text("alpha\nBETA\ngamma\ndelta\n", encoding="utf-8")
+    result = run(tmp_path, "text.diff", {"left": "left.txt", "right": "right.txt"})
+    assert result["mode"] == "files" and result["identical"] is False
+    assert result["added_lines"] == 2 and result["removed_lines"] == 1
+    assert "+BETA" in result["diff"] and "-beta" in result["diff"]
+    assert 0 < result["similarity"] < 1
+    same = run(tmp_path, "text.diff", {"left": "left.txt", "right": "left.txt"})
+    assert same["identical"] is True and same["diff"] == "" and same["added_lines"] == 0
+    whitespace = run(tmp_path, "text.diff", {
+        "left_text": "a  b\n", "right_text": " a b \n", "ignore_whitespace": True})
+    assert whitespace["identical"] is True and whitespace["mode"] == "text"
+    (project / "u16.txt").write_text("alpha\nbeta\n", encoding="utf-16")
+    (project / "u8.txt").write_text("alpha\nbeta\n", encoding="utf-8")
+    utf16 = run(tmp_path, "text.diff", {"left": "u16.txt", "right": "u8.txt"})
+    assert utf16["identical"] is True
+    (project / "binary.bin").write_bytes(b"\x00\x01\x02")
+    with pytest.raises(ToolError, match="binary"):
+        run(tmp_path, "text.diff", {"left": "binary.bin", "right": "left.txt"})
+
+
+def test_json_query_supports_paths_filters_slices_and_json_lines(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    document = {
+        "users": [
+            {"id": 1, "name": "Ada", "tags": ["admin", "eng"]},
+            {"id": 2, "name": "Linus", "tags": ["eng"]},
+            {"id": 3, "name": "Grace", "tags": ["admin"]},
+        ],
+        "meta": {"owner": {"id": 9}},
+    }
+    (project / "data.json").write_text(json.dumps(document), encoding="utf-8")
+    names = run(tmp_path, "json.query", {"path": "data.json",
+                                          "query": "$.users[*].name"})
+    assert [item["value"] for item in names["matches"]] == ["Ada", "Linus", "Grace"]
+    filtered = run(tmp_path, "json.query", {"path": "data.json",
+                                             "query": "$.users[?(@.id >= 2)].name"})
+    assert [item["value"] for item in filtered["matches"]] == ["Linus", "Grace"]
+    assert filtered["matches"][0]["path"] == "$.users[1].name"
+    recursive = run(tmp_path, "json.query", {"path": "data.json", "query": "$..id"})
+    assert {item["value"] for item in recursive["matches"]} == {1, 2, 3, 9}
+    sliced = run(tmp_path, "json.query", {"path": "data.json",
+                                          "query": "$.users[0:2]"})
+    assert len(sliced["matches"]) == 2 and sliced["matches"][0]["value"]["name"] == "Ada"
+    pointer = run(tmp_path, "json.query", {"path": "data.json", "query": "/users/0/name"})
+    assert pointer["first"] == "Ada"
+    inline = run(tmp_path, "json.query", {"data": {"a": [10, 20, 30]},
+                                          "query": "$.a[1]"})
+    assert inline["first"] == 20
+    (project / "lines.jsonl").write_text('{"name": "a", "n": 1}\n{"name": "b", "n": 2}\n',
+                                          encoding="utf-8")
+    lines = run(tmp_path, "json.query", {"path": "lines.jsonl", "query": "$[1].name"})
+    assert lines["format"] == "jsonl" and lines["first"] == "b"
+    limited = run(tmp_path, "json.query", {"path": "data.json", "query": "$..id",
+                                           "limit": 2})
+    assert limited["count"] == 2 and limited["truncated"] is True
+    empty_key = run(tmp_path, "json.query", {"data": {"": 7}, "query": "/"})
+    assert empty_key["first"] == 7
+    nested = run(tmp_path, "json.query", {
+        "data": [{"x": {"a": True}}, {"x": {"a": 1}}],
+        "query": '$[?(@.x == {"a": 1})]'})
+    assert [item["value"] for item in nested["matches"]] == [{"x": {"a": 1}}]
+    bracket_literal = run(tmp_path, "json.query", {
+        "data": [{"name": "a]b"}, {"name": "other"}],
+        "query": '$[?(@.name == "a]b")]'})
+    assert [item["value"]["name"] for item in bracket_literal["matches"]] == ["a]b"]
+    with pytest.raises(ToolError, match="json.query"):
+        run(tmp_path, "json.query", {"path": "data.json", "query": "$.users[?bad]"})
+
+
+def test_json_validate_checks_schema_and_reports_paths(tmp_path):
+    schema = {
+        "type": "object", "required": ["name", "age"],
+        "properties": {"name": {"type": "string", "minLength": 1},
+                       "age": {"type": "integer", "minimum": 0}},
+        "additionalProperties": False,
+    }
+    valid = run(tmp_path, "json.validate", {
+        "data": {"name": "Ada", "age": 36}, "schema": schema})
+    assert valid["valid"] is True and valid["schema_valid"] is True and valid["errors"] == []
+    invalid = run(tmp_path, "json.validate", {
+        "data": {"name": "", "age": -1, "extra": True}, "schema": schema})
+    assert invalid["valid"] is False
+    rules = {(item["path"], item["rule"]) for item in invalid["errors"]}
+    assert ("$.name", "minLength") in rules and ("$.age", "minimum") in rules
+    assert ("$", "additionalProperties") in rules
+    lines = run(tmp_path, "json.validate", {
+        "data": '{"age": 1}\n{"name": "ok", "age": 2}\n{"name": "", "age": -3}\n',
+        "format": "jsonl", "schema": schema})
+    assert lines["records"] == 3
+    assert any(item["path"].startswith("$[0]") for item in lines["errors"])
+    bad_schema = run(tmp_path, "json.validate", {
+        "data": {}, "schema": {"type": "object", "unknownKeyword": 1}})
+    assert bad_schema["valid"] is False and bad_schema["schema_valid"] is False
+    assert "unsupported keyword" in bad_schema["schema_errors"][0]
+    many = run(tmp_path, "json.validate", {
+        "data": {}, "schema": {"type": "object", "required": ["a", "b", "c"]},
+        "max_errors": 2})
+    assert many["error_count"] == 2 and many["errors_truncated"] is True
+    inline_lines = run(tmp_path, "json.validate", {
+        "data": [{"name": "ok"}, {"age": 2}], "format": "jsonl",
+        "schema": {"type": "object", "required": ["name", "age"]}})
+    assert inline_lines["mode"] == "jsonl" and inline_lines["records"] == 2
+    assert {(item["path"], item["rule"]) for item in inline_lines["errors"]} == {
+        ("$[0]", "required"), ("$[1]", "required")}
+    with pytest.raises(ToolError, match="Invalid JSON"):
+        run(tmp_path, "json.validate", {"data": "{bad", "schema": {"type": "object"}})
+
+
+def test_csv_write_appends_and_csv_read_projects_and_pages(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    first = run(tmp_path, "csv.write", {"path": "people.csv", "rows": [
+        {"name": "Ada", "age": 36}, {"name": "Linus", "age": 54}]})
+    assert first["columns"] == ["name", "age"] and first["rows_written"] == 2
+    data = run(tmp_path, "csv.read", {"path": "people.csv"})
+    assert data["columns"] == ["name", "age"]
+    assert data["rows"][0] == {"name": "Ada", "age": "36"}
+    appended = run(tmp_path, "csv.write", {"path": "people.csv", "append": True,
+                                           "rows": [{"name": "Grace", "age": 85}]})
+    assert appended["rows_written"] == 1
+    assert run(tmp_path, "csv.read", {"path": "people.csv"})["row_count"] == 3
+    partial = run(tmp_path, "csv.write", {"path": "people.csv", "append": True,
+                                          "rows": [{"name": "Partial"}]})
+    assert partial["rows_written"] == 1
+    assert run(tmp_path, "csv.read", {"path": "people.csv"})["rows"][-1] == {
+        "name": "Partial", "age": ""}
+    with pytest.raises(ToolError, match="match the existing columns"):
+        run(tmp_path, "csv.write", {"path": "people.csv", "append": True,
+            "columns": ["name"], "rows": [{"name": "Bad"}]})
+    projected = run(tmp_path, "csv.read", {"path": "people.csv", "columns": ["name"],
+                                           "offset": 1, "max_rows": 1})
+    assert projected["columns"] == ["name"] and projected["rows"] == [{"name": "Linus"}]
+    assert "age" in projected["available_columns"] and projected["offset"] == 1
+    tsv = run(tmp_path, "csv.write", {"path": "table.tsv", "header": False,
+                                      "rows": [["a", 1], ["b", 2]]})
+    assert tsv["delimiter"] == "\t" and tsv["columns"] == ["column_1", "column_2"]
+    digest = hashlib.sha256((project / "people.csv").read_bytes()).hexdigest()
+    with pytest.raises(ToolError, match="SHA-256 mismatch"):
+        run(tmp_path, "csv.write", {"path": "people.csv", "rows": [],
+                                     "expected_sha256": "0" * 64})
+    assert hashlib.sha256((project / "people.csv").read_bytes()).hexdigest() == digest
+
+
+def test_code_symbols_finds_definitions_and_references(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "src").mkdir()
+    (project / "src" / "app.py").write_text(
+        "class Widget:\n    def render(self):\n        return helper(1)\n\n"
+        "def helper(value):\n    return value + 1\n", encoding="utf-8")
+    (project / "src" / "main.js").write_text(
+        "function helper(x) { return x; }\nhelper(2);\n", encoding="utf-8")
+    definitions = run(tmp_path, "code.symbols", {"query": "helper"})
+    assert definitions["mode"] == "definitions" and definitions["count"] == 2
+    assert {item["path"] for item in definitions["symbols"]} == {
+        "src/app.py", "src/main.js"}
+    methods = run(tmp_path, "code.symbols", {"query": "render", "kind": "method"})
+    assert methods["count"] == 1 and methods["symbols"][0]["kind"] == "method"
+    references = run(tmp_path, "code.symbols", {"query": "helper", "mode": "references"})
+    assert any(item["path"] == "src/app.py" and item["line"] == 3
+               for item in references["matches"])
+    assert any(item["path"] == "src/main.js" and item["line"] == 2
+               for item in references["matches"])
+    exact = run(tmp_path, "code.symbols", {"query": "Help", "exact": True})
+    assert exact["count"] == 0 and "hint" in exact
+    with pytest.raises(ToolError, match="regular expression"):
+        run(tmp_path, "code.symbols", {"query": "(", "regex": True})
+
+
+def test_time_calc_parses_adds_compares_and_formats(tmp_path):
+    parsed = run(tmp_path, "time.calc", {"value": "2026-01-31T09:00:00Z"})
+    assert parsed["iso"] == "2026-01-31T09:00:00+00:00"
+    assert parsed["utc"] == "2026-01-31T09:00:00+00:00"
+    assert parsed["weekday"] == "Saturday" and parsed["has_time"] is True
+    added = run(tmp_path, "time.calc", {"action": "add", "value": "2026-01-31",
+                                        "amount": 1, "unit": "months"})
+    assert added["date"] == "2026-02-28" and added["has_time"] is False
+    added_hours = run(tmp_path, "time.calc", {"action": "add",
+        "value": "2026-01-01T00:00:00Z", "amount": 1.5, "unit": "hours"})
+    assert added_hours["iso"] == "2026-01-01T01:30:00+00:00"
+    diff = run(tmp_path, "time.calc", {"action": "diff", "start": "2026-01-01",
+                                       "end": "2026-01-03T12:00:00Z"})
+    assert diff["days"] == 2 and diff["hours"] == 12
+    assert diff["total_hours"] == 60.0 and diff["earlier"] == "start"
+    reverse = run(tmp_path, "time.calc", {"action": "diff", "start": "2026-01-03",
+                                          "end": "2026-01-01"})
+    assert reverse["total_seconds"] < 0 and reverse["earlier"] == "end"
+    formatted = run(tmp_path, "time.calc", {"action": "format",
+        "value": "2026-03-04T05:06:07Z", "format": "%Y/%m/%d %H:%M",
+        "timezone": "+05:30"})
+    assert formatted["formatted"] == "2026/03/04 10:36"
+    converted = run(tmp_path, "time.calc", {"action": "convert",
+        "value": "2026-01-01T00:00:00Z", "timezone": "+02:00"})
+    assert converted["iso"] == "2026-01-01T02:00:00+02:00"
+    assert converted["epoch"] == 1767225600
+    epoch = run(tmp_path, "time.calc", {"value": 0})
+    assert epoch["iso"] == "1970-01-01T00:00:00+00:00"
+    with pytest.raises(ToolError, match="outside the supported range"):
+        run(tmp_path, "time.calc", {"action": "add", "value": "2026-01-01",
+                                     "amount": 10**9, "unit": "years"})
+    with pytest.raises(ToolError, match="outside the supported range"):
+        run(tmp_path, "time.calc", {"action": "add", "value": "2026-01-01",
+                                     "amount": 10**12, "unit": "days"})
+    with pytest.raises(ToolError, match="Unknown timezone"):
+        run(tmp_path, "time.calc", {"value": "2026-01-01", "timezone": "Mars/Olympus"})
+
+
+def test_archive_tools_list_extract_create_with_safety_guards(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    with zipfile.ZipFile(project / "bundle.zip", "w") as archive:
+        archive.writestr("docs/readme.txt", "hello")
+        archive.writestr("docs/notes.txt", "notes")
+    listed = run(tmp_path, "archive.list", {"path": "bundle.zip"})
+    assert listed["format"] == "zip" and listed["count"] == 2
+    assert {item["name"] for item in listed["entries"]} == {
+        "docs/readme.txt", "docs/notes.txt"}
+    dry = execute_ability({"id": "probe", "type": "archive.extract", "config": {}},
+                          {"path": "bundle.zip", "destination": "out"},
+                          {"agent": {"id": "test"}}, tmp_path, dry_run=True,
+                          files_root=project)
+    assert dry["dry_run"] is True and not (project / "out").exists()
+    extracted = run(tmp_path, "archive.extract", {"path": "bundle.zip",
+                                                  "destination": "out"})
+    assert extracted["extracted"] == 2
+    assert (project / "out" / "docs" / "readme.txt").read_text("utf-8") == "hello"
+    with pytest.raises(ToolError, match="already exists"):
+        run(tmp_path, "archive.extract", {"path": "bundle.zip", "destination": "out"})
+    replaced = run(tmp_path, "archive.extract", {"path": "bundle.zip",
+        "destination": "out", "overwrite": True})
+    assert replaced["overwritten"] == 2
+    selected = run(tmp_path, "archive.extract", {"path": "bundle.zip",
+        "destination": "one", "members": ["docs/notes.txt"]})
+    assert selected["files"] == ["one/docs/notes.txt"]
+    selected_json = run(tmp_path, "archive.extract", {"path": "bundle.zip",
+        "destination": "two", "members": '["docs/readme.txt"]'})
+    assert selected_json["files"] == ["two/docs/readme.txt"]
+    created = run(tmp_path, "archive.create", {"path": "made.tar.gz",
+                                                "sources": ["out"]})
+    assert created["format"] == "tar.gz" and created["files"] == 2
+    listed_tar = run(tmp_path, "archive.list", {"path": "made.tar.gz"})
+    assert listed_tar["format"] == "tar.gz" and listed_tar["count"] >= 2
+    with pytest.raises(ToolError, match="already exists"):
+        run(tmp_path, "archive.create", {"path": "made.tar.gz", "sources": ["out"]})
+
+    with zipfile.ZipFile(project / "evil.zip", "w") as archive:
+        archive.writestr("../evil.txt", "bad")
+    flagged = run(tmp_path, "archive.list", {"path": "evil.zip"})
+    assert flagged["entries"][0]["unsafe"] is True
+    with pytest.raises(ToolError, match="escapes"):
+        run(tmp_path, "archive.extract", {"path": "evil.zip", "destination": "evil-out"})
+    assert not (project / "evil.txt").exists() and not (tmp_path / "evil.txt").exists()
+
+    with zipfile.ZipFile(project / "links.zip", "w") as archive:
+        info = zipfile.ZipInfo("link")
+        info.external_attr = (0o120777 << 16)
+        archive.writestr(info, "/etc/passwd")
+        archive.writestr("safe.txt", "ok")
+    links = run(tmp_path, "archive.extract", {"path": "links.zip",
+                                              "destination": "links-out"})
+    assert links["files"] == ["links-out/safe.txt"]
+    assert links["skipped"][0]["reason"] == "symlink"
+    if os.name != "nt":
+        (project / "real.txt").write_text("real\n", encoding="utf-8")
+        (project / "link-source.txt").symlink_to(project / "real.txt")
+        with pytest.raises(ToolError, match="symlink"):
+            run(tmp_path, "archive.create", {"path": "linked.zip",
+                                              "sources": ["link-source.txt"]})
+
+
+def test_file_search_returns_context_and_file_summary(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "one.txt").write_text("first\nneedle here\nthird\n", encoding="utf-8")
+    (project / "two.txt").write_text("needle again\n", encoding="utf-8")
+    result = run(tmp_path, "file.search", {"query": "needle", "regex": False,
+                                            "context": 1, "files_only": True})
+    assert result["files_only"] is True and result["file_count"] == 2
+    assert result["files"] == [{"path": "one.txt", "matches": 1},
+                               {"path": "two.txt", "matches": 1}]
+    match = next(item for item in result["matches"] if item["path"] == "one.txt")
+    assert match["before"] == [{"line": 1, "text": "first"}]
+    assert match["after"] == [{"line": 3, "text": "third"}]
+
+
+def test_git_inspect_show_and_branches_are_read_only(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    git = shutil.which("git")
+    subprocess.run([git, "init", "-q"], cwd=project, check=True)
+    subprocess.run([git, "config", "user.email", "test@example.com"], cwd=project, check=True)
+    subprocess.run([git, "config", "user.name", "Test"], cwd=project, check=True)
+    (project / "a.txt").write_text("one\n", encoding="utf-8")
+    subprocess.run([git, "add", "a.txt"], cwd=project, check=True)
+    subprocess.run([git, "commit", "-qm", "first commit"], cwd=project, check=True)
+    shown = run(tmp_path, "git.inspect", {"action": "show", "ref": "HEAD"})
+    assert shown["action"] == "show" and "first commit" in shown["text"]
+    assert "+one" in shown["text"]
+    branches = run(tmp_path, "git.inspect", {"action": "branches"})
+    assert branches["action"] == "branches" and branches["count"] == 1
+    assert branches["branches"][0]["current"] is True
+    assert branches["branches"][0]["hash"]
+    with pytest.raises(ToolError, match="valid commit ref"):
+        run(tmp_path, "git.inspect", {"action": "show", "ref": "--help"})
+
+
+def test_tool_write_targets_plans_multi_file_patches_and_moves():
+    diff = ("--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+b\n"
+            "--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-c\n+d\n")
+    assert tool_write_targets("file.patch", {"diff": diff}) == ["a.txt", "b.txt"]
+    assert tool_write_targets("file.patch", {"path": "one.py", "edits": []}) == ["one.py"]
+    assert tool_write_targets("file.move", {"from": "a", "to": "b"}) == ["a", "b"]
+    assert tool_write_targets("file.copy", {"from": "a", "to": "b"}) == ["b"]
+    assert tool_write_targets("archive.extract", {"path": "bundle.tar.gz"}) == ["bundle"]
+    assert tool_write_targets("csv.write", {"path": "data.csv"}) == ["data.csv"]

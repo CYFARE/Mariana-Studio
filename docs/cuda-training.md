@@ -17,6 +17,7 @@ CUDA features are deliberately not used.
 | Stage | CUDA implementation |
 | --- | --- |
 | Corpus chunks | `uint8` rows, pinned batches, non-blocking host-to-device copy. Batch corruption and every attention mask are built with tensor ops on the training device. |
+| Conditioning | The time MLP runs over the `n_time_buckets` table and each block projects that small table once per forward, then embeds it by `times`. Token-sized `dim -> 6*dim` adaLN GEMMs (and their backward) become a tiny GEMM plus lookup; bucket 0 stays the exact zero identity. |
 | Matmuls | bf16 autocast (fp16 with `GradScaler` only when bf16 is unavailable), TF32 for the remaining fp32 work. |
 | Norm / activations | Native fused `F.rms_norm`; `addcmul` for adaLN modulation and residual gating. The SwiGLU product uses a fused Triton kernel on CUDA tiles above 32k elements (one pass instead of silu + multiply, and one backward pass for both input gradients); smaller tiles and every non-CUDA path use the in-place eager form. |
 | RoPE | Cosine/sine tables computed once per forward and shared by Q, K and every block. The rotation uses a fused Triton kernel on CUDA (at least 4k elements) and a complex64 multiply on CPU fp32; both replace four strided elementwise passes with one. |
@@ -25,7 +26,7 @@ CUDA features are deliberately not used.
 | Losses | Fixed-shape cross-entropies and masked reductions; detached metrics accumulate on device and synchronise once per logging interval. |
 | Optimiser | Fused AdamW on CUDA, `set_to_none=True` gradient reset, one non-finite-gradient read per optimiser step. |
 | MoE | Optional grouped CUDA AMP GEMMs with fused gate/up projections; reference kernels on CPU/fp32. `torch.compile` graph-breaks the grouped FFN so its custom autograd stays eager while the rest of the model compiles. |
-| Compilation | `torch.compile` on CUDA for long dense runs (see below). |
+| Compilation | `torch.compile` on CUDA for long dense runs (see below). Dense Sprint-DRV compiles corruption, mask construction, forward and losses as one graph; latent/SAINT, MoE, CF-LoopT and Flex compile the model. |
 
 `--flex` is available, but FlexAttention is only selected together with
 `torch.compile`. Without compilation PyTorch uses an unfused reference
@@ -38,7 +39,7 @@ prints the reason.
 | Situation | Behaviour |
 | --- | --- |
 | `python mariana.py train --device cuda` | CUDA selected; bf16 autocast; TF32/high fp32 policy; fused SDPA backends enabled; fused AdamW. |
-| Dense or latent/SAINT CUDA run of 1000+ optimiser steps | `torch.compile` is enabled automatically. `--compile` forces it, `--no-compile` forces eager. |
+| Dense or latent/SAINT CUDA run of 1000+ optimiser steps | `torch.compile` is enabled automatically. `--compile` forces it, `--no-compile` forces eager. Dense Sprint-DRV compiles the whole objective (corruption, masks, forward, losses) with the annealing threshold passed as a device scalar so the graph's guards stay stable; latent/SAINT compiles the model. |
 | Sparse-MoE run (with or without SAINT) | Auto-compilation is off. Explicit `--compile` graph-breaks the grouped FFN, and the net gain is architecture-dependent: faster on a separate shallow 3-block profile (140.2 vs 156.4 ms/step) but slower on the default deep MoE+SAINT profile (292.2 vs 273.3 ms/step). |
 | Short CUDA run (< 1000 steps) | Eager by default; compilation startup is not amortised. |
 | `--flex` | Requires `--compile` and a head size of at least 16; otherwise SDPA masks are used with an explanatory message. |
@@ -95,15 +96,19 @@ after the audit; a cooler run measured eager `fast` at 31.25 ms.
 
 | Configuration | ms/step | byte-tokens/s | Peak CUDA memory |
 | --- | ---: | ---: | ---: |
-| Legacy two-pass, eager | 66.3 | 61,799 | 1,660 MiB |
-| Sprint-DRV, eager | 33.1 | 123,698 | 909 MiB |
-| Legacy, `--compile` | 42.4 | 96,537 | 1,239 MiB |
-| Sprint-DRV, `--compile` | 21.2 | 193,543 | 675 MiB |
+| Legacy two-pass, eager | 55.05 | 74,409 | 1,530 MiB |
+| Sprint-DRV, eager | 28.29 | 144,800 | 828 MiB |
+| Legacy, `--compile` | 37.11 | 110,375 | 1,127 MiB |
+| Sprint-DRV, `--compile` | 17.56 | 233,248 | 620 MiB |
 
-Compilation is therefore about **1.56×** the eager step for both objectives:
-3.2× for legacy and 6.4× for Sprint-DRV versus the original pre-Sprint trainer
-reported in [fast-training.md](fast-training.md), while using about **25% less
-peak memory**.
+The first audit on the same GPU reported 42.4 ms/step legacy and 21.2 ms/step
+Sprint-DRV with `--compile`; the current numbers include bucket-addressed adaLN
+conditioning and, for dense Sprint-DRV, a single compiled objective that also
+traces corruption, masks and losses. Compilation is now about **1.48×** the
+eager legacy step and **1.61×** Sprint-DRV; versus the original pre-Sprint
+trainer reported in [fast-training.md](fast-training.md), compiled Sprint-DRV is
+about **7.8×** the throughput (legacy compiled about 3.7×), with roughly **60%
+less peak memory** than the original trainer.
 
 For latent/SAINT, the reproducible `--latent` benchmark profile (`dim 128`,
 context 128, batch 8, 4 thoughts, 2 continuous slots, 1 refinement) measured

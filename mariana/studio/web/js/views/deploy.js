@@ -45,8 +45,11 @@
         : " · not exportable";
       select.append(h("option", { value: checkpoint.id, text: `${checkpoint.name}${suffix}`, disabled: !checkpoint.exportable }));
     }
-    const values = Array.from(select.options).filter(option => !option.disabled).map(option => option.value);
-    if (previous && values.includes(previous)) select.value = previous;
+    let restored = false;
+    for (const option of select.options) {
+      if (!option.disabled && previous && option.value === previous) { restored = true; break; }
+    }
+    if (restored) select.value = previous;
     const checkpoint = state.checkpoints.find(item => item.id === select.value);
     $("deploy-export").disabled = !checkpoint || !checkpoint.exportable;
     if (checkpoint && !$("deploy-name").value) $("deploy-name").value = checkpoint.name.replace(/\.pt$/i, "");

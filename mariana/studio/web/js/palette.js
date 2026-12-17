@@ -8,6 +8,8 @@
   let selected = 0;
 
   function add(command) {
+    command._label = String(command.label || "").toLowerCase();
+    command._search = `${command.label || ""} ${command.keywords || ""} ${command.hint || ""}`.toLowerCase();
     commands.push(command);
   }
 
@@ -28,28 +30,38 @@
     add({ label: "Show background jobs", hint: "Action", glyph: "jobs", action: () => $("jobs-button").click() });
   }
 
-  function score(command, query) {
-    const text = `${command.label} ${command.keywords || ""} ${command.hint || ""}`.toLowerCase();
+  function score(command, query, words) {
     if (!query) return 1;
-    if (command.label.toLowerCase().startsWith(query)) return 5;
-    if (command.label.toLowerCase().includes(query)) return 3;
-    return query.split(/\s+/).every(word => text.includes(word)) ? 1 : 0;
+    if (command._label.startsWith(query)) return 5;
+    if (command._label.includes(query)) return 3;
+    for (const word of words) if (!command._search.includes(word)) return 0;
+    return 1;
   }
 
   function render() {
     const query = $("palette-input").value.trim().toLowerCase();
+    const words = query ? query.split(/\s+/) : [];
     /* Keep the resting state short: workspaces and actions.  Models join only
        once the person types, so opening the palette never scrolls a catalogue. */
     const extra = query
-      ? Studio.models.list.filter(model => model.capabilities && model.capabilities.chat).map(model => ({
-        label: model.name, hint: `Chat · ${model.source_label}`, glyph: "chat",
-        keywords: `${model.id} ${model.kind}`,
-        action: () => Studio.views.go("chat", { model: model.id, new: "1" }),
-      })).slice(0, 8)
+      ? Studio.models.chat().slice(0, 8).map(model => {
+        const command = {
+          label: model.name, hint: `Chat · ${model.source_label}`, glyph: "chat",
+          keywords: `${model.id} ${model.kind}`,
+          action: () => Studio.views.go("chat", { model: model.id, new: "1" }),
+        };
+        command._label = String(command.label || "").toLowerCase();
+        command._search = `${command.label || ""} ${command.keywords || ""} ${command.hint || ""}`.toLowerCase();
+        return command;
+      })
       : [];
-    filtered = commands.filter(command => !command.when || command.when()).concat(extra).map(command => ({ command, value: score(command, query) }))
-      .filter(item => item.value > 0).sort((a, b) => b.value - a.value)
-      .slice(0, 30).map(item => item.command);
+    const scored = [];
+    for (const command of commands.concat(extra)) {
+      if (command.when && !command.when()) continue;
+      const value = score(command, query, words);
+      if (value > 0) scored.push({ command, value });
+    }
+    filtered = scored.sort((a, b) => b.value - a.value).slice(0, 30).map(item => item.command);
     selected = Math.max(0, Math.min(selected, filtered.length - 1));
     const list = Studio.ui.render($("palette-list"));
     $("palette-status").textContent = filtered.length

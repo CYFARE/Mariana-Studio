@@ -7,6 +7,7 @@ import re
 import threading
 from pathlib import Path
 
+from ..agents.envguard import is_secret_name
 from ..agents.permissions import MODES as PERMISSION_MODES
 from ..agents.permissions import argv_rule_problem
 from ..workspace import read_json, settings_path, write_json
@@ -503,6 +504,12 @@ _SECRET_CONFIG_KEYS = frozenset({
     "token", "bot_token", "webhook_url", "url", "secret", "password", "api_key",
     "authorization", "headers", "client_secret", "signing_secret",
 })
+
+
+def _secret_config_key(name) -> bool:
+    """Whether a notification config key must be write-only."""
+    key = str(name or "").strip().lower()
+    return key in _SECRET_CONFIG_KEYS or is_secret_name(key)
 _SECTION_MERGE_KEYS = ("appearance", "workbench", "team", "access_control", "tool_rag",
                        "approvals", "model_failover", "notifications", "traffic",
                        "side_questions", "lessons", "llm_telemetry", "sandbox",
@@ -864,7 +871,7 @@ def redact(settings: dict) -> dict:
                     continue
                 config = channel["config"]
                 for key in list(config):
-                    if str(key).lower() in _SECRET_CONFIG_KEYS:
+                    if _secret_config_key(key):
                         present = bool(config.pop(key))
                         channel[f"has_{str(key).lower()}"] = present
         bridge = notifications.get("telegram_bridge")
@@ -1060,10 +1067,10 @@ class SettingsStore:
                                 old_config = old.get("config") if isinstance(
                                     old.get("config"), dict) else {}
                                 config = dict(entry["config"])
-                                for secret_key in _SECRET_CONFIG_KEYS:
-                                    if not str(config.get(secret_key) or "").strip():
-                                        if secret_key in old_config:
-                                            config[secret_key] = old_config[secret_key]
+                                for secret_key, old_value in old_config.items():
+                                    if _secret_config_key(secret_key) \
+                                            and not str(config.get(secret_key) or "").strip():
+                                        config[secret_key] = old_value
                                 entry = {**entry, "config": config}
                             entry = {key: value for key, value in entry.items()
                                      if not str(key).startswith("has_")}

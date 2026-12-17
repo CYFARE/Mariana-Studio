@@ -23,7 +23,8 @@
     const currentMode = () => document.documentElement.dataset.themeMode || "system";
     const resolved = mode => mode === "system"
       ? (media && media.matches ? "dark" : "light") : mode;
-    const entry = mode => modes.find(item => item.id === mode) || modes[0];
+    const byId = new Map(modes.map(item => [item.id, item]));
+    const entry = mode => byId.get(mode) || modes[0];
     const apply = (mode, announce = true) => {
       const next = resolved(mode);
       document.documentElement.dataset.theme = next;

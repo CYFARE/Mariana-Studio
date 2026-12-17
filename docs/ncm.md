@@ -118,13 +118,28 @@ position equally and `alpha=1` weights every level equally.
 - **Higher-throughput training:** frozen upsampling is grouped across levels,
   code losses and corruption are vectorized, full prompt batches share broadcast
   attention masks, and code-only encoding avoids unused reconstruction metrics.
-  Blocks use the shared fused SwiGLU kernel when it is available. Optional
-  `torch.compile` fuses the remaining generator forward/backward path; `--flex`
-  additionally skips cross-level attention blocks with dynamic padding handled
-  exactly by a score modifier. On the reference RTX 4060 laptop with torch 2.15,
-  `--flex` measured slower than the dense SDPA mask for the default 128-byte
-  ladder, with or without `--compile`; benchmark it on your build before keeping
-  it on a long run.
+  The block-diagonal hierarchy attention runs the prompt and each active level
+  as independent SDPA segments instead of one dense quadratic mask, and splits
+  Q/K/V with `torch.split` so backward concatenates segment gradients once
+  rather than zero-filling the full sequence per slice. RoPE tables are computed
+  once per forward and shared by every block; training paths avoid host
+  synchronizations (a Python update counter and scatter-add histograms replace
+  CUDA `bincount`/buffer reads, padding hints are derived on the CPU batch, and
+  truncated rows use one index list instead of repeated boolean-index
+  `nonzero`), nested reconstruction reuses one full cross-entropy pass, robust
+  corruption is vectorized across levels, final-latent reconstruction skips the
+  prefix stack and cumsum, grouped refiner weights are cached while the frozen
+  tokenizer is unchanged, and RMSNorm reuses its autocast weight cast under
+  no-grad. Blocks use the shared fused SwiGLU kernel when it is available.
+  Optional `torch.compile` fuses the remaining generator forward/backward path;
+  `--flex` additionally skips cross-level attention blocks with dynamic padding
+  handled exactly by a score modifier. On the reference RTX 4060 laptop with
+  torch 2.15, CUDA bf16 AMP, batch 32 and the default 128-byte ladder (two
+  alternating rounds), tokenizer step time measured 50.8–53.7→36.6–46.1 ms,
+  generator step time 207.3–224.2→179.9–189.8 ms at the default self-condition
+  0.5 / prompt-dropout 0.1 (165.8–181.9→139.0–148.2 ms with self-conditioning
+  off), and cached greedy generation 62.2–66.6→58.8–59.9 ms. `--flex` remains
+  opt-in; benchmark it on your build before keeping it on a long run.
 - **Sampled level training:** levels are independent under the block-diagonal
   hierarchy mask, so `--sample-levels N` packs N uniformly sampled levels into
   one forward pass and skips the rest. The loss rescales the sampled terms by

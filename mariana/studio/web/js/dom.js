@@ -12,15 +12,38 @@
     "indeterminate", "colSpan", "width", "height",
   ]);
 
+  const APPEND_BATCH_SIZE = 128;
   const $ = id => document.getElementById(id);
   const $$ = (selector, root) => Array.from((root || document).querySelectorAll(selector));
 
-  function append(parent, children) {
-    for (const child of children) {
+  function flush(parent, children) {
+    parent.append(...children);
+    children.length = 0;
+  }
+
+  function collectChildren(parent, children, batch) {
+    for (let index = 0; index < children.length; index++) {
+      const child = children[index];
       if (child === null || child === undefined || child === false || child === "") continue;
-      if (Array.isArray(child)) append(parent, child);
-      else parent.append(child instanceof Node ? child : document.createTextNode(String(child)));
+      if (Array.isArray(child)) collectChildren(parent, child, batch);
+      else {
+        batch.push(typeof child === "string" ? child : child instanceof Node ? child : String(child));
+        if (batch.length === APPEND_BATCH_SIZE) flush(parent, batch);
+      }
     }
+  }
+
+  function append(parent, children) {
+    if (children.length === 0) return parent;
+    if (children.length === 1 && !Array.isArray(children[0])) {
+      const child = children[0];
+      if (child === null || child === undefined || child === false || child === "") return parent;
+      parent.append(typeof child === "string" ? child : child instanceof Node ? child : String(child));
+      return parent;
+    }
+    const batch = [];
+    collectChildren(parent, children, batch);
+    if (batch.length) flush(parent, batch);
     return parent;
   }
 
@@ -32,36 +55,51 @@
   function h(tag, attributes, ...children) {
     const element = document.createElement(tag);
     if (attributes) {
-      for (const key of Object.keys(attributes)) {
+      const keys = Object.keys(attributes);
+      for (let index = 0; index < keys.length; index++) {
+        const key = keys[index];
         const value = attributes[key];
         if (value === null || value === undefined || value === false) continue;
         if (key === "class") element.className = value;
         else if (key === "text") element.textContent = value;
         else if (key === "dataset") Object.assign(element.dataset, value);
         else if (key === "style") setStyle(element, value);
-        else if (key.startsWith("on") && typeof value === "function") element.addEventListener(key.slice(2), value);
+        else if (typeof value === "function" && key.startsWith("on")) element.addEventListener(key.slice(2), value);
         else if (PROPERTIES.has(key)) element[key] = value;
         else element.setAttribute(key, value === true ? "" : String(value));
       }
     }
-    return append(element, children);
+    return children.length ? append(element, children) : element;
   }
 
   /* Styles are set through the CSSOM: the page's CSP forbids style="" attributes. */
   function setStyle(element, styles) {
-    for (const [name, value] of Object.entries(styles || {})) {
-      if (name.startsWith("--")) element.style.setProperty(name, value);
-      else element.style[name] = value;
+    if (!styles) return;
+    const style = element.style;
+    const names = Object.keys(styles);
+    for (let index = 0; index < names.length; index++) {
+      const name = names[index];
+      if (name.startsWith("--")) style.setProperty(name, styles[name]);
+      else style[name] = styles[name];
     }
   }
 
+  const icons = new Map();
+
   function icon(name, className) {
+    const key = `${name}\u0000${className || ""}`;
+    const cached = icons.get(key);
+    if (cached && typeof cached.cloneNode === "function") return cached.cloneNode(true);
     const svg = document.createElementNS(SVG_NS, "svg");
     svg.setAttribute("class", className ? `icon ${className}` : "icon");
     svg.setAttribute("aria-hidden", "true");
     const use = document.createElementNS(SVG_NS, "use");
     use.setAttribute("href", `#i-${name}`);
     svg.append(use);
+    if (typeof svg.cloneNode === "function") {
+      if (icons.size >= 128) icons.clear();
+      icons.set(key, svg.cloneNode(true));
+    }
     return svg;
   }
 

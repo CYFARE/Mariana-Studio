@@ -1,4 +1,4 @@
-"""Agent Management Language (AML) v1.25.
+"""Agent Management Language (AML) v1.27.
 
 AML is a portable JSON (or YAML, when PyYAML is available) document that
 describes an agent as a directed flowchart plus abilities, schedules and run
@@ -18,15 +18,17 @@ import math
 import os
 import re
 import time
+from functools import lru_cache
 from datetime import datetime, timedelta
 
 from .schema import schema_errors, validate_value
 from .web_search import search_source_options
 
-AML_VERSION = "1.25"
+AML_VERSION = "1.27"
 SUPPORTED_VERSIONS = ("1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7", "1.8",
                       "1.9", "1.10", "1.11", "1.12", "1.13", "1.14", "1.15", "1.16", "1.17",
-                      "1.18", "1.19", "1.20", "1.21", "1.22", "1.23", "1.24", "1.25")
+                      "1.18", "1.19", "1.20", "1.21", "1.22", "1.23", "1.24", "1.25", "1.26",
+                      "1.27")
 AUTONOMOUS_MAX_ITERATIONS = 100_000
 AUTONOMOUS_MAX_SECONDS = 7 * 24 * 3600
 # The leader may plan a large team, but the runtime still governs how many model
@@ -35,6 +37,7 @@ AUTONOMOUS_MAX_SECONDS = 7 * 24 * 3600
 MAX_SWARM_AGENTS = 64
 DEFAULT_SWARM_AGENTS = 16
 MAX_DOCUMENT_BYTES = 1_000_000
+_SLUG = re.compile(r"[^a-z0-9]+")
 
 FIELD_TYPES = (
     "text", "template", "expression", "number", "select", "boolean", "json",
@@ -366,17 +369,24 @@ ABILITY_TYPES = {
         "label": "Web search", "icon": "⌕",
         "description": ("Search the public web, news, papers and developer sources in one call "
                         "and return merged, deduplicated results with titles, links, "
-                        "snippets, sources and dates. A provider registry covers general web "
-                        "search (Bing, DuckDuckGo, Mojeek, Wikipedia, Hacker News), developer "
-                        "and reference sources (GitHub, Stack Overflow, Reddit), academic "
-                        "indexes (arXiv, Crossref, OpenAlex, PubMed, Semantic Scholar), "
-                        "world/India/technology/science/business/sports RSS feeds and a custom "
-                        "RSS/Atom URL. Choose providers or groups with source, merge web and "
-                        "news with scope, and fall back per family on failure."),
+                        "snippets, sources, dates and relevance scores. A provider registry "
+                        "covers general web search (Bing, DuckDuckGo, Mojeek, Wikipedia, "
+                        "Hacker News), developer and reference sources (GitHub, Stack "
+                        "Overflow, Reddit), academic indexes (arXiv, Crossref, OpenAlex, "
+                        "PubMed, Semantic Scholar), world/India/technology/science/business/"
+                        "sports RSS feeds and a custom RSS/Atom URL. Choose providers or "
+                        "groups with source, merge web and news with scope, and fall back per "
+                        "family on failure. Filter by domain, exact date, date range or "
+                        "recency, rank by relevance or newest, page with offset, cap results "
+                        "per domain, and optionally read the readable text of the top results."),
         "danger": False,
         "config": {"query": "", "url": "", "source": "auto", "scope": "auto",
                    "region": "IN", "language": "en", "limit": 10, "date": "",
-                   "include_summary": True, "timeout": 15, "allow_private": False},
+                   "domains": "", "exclude_domains": "", "since": "", "until": "",
+                   "recency": "", "offset": 0, "sort": "provider",
+                   "max_per_domain": 0, "fetch_pages": 0,
+                   "max_page_chars": 4_000, "include_summary": True, "timeout": 15,
+                   "allow_private": False},
         "params": [
             {"key": "query", "label": "Search query", "type": "template", "rows": 1,
              "help": "What to search for; combine words and dates or a site name for precision."},
@@ -395,8 +405,31 @@ ABILITY_TYPES = {
             {"key": "language", "label": "Language", "type": "text",
              "help": "Language code such as en or hi; selects the Wikipedia edition too."},
             {"key": "limit", "label": "Results", "type": "number", "min": 1, "max": 50},
+            {"key": "offset", "label": "Skip results", "type": "number",
+             "min": 0, "max": 1_000, "step": 1},
             {"key": "date", "label": "Only this date", "type": "text",
              "help": "YYYY-MM-DD. If no item matches, the newest items are returned with a note."},
+            {"key": "since", "label": "From date", "type": "text",
+             "help": "YYYY-MM-DD inclusive lower bound. If nothing matches, the newest dated items are returned with a note."},
+            {"key": "until", "label": "To date", "type": "text",
+             "help": "YYYY-MM-DD inclusive upper bound."},
+            {"key": "recency", "label": "Recency", "type": "text",
+             "help": "Duration such as 24h, 7d, 2w, 1m or 1y, or today/week/month/year; sets the earliest date."},
+            {"key": "domains", "label": "Include domains", "type": "text",
+             "help": "Comma-separated host names such as wikipedia.org, arxiv.org; subdomains match."},
+            {"key": "exclude_domains", "label": "Exclude domains", "type": "text",
+             "help": "Comma-separated host names to drop from results."},
+            {"key": "sort", "label": "Sort results", "type": "select",
+             "options": [["provider", "Provider order (default)"],
+                         ["relevance", "Relevance score"], ["newest", "Newest first"]]},
+            {"key": "max_per_domain", "label": "Maximum per domain", "type": "number",
+             "min": 0, "max": 50, "step": 1,
+             "help": "0 keeps every result; otherwise cap results from each host."},
+            {"key": "fetch_pages", "label": "Read top pages", "type": "number",
+             "min": 0, "max": 5, "step": 1,
+             "help": "0 is off; otherwise read readable text for up to this many top results through the guarded HTTP fetcher."},
+            {"key": "max_page_chars", "label": "Page text characters", "type": "number",
+             "min": 200, "max": 20_000, "step": 200},
             {"key": "include_summary", "label": "Include snippets", "type": "boolean",
              "help": "Off returns only titles, links, sources and dates to save tokens."},
             {"key": "timeout", "label": "Timeout per provider (seconds)", "type": "number",
@@ -858,6 +891,11 @@ ABILITY_TYPES = {
                      "Empty searches every text file."},
             {"key": "max_results", "label": "Maximum matches", "type": "number",
              "min": 1, "max": 500, "step": 1},
+            {"key": "context", "label": "Context lines", "type": "number",
+             "min": 0, "max": 5, "step": 1,
+             "help": "Include up to this many lines before and after each match."},
+            {"key": "files_only", "label": "Summarise by file", "type": "boolean",
+             "help": "Also return unique files with match counts in files."},
         ],
     },
     "file.tree": {
@@ -877,6 +915,222 @@ ABILITY_TYPES = {
         "description": "Delete a sandbox file. The IDE snapshots it first.",
         "danger": True, "config": {},
         "params": [{"key": "path", "label": "Path", "type": "template", "rows": 1}],
+    },
+    "file.patch": {
+        "label": "Apply a patch", "icon": "🩹",
+        "description": ("Apply a unified diff or an ordered list of exact edits to one or "
+                        "more sandbox files atomically. A hunk that does not match the "
+                        "current file is refused with the expected and actual line."),
+        "danger": False, "config": {},
+        "params": [
+            {"key": "diff", "label": "Unified diff", "type": "text", "rows": 8,
+             "help": "A unified diff with ---/+++ headers and @@ hunks; may cover several files."},
+            {"key": "path", "label": "File path (edits mode)", "type": "template",
+             "rows": 1},
+            {"key": "edits", "label": "Edits", "type": "json", "rows": 4,
+             "help": "A JSON list of {old, new, replace_all?} objects applied in order to path."},
+            {"key": "expected_sha256", "label": "Expected SHA-256", "type": "text",
+             "help": "Optional single-file hash from file.read; a mismatch refuses the patch."},
+        ],
+    },
+    "file.move": {
+        "label": "Move or rename", "icon": "➦",
+        "description": ("Move or rename a file or folder inside the sandbox. Refuses "
+                        "symlink sources and overwrites nothing unless overwrite is true."),
+        "danger": True, "config": {"overwrite": False},
+        "params": [
+            {"key": "from", "label": "Source path", "type": "template", "rows": 1},
+            {"key": "to", "label": "Destination path", "type": "template", "rows": 1},
+            {"key": "overwrite", "label": "Replace an existing file", "type": "boolean"},
+        ],
+    },
+    "file.copy": {
+        "label": "Copy file or folder", "icon": "⧉",
+        "description": ("Copy a file or folder inside the sandbox with bounded recursion; "
+                        "symlinks are skipped and existing files need overwrite."),
+        "danger": False, "config": {"overwrite": False},
+        "params": [
+            {"key": "from", "label": "Source path", "type": "template", "rows": 1},
+            {"key": "to", "label": "Destination path", "type": "template", "rows": 1},
+            {"key": "overwrite", "label": "Replace an existing file", "type": "boolean"},
+        ],
+    },
+    "text.diff": {
+        "label": "Compare text", "icon": "⇄",
+        "description": ("Compare two sandbox files or two text strings and return a unified "
+                        "diff, similarity and added/removed line counts."),
+        "danger": False,
+        "config": {"context": 3, "ignore_whitespace": False, "max_chars": 20000},
+        "params": [
+            {"key": "left", "label": "Left file", "type": "template", "rows": 1},
+            {"key": "right", "label": "Right file", "type": "template", "rows": 1},
+            {"key": "left_text", "label": "Left text", "type": "text", "rows": 3},
+            {"key": "right_text", "label": "Right text", "type": "text", "rows": 3},
+            {"key": "context", "label": "Context lines", "type": "number",
+             "min": 0, "max": 10, "step": 1},
+            {"key": "ignore_whitespace", "label": "Ignore whitespace", "type": "boolean"},
+            {"key": "max_chars", "label": "Maximum diff characters", "type": "number",
+             "min": 500, "max": 40000, "step": 500},
+        ],
+    },
+    "json.query": {
+        "label": "Query JSON", "icon": "❮❯",
+        "description": ("Query JSON or JSON Lines from a sandbox file or inline data with a "
+                        "bounded path language: keys, indices, wildcards, slices, recursive "
+                        "descent, filters and JSON Pointer."),
+        "danger": False,
+        "config": {"query": "$", "format": "auto", "limit": 100, "max_chars": 20000},
+        "params": [
+            {"key": "path", "label": "JSON file", "type": "template", "rows": 1},
+            {"key": "data", "label": "Inline JSON", "type": "json", "rows": 3,
+             "help": "JSON value or JSON string; used instead of path."},
+            {"key": "query", "label": "Path expression", "type": "template", "rows": 1,
+             "help": "For example $.items[*].name, $..id, $[1:3], "
+                     "$[?(@.status == \"open\")] or /a/b/0."},
+            {"key": "format", "label": "Input format", "type": "select",
+             "options": [["auto", "Auto"], ["json", "JSON"], ["jsonl", "JSON Lines"]]},
+            {"key": "limit", "label": "Maximum matches", "type": "number",
+             "min": 1, "max": 5000, "step": 1},
+            {"key": "max_chars", "label": "Maximum characters per value", "type": "number",
+             "min": 200, "max": 40000, "step": 200},
+        ],
+    },
+    "json.validate": {
+        "label": "Validate JSON", "icon": "✓",
+        "description": ("Validate JSON or JSON Lines (file or inline) against the bounded "
+                        "JSON Schema subset and return precise path errors."),
+        "danger": False, "config": {"format": "auto", "max_errors": 50},
+        "params": [
+            {"key": "path", "label": "JSON file", "type": "template", "rows": 1},
+            {"key": "data", "label": "Inline JSON", "type": "json", "rows": 3},
+            {"key": "schema", "label": "Schema", "type": "json", "rows": 4},
+            {"key": "schema_path", "label": "Schema file", "type": "template", "rows": 1},
+            {"key": "format", "label": "Input format", "type": "select",
+             "options": [["auto", "Auto"], ["json", "JSON"], ["jsonl", "JSON Lines"]]},
+            {"key": "max_errors", "label": "Maximum errors", "type": "number",
+             "min": 1, "max": 50, "step": 1},
+        ],
+    },
+    "csv.write": {
+        "label": "Write CSV / TSV", "icon": "▤",
+        "description": ("Write or append CSV/TSV rows to a sandbox file atomically, with "
+                        "stable columns and an optional expected hash."),
+        "danger": False,
+        "config": {"delimiter": "", "header": True, "append": False},
+        "params": [
+            {"key": "path", "label": "Path", "type": "template", "rows": 1},
+            {"key": "rows", "label": "Rows", "type": "json", "rows": 4,
+             "help": "A JSON list of objects or lists of values."},
+            {"key": "columns", "label": "Columns", "type": "json", "rows": 2,
+             "help": "Optional list of column names for order, selection or append matching."},
+            {"key": "delimiter", "label": "Delimiter", "type": "text",
+             "help": "Leave empty to detect from the file name; use \\t for tabs."},
+            {"key": "header", "label": "Write a header row", "type": "boolean"},
+            {"key": "append", "label": "Append to the existing file", "type": "boolean"},
+            {"key": "expected_sha256", "label": "Expected SHA-256", "type": "text",
+             "help": "Optional file.read hash; a mismatch refuses the write."},
+        ],
+    },
+    "code.symbols": {
+        "label": "Search symbols", "icon": "ƒ",
+        "description": ("Find symbol definitions (Python AST and bounded patterns for other "
+                        "languages) or references across files in the sandbox."),
+        "danger": False,
+        "config": {"mode": "definitions", "kind": "", "exact": False, "regex": False,
+                   "case_sensitive": False, "max_results": 100},
+        "params": [
+            {"key": "query", "label": "Symbol name or pattern", "type": "template",
+             "rows": 1},
+            {"key": "path", "label": "File or folder", "type": "text",
+             "help": "Relative to the sandbox; empty searches the whole workspace."},
+            {"key": "mode", "label": "Mode", "type": "select",
+             "options": [["definitions", "Definitions"], ["references", "References"]]},
+            {"key": "kind", "label": "Symbol kind", "type": "text",
+             "help": "Optional filter such as function, class, method or type."},
+            {"key": "exact", "label": "Exact name match", "type": "boolean"},
+            {"key": "regex", "label": "Treat query as a regular expression", "type": "boolean"},
+            {"key": "case_sensitive", "label": "Match case", "type": "boolean"},
+            {"key": "max_results", "label": "Maximum results", "type": "number",
+             "min": 1, "max": 300, "step": 1},
+        ],
+    },
+    "time.calc": {
+        "label": "Date and time", "icon": "◷",
+        "description": ("Parse ISO-8601 dates and timestamps, add durations, compare two "
+                        "dates, convert timezones and format. Naive values are UTC unless "
+                        "timezone is set."),
+        "danger": False,
+        "config": {"action": "parse", "unit": "days", "timezone": ""},
+        "params": [
+            {"key": "action", "label": "Action", "type": "select",
+             "options": [["parse", "Parse"], ["add", "Add duration"],
+                         ["diff", "Difference"], ["format", "Format"],
+                         ["convert", "Convert timezone"]]},
+            {"key": "value", "label": "Date, time or timestamp", "type": "template",
+             "rows": 1},
+            {"key": "start", "label": "Start (diff)", "type": "template", "rows": 1},
+            {"key": "end", "label": "End (diff)", "type": "template", "rows": 1},
+            {"key": "amount", "label": "Amount", "type": "number"},
+            {"key": "unit", "label": "Unit", "type": "select",
+             "options": [["seconds", "Seconds"], ["minutes", "Minutes"],
+                         ["hours", "Hours"], ["days", "Days"], ["weeks", "Weeks"],
+                         ["months", "Months"], ["years", "Years"]]},
+            {"key": "timezone", "label": "Timezone", "type": "text",
+             "help": "IANA name such as UTC, Asia/Kolkata or Europe/London, or +05:30."},
+            {"key": "format", "label": "Format string", "type": "text",
+             "help": "strftime pattern for action=format, for example %Y-%m-%d %H:%M."},
+        ],
+    },
+    "archive.list": {
+        "label": "List archive", "icon": "🗜",
+        "description": ("List entries, sizes, timestamps and safety flags of a zip or tar "
+                        "archive in the sandbox."),
+        "danger": False, "config": {"limit": 200},
+        "params": [
+            {"key": "path", "label": "Archive path", "type": "template", "rows": 1},
+            {"key": "limit", "label": "Maximum entries", "type": "number",
+             "min": 1, "max": 10000, "step": 1},
+        ],
+    },
+    "archive.extract": {
+        "label": "Extract archive", "icon": "📦",
+        "description": ("Safely extract bounded members of a zip or tar archive into a "
+                        "sandbox folder; refuses traversal, symlinks, encrypted entries, "
+                        "oversized members and suspicious compression ratios."),
+        "danger": True,
+        "config": {"destination": "", "members": [], "overwrite": False,
+                   "max_files": 1000, "max_bytes": 209715200},
+        "params": [
+            {"key": "path", "label": "Archive path", "type": "template", "rows": 1},
+            {"key": "destination", "label": "Destination folder", "type": "text",
+             "help": "Relative to the sandbox; empty uses the archive name without its suffix."},
+            {"key": "members", "label": "Members", "type": "json",
+             "help": "Optional list of names, folders or glob patterns to extract."},
+            {"key": "overwrite", "label": "Replace existing files", "type": "boolean"},
+            {"key": "max_files", "label": "Maximum files", "type": "number",
+             "min": 1, "max": 2000, "step": 1},
+            {"key": "max_bytes", "label": "Maximum total bytes", "type": "number",
+             "min": 1, "max": 209715200, "step": 1},
+        ],
+    },
+    "archive.create": {
+        "label": "Create archive", "icon": "🗄",
+        "description": ("Create a zip, tar, tar.gz, tar.bz2 or tar.xz archive from sandbox "
+                        "files or folders."),
+        "danger": True,
+        "config": {"format": "", "overwrite": False, "base": ""},
+        "params": [
+            {"key": "path", "label": "Archive path", "type": "template", "rows": 1},
+            {"key": "sources", "label": "Sources", "type": "json", "rows": 3,
+             "help": "A JSON list of files or folders inside the sandbox."},
+            {"key": "format", "label": "Format", "type": "select",
+             "options": [["", "From suffix"], ["zip", "zip"], ["tar", "tar"],
+                         ["tar.gz", "tar.gz"], ["tar.bz2", "tar.bz2"],
+                         ["tar.xz", "tar.xz"]]},
+            {"key": "base", "label": "Base folder", "type": "text",
+             "help": "Optional sandbox folder archive names are relative to."},
+            {"key": "overwrite", "label": "Replace an existing archive", "type": "boolean"},
+        ],
     },
     "memory": {
         "label": "Agent memory", "icon": "▤",
@@ -972,19 +1226,27 @@ ABILITY_TYPES = {
             {"key": "header", "label": "First row is a header", "type": "boolean"},
             {"key": "max_rows", "label": "Maximum rows", "type": "number",
              "min": 1, "max": 10000, "step": 1},
+            {"key": "offset", "label": "Skip rows", "type": "number",
+             "min": 0, "max": 1000000, "step": 1},
+            {"key": "columns", "label": "Columns", "type": "json",
+             "help": "Optional list of column names to return in this order."},
         ],
     },
     "git.inspect": {
         "label": "Inspect Git", "icon": "⑂",
-        "description": "Read-only git status, diff or log for a project folder inside the sandbox.",
+        "description": ("Read-only git status, diff, log, show or branches for a project "
+                        "folder inside the sandbox."),
         "danger": False, "config": {"action": "status", "limit": 30, "max_chars": 12000},
         "params": [
             {"key": "action", "label": "Action", "type": "select",
-             "options": [["status", "Status"], ["diff", "Diff"], ["log", "Recent commits"]]},
+             "options": [["status", "Status"], ["diff", "Diff"], ["log", "Recent commits"],
+                         ["show", "Show a commit"], ["branches", "Branches"]]},
             {"key": "path", "label": "Path filter", "type": "text",
              "help": "Optional workspace-relative file or folder."},
+            {"key": "ref", "label": "Commit ref", "type": "text",
+             "help": "Used by show: HEAD, a branch name or a commit hash."},
             {"key": "staged", "label": "Diff the index", "type": "boolean"},
-            {"key": "limit", "label": "Maximum commits", "type": "number",
+            {"key": "limit", "label": "Maximum commits or branches", "type": "number",
              "min": 1, "max": 200, "step": 1},
             {"key": "max_chars", "label": "Maximum output characters", "type": "number",
              "min": 500, "max": 50000, "step": 500},
@@ -1083,7 +1345,7 @@ class AMLValidationError(ValueError):
 
 
 def slugify(value: str, fallback: str = "agent") -> str:
-    slug = re.sub(r"[^a-z0-9]+", "-", str(value).lower()).strip("-")
+    slug = _SLUG.sub("-", str(value).lower()).strip("-")
     return slug or fallback
 
 
@@ -1092,7 +1354,11 @@ def new_id(prefix: str = "n") -> str:
 
 
 def parse_document(text: str) -> dict:
-    if len(text.encode("utf-8")) > MAX_DOCUMENT_BYTES:
+    if text.isascii():
+        oversized = len(text) > MAX_DOCUMENT_BYTES
+    else:
+        oversized = len(text.encode("utf-8")) > MAX_DOCUMENT_BYTES
+    if oversized:
         raise AMLValidationError("AML document exceeds 1 MB")
     try:
         value = json.loads(text)
@@ -1686,7 +1952,9 @@ def _validate_swarm_node(node: dict, data: dict, ability_types: dict[str, str], 
         write_abilities = {ability_id for ability_id in chosen
                            if isinstance(ability_id, str)
                            and ability_types.get(ability_id) in
-                           {"file.write", "file.edit", "file.delete", "shell.exec",
+                           {"file.write", "file.edit", "file.delete", "file.patch",
+                            "file.move", "file.copy", "csv.write", "archive.extract",
+                            "archive.create", "shell.exec",
                             "env.create", "env.run", "script.run", "browser.act",
                             "browser.screenshot", "browser.dom", "browser.eval",
                             "browser.context", "browser.session", "download.fetch"}}
@@ -1850,10 +2118,15 @@ def _stringify(value) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+@lru_cache(maxsize=256)
+def _expression_pattern(pattern: str) -> re.Pattern:
+    return re.compile(pattern)
+
+
 def _matches(value, pattern) -> bool:
     if len(str(pattern)) > 300:
         raise ExpressionError("Regular expression is too long")
-    return re.search(str(pattern), str(value)) is not None
+    return _expression_pattern(str(pattern)).search(str(value)) is not None
 
 
 def _get_path(value, path: str, default=None):
@@ -1920,6 +2193,11 @@ def _sample_context() -> dict:
     }
 
 
+@lru_cache(maxsize=256)
+def _parsed_expression(expression: str):
+    return ast.parse(expression, mode="eval")
+
+
 class _SafeEvaluator(ast.NodeVisitor):
     def __init__(self, context: dict, lenient: bool = False):
         self.context = context
@@ -1930,7 +2208,7 @@ class _SafeEvaluator(ast.NodeVisitor):
         if len(expression) > 800:
             raise ExpressionError("Expression is too long (max 800 characters)")
         try:
-            tree = ast.parse(expression, mode="eval")
+            tree = _parsed_expression(expression)
         except SyntaxError as error:
             raise ExpressionError(f"Invalid expression: {error.msg}") from error
         try:
@@ -2122,6 +2400,8 @@ _TEMPLATE_PATTERN = re.compile(r"\{\{\s*(.+?)\s*\}\}", re.S)
 
 def render_template(value, context: dict):
     if not isinstance(value, str):
+        return value
+    if "{{" not in value:
         return value
     stripped = value.strip()
     # A whole-string expression may legally contain braces (dict/list literals),

@@ -74,6 +74,7 @@
      "separator", or { heading }. */
   function menu(anchor, items, options = {}) {
     const panel = h("div", { class: "popover", role: "menu", "aria-label": options.label || "Actions" });
+    const buttons = [];
     let handle = null;
     for (const item of items) {
       if (!item) continue;
@@ -82,7 +83,7 @@
       } else if (item.heading) {
         panel.append(h("div", { class: "menu-label", text: item.heading }));
       } else {
-        panel.append(h("button", {
+        const button = h("button", {
           class: `menu-item${item.danger ? " danger" : ""}`, type: "button", role: "menuitem",
           disabled: Boolean(item.disabled), title: item.title || null,
           onclick: () => {
@@ -90,22 +91,27 @@
             if (item.onSelect) item.onSelect();
           },
         }, item.icon ? icon(item.icon, "small") : null, h("span", { text: item.label }),
-        item.hint ? h("kbd", { text: item.hint }) : null));
+        item.hint ? h("kbd", { text: item.hint }) : null);
+        buttons.push(button);
+        panel.append(button);
       }
     }
     document.body.append(panel);
     handle = float(panel, anchor, { align: options.align, remove: true, onClose: options.onClose });
     panel.addEventListener("keydown", event => {
-      const buttons = $$(".menu-item:not(:disabled)", panel);
-      const index = buttons.indexOf(document.activeElement);
-      if (event.key === "ArrowDown") buttons[(index + 1) % buttons.length].focus();
-      else if (event.key === "ArrowUp") buttons[(index - 1 + buttons.length) % buttons.length].focus();
-      else if (event.key === "Home") buttons[0].focus();
-      else if (event.key === "End") buttons[buttons.length - 1].focus();
-      else return;
+      if (event.key !== "ArrowDown" && event.key !== "ArrowUp"
+          && event.key !== "Home" && event.key !== "End") return;
+      const enabled = [];
+      for (const button of buttons) if (!button.disabled) enabled.push(button);
+      if (!enabled.length) return;
+      const index = enabled.indexOf(document.activeElement);
+      if (event.key === "ArrowDown") enabled[(index + 1) % enabled.length].focus();
+      else if (event.key === "ArrowUp") enabled[(index - 1 + enabled.length) % enabled.length].focus();
+      else if (event.key === "Home") enabled[0].focus();
+      else enabled[enabled.length - 1].focus();
       event.preventDefault();
     });
-    const first = panel.querySelector(".menu-item:not(:disabled)");
+    const first = buttons.find(button => !button.disabled);
     if (first) first.focus();
     return handle;
   }

@@ -50,12 +50,19 @@ def parse_json_text(encoded: str):
 
 def encode_json(value) -> str:
     """Encode a JSON-like value the same way :func:`agents.tools.json_safe` does."""
+    # Most payloads contain no NaN/Infinity, so the strict single pass avoids a
+    # full decode and re-encode of every tool observation.
+    try:
+        return json.dumps(value, ensure_ascii=False, default=str, allow_nan=False)
+    except (TypeError, RecursionError):
+        return json.dumps(str(value), ensure_ascii=False)
+    except ValueError:
+        pass
     try:
         encoded = json.dumps(value, ensure_ascii=False, default=str)
     except (TypeError, ValueError, RecursionError):
-        encoded = json.dumps(str(value), ensure_ascii=False)
-    # Validate and neutralise NaN/Infinity before the text goes into a spill file
-    # or preview so a strict client can parse it.
+        return json.dumps(str(value), ensure_ascii=False)
+    # Neutralise NaN/Infinity before the text goes into a spill file or preview.
     try:
         return json.dumps(parse_json_text(encoded), ensure_ascii=False)
     except (TypeError, ValueError, RecursionError):

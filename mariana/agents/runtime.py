@@ -464,37 +464,68 @@ def normalize_answer(spec: dict, value):
     return "" if value is None else str(value)
 
 
+_JSON_WHITESPACE = " \t\r\n"
+
+
+def _looks_like_json(text: str, start: int) -> bool:
+    """Cheap pre-screen before parsing a candidate brace/bracket in prose."""
+    position = start + 1
+    length = len(text)
+    while position < length and text[position] in _JSON_WHITESPACE:
+        position += 1
+    if position >= length:
+        return False
+    if text[start] == "{":
+        return text[position] in '"}'
+    return text[position] in '[]"{-0123456789tfn'
+
+
 def extract_json_object(text: str) -> dict | None:
     """Return the first balanced JSON object in ``text`` (code fences are fine), or ``None``."""
     decoder = json.JSONDecoder()
-    for index, character in enumerate(text):
-        if character != "{":
-            continue
-        try:
-            value, _ = decoder.raw_decode(text[index:])
-        except json.JSONDecodeError:
-            continue
-        if isinstance(value, dict):
-            return value
+    index = text.find("{")
+    while index >= 0:
+        if _looks_like_json(text, index):
+            try:
+                value, _ = decoder.raw_decode(text, index)
+            except json.JSONDecodeError:
+                index = text.find("{", index + 1)
+                continue
+            if isinstance(value, dict):
+                return value
+        index = text.find("{", index + 1)
     return None
 
 
 def extract_json_value(text: str):
     """Return the first JSON object or array in text, or a bare JSON value."""
     decoder = json.JSONDecoder()
-    for index, character in enumerate(text):
-        if character not in "{[":
-            continue
-        try:
-            value, _ = decoder.raw_decode(text[index:])
-        except json.JSONDecodeError:
-            continue
-        return value
+    index = 0
+    while True:
+        object_at = text.find("{", index)
+        array_at = text.find("[", index)
+        if object_at < 0 and array_at < 0:
+            break
+        if object_at < 0:
+            start = array_at
+        elif array_at < 0:
+            start = object_at
+        else:
+            start = min(object_at, array_at)
+        if _looks_like_json(text, start):
+            try:
+                value, _ = decoder.raw_decode(text, start)
+            except json.JSONDecodeError:
+                index = start + 1
+                continue
+            return value
+        index = start + 1
     stripped = text.strip()
     if not stripped:
         return None
+    offset = len(text) - len(text.lstrip())
     try:
-        return decoder.raw_decode(stripped)[0]
+        return decoder.raw_decode(text, offset)[0]
     except json.JSONDecodeError:
         return None
 

@@ -11,6 +11,7 @@ import pytest
 
 from mariana.studio.acp import AcpManager, AcpServer
 from mariana.studio.settings import SettingsStore
+from tests.helpers import wait_for
 
 AGENT = r'''
 import json, sys
@@ -163,6 +164,7 @@ for line in sys.stdin:
     elif method == "session/prompt":
         send({"jsonrpc": "2.0", "id": "perm", "method": "session/request_permission",
               "params": {"options": [
+                  {"optionId": "allow-always", "kind": "allow_always"},
                   {"optionId": "allow-once", "kind": "allow_once"},
                   {"optionId": "reject-once", "kind": "reject_once"},
               ]}})
@@ -328,3 +330,99 @@ def test_acp_server_cancel_notification_interrupts_a_running_prompt(tmp_path):
     responses = [json.loads(line) for line in output.getvalue().splitlines() if line.strip()]
     prompt = [item for item in responses if item.get("id") == 2]
     assert prompt and prompt[-1]["result"]["stopReason"] == "cancelled"
+
+
+SLOW_CANCEL_AGENT = r'''
+import json, sys, threading, time
+
+log_path = sys.argv[1] if len(sys.argv) > 1 else ""
+
+def send(message):
+    print(json.dumps(message), flush=True)
+
+def later(request_id):
+    time.sleep(3)
+    send({"jsonrpc": "2.0", "id": request_id,
+          "result": {"stopReason": "end_turn"}})
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    message = json.loads(line)
+    request_id = message.get("id")
+    method = message.get("method")
+    if method == "session/cancel":
+        if log_path:
+            with open(log_path, "w", encoding="utf-8") as handle:
+                handle.write(str((message.get("params") or {}).get("sessionId") or ""))
+        continue
+    if request_id is None:
+        continue
+    if method == "initialize":
+        result = {"protocolVersion": 1}
+    elif method == "session/new":
+        result = {"sessionId": "s1"}
+    elif method == "session/prompt":
+        threading.Thread(target=later, args=(request_id,), daemon=True).start()
+        continue
+    else:
+        result = {}
+    send({"jsonrpc": "2.0", "id": request_id, "result": result})
+'''
+
+
+def test_prompt_timeout_cancels_the_agent_turn(tmp_path):
+    script = tmp_path / "slow_cancel_acp.py"
+    script.write_text(SLOW_CANCEL_AGENT, encoding="utf-8")
+    log = tmp_path / "cancel.txt"
+    settings = SettingsStore(tmp_path)
+    settings.update({"acp_agents": [{
+        "id": "slow", "command": sys.executable,
+        "args": [str(script), str(log)], "enabled": True,
+    }]})
+    manager = AcpManager(tmp_path, settings)
+    try:
+        with pytest.raises(Exception, match="did not answer"):
+            manager.prompt("slow", "hi", timeout=0.2)
+        assert wait_for(log.exists)
+        assert log.read_text(encoding="utf-8") == "s1"
+    finally:
+        manager.close()
+
+
+class ReasoningGateway:
+    def __init__(self):
+        self.configs = []
+
+    def stream(self, config, cancelled=None):
+        self.configs.append(config)
+        yield {"type": "reasoning", "text": "thinking "}
+        yield {"type": "delta", "text": "answer"}
+        yield {"type": "done", "reply": "answer", "reasoning": "ignored"}
+
+
+def test_mariana_agent_server_streams_thoughts_and_pins_model(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    gateway = ReasoningGateway()
+    server = AcpServer(gateway, tmp_path, model="tiny-model")
+    session_id = server.handle({
+        "jsonrpc": "2.0", "id": 1, "method": "session/new",
+        "params": {"cwd": str(project)},
+    })["result"]["sessionId"]
+    output = io.StringIO()
+    server._stdout = output
+    answered = server.handle({
+        "jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+        "params": {"sessionId": session_id,
+                   "prompt": [{"type": "text", "text": "hello"}]},
+    })
+    assert answered["result"]["content"] == "answer"
+    assert gateway.configs[0]["model"] == "tiny-model"
+    assert f"Working directory: {project}" in gateway.configs[0]["messages"][0]["content"]
+    lines = [json.loads(line) for line in output.getvalue().splitlines() if line.strip()]
+    thoughts = [line["params"]["update"]["content"]["text"] for line in lines
+                if line.get("method") == "session/update"
+                and line["params"]["update"]["sessionUpdate"] == "agent_thought_chunk"]
+    assert thoughts == ["thinking "]

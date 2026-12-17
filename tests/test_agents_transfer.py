@@ -56,7 +56,7 @@ class _Handler(BaseHTTPRequestHandler):
 @pytest.fixture
 def server():
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=lambda: httpd.serve_forever(poll_interval=0.01), daemon=True)
     thread.start()
     try:
         yield f"http://127.0.0.1:{httpd.server_address[1]}/file.bin"
@@ -96,7 +96,7 @@ def test_a_server_without_ranges_uses_one_stream(tmp_path: Path):
         supports_ranges = False
 
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), SingleHandler)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=lambda: httpd.serve_forever(poll_interval=0.01), daemon=True)
     thread.start()
     try:
         url = f"http://127.0.0.1:{httpd.server_address[1]}/file.bin"
@@ -449,7 +449,7 @@ def test_probe_accepts_an_explicitly_empty_file(tmp_path: Path):
             self.end_headers()
 
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), EmptyHandler)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=lambda: httpd.serve_forever(poll_interval=0.01), daemon=True)
     thread.start()
     try:
         info = transfer.probe(

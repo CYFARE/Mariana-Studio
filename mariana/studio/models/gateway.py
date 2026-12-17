@@ -31,8 +31,9 @@ from .catalog import ModelError, checkpoint_entry, gguf_detail, scan_folder
 from .context import entry_context, positive_int
 from .discovery import Discovery, find_llama_server, gguf_runtime
 from .endpoints import (
-    MAX_ENDPOINT_OUTPUT_TOKENS, EndpointStore, endpoint_entry, normalize_base_url,
-    normalize_reasoning_effort, providers, resolve_key, suggest_model_settings,
+    ENDPOINT_KINDS, MAX_ENDPOINT_OUTPUT_TOKENS, EndpointStore, endpoint_entry,
+    normalize_base_url, normalize_reasoning_effort, providers, resolve_key,
+    same_endpoint_origin, suggest_model_settings,
 )
 from .failover import FailoverRegistry, classify_failure, error_message
 from .runtimes import LlamaServer, OllamaServer
@@ -155,8 +156,9 @@ class ModelGateway:
             stopped = self.llama.stop()
         except Exception:  # noqa: BLE001 - freeing memory is best effort
             stopped = False
-        gc.collect()
-        self._empty_device_cache()
+        if count:
+            gc.collect()
+            self._empty_device_cache()
         return {"unloaded": count, "llama_server_stopped": stopped}
 
     def loaded(self) -> list[dict]:
@@ -407,6 +409,11 @@ class ModelGateway:
 
     # -- endpoints -------------------------------------------------------
     def add_endpoint(self, config: dict) -> list[dict]:
+        if str(config.get("auth") or "api_key").strip().lower() == "oauth":
+            kind = str(config.get("kind") or "openai")
+            provider = str(config.get("auth_provider") or config.get("provider") or "").strip()
+            self._check_provider_origin(
+                provider, kind, normalize_base_url(kind, config.get("base_url")))
         self.endpoints.upsert(config)
         self.invalidate()
         return self.endpoints.public()
@@ -420,16 +427,32 @@ class ModelGateway:
     def providers(self) -> list[dict]:
         return providers(self.auth)
 
+    def _check_provider_origin(self, provider: str, kind: str, base_url: str) -> None:
+        spec = getattr(self.auth, "providers", {}).get(str(provider or "").strip())
+        if not isinstance(spec, dict):
+            return
+        spec_kind = str(spec.get("endpoint_kind") or spec.get("kind") or kind or "")
+        if not same_endpoint_origin(
+                spec_kind, str(spec.get("base_url") or ""),
+                str(kind or spec_kind), str(base_url or "")):
+            raise ModelError(
+                "The provider sign-in is bound to the provider's own URL; restore that "
+                "base URL or use an API key for a different server")
+
     def _oauth_token(self, config: dict) -> str:
         provider = str(config.get("auth_provider") or config.get("provider") or "").strip()
         if not provider:
             raise ModelError("Choose the provider account this endpoint signs in with")
+        self._check_provider_origin(
+            provider, str(config.get("kind") or ""), str(config.get("base_url") or ""))
         return self.auth.access_token(provider)
 
     def provider_models(self, config: dict, refresh: bool = False) -> list[dict]:
         """List the models a server offers, before or after it is saved as an endpoint."""
         kind = config.get("kind", "openai")
-        provider = str(config.get("provider") or "").strip().lower()
+        if kind not in ENDPOINT_KINDS:
+            raise ModelError("Endpoint kind must be openai, ollama, anthropic, or gemini")
+        provider = str(config.get("provider") or config.get("auth_provider") or "").strip().lower()
         endpoint = {
             "kind": kind, "base_url": normalize_base_url(kind, config.get("base_url")),
             "api_key": str(config.get("api_key") or "").strip(),
@@ -441,11 +464,17 @@ class ModelGateway:
         if not endpoint["api_key"] and config.get("id"):
             try:
                 previous = self.endpoints.get(str(config["id"]))
-                endpoint["api_key"] = previous.get("api_key", "")
-                if not config.get("auth"):
-                    endpoint["auth"] = previous.get("auth", "api_key")
-                endpoint["auth_provider"] = (endpoint["auth_provider"]
-                                             or previous.get("auth_provider", ""))
+                # Reuse a saved credential only for the endpoint's original origin;
+                # changing the base URL must never forward the stored key or OAuth
+                # account to a different server.
+                if same_endpoint_origin(
+                        str(previous.get("kind") or kind), str(previous.get("base_url") or ""),
+                        kind, endpoint["base_url"]):
+                    endpoint["api_key"] = previous.get("api_key", "")
+                    if not config.get("auth"):
+                        endpoint["auth"] = previous.get("auth", "api_key")
+                    endpoint["auth_provider"] = (endpoint["auth_provider"]
+                                                 or previous.get("auth_provider", ""))
             except ModelError:
                 pass
         token = self._oauth_token(endpoint) if endpoint["auth"] == "oauth" else ""
@@ -846,9 +875,11 @@ class ModelGateway:
         except Exception:  # noqa: BLE001
             pass
         with self._cache_lock:
+            count = len(self._runtime_cache)
             self._runtime_cache.clear()
-        gc.collect()
-        self._empty_device_cache()
+        if count:
+            gc.collect()
+            self._empty_device_cache()
 
 
 def _content_has_image(content) -> bool:

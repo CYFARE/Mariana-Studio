@@ -224,16 +224,16 @@ fn fragment(in: VertexOut) -> @location(0) vec4f {
         y2 += uy * half;
         const nx = -uy * half;
         const ny = ux * half;
-        const corners = [x1 + nx, y1 + ny, x2 + nx, y2 + ny,
-          x2 - nx, y2 - ny, x1 - nx, y1 - ny];
-        for (const corner of [0, 2, 4, 0, 4, 6]) {
-          values[offset++] = corners[corner];
-          values[offset++] = corners[corner + 1];
-          values[offset++] = cr;
-          values[offset++] = cg;
-          values[offset++] = cb;
-          values[offset++] = ca;
-        }
+        const ax = x1 + nx, ay = y1 + ny;
+        const bx = x2 + nx, by = y2 + ny;
+        const cx = x2 - nx, cy = y2 - ny;
+        const ex = x1 - nx, ey = y1 - ny;
+        values[offset++] = ax; values[offset++] = ay; values[offset++] = cr; values[offset++] = cg; values[offset++] = cb; values[offset++] = ca;
+        values[offset++] = bx; values[offset++] = by; values[offset++] = cr; values[offset++] = cg; values[offset++] = cb; values[offset++] = ca;
+        values[offset++] = cx; values[offset++] = cy; values[offset++] = cr; values[offset++] = cg; values[offset++] = cb; values[offset++] = ca;
+        values[offset++] = ax; values[offset++] = ay; values[offset++] = cr; values[offset++] = cg; values[offset++] = cb; values[offset++] = ca;
+        values[offset++] = cx; values[offset++] = cy; values[offset++] = cr; values[offset++] = cg; values[offset++] = cb; values[offset++] = ca;
+        values[offset++] = ex; values[offset++] = ey; values[offset++] = cr; values[offset++] = cg; values[offset++] = cb; values[offset++] = ca;
       }
     }
     return offset === values.length ? values : values.slice(0, offset);

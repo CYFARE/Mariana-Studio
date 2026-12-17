@@ -101,7 +101,7 @@
     const output = h("input", { type: "number", min: 0, value: current.max_output_tokens || "" });
     const maxCompletion = h("input", { type: "number", min: 0, value: current.max_completion_tokens || "" });
     const effort = h("select", { "aria-label": "Reasoning effort" },
-      ["", "none", "minimal", "low", "medium", "high", "xhigh", "max"].map(value => h("option", {
+      ["", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].map(value => h("option", {
         value,
         text: value === "none" ? "None (thinking off)"
           : value ? `${value[0].toUpperCase()}${value.slice(1)}` : "Automatic (model default)",

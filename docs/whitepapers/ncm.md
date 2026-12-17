@@ -1,6 +1,6 @@
 # Next-Concept Modeling in Mariana: coarse-to-fine residual VQ and parallel concept generation
 
-**Whitepaper · Mariana v2.3.6 · 2026-12-14**
+**Whitepaper · Mariana v2.4.0 · 2026-12-17**
 
 | | |
 | --- | --- |
@@ -258,12 +258,29 @@ several epochs.
 
 Frozen upsampling is grouped across levels, code losses and corruption are
 vectorized, full prompt batches share broadcast attention masks, and code-only
-encoding avoids unused reconstruction metrics. Blocks use the shared fused
-SwiGLU kernel when it is available. Optional `torch.compile` fuses the remaining
+encoding avoids unused reconstruction metrics. The block-diagonal hierarchy
+attention runs the prompt and each active level as independent SDPA segments
+instead of materializing the dense quadratic mask, and splits Q/K/V so backward
+concatenates segment gradients once rather than zero-filling the full sequence
+per slice. RoPE tables are computed once per forward and shared across blocks.
+Training paths avoid host synchronizations: the quantizer keeps a Python update
+counter, uses scatter-add histograms instead of CUDA `bincount`, and reads
+padding hints computed on the CPU batch; nested truncated reconstruction uses
+one index list instead of repeated boolean-indexing `nonzero` and reuses one
+full cross-entropy pass. Robust corruption is vectorized across levels and
+final-latent reconstruction skips the prefix stack and cumsum. Grouped refiner
+weights are cached while the frozen tokenizer is unchanged, and RMSNorm reuses
+its autocast weight cast under no-grad. Blocks use the shared fused SwiGLU
+kernel when it is available. Optional `torch.compile` fuses the remaining
 generator forward/backward path. `--flex` skips cross-level attention blocks
 with dynamic padding handled by a score modifier. On the reference RTX 4060
-laptop with torch 2.15, FlexAttention measured slower than the dense SDPA mask
-for the default ladder, with and without compilation; it remains opt-in.
+laptop with torch 2.15, CUDA bf16 AMP, batch 32 and the default 12-level ladder
+(two alternating rounds), tokenizer step time measured 50.8–53.7→36.6–46.1 ms,
+generator step time 207.3–224.2→179.9–189.8 ms at the default self-condition
+0.5 / prompt-dropout 0.1 (165.8–181.9→139.0–148.2 ms with self-conditioning
+off), and cached greedy generation 62.2–66.6→58.8–59.9 ms. FlexAttention
+measured slower than the dense SDPA mask on this setup before segmentation
+replaced it; it remains opt-in.
 
 ### 3.5 Sampled level training
 
@@ -578,7 +595,7 @@ better trade than one per byte for a given corpus and deployment target.
   author      = {{Mariana contributors}},
   institution = {Mariana},
   year        = {2026},
-  version     = {2.3.6},
+  version     = {2.4.0},
   url         = {https://github.com/CYFARE/Mariana/blob/main/docs/whitepapers/ncm.md}
 }
 ```

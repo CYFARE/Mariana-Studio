@@ -61,7 +61,7 @@ from .toolcalls import (
 from .tools import (
     TOOL_ATTEMPTS, WRITE_ABILITY_TYPES, format_tool_inputs, json_safe, nearest_tool_id,
     normalise_tool_arguments as _normalise_tool_arguments,
-    resolve_tool_id, retryable_tool_failure, tool_failure_hint,
+    resolve_tool_id, retryable_tool_failure, tool_failure_hint, tool_write_targets,
 )
 from .untrusted import system_tail
 
@@ -77,19 +77,24 @@ MESSAGE_KINDS = ("message", "request", "response", "review", "feedback", "status
 # never retried and never allowed to run from a read-only member.  File-scope
 # checks apply to the file-shaped subset below.
 WRITE_TOOLS = frozenset({
-    "file.write", "file.edit", "file.delete", "shell.exec", "env.create", "env.run",
-    "script.run",
+    "file.write", "file.edit", "file.delete", "file.patch", "file.move", "file.copy",
+    "csv.write", "archive.extract", "archive.create",
+    "shell.exec", "env.create", "env.run", "script.run",
     "browser.act", "browser.screenshot", "browser.dom", "browser.eval",
     "browser.context", "browser.session", "code.verify", "download.fetch",
 })
-FILE_WRITE_TOOLS = frozenset({"file.write", "file.edit", "file.delete", "download.fetch"})
+FILE_WRITE_TOOLS = frozenset({
+    "file.write", "file.edit", "file.delete", "file.patch", "file.move", "file.copy",
+    "csv.write", "archive.extract", "archive.create", "download.fetch",
+})
 VERSIONED_WRITE_TOOLS = frozenset({"file.write", "file.edit"})
 SHELL_LIKE_TOOLS = frozenset({"shell.exec", "env.run", "script.run"})
 #: Ordered tools the coordinator can use to run an author-supplied check.
 VERIFICATION_TOOLS = ("shell.exec", "env.run", "code.verify")
 # Only these can change the project source; a screenshot or a created venv is a
 # side effect but does not require running the project's test suite again.
-SOURCE_WRITE_TOOLS = frozenset({"file.write", "file.edit", "file.delete",
+SOURCE_WRITE_TOOLS = frozenset({"file.write", "file.edit", "file.delete", "file.patch",
+                                "file.move", "file.copy",
                                 "shell.exec", "env.run", "script.run"})
 RESULT_KEY_PREFIXES = ("result.",)
 SNAPSHOT_EVENTS = frozenset({
@@ -152,6 +157,18 @@ READ_TOOL_HINTS = {
     "browser.fetch": "Render a page in a headless browser and return its visible text.",
     "skill.search": "Search the installed skill graph for relevant skills.",
     "skill.read": "Load a SKILL.md instruction pack.",
+    "text.diff": "Compare two files or strings and return a unified diff and line counts.",
+    "json.query": "Query JSON or JSON Lines with a path expression, filters and slices.",
+    "json.validate": "Validate JSON or JSON Lines against a bounded JSON Schema subset.",
+    "csv.write": "Write or append CSV/TSV rows to a sandbox file.",
+    "code.symbols": "Find symbol definitions or references across project files.",
+    "time.calc": "Parse, add to, compare, convert and format dates and times.",
+    "archive.list": "List entries and safety flags of a zip or tar archive.",
+    "archive.extract": "Safely extract bounded members of a zip or tar archive.",
+    "archive.create": "Create a zip or tar archive from sandbox files.",
+    "file.patch": "Apply a unified diff or ordered exact edits to files atomically.",
+    "file.move": "Move or rename a file or folder inside the sandbox.",
+    "file.copy": "Copy a file or folder inside the sandbox.",
 }
 # Read-only tools whose results can be reused inside one swarm.  A write tool
 # clears the cache and bumps the workspace revision, so a stale read cannot
@@ -163,7 +180,8 @@ CACHEABLE_TOOLS = frozenset({
     "file.read", "file.search", "file.tree", "file.list", "file.inspect",
     "image.inspect", "env.inspect", "system.inspect", "code.outline", "code.diagnostics",
     "git.inspect", "csv.read", "skill.search", "skill.read", "web.search",
-    "http.fetch", "news.headlines", "browser.fetch",
+    "http.fetch", "news.headlines", "browser.fetch", "text.diff", "json.query",
+    "json.validate", "code.symbols", "archive.list",
 })
 NETWORK_TOOLS = frozenset({"web.search", "http.fetch", "news.headlines", "browser.fetch"})
 TOOL_CACHE_TTL = 120.0
@@ -224,6 +242,10 @@ _MEMBER_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
 RESERVED_MEMBER_IDS = frozenset({"leader", "all", "operator", "system", "user"})
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _SPACE = re.compile(r"[ \t]+")
+_WHITESPACE = re.compile(r"\s+")
+_WORD_SPLIT = re.compile(r"\W+")
+_QUERY_TOKEN = re.compile(r"[a-z0-9_][a-z0-9_./:#-]+")
+_SLUG = re.compile(r"[^a-z0-9]+")
 
 
 class SwarmError(ValueError):
@@ -347,13 +369,17 @@ def _now() -> str:
 
 
 def _clean_id(value, fallback: str) -> str:
-    candidate = re.sub(r"[^a-z0-9]+", "-", str(value or "").lower()).strip("-")
+    candidate = _SLUG.sub("-", str(value or "").lower()).strip("-")
     return (candidate or fallback)[:48]
 
 
 def _task_key(text) -> str:
     """Case- and whitespace-insensitive identity for a task description."""
-    return re.sub(r"\s+", " ", str(text or "").lower()).strip()
+    lowered = str(text or "").lower()
+    if lowered.isascii() and not any(
+            char in lowered for char in ("  ", "\t", "\n", "\r", "\f", "\v")):
+        return lowered.strip()
+    return _WHITESPACE.sub(" ", lowered).strip()
 
 
 def _task_writes_files(task: str) -> bool:
@@ -374,7 +400,9 @@ def _int_value(value, default: int = 0) -> int:
 def _clean_text(value, limit: int) -> str:
     """Untrusted text from a model: no control characters, bounded, read as data."""
     text = _CONTROL.sub("", str(value or ""))
-    text = _SPACE.sub(" ", text).strip()
+    if "  " in text or "\t" in text:
+        text = _SPACE.sub(" ", text)
+    text = text.strip()
     if len(text) > limit:
         text = text[: max(0, limit - 1)].rstrip() + "…"
     return text
@@ -877,7 +905,8 @@ class SwarmContextBank:
 
     def search(self, query: str, limit: int = 3, snippet: int = 280) -> list[dict]:
         """Best matches for a few keywords, with a short snippet for each."""
-        words = [word for word in re.split(r"\W+", str(query or "").lower()) if len(word) >= 3]
+        words = [word for word in _WORD_SPLIT.split(str(query or "").lower())
+                 if len(word) >= 3]
         if not words:
             return []
         with self._lock:
@@ -923,6 +952,10 @@ class SwarmBlackboard:
         # key: a write replaces the entry and drops one dict slot in O(1),
         # instead of scanning every cached token set under the lock.
         self._tokens: dict[str, tuple[int, frozenset[str], str]] = {}
+        # Entries are immutable between writes, so their rendered JSON and
+        # compressed prompt form can be reused across member turns and
+        # digest/recall calls.  A write or delete drops the one key.
+        self._value_cache: dict[str, tuple[int, dict]] = {}
 
     @property
     def epoch(self) -> int:
@@ -960,6 +993,7 @@ class SwarmBlackboard:
             self._entries[name] = entry
             self._entries.move_to_end(name)
             self._tokens.pop(name, None)
+            self._value_cache.pop(name, None)
             self._epoch += 1
             return dict(entry)
 
@@ -974,6 +1008,7 @@ class SwarmBlackboard:
             existed = self._entries.pop(name, None) is not None
             if existed:
                 self._tokens.pop(name, None)
+                self._value_cache.pop(name, None)
                 self._epoch += 1
             return existed
 
@@ -991,6 +1026,35 @@ class SwarmBlackboard:
                 if len(result) >= max(1, min(200, int(limit))):
                     break
         return result
+
+    def _format_value(self, name: str, entry: dict, value_chars: int,
+                      rendered: str | None = None) -> str:
+        """Rendered and compressed value, cached by entry version."""
+        version = int(entry.get("version") or 0)
+        with self._lock:
+            cached = self._value_cache.get(name)
+            if cached is not None and cached[0] == version:
+                bucket = cached[1]
+                if rendered is None:
+                    rendered = bucket.get("raw")
+                if rendered is not None:
+                    value = bucket.get(value_chars)
+                    if value is not None:
+                        return value
+        if rendered is None:
+            rendered = _string(entry.get("value"))
+        value = (compress_text(rendered, value_chars, name)
+                 if len(rendered) > value_chars else rendered)
+        with self._lock:
+            current = self._entries.get(name)
+            if current is not None and int(current.get("version") or 0) == version:
+                cached = self._value_cache.get(name)
+                if cached is None or cached[0] != version:
+                    cached = (version, {})
+                    self._value_cache[name] = cached
+                cached[1]["raw"] = rendered
+                cached[1][value_chars] = value
+        return value
 
     def digest(self, limit: int = 18, value_chars: int = 320,
                skip: tuple[str, ...] = ()) -> str:
@@ -1012,9 +1076,7 @@ class SwarmBlackboard:
         # can run outside the lock; a long digest must not stall writers.
         lines = []
         for name, entry in selected:
-            rendered = _string(entry["value"])
-            if len(rendered) > value_chars:
-                rendered = compress_text(rendered, value_chars, name)
+            rendered = self._format_value(name, entry, value_chars)
             lines.append(
                 f"- {name} (v{entry['version']}, {entry['author']}): {rendered}"
             )
@@ -1029,9 +1091,8 @@ class SwarmBlackboard:
         team has written; this keeps the prompt small while preferring the
         evidence that matches the question.
         """
-        wanted = {word for word in re.findall(
-            r"[a-z0-9_][a-z0-9_./:#-]+", str(query or "").lower())
-            if len(word) >= 3 and word not in {"the", "and", "for", "with", "that"}}
+        wanted = {word for word in _QUERY_TOKEN.findall(str(query or "").lower())
+                  if len(word) >= 3 and word not in {"the", "and", "for", "with", "that"}}
         with self._lock:
             snapshot = [(name, entry, self._tokens.get(name))
                         for name, entry in self._entries.items()
@@ -1051,7 +1112,7 @@ class SwarmBlackboard:
                 rendered = _string(entry.get("value"))
                 haystack = " ".join((name, rendered, str(entry.get("note") or ""),
                                      " ".join(entry.get("tags") or []))).lower()
-                words = frozenset(re.findall(r"[a-z0-9_][a-z0-9_./:#-]+", haystack))
+                words = frozenset(_QUERY_TOKEN.findall(haystack))
                 misses.append((name, version, words, haystack))
             overlap = len(wanted & words)
             lexical = (overlap / math.sqrt(max(1, len(wanted)) * max(1, len(words)))
@@ -1073,10 +1134,7 @@ class SwarmBlackboard:
         selected = rows[:max(1, min(24, int(limit or 8)))]
         lines = []
         for _score, entry, rendered in selected:
-            if rendered is None:
-                rendered = _string(entry.get("value"))
-            if len(rendered) > value_chars:
-                rendered = compress_text(rendered, value_chars, entry["key"])
+            rendered = self._format_value(entry["key"], entry, value_chars, rendered)
             lines.append(f"- {entry['key']} (v{entry['version']}, {entry['author']}): "
                          f"{rendered}")
         return "\n".join(lines) if lines else "(no relevant shared notes)"
@@ -2778,7 +2836,7 @@ class SwarmCoordinator:
         if not criteria or not isinstance(value, (list, tuple)):
             return 0
         def words(text: str) -> set[str]:
-            return {word for word in re.split(r"\W+", str(text or "").lower())
+            return {word for word in _WORD_SPLIT.split(str(text or "").lower())
                     if len(word) >= 3}
         by_id = {node["id"]: node for node in criteria}
         by_text = {node["label"].lower(): node for node in criteria}
@@ -4229,7 +4287,7 @@ class SwarmCoordinator:
             # A task-aware default keeps a small model from having to invent a search
             # phrase: search for what this member is working on.
             query = _clean_text(member.task or self.goal, 240)
-        words = [word for word in re.split(r"\W+", query.lower()) if len(word) >= 3]
+        words = [word for word in _WORD_SPLIT.split(query.lower()) if len(word) >= 3]
         if not words:
             return "A context find needs a query of at least three letters or digits."
 
@@ -4540,13 +4598,19 @@ class SwarmCoordinator:
                         f"{tool_type} from this member, or leave its write scope empty if "
                         "unrestricted shell access is intended.")
             if not shell_tool or not (self.allow_os_access and self.allow_write):
-                path = _relative_target(arguments.get("path") or arguments.get("command") or "")
+                targets = tool_write_targets(tool_type, arguments)
+                if not targets:
+                    targets = [str(arguments.get("path") or arguments.get("command") or "")]
                 unrestricted = not member.writes or "*" in member.writes
-                if not unrestricted and not _under(path, member.writes):
-                    return (
-                        f"{member.id} may only write these paths: {', '.join(member.writes)}. "
-                        f"{path or 'That target'} is outside its scope."
-                    )
+                if not unrestricted:
+                    for target in targets:
+                        path = _relative_target(target)
+                        if not _under(path, member.writes):
+                            return (
+                                f"{member.id} may only write these paths: "
+                                f"{', '.join(member.writes)}. "
+                                f"{path or 'That target'} is outside its scope."
+                            )
         # One canonical argument serialisation feeds the duplicate check, the
         # tool caches and the trace; the signature embeds the same bytes.
         arguments_json = json.dumps(
@@ -6414,7 +6478,7 @@ class SwarmCoordinator:
         limit = max(1, int(limit))
         excluded = {str(item) for item in exclude or ()}
         task = f"{member.task} {member.role}".lower()
-        words = sorted({word for word in re.split(r"\W+", task) if len(word) >= 3},
+        words = sorted({word for word in _WORD_SPLIT.split(task) if len(word) >= 3},
                        key=len, reverse=True)[:16]
         rows: list[tuple[int, int, SwarmMember, str]] = []
         seen: set[str] = set()
@@ -6470,7 +6534,7 @@ class SwarmCoordinator:
         if not candidates:
             return ""
         task = f"{member.task} {member.role}".lower()
-        words = sorted({word for word in re.split(r"\W+", task) if len(word) >= 3},
+        words = sorted({word for word in _WORD_SPLIT.split(task) if len(word) >= 3},
                        key=len, reverse=True)[:16]
         rows = []
         for other, index in candidates:

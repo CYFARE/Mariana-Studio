@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from mariana.config import Config
 from mariana.device import Amp, configure_training, empty_cache, pick_device
 from mariana.model import MarianaLM
-from mariana.train import make_causal_mask, train_step
+from mariana.train import compile_fast_objective, make_causal_mask, train_step
 
 
 def build_config(mode: str, args) -> Config:
@@ -60,8 +60,12 @@ def run(mode: str, args, device):
     cfg = build_config(mode, args)
     model = MarianaLM(cfg).to(device)
     model.train()
+    objective = None
     if args.compile:
-        model = torch.compile(model, mode="default")
+        if mode == "fast" and not args.latent and not args.moe:
+            objective = compile_fast_objective(model, cfg, device)
+        if objective is None:
+            model = torch.compile(model, mode="default")
     configure_training(device)
     try:
         optimizer = torch.optim.AdamW(
@@ -72,11 +76,14 @@ def run(mode: str, args, device):
     amp = Amp(device)
     causal = make_causal_mask(cfg.ctx_len).to(device).unsqueeze(0).unsqueeze(0)
     batch = torch.randint(0, 256, (args.batch, cfg.ctx_len + 1), dtype=torch.uint8)
+    if device.type == "cuda":
+        batch = batch.pin_memory()
+    p_causal = torch.zeros((), device=device) if objective is not None else 0.0
 
     def step():
         return train_step(
-            model, batch, device, cfg, amp, causal, False, 0.0,
-            1, True, optimizer, 0, args.steps,
+            model, batch, device, cfg, amp, causal, False, p_causal,
+            1, True, optimizer, 0, args.steps, compiled_fast=objective,
         )
 
     for _ in range(args.warmup):

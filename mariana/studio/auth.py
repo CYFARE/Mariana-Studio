@@ -50,6 +50,7 @@ SESSION_COOKIE = "mariana_session"
 SESSION_MAX_AGE = 315_360_000
 UNLOCK_MAX_FAILURES = 5
 UNLOCK_COOLDOWN = 15.0
+_DUMMY_SALT = b"mariana-auth-dummy"
 # These routes stay reachable while a session is locked: status paints the lock
 # screen, unlock verifies the password, logout deliberately ends the session.
 LOCK_PATHS = frozenset({
@@ -348,7 +349,8 @@ class AuthService:
                 self.ensure_default()
             users = self._load()
             user = self._find(users, name)
-            ok = False
+            salt = expected = b""
+            iterations = PBKDF2_ITERATIONS
             if user is not None and not user.get("disabled"):
                 try:
                     salt = base64.b64decode(user.get("salt") or "")
@@ -357,9 +359,14 @@ class AuthService:
                 except (ValueError, TypeError):
                     salt = expected = b""
                     iterations = PBKDF2_ITERATIONS
-                if salt and expected:
-                    actual = _hash_password(secret, salt, iterations)
-                    ok = hmac.compare_digest(actual, expected)
+            ok = False
+            if salt and expected and iterations > 0:
+                actual = _hash_password(secret, salt, iterations)
+                ok = hmac.compare_digest(actual, expected)
+            else:
+                # Equalise the cost of unknown, disabled and malformed accounts so
+                # response timing does not reveal whether a username exists.
+                _hash_password(secret, _DUMMY_SALT, PBKDF2_ITERATIONS)
             if not ok:
                 # The message is deliberately identical for an unknown account,
                 # a disabled account and a wrong password.

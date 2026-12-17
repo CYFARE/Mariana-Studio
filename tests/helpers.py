@@ -18,7 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def wait_for(predicate, timeout: float = 10.0, interval: float = 0.05):
+def wait_for(predicate, timeout: float = 10.0, interval: float = 0.01):
     """Poll ``predicate`` until it returns a truthy value, then return it."""
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -68,7 +68,8 @@ def request_error(url: str, payload=None, method: str | None = None,
 @contextmanager
 def serving(server):
     """Run any ``socketserver`` instance on a daemon thread for the block."""
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    # The default 0.5s poll makes every shutdown wait half a second.
+    thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
     thread.start()
     host, port = server.server_address[:2]
     try:
@@ -240,7 +241,7 @@ def wait_for_job(base: str, progress: bool = False, timeout: float = 90) -> dict
             return job
         if not job["active"]:
             return job
-        time.sleep(0.05)
+        time.sleep(0.02)
         job = request(base + "/api/job")["job"]
     raise TimeoutError("\n".join(job["logs"]))
 
