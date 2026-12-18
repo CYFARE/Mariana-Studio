@@ -2925,6 +2925,19 @@ def test_json_query_supports_paths_filters_slices_and_json_lines(tmp_path):
         run(tmp_path, "json.query", {"path": "data.json", "query": "$.users[?bad]"})
 
 
+def test_json_query_does_not_report_truncation_at_the_exact_limit(tmp_path):
+    exact = run(tmp_path, "json.query", {"data": [1, 2, 3], "query": "$[*]", "limit": 3})
+    assert exact["count"] == 3 and exact["truncated"] is False
+    over = run(tmp_path, "json.query", {"data": [1, 2, 3], "query": "$[*]", "limit": 2})
+    assert over["count"] == 2 and over["truncated"] is True
+
+    filtered = run(tmp_path, "json.query", {
+        "data": [{"a": 1}, {"a": 2}], "query": "$[?(@.a > 0)]", "limit": 2})
+    assert filtered["count"] == 2 and filtered["truncated"] is False
+    sliced = run(tmp_path, "json.query", {"data": [1, 2], "query": "$[0:2]", "limit": 2})
+    assert sliced["count"] == 2 and sliced["truncated"] is False
+
+
 def test_json_validate_checks_schema_and_reports_paths(tmp_path):
     schema = {
         "type": "object", "required": ["name", "age"],

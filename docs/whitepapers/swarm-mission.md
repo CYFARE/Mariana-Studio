@@ -1,6 +1,6 @@
 # Swarm mission ledger: graph, criteria, traces, todolist and timeline
 
-**Whitepaper · Mariana v2.4.0 · 2026-12-17**
+**Whitepaper · Mariana v2.4.1 · 2026-12-18**
 
 A Mariana swarm is a leader model plus member models that run tools in
 parallel, exchange messages, review each other and return one synthesis. The
@@ -192,7 +192,11 @@ author under one mission lock, so only one node is created. A peer's anchors and
 a lineage edge are attached to the existing node as corroboration; the edge
 carries the corroborating member as `support_author`, and consolidation counts
 those distinct-member support edges when deciding whether to promote a fact to a
-finding. The response names the existing author instead of duplicating the work.
+finding. When consolidation merges duplicate claims, their edges redirect to the
+survivor with `label` and `support_author` intact; if the redirected key already
+exists without a support author, it gains the duplicate's author instead of
+losing the evidence. The response names the existing author instead of
+duplicating the work.
 
 Newly completed or revised peer results also reach a running member without
 waiting for its next phase: each member records which peer result versions it
@@ -240,7 +244,9 @@ review round, keeping a re-review distinguishable from the first pass.
   Anchor eviction touches only the holders of the dropped anchor, and node
   eviction removes incident edges in a single pass.
 - A ledger failure is swallowed at the tool boundary: it can never fail a tool
-  call or the run.
+  call or the run. Numeric round and step fields in graph nodes, traces and
+  timeline entries are coerced with a safe default instead of raising, so a
+  malformed caller cannot crash the ledger.
 - Traces and graph text are untrusted model output. They stay in the run, carry
   no permissions, and are capped before they enter a prompt. A mission action
   can change data, never a tool grant or a write scope.
@@ -274,7 +280,9 @@ The same scan supplies two deterministic optimisations:
 ### Verification after writes
 
 After the work phase, and after every revision round that changes a file, the
-coordinator runs up to three verification commands. The commands come from the
+coordinator runs up to three verification commands. A source-writing tool step,
+including `archive.extract`, marks verification pending; a read-only phase skips
+it. The commands come from the
 swarm node's `checks` field when supplied; otherwise they are detected from the
 project and filtered to executables that exist on this machine. A check is never
 a model's tool call: it is author configuration or project metadata.
@@ -325,16 +333,19 @@ the payload stays small on a large repository.
   toolchain filtering.
 - `tests/test_agents_tools.py` covers `file.inspect`, `image.inspect`,
   `env.inspect`, `env.create`/`env.run`, browser action validation, the Chromium
-  screenshot fallback and `vision.analyze` against a local endpoint.
+  screenshot fallback, `vision.analyze` against a local endpoint and exact-limit
+  `json.query` truncation.
 - `tests/test_agents_swarm.py` covers successful and failing verification,
   conflict reporting, batched edit plans, the project survey in the result,
-  prefetch cache seeding, live peer-result updates, shared context handles and
-  the automatic read-hash guard on a member's next write.
+  prefetch cache seeding, live peer-result updates, shared context handles,
+  output-budget recovery, whole-turn compaction and the automatic read-hash
+  guard on a member's next write.
 - `tests/test_agents_mission.py` covers lineage, anchors, eviction, frontier,
   graph search/neighbourhood/contributors, criterion protection, claims,
   blockers, priority, progress, cycle breaking, append-only adds, bounded trace
   search/filters/statistics, timeline bounds, revision no-ops, claim indexes,
-  corroboration support, search-cache invalidation and the report.
+  redirected edge metadata and corroboration during consolidation, non-numeric
+  round/step coercion, search-cache invalidation and the report.
 - `tests/test_agents_swarm.py` runs a two-member swarm where the second member
   discovers the first member's file observation through `trace search`, and a
   member that records a finding, claims a todo and completes it with evidence;
@@ -355,7 +366,7 @@ the payload stays small on a large repository.
   author      = {{Mariana contributors}},
   institution = {Mariana},
   year        = {2026},
-  version     = {2.4.0},
+  version     = {2.4.1},
   url         = {https://github.com/CYFARE/Mariana/blob/main/docs/whitepapers/swarm-mission.md}
 }
 ```

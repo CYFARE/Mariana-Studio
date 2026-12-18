@@ -2344,9 +2344,6 @@ def _json_query_matches(document, expression: str, limit: int = 100) -> dict:
         nonlocal visited, truncated
         stack = [(start_path, start_value, 0)]
         while stack:
-            if len(output) >= result_limit:
-                truncated = True
-                return
             path, value, depth = stack.pop()
             visited += 1
             if stop():
@@ -2357,17 +2354,22 @@ def _json_query_matches(document, expression: str, limit: int = 100) -> dict:
                 if isinstance(value, dict):
                     for key, child in value.items():
                         output.append((_json_path_label(path, key), child))
-                        if len(output) >= result_limit:
+                        if len(output) > result_limit:
                             truncated = True
                             break
                 elif isinstance(value, list):
                     for index, child in enumerate(value):
                         output.append((_json_path_label(path, index), child))
-                        if len(output) >= result_limit:
+                        if len(output) > result_limit:
                             truncated = True
                             break
+                if truncated:
+                    return
             elif isinstance(value, dict) and target in value:
                 output.append((_json_path_label(path, target), value[target]))
+                if len(output) > result_limit:
+                    truncated = True
+                    return
             children = []
             if isinstance(value, dict):
                 children = [(key, child) for key, child in value.items()]
@@ -2401,13 +2403,13 @@ def _json_query_matches(document, expression: str, limit: int = 100) -> dict:
                 if isinstance(value, dict):
                     for key, child in value.items():
                         following.append((_json_path_label(path, key), child))
-                        if len(following) >= result_limit:
+                        if len(following) > result_limit:
                             truncated = True
                             break
                 elif isinstance(value, list):
                     for index, child in enumerate(value):
                         following.append((_json_path_label(path, index), child))
-                        if len(following) >= result_limit:
+                        if len(following) > result_limit:
                             truncated = True
                             break
                 if truncated:
@@ -2421,7 +2423,7 @@ def _json_query_matches(document, expression: str, limit: int = 100) -> dict:
                     continue
                 for index in range(*slice(start, stop_index, step_value).indices(len(value))):
                     following.append((_json_path_label(path, index), value[index]))
-                    if len(following) >= result_limit:
+                    if len(following) > result_limit:
                         truncated = True
                         break
                 if truncated:
@@ -2431,7 +2433,7 @@ def _json_query_matches(document, expression: str, limit: int = 100) -> dict:
             target = None if wild else step[1]
             for path, value in states:
                 descend(path, value, target, wild, following)
-                if len(following) >= result_limit or truncated:
+                if len(following) > result_limit or truncated:
                     truncated = True
                     break
         elif kind == "filter":
@@ -2452,7 +2454,7 @@ def _json_query_matches(document, expression: str, limit: int = 100) -> dict:
                               else _json_compare(actual, operator, parsed["value"]))
                     if passed:
                         following.append((_json_path_label(path, key), item))
-                        if len(following) >= result_limit:
+                        if len(following) > result_limit:
                             truncated = True
                             break
                 if truncated:

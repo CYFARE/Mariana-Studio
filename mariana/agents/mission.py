@@ -105,11 +105,19 @@ def _now() -> float:
     return time.time()
 
 
+def _int(value, default=0):
+    """Integer coercion for untrusted numeric fields; ``default`` on failure."""
+    try:
+        return int(0 if value is None else value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
 def _priority(value) -> int:
     """A bounded work priority; 9 is most urgent."""
     try:
         number = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 5
     return max(0, min(MAX_TODO_PRIORITY, number))
 
@@ -219,7 +227,7 @@ class SwarmGraph:
                         break
             node = {
                 "id": identifier, "kind": kind, "label": label, "text": text,
-                "status": status, "author": _clean(author, 48), "round": int(round_no or 0),
+                "status": status, "author": _clean(author, 48), "round": _int(round_no, 0),
                 "at": _now(), "anchors": [],
             }
             # An active node always wins over a stale archived copy of the id.
@@ -791,19 +799,24 @@ class SwarmGraph:
                     source, target, kind = key
                     source = existing if source == node["id"] else source
                     target = existing if target == node["id"] else target
-                    if (source, target, kind) != key:
-                        self._edges.pop(key, None)
+                    old_edge = self._edges.pop(key, None)
                     if source == target:
                         continue
                     edge_key = (source, target, kind)
                     if edge_key not in self._edges:
-                        redirected = dict(self._edges.get(key) or {
+                        redirected = dict(old_edge or {
                             "source": source, "target": target, "kind": kind,
                             "label": ""})
                         redirected["source"] = source
                         redirected["target"] = target
                         self._edges[edge_key] = redirected
                         linked += 1
+                    elif old_edge and old_edge.get("support_author"):
+                        # First-wins evidence: keep the survivor edge's label but do
+                        # not lose the duplicate's attributed corroboration.
+                        survivor = self._edges[edge_key]
+                        if not survivor.get("support_author"):
+                            survivor["support_author"] = old_edge["support_author"]
                 # Drop the duplicate's anchor index entries before removing the node.
                 for ref in node["anchors"]:
                     self._drop_anchor_ref_locked(ref, node["id"])
@@ -886,7 +899,7 @@ class SwarmGraph:
         self._nodes[identifier] = {
             "id": identifier, "kind": "hint", "label": "Graph refined",
             "text": _clean(text, MAX_NODE_TEXT), "status": "dismissed",
-            "author": _clean(author, 48) or "leader", "round": int(round_no or 0),
+            "author": _clean(author, 48) or "leader", "round": _int(round_no, 0),
             "at": _now(), "anchors": [],
         }
         self._evict_nodes_locked()
@@ -962,10 +975,7 @@ class SwarmGraph:
                 node["author"] = author
                 changed = True
         if "round_no" in fields:
-            try:
-                round_no = int(fields["round_no"] or 0)
-            except (TypeError, ValueError):
-                round_no = None
+            round_no = _int(fields["round_no"], None)
             if round_no is not None and round_no != node["round"]:
                 node["round"] = round_no
                 changed = True
@@ -1304,8 +1314,8 @@ class SwarmTrace:
             entry = {
                 "id": identifier, "member": member_id, "intent": _clean(intent, 48),
                 "tool": tool_id, "input": inputs, "result": result, "ok": bool(ok),
-                "phase": _clean(phase, 24) or "work", "round": int(round_no or 0),
-                "step": int(step or 0), "cached": bool(cached),
+                "phase": _clean(phase, 24) or "work", "round": _int(round_no, 0),
+                "step": _int(step, 0), "cached": bool(cached),
                 "at": _now(), "terms": terms, "lowered": lowered,
             }
             self._entries[identifier] = entry
@@ -2066,7 +2076,7 @@ class SwarmTimeline:
                     return None
             self._counter += 1
             entry = {"id": f"ev-{self._counter}", "kind": kind, "text": text,
-                     "actor": actor, "ref": ref, "round": int(round_no or 0),
+                     "actor": actor, "ref": ref, "round": _int(round_no, 0),
                      "at": _now()}
             self._entries.append(entry)
             if len(self._entries) > self.limit:

@@ -10,9 +10,8 @@ abstract: >-
   The zero-build Studio frontend keeps live streaming, token estimation, chart
   painting and syntax highlighting off the full-document path, and uses one
   compact, flat, token-driven layout across every workspace with Zed-style One
-  Light/One Dark agent cards and diffs. The Studio also
-  The Studio also
-  provides an IDE coding agent with reviewable snapshots, multi-project agent
+  Light/One Dark agent cards and diffs. The Studio also provides an IDE coding
+  agent with reviewable snapshots, multi-project agent
   tabs, inline live edit review, an authenticated browser panel, a workbench
   dock, team rooms, and MCP/ACP integrations. Agents can run unattended long
   sessions, inspect a persisted host tool inventory, write and run scripts in
@@ -22,7 +21,11 @@ abstract: >-
   guidance. AML 1.27 and AMP 1.27 add atomic multi-file patching, bounded JSON
   querying and validation, CSV/TSV access, text diffing, archive handling,
   workspace file moves and copies, symbol search and date arithmetic, while
-  MCP/ACP discovery, notifications and cancellation are expanded. Web and news
+  MCP/ACP discovery, notifications and cancellation are expanded. The swarm
+  runtime recovers a member that exhausts its output budget on hidden reasoning
+  from the observations already collected, and the mission ledger preserves
+  corroboration metadata and coerces malformed numeric fields while keeping
+  exact-limit JSON queries complete. Web and news
   search run through a unified provider registry with more than fifty built-in
   web, developer, academic and RSS news sources, provider groups and
   per-family fallback. Sprint-DRV training uses bucket-addressed adaLN
@@ -35,8 +38,8 @@ authors:
   - name: "Mariana contributors"
 repository-code: "https://github.com/CYFARE/Mariana"
 license: AGPL-3.0-only
-version: "2.4.0"
-date-released: "2026-12-17"
+version: "2.4.1"
+date-released: "2026-12-18"
 keywords:
   - language-model
   - diffusion
@@ -83,3 +86,5 @@ keywords:
   - mcp-client
   - security-hardening
   - provider-fallback
+  - swarm-reliability
+  - mission-ledger

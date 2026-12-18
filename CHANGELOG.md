@@ -2,6 +2,35 @@
 
 All notable changes to Mariana Studio are recorded here, newest first.
 
+## v2.4.1 — 2026-12-18
+
+### Agents
+
+- Swarm output-budget recovery: a member turn that exhausts its output budget on
+  hidden reasoning is retried once at a larger budget, and if the visible reply
+  is still empty the member loop receives an empty reply instead of failing the
+  member outright. The loop can then nudge, wrap up from the observations it
+  already collected or fall back to a partial report; when nothing can be
+  recovered the member still reports the actionable output-budget error, and a
+  truncated non-empty partial reply is kept with usage from both attempts.
+- Swarm planning, review and messaging hardening: leader `success_criteria`
+  returned as a newline-delimited string is parsed as lines instead of
+  characters; non-finite or out-of-range plan rounds, trace limits, review
+  scores and synthesis confidence are handled safely; a reserved member id
+  (`leader`) is renamed for `depends_on` edges as well as `lead`;
+  `SwarmChannel.send` coerces a non-string `reply_to` before lookup; message
+  compaction drops whole turns so an empty-reply nudge cannot orphan its
+  observation; extracting an archive marks verification pending.
+- Mission ledger hardening: graph consolidation preserves redirected edge
+  `label` and `support_author` metadata, transfers the duplicate's corroboration
+  author when redirected edges collide, and safely coerces non-numeric or
+  non-finite round/step values in graph nodes, traces and timeline entries;
+  `_apply_criteria(report=True)` returns the documented tuple even when no
+  criteria exist.
+- `json.query` no longer marks an exact-limit result as truncated: only results
+  beyond the requested limit report `truncated: true`, including filtered and
+  sliced queries.
+
 ## v2.4.0 — 2026-12-17
 
 ### Security

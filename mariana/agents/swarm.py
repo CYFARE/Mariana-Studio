@@ -94,7 +94,7 @@ VERIFICATION_TOOLS = ("shell.exec", "env.run", "code.verify")
 # Only these can change the project source; a screenshot or a created venv is a
 # side effect but does not require running the project's test suite again.
 SOURCE_WRITE_TOOLS = frozenset({"file.write", "file.edit", "file.delete", "file.patch",
-                                "file.move", "file.copy",
+                                "file.move", "file.copy", "archive.extract",
                                 "shell.exec", "env.run", "script.run"})
 RESULT_KEY_PREFIXES = ("result.",)
 SNAPSHOT_EVENTS = frozenset({
@@ -103,6 +103,11 @@ SNAPSHOT_EVENTS = frozenset({
     "swarm_mission", "swarm_verify", "swarm_conflict", "swarm_end",
 })
 EMPTY_REPLIES = frozenset({"", "(No readable text generated)"})
+OUTPUT_BUDGET_ERROR = (
+    "The model used its whole output budget before writing an answer; "
+    "retry in Solo with a higher Maximum output tokens, or choose a "
+    "model that returns visible text"
+)
 MAX_PLAN_STEPS = 12
 MAX_SUCCESS_CRITERIA = 8
 # Large coding tasks routinely touch more files than there are agents.  The edit
@@ -1205,6 +1210,8 @@ class SwarmChannel:
         body = _clean_text(raw, self.limits.max_message_chars)
         if not body:
             raise SwarmLimitError("A message needs some text")
+        if reply_to:
+            reply_to = str(reply_to).strip()
         with self._changed:
             if len(self._messages) >= self.limits.max_messages:
                 raise SwarmLimitError(
@@ -2209,15 +2216,14 @@ class SwarmCoordinator:
         planned_rounds = (plan or {}).get("rounds", requested_rounds)
         try:
             planned_rounds = int(planned_rounds)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             planned_rounds = requested_rounds
         self._requested_rounds = max(0, min(requested_rounds, planned_rounds,
                                              self.limits.max_rounds))
         self.reason = _clean_text((plan or {}).get("notes") or (plan or {}).get("reason") or "", 600)
-        self.success_criteria = _clean_criteria([
-            *self.caller_criteria,
-            *((plan or {}).get("success_criteria") or (plan or {}).get("criteria") or []),
-        ])
+        plan_criteria = _clean_criteria(
+            (plan or {}).get("success_criteria") or (plan or {}).get("criteria") or [])
+        self.success_criteria = _clean_criteria([*self.caller_criteria, *plan_criteria])
         self.planned_reads = self._planned_reads(
             (plan or {}).get("reads") or (plan or {}).get("read"))
         planned = self._normalise_agents((plan or {}).get("agents"))
@@ -2396,10 +2402,12 @@ class SwarmCoordinator:
                 "instruction": _clean_text(item.get("instruction") or item.get("focus") or "", 600),
             })
         if renamed:
-            # A peer that named the reserved id as its lead follows the rename.
+            # A peer that named the reserved id as its lead or dependency follows the rename.
             for member in members:
                 if member["lead"] in renamed:
                     member["lead"] = renamed[member["lead"]]
+                member["depends_on"] = [renamed.get(dep, dep)
+                                         for dep in member["depends_on"]]
         return members
 
     def _model_action(self, text: str) -> dict | None:
@@ -2834,7 +2842,7 @@ class SwarmCoordinator:
             value = [value]
         criteria = self._graph.find("criterion")
         if not criteria or not isinstance(value, (list, tuple)):
-            return 0
+            return (0, 0, 0) if report else 0
         def words(text: str) -> set[str]:
             return {word for word in _WORD_SPLIT.split(str(text or "").lower())
                     if len(word) >= 3}
@@ -3116,6 +3124,7 @@ class SwarmCoordinator:
         budget_note = "Step budget exhausted"
         duplicate_counts: dict[str, int] = {}
         empty_finals = 0
+        output_budget = False
         iteration = 0
         while iteration < limit:
             iteration += 1
@@ -3149,6 +3158,8 @@ class SwarmCoordinator:
                 exhausted = True
                 break
             member_reasoning = str(capture.get("reasoning") or "")
+            if capture.get("output_budget"):
+                output_budget = True
             member.steps = max(member.steps, iteration)
             for key in member.usage:
                 member.usage[key] += _int_value(usage.get(key), 0)
@@ -3273,8 +3284,9 @@ class SwarmCoordinator:
                                         error=f"{budget_note}; no final answer was produced")
                 else:
                     fallback = member.text.strip() or f"No final answer after {limit} rounds."
-                    self._finish_member(member, fallback[: self.limits.max_output_chars],
-                                        phase, ok=False, error=budget_note)
+                    self._finish_member(
+                        member, fallback[: self.limits.max_output_chars], phase, ok=False,
+                        error=OUTPUT_BUDGET_ERROR if output_budget else budget_note)
 
     def _check_open_plan(self, member: SwarmMember, messages: list[dict], reply: str,
                          iteration: int, limit: int, reasoning: str = "") -> bool:
@@ -3676,7 +3688,7 @@ class SwarmCoordinator:
         action = str(operation.get("action") or "search").lower()
         try:
             limit = max(1, min(8, int(operation.get("limit") or 5)))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             limit = 5
         if action in {"search", "find", "lookup"}:
             query = operation.get("query") or operation.get("text") or operation.get("q")
@@ -4855,8 +4867,11 @@ class SwarmCoordinator:
         if target is None or target_id == member.id:
             return f"Review target {target_id!r} is not another member of this swarm."
         try:
-            score = max(1.0, min(5.0, float(operation.get("score", 3))))
-        except (TypeError, ValueError):
+            score = float(operation.get("score", 3))
+            if not math.isfinite(score):
+                score = 3.0
+            score = max(1.0, min(5.0, score))
+        except (TypeError, ValueError, OverflowError):
             score = 3.0
         strengths = [_clean_text(item, 300) for item in _as_list(operation.get("strengths"))[:6]]
         issues = [_clean_text(item, 300) for item in _as_list(operation.get("issues"))[:8]]
@@ -5927,8 +5942,11 @@ class SwarmCoordinator:
                 warnings.append("Unmet success criteria: " + "; ".join(self.unmet_criteria))
             warnings = list(dict.fromkeys([*warnings, *self.warnings]))
             try:
-                confidence = max(0.0, min(1.0, float(action.get("confidence", 0.0))))
-            except (TypeError, ValueError):
+                confidence = float(action.get("confidence", 0.0))
+                if not math.isfinite(confidence):
+                    confidence = 0.0
+                confidence = max(0.0, min(1.0, confidence))
+            except (TypeError, ValueError, OverflowError):
                 confidence = 0.0
             if final:
                 self._settle_criteria()
@@ -6730,12 +6748,21 @@ class SwarmCoordinator:
         total = sum(len(str(item.get("content") or "")) for item in messages)
         dropped: list[dict] = []
         while total > budget and len(messages) - body > 6:
-            pair = messages[body:body + 2]
-            if not pair:
+            # Drop a whole turn (an assistant message and every observation it
+            # produced), never a fixed pair: empty-reply repair inserts a
+            # user-only message, and slicing pairs can orphan its observation.
+            if messages[body].get("role") == "assistant":
+                end = next((index for index in range(body + 1, len(messages))
+                            if messages[index].get("role") == "assistant"),
+                           len(messages))
+            else:
+                end = body + 1
+            if len(messages) - (end - body) <= body + 4:
                 break
-            del messages[body:body + 2]
-            dropped.extend(pair)
-            total -= sum(len(str(item.get("content") or "")) for item in pair)
+            removed = messages[body:end]
+            del messages[body:end]
+            dropped.extend(removed)
+            total -= sum(len(str(item.get("content") or "")) for item in removed)
         if not dropped:
             return
         text = "\n\n".join(
@@ -7130,11 +7157,16 @@ class SwarmCoordinator:
             if result.get("error"):
                 raise SwarmError(str(result["error"]))
             if truncated:
-                raise SwarmError(
-                    "The model used its whole output budget before writing an answer; "
-                    "retry in Solo with a higher Maximum output tokens, or choose a "
-                    "model that returns visible text"
-                )
+                if empty_ok:
+                    # A member turn that spent its whole budget reasoning still has
+                    # its observations: return an empty reply so the loop nudges or
+                    # wraps up instead of failing the member outright.
+                    if capture is not None:
+                        capture["output_budget"] = True
+                    self.warnings.append(
+                        f"{label} hit its output limit without writing a visible answer.")
+                    return "", usage
+                raise SwarmError(OUTPUT_BUDGET_ERROR)
             if empty_ok:
                 return "", usage
             raise SwarmError("The model returned an empty reply")

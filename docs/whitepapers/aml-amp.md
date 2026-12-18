@@ -1,6 +1,6 @@
 # AML and AMP: a portable language and protocol for local agent automation
 
-**Whitepaper · Mariana v2.4.0 · 2026-12-17**
+**Whitepaper · Mariana v2.4.1 · 2026-12-18**
 
 | | |
 | --- | --- |
@@ -437,7 +437,14 @@ slots, and a large team's shared plan is compacted to fit swarm memory. The
 leader synthesizes the final answer and reports criteria it could not verify.
 Plans are persisted in the snapshot and
 result, and a member that finishes with open steps is asked once to complete or
-justify them. A leader may also return an `edits` plan with one entry per file;
+justify them. A member turn whose model spends its whole output budget on
+hidden reasoning is retried once with a larger budget; if no visible text
+follows, the member loop receives an empty reply so it can nudge, wrap up from
+its collected observations or fall back to a partial report, and only reports
+the actionable output-budget error when nothing can be recovered. Member history
+compaction drops whole turns (an assistant message and its observations) so an
+observation is never left orphaned. A leader may also return an `edits` plan
+with one entry per file;
 the runtime assigns one editor per file in the first wave, applies disjoint
 files in parallel under per-file locks, and keeps the configured review round
 before synthesis.
@@ -616,7 +623,7 @@ behind them.
   author      = {{Mariana contributors}},
   institution = {Mariana},
   year        = {2026},
-  version     = {2.4.0},
+  version     = {2.4.1},
   url         = {https://github.com/CYFARE/Mariana/blob/main/docs/whitepapers/aml-amp.md}
 }
 ```

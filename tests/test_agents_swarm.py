@@ -923,6 +923,114 @@ def test_criterion_ids_are_not_matched_as_substrings():
     assert coordinator._graph.get(negative["id"])["status"] == "done"
 
 
+def test_apply_criteria_reports_zero_counts_without_graph_criteria():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-criteria-none", goal="x", model="fake",
+        limits=SwarmLimits(max_agents=2),
+    )
+    assert coordinator._apply_criteria(
+        ["no evidence"], status="blocked", report=True) == (0, 0, 0)
+
+
+def test_leader_unmet_criteria_without_graph_criteria_finishes():
+    class UnmetGateway(SwarmGateway):
+        def chat(self, config):
+            system = config["messages"][0]["content"]
+            if "Synthesise the members' work" in system:
+                self.calls.append(copy.deepcopy(config))
+                return {"reply": json.dumps({
+                    "final": "audit result", "summary": "audit complete",
+                    "unmet_criteria": ["one claim lacks evidence"], "confidence": 0.7,
+                }), "usage": {}}
+            return super().chat(config)
+
+    coordinator = SwarmCoordinator(
+        gateway=UnmetGateway(), swarm_id="swarm-unmet-no-criteria", goal="audit",
+        model="fake", tools=[{"id": "file.read", "type": "file.read"}],
+        executor=lambda member, tool_id, arguments: ({"content": "hello"}, True),
+        limits=LIMITS,
+    )
+    result = coordinator.run(strategy="map_reduce", rounds=0)
+
+    assert result["ok"] is True, result.get("error")
+    assert result["final"] == "audit result"
+    assert result["unmet_criteria"] == ["one claim lacks evidence"]
+
+
+def test_leader_confidence_must_be_finite_and_in_range():
+    class ConfidenceGateway(SwarmGateway):
+        def __init__(self, confidence):
+            super().__init__()
+            self.confidence = confidence
+
+        def chat(self, config):
+            system = config["messages"][0]["content"]
+            if "Synthesise the members' work" in system:
+                self.calls.append(copy.deepcopy(config))
+                return {"reply": json.dumps({
+                    "final": "result", "confidence": self.confidence}), "usage": {}}
+            return super().chat(config)
+
+    for value, expected in [(10**400, 0.0), (float("inf"), 0.0),
+                            (float("nan"), 0.0), (2, 1.0), (0.4, 0.4)]:
+        coordinator = SwarmCoordinator(
+            gateway=ConfidenceGateway(value), swarm_id="swarm-confidence", goal="x",
+            model="fake", tools=[{"id": "file.read", "type": "file.read"}],
+            executor=lambda member, tool_id, arguments: ({"content": "hello"}, True),
+            limits=LIMITS,
+        )
+        result = coordinator.run(strategy="map_reduce", rounds=0)
+        assert result["ok"] is True, result.get("error")
+        assert result["confidence"] == expected
+
+
+def test_leader_plan_rounds_non_finite_value_falls_back_to_the_request():
+    class RoundGateway(SwarmGateway):
+        def chat(self, config):
+            system = config["messages"][0]["content"]
+            if "Plan a focused team" in system:
+                self.calls.append(copy.deepcopy(config))
+                return {"reply": json.dumps({
+                    "strategy": "map_reduce", "rounds": float("inf"),
+                    "agents": [{"id": "a1", "task": "read the file"}],
+                }), "usage": {}}
+            return super().chat(config)
+
+    coordinator = SwarmCoordinator(
+        gateway=RoundGateway(), swarm_id="swarm-rounds-inf", goal="x", model="fake",
+        tools=[{"id": "file.read", "type": "file.read"}],
+        executor=lambda member, tool_id, arguments: ({"content": "hello"}, True),
+        limits=LIMITS,
+    )
+    result = coordinator.run(strategy="map_reduce", rounds=0)
+    assert result["ok"] is True, result.get("error")
+    assert result["requested_rounds"] == 0
+
+
+def test_leader_criteria_string_is_parsed_as_lines_not_characters():
+    class CriteriaGateway(SwarmGateway):
+        def chat(self, config):
+            system = config["messages"][0]["content"]
+            if "Plan a focused team" in system:
+                self.calls.append(copy.deepcopy(config))
+                return {"reply": json.dumps({
+                    "strategy": "map_reduce",
+                    "success_criteria": "tests pass\nno high severity issues",
+                    "agents": [{"id": "a1", "task": "read the file"}],
+                }), "usage": {}}
+            return super().chat(config)
+
+    coordinator = SwarmCoordinator(
+        gateway=CriteriaGateway(), swarm_id="swarm-criteria-string", goal="x",
+        model="fake", tools=[{"id": "file.read", "type": "file.read"}],
+        executor=lambda member, tool_id, arguments: ({"content": "hello"}, True),
+        limits=LIMITS,
+    )
+    result = coordinator.run(strategy="map_reduce", rounds=0)
+    assert result["ok"] is True, result.get("error")
+    assert result["success_criteria"] == ["tests pass", "no high severity issues"]
+
+
 def test_settlement_does_not_promote_criteria_the_leader_never_matched():
     coordinator = SwarmCoordinator(
         gateway=SwarmGateway(), swarm_id="swarm-criteria-settle", goal="x", model="fake",
@@ -2027,6 +2135,51 @@ def test_a_truncated_reasoning_reply_retries_with_a_larger_budget():
     assert gateway.member_calls == [(2_500, None), (6_000, None)]
 
 
+def test_a_member_recovers_when_the_output_budget_runs_out_twice():
+    """An empty truncated turn must not fail a member that already has observations."""
+    class EmptyReasonerGateway(SwarmGateway):
+        def __init__(self):
+            super().__init__()
+            self.member_calls = []
+
+        def chat(self, config):
+            system = config["messages"][0]["content"]
+            if "Plan a focused team" in system:
+                return {"reply": json.dumps({
+                    "strategy": "map_reduce", "rounds": 0,
+                    "agents": [{"id": "a1", "task": "read and answer",
+                                "tools": ["file.read"]}],
+                }), "usage": {}}
+            if "You are one member of the swarm" in system:
+                self.member_calls.append(config["max_tokens"])
+                if len(self.member_calls) == 1:
+                    return {"reply": json.dumps({
+                        "tool": "file.read", "input": {"path": "x.txt"}}), "usage": {}}
+                if len(self.member_calls) in (2, 3):
+                    # The initial call and its larger-budget retry both spend the
+                    # whole budget reasoning and emit no visible text.
+                    return {"reply": "", "finish_reason": "length",
+                            "usage": {"completion_tokens": config["max_tokens"]}}
+                return {"reply": json.dumps({"final": "recovered from observations"}),
+                        "usage": {}}
+            return super().chat(config)
+
+    gateway = EmptyReasonerGateway()
+    coordinator = SwarmCoordinator(
+        gateway=gateway, swarm_id="swarm-empty-budget", goal="read and answer",
+        model="fake", tools=[{"id": "file.read", "type": "file.read"}],
+        executor=lambda member, tool_id, arguments: ({"content": "evidence"}, True),
+        limits=LIMITS,
+    )
+    result = coordinator.run(agents=[{"id": "a1", "task": "read and answer"}],
+                             strategy="map_reduce", rounds=0)
+
+    assert result["ok"] is True, result.get("error")
+    assert result["agents"][0]["output"] == "recovered from observations"
+    assert gateway.member_calls[:3] == [2_500, 2_500, 6_000]
+    assert any("output limit" in warning for warning in result["warnings"])
+
+
 def test_a_swarm_retry_keeps_the_configured_effort():
     class ReasonerGateway(SwarmGateway):
         def __init__(self):
@@ -2906,6 +3059,19 @@ def test_context_find_ranks_blackboard_and_peer_results():
     empty = coordinator._member_context(
         second, {"action": "find", "query": "nothing-matches-this"})
     assert "No shared context matches" in empty
+
+
+def test_priority_ignores_non_finite_numbers():
+    from mariana.agents.mission import SwarmTodos
+
+    todos = SwarmTodos(limit=8)
+    steps = todos.replace([
+        {"text": "non-finite", "priority": float("inf")},
+        {"text": "nan", "priority": float("nan")},
+        {"text": "normal", "priority": 7},
+    ])
+    priorities = {step["text"]: step["priority"] for step in steps}
+    assert priorities == {"non-finite": 5, "nan": 5, "normal": 7}
 
 
 def test_compaction_keeps_a_retrievable_ledger():
@@ -5701,6 +5867,99 @@ def test_reserved_member_id_rename_rewrites_lead_links():
     by_id = {spec["id"]: spec for spec in specs}
     assert "leader-member" in by_id
     assert by_id["a1"]["lead"] == "leader-member"
+
+
+def test_reserved_member_id_rename_rewrites_dependencies():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-reserved-deps", goal="audit",
+        model="fake", tools=[], limits=SwarmLimits(max_agents=3),
+    )
+    specs = coordinator._normalise_agents([
+        {"id": "leader", "task": "coordinate the audit"},
+        {"id": "a1", "task": "read the file", "depends_on": ["leader"]},
+    ])
+    by_id = {spec["id"]: spec for spec in specs}
+    assert "leader-member" in by_id
+    assert by_id["a1"]["depends_on"] == ["leader-member"]
+
+
+def test_review_score_overflow_and_non_finite_values_use_the_default():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-review-score", goal="x", model="fake",
+        limits=SwarmLimits(max_agents=2),
+    )
+    reviewer = SwarmMember(id="a1", label="A", role="reviewer", task="review")
+    target = SwarmMember(id="a2", label="B", role="worker", task="work")
+    coordinator._members = [reviewer, target]
+    coordinator._by_id = {"a1": reviewer, "a2": target}
+    for value in (10**400, float("inf"), float("nan")):
+        coordinator._member_review(reviewer, {"target": "a2", "score": value}, "review")
+    assert [item["score"] for item in coordinator._reviews] == [3.0, 3.0, 3.0]
+
+
+def test_member_trace_limit_rejects_a_non_finite_number_cleanly():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-trace-limit", goal="x", model="fake",
+        limits=SwarmLimits(max_agents=2),
+    )
+    member = SwarmMember(id="a1", label="A", role="worker", task="work")
+    coordinator._members = [member]
+    coordinator._by_id = {"a1": member}
+    result = coordinator._member_actions(
+        member, "work", {"trace": {"action": "list", "limit": float("inf")}}, {}, 1)
+    assert result[0] is None
+    assert any("No other member" in item for item in result[1])
+
+
+def test_channel_rejects_a_non_string_reply_to_without_crashing():
+    channel = SwarmChannel(["a", "b"], SwarmLimits(max_messages=20))
+    with pytest.raises(SwarmLimitError, match="reply_to names no message"):
+        channel.send("a", "b", "hi", reply_to=["msg-1"])
+
+
+def test_compaction_drops_whole_turns_after_an_empty_reply_nudge():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-compact-turns", goal="x", model="fake",
+        limits=SwarmLimits(max_agents=2, max_prompt_chars=1_000),
+    )
+    member = SwarmMember(id="a1", label="A", role="worker", task="work")
+    member.context_request = 0
+    messages = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "task"},
+        {"role": "user", "content": "Your final answer was empty. Reply again."},
+        {"role": "assistant", "content": "call A"},
+        {"role": "user", "content": "result A " + "x" * 500},
+        {"role": "assistant", "content": "call B"},
+        {"role": "user", "content": "result B " + "x" * 500},
+        {"role": "assistant", "content": "call C"},
+        {"role": "user", "content": "result C " + "x" * 500},
+    ]
+    coordinator._compact_messages(messages, member, max_tokens=300)
+    assert messages[2]["content"].startswith(COMPACTED_PREFIX)
+    kept = messages[3:]
+    assert kept and kept[0]["role"] == "assistant"
+    assert all(item["role"] == ("assistant" if index % 2 == 0 else "user")
+               for index, item in enumerate(kept))
+
+
+def test_extracting_an_archive_marks_verification_pending():
+    coordinator = SwarmCoordinator(
+        gateway=None, swarm_id="swarm-extract-verify", goal="x", model="fake",
+        tools=[{"id": "archive.extract", "type": "archive.extract"}],
+        executor=lambda member, tool_id, arguments: ({"extracted": 1}, True),
+        limits=SwarmLimits(max_agents=2, max_steps=2, max_rounds=0, max_seconds=20),
+        allow_write=True,
+    )
+    member = SwarmMember(id="a1", label="A", role="worker", task="work")
+    member.phase = "work"
+    member.read_only = False
+    member.tools = ["archive.extract"]
+    coordinator._members = [member]
+    coordinator._by_id = {"a1": member}
+    coordinator._member_tool(
+        member, {"tool": "archive.extract", "input": {"path": "bundle.zip"}}, {}, 1)
+    assert coordinator._verification_pending is True
 
 
 def test_swarm_plan_keeps_team_leads_and_reviews_their_team():

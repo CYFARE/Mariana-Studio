@@ -406,6 +406,73 @@ def test_graph_consolidation_leaves_no_edge_to_a_merged_node():
     assert graph.coverage()["edges"] == len(snapshot["edges"])
 
 
+def test_consolidation_keeps_redirected_edge_metadata():
+    """Redirecting an edge off a merged duplicate preserves its label and support."""
+    graph = SwarmGraph()
+    goal = graph.add_node("goal", "Goal", "confirm the parser")
+    first = graph.add_node("fact", "Parser error", "line 42 raises ParseError",
+                           author="reader-a", parent=goal["id"])
+    second = graph.add_node("fact", "Parser error", "line 42 raises ParseError",
+                            author="reader-b", parent=goal["id"])
+    finding = graph.add_node("finding", "Parser confirmed", "verified",
+                             author="reviewer", parent=goal["id"])
+    other = graph.add_node("finding", "Related symptom", "seen too",
+                           author="reviewer", parent=goal["id"])
+    assert graph.corroborate(finding["id"], "reader-b", parent=second["id"],
+                             edge_kind="proves")
+    assert graph.add_edge(second["id"], other["id"], "related",
+                          label="same root cause")
+
+    assert graph.consolidate(author="leader")["merged"] == 1
+
+    edges = {(edge["source"], edge["target"], edge["kind"]): edge
+             for edge in graph.snapshot(edge_limit=200)["edges"]}
+    support = edges[(first["id"], finding["id"], "proves")]
+    assert support.get("support_author") == "reader-b"
+    labelled = edges[(first["id"], other["id"], "related")]
+    assert labelled["label"] == "same root cause"
+
+
+def test_consolidation_keeps_corroboration_when_redirected_edges_collide():
+    """An existing unsupported edge must gain the duplicate edge's support author."""
+    graph = SwarmGraph()
+    goal = graph.add_node("goal", "Goal", "confirm the parser")
+    first = graph.add_node("fact", "Parser error", "line 42 raises ParseError",
+                           author="reader-a", parent=goal["id"])
+    second = graph.add_node("fact", "Parser error", "line 42 raises ParseError",
+                            author="reader-b", parent=goal["id"])
+    finding = graph.add_node("finding", "Parser confirmed", "verified",
+                             author="reviewer", parent=goal["id"])
+    assert graph.add_edge(first["id"], finding["id"], "proves")
+    assert graph.corroborate(finding["id"], "reader-b", parent=second["id"],
+                             edge_kind="proves")
+
+    assert graph.consolidate(author="leader")["merged"] == 1
+
+    edges = {(edge["source"], edge["target"], edge["kind"]): edge
+             for edge in graph.snapshot(edge_limit=200)["edges"]}
+    assert edges[(first["id"], finding["id"], "proves")].get(
+        "support_author") == "reader-b"
+
+
+def test_non_numeric_round_and_step_values_do_not_crash_the_ledger():
+    graph = SwarmGraph()
+    node = graph.add_node("fact", "Claim", "evidence", round_no=float("inf"))
+    assert node["round"] == 0
+    assert graph.update(node["id"], round_no="not-a-number") is True
+    graph.add_node("fact", "Dup", "same", author="a")
+    graph.add_node("fact", "Dup", "same", author="b")
+    assert graph.consolidate(round_no=float("inf"))["merged"] == 1
+
+    trace = SwarmTrace()
+    entry = trace.record("reader", "file.read", {}, "ok",
+                         round_no=float("inf"), step="abc")
+    assert entry["round"] == 0 and entry["step"] == 0
+    timeline = SwarmTimeline()
+    event = timeline.record("note", "something happened", round_no=float("inf"))
+    assert event["round"] == 0
+
+
 def test_frontier_lists_intents_first_and_keeps_them_when_truncated():
     graph = SwarmGraph()
     goal = graph.add_node("goal", "Goal")

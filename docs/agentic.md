@@ -269,7 +269,9 @@ with a project workspace also receives a bounded repository survey (languages,
 manifests, test/lint/build commands, venvs and entry points), adds likely test
 files to its parallel read survey, and runs verification after a write phase:
 `checks` commands or project-detected checks, with every result reported and a
-failure turned into a mission gap and an unmet criterion. Two members writing
+failure turned into a mission gap and an unmet criterion. A source-writing tool
+step, including `archive.extract`, marks verification pending; a read-only phase
+skips it. Two members writing
 the same file emit `swarm_conflict`; the run result carries `verification`,
 `verified`, `conflicts`, `file_owners` and a bounded `coding` survey. A member
 that read a file also carries its `sha256` into the next `file.write`/`file.edit`
@@ -290,7 +292,9 @@ own task, identical results are sent once, and a result already shown in full (a
 review target, or an earlier pipeline stage) is not repeated. A review records
 its own feedback and keeps the member's work summary. Compaction keeps the task
 at the head and tells the member to continue from the ledger and the newest
-observations, so a long member does not restart after its history is reduced. A
+observations, so a long member does not restart after its history is reduced. It
+drops whole turns (an assistant message together with its observations), so an
+empty-reply nudge never leaves an orphaned observation behind. A
 member that is still researching when it reaches its step budget gets one bounded
 extension, so a long coding or news task is not cut off mid-search; the run's
 time budget still caps the work.
@@ -300,7 +304,12 @@ and **Self-check unfinished plans**. The leader derives testable criteria when
 none are supplied, gives every member a short plan, and may order members with
 `depends_on`; independent members run together while dependent waves wait. If a
 plan accidentally closes a dependency cycle, only the edges that close it are
-dropped, so the rest of the chain keeps its order.
+dropped, so the rest of the chain keeps its order. A leader that returns
+`success_criteria` as a newline-delimited string has it parsed as lines rather
+than characters. Non-finite or out-of-range review scores, synthesis confidence,
+plan rounds and trace limits are bounded or fall back to defaults, and a
+reserved member id such as `leader` is renamed together with any `lead` or
+`depends_on` references to it.
 Members update their plans as they work, and a member that tries to finish with
 open steps gets one chance to complete or justify them. After a review round the
 leader reports open gaps, which feed the next revision and the synthesis. The
@@ -330,7 +339,9 @@ percentage and ready frontier, and the review decision can advance it. A bounded
 timeline records every mission change with its actor. A member result is one
 fact node updated in place after each revision, repeating an identical claim is
 idempotent, an explicit blocker survives the member's later successful phase,
-and reviewer verification findings name their round. Chat cards and the IDE
+and reviewer verification findings name their round. Malformed round or step
+values from untrusted input are coerced instead of crashing the ledger. Chat
+cards and the IDE
 swarm card show mission progress, criterion coverage, blocked steps, activity,
 graph anchors and trace counts, while the result and snapshot expose the full
 bounded state under `todos`, `graph`, `trace`, `traces`, `trace_agents`,
@@ -369,7 +380,10 @@ members are merged atomically under the mission lock: the existing claim keeps
 its author, while the peer's anchors and a lineage edge attributed to that
 member are attached as corroboration. Consolidation counts those distinct-member
 support edges and can promote a corroborated fact to a finding without waiting
-for duplicate nodes to appear and be merged.
+for duplicate nodes to appear and be merged. Merging duplicates redirects their
+edges to the survivor with the label and `support_author` intact, and fills a
+missing support author on a colliding edge from the duplicate, so independent
+corroboration is not lost.
 
 The leader has a free hand to plan a large team. The safety ceiling is 64
 agents (default 16 in AML, 16 in Chat and 32 in the IDE); the leader is told to
@@ -561,7 +575,12 @@ Swarm tool arguments are normalised before dispatch (`file_path`, `filePath`,
 spelling habit is not a tool failure and equivalent calls share the cache.
 Synthesis never accepts tool-call markup as the final answer, and a member whose
 reasoning consumes the visible output budget gets one compact evidence-only
-repair prompt. Short runs reserve 15% of their budget for synthesis, and member
+repair prompt. When that still yields no visible text, the member loop receives
+an empty reply so it can nudge, run the tool-free wrap-up or fall back to the
+observations already collected; the member only fails with the actionable
+output-budget message when nothing can be recovered. A truncated non-empty reply
+is kept and usage from both attempts is counted. Short runs reserve 15% of their
+budget for synthesis, and member
 prompts keep the shared instruction/briefing prefix first so the first member
 warms the provider cache for the rest.
 
