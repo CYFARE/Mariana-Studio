@@ -9,11 +9,18 @@ abstract: >-
   training, chat, fine-tuning (LoRA, QLoRA and DoRA), agents, and deployment.
   The zero-build Studio frontend keeps live streaming, token estimation, chart
   painting and syntax highlighting off the full-document path, and uses one
-  compact, flat, token-driven layout across every workspace with Zed-style One
+  compact, flat, token-driven layout across every workspace with One
   Light/One Dark agent cards and diffs. The Studio also provides an IDE coding
   agent with reviewable snapshots, multi-project agent
   tabs, inline live edit review, an authenticated browser panel, a workbench
-  dock, team rooms, and MCP/ACP integrations. Agents can run unattended long
+  dock, team rooms, and MCP/ACP integrations. The IDE and Chat render PDF, DOCX,
+  XLSX, PPTX, ODT, ODS, ODP, RTF and EPUB documents as structured pages,
+  slides and sheets, and marked text, table cells or diagram elements stream a
+  live AI edit preview that writes only on accept; Mermaid support covers
+  class, state, entity-relationship, gantt, journey, mindmap, timeline,
+  gitGraph, quadrant and xy charts, and 3D Agents adds a glass HUD, search,
+  legend filters, kind-specific nodes, pinning, camera presets and an
+  inspector. Agents can run unattended long
   sessions, inspect a persisted host tool inventory, write and run scripts in
   installed languages with project virtual environments, and use cross-platform
   screen capture; run budgets scale with the model context window and optional
@@ -23,7 +30,8 @@ abstract: >-
   workspace file moves and copies, symbol search and date arithmetic, while
   MCP/ACP discovery, notifications and cancellation are expanded. The swarm
   runtime recovers a member that exhausts its output budget on hidden reasoning
-  from the observations already collected, and the mission ledger preserves
+  from the observations already collected, batches provider calls across phases
+  and caches IPC and shared-memory hot paths, and the mission ledger preserves
   corroboration metadata and coerces malformed numeric fields while keeping
   exact-limit JSON queries complete. Web and news
   search run through a unified provider registry with more than fifty built-in
@@ -38,8 +46,8 @@ authors:
   - name: "Mariana contributors"
 repository-code: "https://github.com/CYFARE/Mariana"
 license: AGPL-3.0-only
-version: "2.4.1"
-date-released: "2026-12-18"
+version: "2.4.2"
+date-released: "2026-12-20"
 keywords:
   - language-model
   - diffusion
@@ -88,3 +96,7 @@ keywords:
   - provider-fallback
   - swarm-reliability
   - mission-ledger
+  - document-viewing
+  - document-editing
+  - mermaid-diagrams
+  - 3d-visualization

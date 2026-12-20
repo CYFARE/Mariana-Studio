@@ -57,6 +57,7 @@ from ..agents.tools import (
     tool_write_targets, vision_configuration, visual_environment,
 )
 from ..workspace import ensure_workspace, read_json, write_json
+from . import documents as document_lib
 from . import symbols
 from .chat_tools import (
     redact_har as _redact_har_document, redact_traffic as _redact_traffic_data,
@@ -162,7 +163,7 @@ MAX_SEARCH_RESULTS = 500
 MAX_OBSERVATION_CHARS = 16_000
 MAX_OBSERVATION_TOTAL_CHARS = 36_000
 OBSERVATION_FIELD_CHARS = 12_000
-MAX_PROMPT_CHARS = 23_000
+MAX_PROMPT_CHARS = 40_000
 MAX_DIFF_CHARS = 24_000
 MAX_REJECT_UNDO = 20
 MAX_MESSAGES = 40
@@ -202,6 +203,31 @@ PROJECT_INSTRUCTION_FILES = (
     ".mariana-ide.md", ".rules", ".cursorrules", ".windsurfrules", ".clinerules",
     ".github/copilot-instructions.md", "AGENT.md", "AGENTS.md", "CLAUDE.md", "GEMINI.md",
 )
+
+# The ceiling clips the tail of the prompt, so pieces are assembled in priority
+# order: per-turn context the user chose comes before reference material that
+# the agent can fetch with a tool. The untrusted-data boundary is always last
+# and keeps its reserved room.
+_PROMPT_ORDER = (
+    "task", "instructions", "user-instructions", "project",
+    "selected", "pinned", "active", "open:",
+    "plan", "progress", "memory", "lessons", "skills",
+    "map", "system", "untrusted-boundary",
+)
+
+
+def _prompt_rank(piece: dict) -> int:
+    identifier = str(piece.get("id") or "")
+    if identifier.startswith("open:"):
+        identifier = "open:"
+    if identifier == "untrusted-boundary":
+        return len(_PROMPT_ORDER)
+    try:
+        return _PROMPT_ORDER.index(identifier)
+    except ValueError:
+        return _PROMPT_ORDER.index("system") + 1
+
+
 CONSOLIDATION_PREFIX = "Earlier conversation, consolidated to keep the context small:"
 # Synthetic user-role messages carry a marker, but a provider round trip keeps
 # only role/content.  These prefixes let a later rewind recognise the protocol
@@ -356,6 +382,9 @@ _LANGUAGES = {
     ".kml": "KML", ".kmz": "KMZ", ".gpx": "GPX", ".geojson": "GeoJSON",
     ".topojson": "GeoJSON", ".mmd": "Mermaid", ".mermaid": "Mermaid",
     ".drawio": "Draw.io", ".dio": "Draw.io", ".puml": "PlantUML",
+    # Common documents
+    ".pdf": "PDF", ".docx": "DOCX", ".xlsx": "XLSX", ".pptx": "PPTX",
+    ".odt": "ODT", ".ods": "ODS", ".odp": "ODP", ".rtf": "RTF", ".epub": "EPUB",
 }
 _LANGUAGE_NAMES = {
     "dockerfile": "Dockerfile", "containerfile": "Dockerfile",
@@ -2029,6 +2058,9 @@ def _mime(path: Path) -> str:
     override = _MIME_OVERRIDES.get(path.suffix.lower())
     if override:
         return override
+    document = document_lib.DOCUMENT_EXTENSIONS.get(path.suffix.lower())
+    if document in document_lib.DOCUMENT_MIME:
+        return document_lib.DOCUMENT_MIME[document]
     guessed, _ = mimetypes.guess_type(path.name)
     return guessed or "application/octet-stream"
 
@@ -2046,6 +2078,8 @@ def _render_kind(path: Path, mime: str) -> str | None:
         return "markdown"
     if suffix in {".csv", ".tsv"}:
         return "table"
+    if document_lib.is_document(path.name, mime):
+        return "document"
     return None
 
 
@@ -4132,11 +4166,13 @@ class IdeService:
         mime = _mime(path)
         language = _language(path)
         render = _render_kind(path, mime)
+        read_limit = (document_lib.MAX_DOCUMENT_BYTES if render == "document"
+                      else MAX_PREVIEW_BYTES)
         with path.open("rb") as handle:
-            payload = handle.read(MAX_PREVIEW_BYTES)
-        complete = size <= MAX_PREVIEW_BYTES
+            payload = handle.read(read_limit)
+        complete = size <= len(payload)
         bitmap = mime.startswith("image/") and mime != "image/svg+xml"
-        text = _looks_text(payload) and not bitmap
+        text = _looks_text(payload) and not bitmap and render != "document"
         # The sample above only covers the first block.  A complete payload that
         # fails strict UTF-8 anywhere must stay read-only: the replacement
         # characters shown in the preview would otherwise be saved over the
@@ -4166,6 +4202,19 @@ class IdeService:
             "start_line": 1,
             "end_line": 0,
         }
+        if render == "document":
+            detected = document_lib.document_mime(path.name, mime, payload)
+            model = document_lib.parse_document(payload, path.name, detected)
+            data.update({
+                "mime": detected,
+                "language": model.get("format", language).upper(),
+                "document": model,
+                "version": _version(payload) if complete else None,
+                "truncated": not complete,
+            })
+            if complete and size <= 4_000_000:
+                data["data_url"] = document_lib.encode_data_url(payload, detected)
+            return data
         if text:
             content = payload[:MAX_PREVIEW_TEXT_BYTES].decode("utf-8", errors="replace")
             text_truncated = not complete or size > MAX_PREVIEW_TEXT_BYTES
@@ -4201,6 +4250,80 @@ class IdeService:
             if (bitmap or mime == "image/svg+xml") and size <= MAX_PREVIEW_BYTES:
                 data["data_url"] = f"data:{mime};base64," + base64.b64encode(payload).decode("ascii")
         return data
+
+    def document_source(self, workspace_id: str, relative: str) -> dict:
+        """Load one workspace file as bytes for AI document or diagram editing."""
+        workspace = self.workspace_path(workspace_id)
+        path = self._workspace_entry_in(workspace, relative)
+        if not path.is_file():
+            raise NotFoundError(f"File not found: {relative}")
+        try:
+            info = path.stat()
+        except OSError:
+            raise NotFoundError(f"File not found: {relative}") from None
+        if info.st_size > document_lib.MAX_DOCUMENT_EDIT_BYTES:
+            raise BadRequestError(
+                f"{relative} is {info.st_size // 1_000_000} MB; document edits load up to "
+                f"{document_lib.MAX_DOCUMENT_EDIT_BYTES // 1_000_000} MB")
+        try:
+            payload = path.read_bytes()
+        except OSError as error:
+            raise BadRequestError(f"{relative} could not be read: {error}") from None
+        return {
+            "path": path.relative_to(workspace).as_posix(),
+            "name": path.name,
+            "data": payload,
+            "bytes": len(payload),
+            "version": _version(payload),
+            "mime": _mime(path),
+            "modified": _iso(info.st_mtime),
+        }
+
+    def save_document(self, workspace_id: str, body) -> dict:
+        """Save an accepted document preview back to its workspace file."""
+        if not isinstance(body, dict):
+            raise BadRequestError("A document save must be a JSON object")
+        relative = str(body.get("path") or "").strip()
+        if not relative:
+            raise BadRequestError("A file path is required to save a document")
+        data_url = body.get("data_url")
+        if not isinstance(data_url, str) or not data_url.startswith("data:"):
+            raise BadRequestError("A document data URL is required to save a document")
+        try:
+            payload, mime = document_lib.decode_data_url(
+                data_url, limit=document_lib.MAX_DOCUMENT_BYTES)
+        except document_lib.DocumentError as error:
+            raise BadRequestError(str(error)) from None
+        workspace = self.workspace_path(workspace_id)
+        path = self._workspace_entry_in(workspace, relative)
+        if path.exists() and not path.is_file():
+            raise BadRequestError(f"{relative} is a folder, not a file")
+        if not document_lib.is_document(path.name, mime, payload):
+            raise BadRequestError(
+                "Only document files (PDF, DOCX, XLSX, PPTX, ODT, ODS, ODP, RTF or EPUB) "
+                "can be saved from the document preview")
+        relative_path = path.relative_to(workspace).as_posix()
+        expected = body.get("expected_version")
+        with self._change_lock(relative_path):
+            if path.exists():
+                if expected is None:
+                    raise ConflictError(
+                        f"{relative} exists; reload its preview before saving to avoid "
+                        "overwriting changes")
+                current = _version(path.read_bytes())
+                if current != str(expected):
+                    raise ConflictError(
+                        f"{relative} changed on disk; discard this preview or reload before saving")
+            elif expected not in (None, ""):
+                raise ConflictError(f"{relative} was deleted on disk; reopen it before saving")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write(path, payload)
+        self._watch_note_write(workspace_id, relative_path)
+        self._touch(workspace_id)
+        self._remote_note(workspace_id, relative_path)
+        result = self.preview_file(workspace_id, relative_path)
+        result["written"] = True
+        return result
 
     def read_file(self, workspace_id: str, relative: str, start: int = 0,
                   limit: int = 0) -> dict:
@@ -6048,6 +6171,9 @@ class IdeService:
                 "multi_project_runs": True,
                 "file_preview": True,
                 "hex_and_metadata": True,
+                "document_viewing": True,
+                "document_editing": True,
+                "mermaid_editing": True,
                 "agent_skills": True,
                 "skill_graph": True,
                 "skill_crud": True,
@@ -6897,6 +7023,7 @@ class IdeService:
             budget["last_usage"] = session.get("usage") if isinstance(session.get("usage"), dict) else {}
             run.event("run_started", session_id=session["id"], workspace_id=workspace_id,
                       model=model, mode=mode, tools=[tool["id"] for tool in tools],
+                      prompt=str(options.get("message") or run.message)[:20_000],
                       context={"include": include, "exclude": excluded}, budget=budget,
                       effort=options.get("effort") or "", fast=bool(options.get("fast")),
                       auto_continue=bool(options.get("auto_continue")),
@@ -8254,9 +8381,14 @@ class IdeService:
         if stopped:
             step["stopped"] = True
         if tool_type == "agent.swarm" and isinstance(observation, dict):
+            verification = observation.get("verification")
             step["swarmAgents"] = observation.get("agents", [])
             step["swarmReviews"] = observation.get("reviews", [])
             step["swarmChanged"] = observation.get("changed_files", [])
+            step["swarmVerification"] = (
+                [dict(item) for item in verification[:12] if isinstance(item, dict)]
+                if isinstance(verification, list) else []
+            )
             step["swarmMeta"] = {
                 "strategy": observation.get("strategy"),
                 "rounds": observation.get("rounds", observation.get("round")),
@@ -11233,11 +11365,10 @@ class IdeService:
                        workspace: Path, active: dict | None,
                        context: dict | None = None,
                        session: dict | None = None, remote: bool = False) -> str:
-        return system_tail("\n\n".join(
-            section["text"]
-            for section in self._system_sections(workspace_id, mode, tools, workspace,
-                                                 active, context, session, remote)
-        ))
+        sections = sorted(self._system_sections(
+            workspace_id, mode, tools, workspace, active, context, session, remote),
+            key=_prompt_rank)
+        return system_tail("\n\n".join(section["text"] for section in sections))
 
     def _prompt_pieces(self, workspace_id: str, mode: str, tools: list[dict],
                        workspace: Path, active: dict | None, context: dict | None,
@@ -11248,9 +11379,12 @@ class IdeService:
         pieces = self._system_sections(workspace_id, mode, tools, workspace, active,
                                        context, session, remote,
                                        query=str(message or ""))
+        task_text = str(message or "").strip()
+        # Keep a short anchor in the system prompt, but let the full task travel
+        # once as the user message instead of duplicating it.
         pieces.append({
             "id": "task", "label": "Current task",
-            "text": f"Current task:\n{str(message or '')[:3000]}",
+            "text": f"Current task:\n{task_text[:600]}" if task_text else "",
         })
         excluded = self._excluded_paths(workspace_id, context)
         seen = {active["path"]} if active else set()
@@ -11272,22 +11406,17 @@ class IdeService:
                 "text": (f"Other file open in the editor: {extra['path']}\n"
                          f"```\n{body}\n```{note}"),
             })
+        pieces.sort(key=_prompt_rank)
         boundary = next((piece for piece in pieces
                          if piece["id"] == "untrusted-boundary"), None)
-        if boundary is not None:
-            pieces = [piece for piece in pieces if piece is not boundary] + [boundary]
-        raw_parts = [piece["text"] for piece in pieces
-                     if piece["id"] not in {"task", "untrusted-boundary"}]
-        task_text = str(message or "").strip()
-        if task_text:
-            # Keep a short anchor in the system prompt, but let the full task
-            # travel once as the user message instead of duplicating it.
-            raw_parts.insert(0, "Current task:\n" + task_text[:600])
         rule_text = boundary["text"] if boundary is not None else UNTRUSTED_RULES
-        room = max(0, MAX_PROMPT_CHARS - len(rule_text) - 2)
-        body = "\n\n".join(raw_parts)
+        body = "\n\n".join(piece["text"] for piece in pieces
+                            if piece is not boundary and piece.get("text"))
+        room = (max(0, MAX_PROMPT_CHARS - len(rule_text) - 2)
+                if rule_text else MAX_PROMPT_CHARS)
         truncated = len(body) > room
-        raw = (body[:room].rstrip() + "\n\n" if body else "") + rule_text
+        clipped = body[:room].rstrip()
+        raw = (clipped + "\n\n" if clipped else "") + rule_text
         return pieces, raw, truncated
 
     def _run_budget_defaults(self, model_id: str, profile: dict | None = None,
@@ -11403,14 +11532,27 @@ class IdeService:
 
     def _section_budget(self, pieces: list[dict], unit: str) -> list[dict]:
         """Count each prompt piece, marking where the character ceiling cuts it."""
+        boundary = next((piece for piece in pieces
+                         if piece.get("id") == "untrusted-boundary"), None)
+        rule_text = str(boundary.get("text") or "") if boundary is not None else ""
+        remaining = (max(0, MAX_PROMPT_CHARS - len(rule_text) - 2)
+                     if rule_text else MAX_PROMPT_CHARS)
         sections = []
-        remaining = MAX_PROMPT_CHARS
-        for index, piece in enumerate(pieces):
+        joined = False
+        for piece in pieces:
             value = str(piece.get("text") or "")
-            if index:
-                remaining = max(0, remaining - 2)  # the "\n\n" joiner
-            included = value[:remaining]
-            remaining = max(0, remaining - len(included))
+            if piece is boundary:
+                # The live prompt always keeps the boundary rules, so they are
+                # not clipped by the ceiling; their room is reserved up front.
+                included = value
+            elif not value:
+                included = ""
+            else:
+                if joined:
+                    remaining = max(0, remaining - 2)  # the "\n\n" joiner
+                included = value[:remaining]
+                remaining = max(0, remaining - len(included))
+                joined = joined or bool(included)
             sections.append({
                 "id": str(piece.get("id") or ""),
                 "label": str(piece.get("label") or ""),
@@ -11431,7 +11573,7 @@ class IdeService:
         sections = self._section_budget(pieces, unit)
         task = next((section for section in sections if section["id"] == "task"), None)
         task_tokens = task["included_tokens"] if task else estimate_tokens(
-            str(message or "")[:3000], unit)
+            str(message or "")[:600], unit)
         history_tokens = sum(
             estimate_tokens(_content_text(item.get("content")), unit) + MESSAGE_TOKEN_OVERHEAD
             for item in history

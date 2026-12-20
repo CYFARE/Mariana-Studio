@@ -10,9 +10,25 @@
 
   const MAX_ATTACHMENTS = 8;
   const MAX_IMAGE_BYTES = 4_000_000;
+  const MAX_DOCUMENT_BYTES = 6_000_000;
   const MAX_ATTACHMENTS_TOTAL_BYTES = 8_000_000;
   const MAX_TEXT_BYTES = 512_000;
   const MAX_ATTACHMENT_TEXT = 200_000;
+  const DOCUMENT_EXTENSIONS = new Set([
+    "pdf", "docx", "xlsx", "pptx", "odt", "ods", "odp", "rtf", "epub",
+  ]);
+  const DOCUMENT_MIMES = {
+    pdf: "application/pdf",
+    docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    odt: "application/vnd.oasis.opendocument.text",
+    ods: "application/vnd.oasis.opendocument.spreadsheet",
+    odp: "application/vnd.oasis.opendocument.presentation",
+    rtf: "application/rtf",
+    epub: "application/epub+zip",
+  };
+  const DOCUMENT_MIME_NAMES = new Set(Object.values(DOCUMENT_MIMES));
   const MAX_PROMPT_ATTACHMENT_CHARS = 20_000;
   const MAX_CONVERSATION_ATTACHMENT_CHARS = 10_000_000;
   const BUDGET_RING = 2 * Math.PI * 9;
@@ -26,7 +42,7 @@
     "vue", "svelte", "astro", "graphql", "gql", "proto", "tf", "hcl", "nix", "tex",
     "log", "rst", "diff", "patch", "properties", "gradle", "plist", "lock", "gitignore",
     "editorconfig", "gitattributes", "dockerignore", "npmignore", "prettierignore",
-    "eslintignore", "babelrc", "npmrc", "yarnrc",
+    "eslintignore", "babelrc", "npmrc", "yarnrc", "mmd", "mermaid",
   ]);
   const PROMPTS = [
     ["Explain this", "Explain the following clearly, step by step, and call out the parts that matter most.\n\n"],
@@ -75,6 +91,7 @@
   let layout = null;
   let messageCache = new WeakMap();
   let messageCacheDoc = null;
+  const previewViewers = new Map();
 
   const state = {
     chats: [],
@@ -591,6 +608,13 @@
     });
   }
 
+  function documentMimeFor(name, mime) {
+    const normalized = String(mime || "").split(";", 1)[0].trim().toLowerCase();
+    if (DOCUMENT_MIME_NAMES.has(normalized)) return normalized;
+    const extension = String(name || "").toLowerCase().split(".").pop();
+    return DOCUMENT_EXTENSIONS.has(extension) ? DOCUMENT_MIMES[extension] : "";
+  }
+
   function isTextFile(file, language) {
     const mime = String(file.type || "").toLowerCase();
     if (/^text\//.test(mime)) return true;
@@ -642,6 +666,27 @@
         data_url: dataUrl,
       };
     }
+    const documentMime = documentMimeFor(name, mime);
+    if (documentMime) {
+      if (!size) {
+        Studio.toast(`${name} is empty, so there is nothing to preview.`, "error");
+        return null;
+      }
+      if (size > MAX_DOCUMENT_BYTES) {
+        Studio.toast(`${name} is too large for a document preview (limit ${format.bytes(MAX_DOCUMENT_BYTES)}).`, "error");
+        return null;
+      }
+      const dataUrl = await readDataUrl(file);
+      const comma = dataUrl.indexOf(",");
+      if (comma < 0) {
+        Studio.toast(`${name} could not be read as a document.`, "error");
+        return null;
+      }
+      return {
+        id: newAttachmentId(), name, kind: "document", mime: documentMime, size,
+        data_url: `data:${documentMime};base64,${dataUrl.slice(comma + 1)}`,
+      };
+    }
     const language = Studio.highlight ? Studio.highlight.resolve("", name) : "text";
     const extension = name.includes(".") ? name.split(".").pop().toLowerCase() : "";
     const unknownExtension = !extension || !/^[a-z0-9]+$/i.test(extension);
@@ -685,11 +730,25 @@
     if (/^image\//i.test(mime) || /\.(?:png|jpe?g|gif|webp|bmp|svg|ico|avif|tiff?|heic|heif|jfif)$/i.test(name)) {
       return Math.ceil(size / 3) * 4 + 64;
     }
+    if (documentMimeFor(name, mime)) return Math.ceil(size / 3) * 4 + 64;
     const extension = name.includes(".") ? name.split(".").pop().toLowerCase() : "";
     const textual = /^text\//i.test(mime) || ["application/json", "application/xml",
       "application/javascript", "application/x-yaml", "application/toml"].includes(String(mime || "").toLowerCase())
       || TEXT_EXTENSIONS.has(extension) || !extension;
     return textual ? Math.min(size, MAX_ATTACHMENT_TEXT) : 0;
+  }
+
+  async function inspectDocumentAttachment(attachment) {
+    if (!attachment || attachment.kind !== "document" || attachment.document) return;
+    const data = await api("/api/documents/inspect", {
+      body: { name: attachment.name, mime: attachment.mime, data_url: attachment.data_url },
+    });
+    attachment.document = data.document;
+    attachment.mime = data.mime || attachment.mime;
+    attachment.version = Number(attachment.version) || 1;
+    attachment.text = Studio.documents
+      ? Studio.documents.plainText(data.document).slice(0, MAX_ATTACHMENT_TEXT)
+      : "";
   }
 
   async function addFiles(fileList) {
@@ -717,6 +776,11 @@
       try {
         const attachment = await readAttachment(file);
         if (state.doc !== target || state.composerEpoch !== epoch) return;
+        if (attachment && attachment.kind === "document") {
+          attachment.inspected = true;
+          await inspectDocumentAttachment(attachment);
+          if (state.doc !== target || state.composerEpoch !== epoch) return;
+        }
         if (attachment && state.attachments.length >= MAX_ATTACHMENTS) {
           Studio.toast(`A message can carry at most ${MAX_ATTACHMENTS} attachments.`, "info");
           break;
@@ -765,7 +829,8 @@
     if (attachment.kind === "image" && attachment.data_url) {
       button.append(h("img", { src: attachment.data_url, alt: attachment.name }));
     } else {
-      button.append(icon(attachment.kind === "text" ? "code" : "file", "small"));
+      button.append(icon(attachment.kind === "text" ? "code"
+        : attachment.kind === "document" ? "book" : "file", "small"));
     }
     return button;
   }
@@ -783,8 +848,11 @@
         h("span", { class: "chat-attachment-size",
           title: attachment.kind === "image"
             ? "Image preview; the selected model receives the file name, not the pixels"
-            : null,
-          text: `${attachment.kind === "image" ? "Image" : attachment.kind === "text" ? "Text" : "File"} · ${format.bytes(attachment.size || 0)}` })));
+            : attachment.kind === "document"
+              ? "Document preview; mark an area in the preview to edit it with AI" : null,
+          text: `${attachment.kind === "image" ? "Image"
+            : attachment.kind === "text" ? "Text"
+              : attachment.kind === "document" ? "Document" : "File"} · ${format.bytes(attachment.size || 0)}` })));
     if (options.remove) {
       chip.append(Studio.ui.iconButton("x", `Remove ${attachment.name}`, () => removeAttachment(attachment.id), { small: true }));
     }
@@ -833,6 +901,17 @@
         const fence = fenceFor(body);
         const language = String(attachment.language || "").replace(/[^\w+#.-]/g, "").slice(0, 40);
         parts.push(`Attached file "${name}":\n${fence}${language}\n${body}\n${fence}`);
+      } else if (attachment.kind === "document") {
+        const extracted = attachment.text
+          || (attachment.document && Studio.documents ? Studio.documents.plainText(attachment.document) : "");
+        const body = extracted.length > remaining
+          ? `${extracted.slice(0, remaining)}\n… (truncated to fit the model context)`
+          : extracted;
+        remaining = Math.max(0, remaining - extracted.length);
+        const fence = fenceFor(body);
+        parts.push(body
+          ? `Attached document "${name}" (${mime}):\n${fence}text\n${body}\n${fence}`
+          : `[Document attached: "${name}" (${mime}). No text could be extracted from the preview.]`);
       } else if (attachment.kind === "image") {
         parts.push(`[Image attached: "${name}" (${mime}). The chat shows a preview; this model receives the file name only.]`);
       } else {
@@ -845,22 +924,33 @@
 
   const messagePromptCache = new WeakMap();
 
+  function attachmentCacheSignature(attachments) {
+    if (!Array.isArray(attachments) || !attachments.length) return "";
+    return attachments.map(item => {
+      if (!item) return "";
+      return `${item.kind || ""}:${item.version ?? ""}:`
+        + `${String(item.text || "").length}:${item.document ? 1 : 0}:`
+        + `${String(item.data_url || "").length}`;
+    }).join("|");
+  }
+
   function promptPartsFor(message) {
     const body = String(message.content || "");
     const attachments = message.attachments;
     const count = attachments ? attachments.length : 0;
+    const signature = attachmentCacheSignature(attachments);
     const role = message.role;
     const cached = messagePromptCache.get(message);
     if (cached && cached.body === body && cached.error === message.error
         && cached.attachments === attachments && cached.count === count
-        && cached.role === role) {
+        && cached.role === role && cached.signature === signature) {
       return cached;
     }
     // An error message that replaced the whole reply is not an assistant turn.
     const usable = message.error && body === message.error ? "" : body;
     const extra = attachmentPrompt(attachments);
     const entry = {
-      body, error: message.error, attachments, count, role, extra,
+      body, error: message.error, attachments, count, role, signature, extra,
       prompt: extra && usable ? `${extra}\n\n${usable}` : extra || usable,
       unit: "", estimate: 0, extraUnit: "", extraEstimate: 0,
     };
@@ -1326,6 +1416,13 @@
     }
     const system = state.doc ? state.doc.system_prompt || "" : "";
     const cache = state.budgetCache;
+    let attachmentState = "";
+    for (const message of messages) {
+      if (message.attachments && message.attachments.length) {
+        attachmentState += `${message.attachments.length}:`
+          + `${attachmentCacheSignature(message.attachments)};`;
+      }
+    }
     let history = 0;
     let sent = 0;
     let attachmentTokens = 0;
@@ -1333,7 +1430,8 @@
     let systemTokens = 0;
     if (cache && cache.ref === all && cache.length === messages.length
         && cache.pending === pending && cache.system === system
-        && cache.unit === context.unit) {
+        && cache.unit === context.unit
+        && cache.attachmentState === attachmentState) {
       ({ history, sent, attachmentTokens, attachments, systemTokens } = cache);
     } else {
       for (const message of messages) {
@@ -1358,6 +1456,7 @@
       state.budgetCache = {
         ref: all, length: messages.length, pending, system, unit: context.unit,
         history, sent, attachmentTokens, attachments, systemTokens,
+        attachmentState,
       };
     }
     const draftExtra = attachmentPrompt(state.attachments);
@@ -1608,6 +1707,345 @@
   }
 
   /* -- artifact preview ----------------------------------------------------- */
+  function clearPreviewViewers() {
+    previewViewers.clear();
+  }
+
+  function attachmentMessageFor(ref) {
+    if (!state.doc || !Array.isArray(state.doc.messages)) return null;
+    for (const message of state.doc.messages) {
+      if (Array.isArray(message.attachments) && message.attachments.includes(ref)) return message;
+    }
+    return null;
+  }
+
+  function editModelId() {
+    const entry = currentModel();
+    if (!entry || !entry.available) {
+      throw new Error(entry
+        ? (entry.reason || "The selected model is unavailable; choose another model first.")
+        : "Choose an available model before editing a document or diagram.");
+    }
+    return entry.id;
+  }
+
+  async function hydrateDocumentAttachments(target) {
+    if (!target || !Array.isArray(target.messages)) return;
+    const pending = [];
+    target.messages.forEach(message => {
+      for (const attachment of message.attachments || []) {
+        if (!attachment || attachment.kind !== "document" || attachment.document
+            || attachment.inspected || !attachment.data_url) continue;
+        attachment.inspected = true;
+        pending.push((async () => {
+          try {
+            await inspectDocumentAttachment(attachment);
+          } catch (error) {
+            attachment.document = {
+              format: String(attachment.mime || "document").split(/[./]/).pop(),
+              kind: "document", editable: false, outline: [],
+              blocks: [{ id: "b0", type: "paragraph",
+                text: `This document could not be previewed again: ${error.message}` }],
+            };
+          }
+          Studio.artifacts.invalidateMessage(message);
+        })());
+      }
+    });
+    if (!pending.length) return;
+    await Promise.all(pending);
+    if (state.doc === target) refreshPreviewSelection();
+  }
+
+  function findArtifactById(id) {
+    return allArtifacts().find(item => item.id === id) || null;
+  }
+
+  function replaceCodeFenceSource(content, ordinal, newSource, language) {
+    const source = String(content || "").replace(/\r\n?/g, "\n");
+    const pattern = /```([A-Za-z0-9_+.#-]*)[ \t]*\n([\s\S]*?)(?:\n?```|$)/g;
+    let match;
+    let index = 0;
+    while ((match = pattern.exec(source))) {
+      const code = match[2].replace(/\n$/, "");
+      if (!code.trim()) continue;
+      if (index === ordinal) {
+        const info = (match[1] || language || "mermaid").trim();
+        const replacement = `\`\`\`${info}\n${String(newSource).replace(/\n$/, "")}\n\`\`\``;
+        return source.slice(0, match.index) + replacement + source.slice(match.index + match[0].length);
+      }
+      index += 1;
+    }
+    return null;
+  }
+
+  function triggerDocumentHydration(artifact) {
+    const ref = artifact && artifact.attachmentRef;
+    if (!ref || !ref.data_url || ref._hydrating || ref.document) return;
+    ref._hydrating = true;
+    inspectDocumentAttachment(ref).then(() => {
+      const message = attachmentMessageFor(ref);
+      if (message) Studio.artifacts.invalidateMessage(message);
+      if (state.doc) refreshPreviewSelection();
+    }).catch(error => {
+      ref.document = {
+        format: String(ref.mime || "document").split(/[./]/).pop(),
+        kind: "document", editable: false, outline: [],
+        blocks: [{ id: "b0", type: "paragraph",
+          text: `This document could not be previewed: ${error.message}` }],
+      };
+      if (state.doc) refreshPreviewSelection();
+    }).finally(() => { ref._hydrating = false; });
+  }
+
+  function paintViewerInto(body, node) {
+    if (!node) return false;
+    if (body.childElementCount === 1 && body.firstElementChild === node) return true;
+    Studio.ui.render(body);
+    body.append(node);
+    return true;
+  }
+
+  function ensureDocumentViewer(artifact) {
+    const doc = artifact.document;
+    const name = artifact.filename || artifact.title || "Document";
+    const editable = Boolean(doc && doc.editable)
+      && Boolean(artifact.attachmentRef || artifact.workspace) && !state.streaming;
+    let entry = previewViewers.get(artifact.id);
+    if (!entry) {
+      const viewer = Studio.documents.create({
+        kind: "document", model: doc, name, editable, compact: true,
+        request: (selection, instruction) => documentEditRequest(artifact.id, selection, instruction),
+        onApply: draft => applyDocumentDraft(artifact.id, draft),
+      });
+      entry = { viewer, kind: "document", model: doc, source: "", name, editable };
+      previewViewers.set(artifact.id, entry);
+      return viewer.element;
+    }
+    if (entry.kind !== "document" || entry.model !== doc
+        || entry.name !== name || entry.editable !== editable) {
+      entry.viewer.update({ kind: "document", model: doc, name, editable });
+      entry.kind = "document";
+      entry.model = doc;
+      entry.name = name;
+      entry.editable = editable;
+      entry.source = "";
+    }
+    return entry.viewer.element;
+  }
+
+  function documentEditRequest(artifactId, selection, instruction) {
+    const artifact = findArtifactById(artifactId);
+    if (!artifact) throw new Error("This document is no longer available.");
+    const name = artifact.filename || artifact.title || "document";
+    let source = null;
+    if (artifact.workspace) {
+      if (!state.doc || !state.doc.id) {
+        throw new Error("Send a message first so this conversation workspace is saved before editing its files.");
+      }
+      source = { chat_id: state.doc.id, path: artifact.workspace };
+    } else if (artifact.attachmentRef && artifact.attachmentRef.data_url) {
+      source = { name, data_url: artifact.attachmentRef.data_url };
+    }
+    if (!source) throw new Error("This document is read-only in the preview.");
+    return {
+      url: "/api/documents/edit",
+      body: {
+        kind: "document", model: editModelId(), name, instruction,
+        selection: Studio.documents.cleanSelection(selection), source,
+      },
+    };
+  }
+
+  async function applyDocumentDraft(artifactId, draft) {
+    const artifact = findArtifactById(artifactId);
+    if (!artifact) throw new Error("This document is no longer available.");
+    const entry = previewViewers.get(artifactId);
+    const ref = artifact.attachmentRef;
+    if (ref) {
+      const previous = {
+        data_url: ref.data_url, document: ref.document, mime: ref.mime,
+        text: ref.text, version: ref.version,
+      };
+      ref.data_url = draft.data_url;
+      ref.document = draft.document;
+      ref.mime = draft.mime || ref.mime;
+      ref.version = (Number(ref.version) || 0) + 1;
+      ref.text = Studio.documents
+        ? Studio.documents.plainText(draft.document).slice(0, MAX_ATTACHMENT_TEXT) : "";
+      artifact.document = draft.document;
+      artifact.data_url = draft.data_url;
+      artifact.mime = ref.mime;
+      artifact.version = ref.version;
+      if (entry) entry.model = draft.document;
+      const message = attachmentMessageFor(ref);
+      if (message) Studio.artifacts.invalidateMessage(message);
+      try {
+        if (message && state.doc) await saveChat(state.doc);
+      } catch (error) {
+        Object.assign(ref, previous);
+        artifact.document = previous.document;
+        artifact.data_url = previous.data_url;
+        artifact.mime = previous.mime;
+        artifact.version = previous.version;
+        if (entry) entry.model = previous.document;
+        if (message) Studio.artifacts.invalidateMessage(message);
+        throw error;
+      }
+      updateBudgetMeter();
+      if (draft.changed !== false) Studio.toast("Document updated", "success");
+      return;
+    }
+    if (artifact.workspace && state.doc && state.doc.id) {
+      const chatId = state.doc.id;
+      const result = await api(`/api/chats/${encodeURIComponent(chatId)}/file`, {
+        method: "PUT",
+        body: { path: artifact.workspace, data_url: draft.data_url,
+          expected_version: artifact.version },
+      });
+      if (!state.doc || state.doc.id !== chatId) return;
+      const updated = Studio.artifacts.workspaceArtifact(result.file);
+      if (updated) {
+        state.preview.workspace.set(artifact.workspace, updated);
+        artifact.document = updated.document;
+        artifact.data_url = updated.data_url;
+        artifact.version = updated.version;
+        artifact.title = updated.title;
+      } else {
+        artifact.document = draft.document;
+        artifact.data_url = draft.data_url;
+      }
+      if (entry) entry.model = artifact.document;
+      if (draft.changed !== false) Studio.toast("Document updated", "success");
+      return;
+    }
+    throw new Error("This document is read-only in the preview.");
+  }
+
+  function ensureMermaidViewer(artifact) {
+    const name = artifact.filename || `${artifact.title || "diagram"}.mmd`;
+    const editable = Boolean(artifact.attachmentRef || artifact.workspace
+      || String(artifact.id).startsWith("code:")) && !state.streaming;
+    const source = String(artifact.source || "");
+    let entry = previewViewers.get(artifact.id);
+    if (!entry) {
+      const viewer = Studio.documents.create({
+        kind: "mermaid", source, name, editable, compact: true,
+        request: (selection, instruction) => mermaidEditRequest(artifact.id, selection, instruction),
+        onApply: draft => applyMermaidDraft(artifact.id, draft),
+      });
+      entry = { viewer, kind: "mermaid", model: null, source, name, editable };
+      previewViewers.set(artifact.id, entry);
+      return viewer.element;
+    }
+    if (entry.kind !== "mermaid" || entry.source !== source
+        || entry.name !== name || entry.editable !== editable) {
+      entry.viewer.update({ kind: "mermaid", source, name, editable });
+      entry.kind = "mermaid";
+      entry.source = source;
+      entry.name = name;
+      entry.editable = editable;
+    }
+    return entry.viewer.element;
+  }
+
+  function mermaidEditRequest(artifactId, selection, instruction) {
+    const artifact = findArtifactById(artifactId);
+    if (!artifact) throw new Error("This diagram is no longer available.");
+    const name = artifact.filename || `${artifact.title || "diagram"}.mmd`;
+    let source = null;
+    if (artifact.workspace) {
+      if (!state.doc || !state.doc.id) {
+        throw new Error("Send a message first so this conversation workspace is saved before editing its files.");
+      }
+      source = { chat_id: state.doc.id, path: artifact.workspace };
+    } else {
+      source = { name, text: artifact.source || "" };
+    }
+    return {
+      url: "/api/documents/edit",
+      body: {
+        kind: "mermaid", model: editModelId(), name, instruction,
+        selection: Studio.documents.cleanSelection(selection), source,
+      },
+    };
+  }
+
+  async function applyMermaidDraft(artifactId, draft) {
+    const artifact = findArtifactById(artifactId);
+    if (!artifact) throw new Error("This diagram is no longer available.");
+    const entry = previewViewers.get(artifactId);
+    const newSource = String(draft.source || "");
+    if (artifact.workspace && state.doc && state.doc.id) {
+      const chatId = state.doc.id;
+      const result = await api(`/api/chats/${encodeURIComponent(chatId)}/file`, {
+        method: "PUT",
+        body: { path: artifact.workspace, content: newSource,
+          expected_version: artifact.version },
+      });
+      if (!state.doc || state.doc.id !== chatId) return;
+      const updated = Studio.artifacts.workspaceArtifact(result.file);
+      if (updated) {
+        state.preview.workspace.set(artifact.workspace, updated);
+        artifact.source = newSource;
+        artifact.version = updated.version;
+        artifact.title = updated.title;
+      } else artifact.source = newSource;
+      if (entry) entry.source = newSource;
+      if (draft.changed !== false) Studio.toast("Diagram updated", "success");
+      return;
+    }
+    if (String(artifact.id).startsWith("code:") && state.doc) {
+      const message = state.doc.messages[artifact.messageIndex];
+      if (!message) throw new Error("That diagram message is no longer in this conversation.");
+      const updated = replaceCodeFenceSource(message.content, artifact.order, newSource, artifact.language);
+      if (updated === null) {
+        throw new Error("That diagram code block could not be found; reopen it from the message and try again.");
+      }
+      const previous = message.content;
+      const previousSource = artifact.source;
+      const previousEntrySource = entry ? entry.source : null;
+      message.content = updated;
+      Studio.artifacts.invalidateMessage(message);
+      artifact.source = newSource;
+      if (entry) entry.source = newSource;
+      try {
+        await saveChat(state.doc);
+      } catch (error) {
+        message.content = previous;
+        Studio.artifacts.invalidateMessage(message);
+        artifact.source = previousSource;
+        if (entry) entry.source = previousEntrySource;
+        throw error;
+      }
+      renderMessages({ keepScroll: true });
+      if (draft.changed !== false) Studio.toast("Diagram updated", "success");
+      return;
+    }
+    const ref = artifact.attachmentRef;
+    if (ref) {
+      const previous = { text: ref.text, version: ref.version };
+      ref.text = newSource;
+      ref.version = (Number(ref.version) || 0) + 1;
+      artifact.source = newSource;
+      artifact.version = ref.version;
+      if (entry) entry.source = newSource;
+      const message = attachmentMessageFor(ref);
+      if (message) Studio.artifacts.invalidateMessage(message);
+      try {
+        if (message && state.doc) await saveChat(state.doc);
+      } catch (error) {
+        Object.assign(ref, previous);
+        if (message) Studio.artifacts.invalidateMessage(message);
+        throw error;
+      }
+      updateBudgetMeter();
+      if (draft.changed !== false) Studio.toast("Diagram updated", "success");
+      return;
+    }
+    throw new Error("This diagram is read-only in the preview.");
+  }
+
   function allArtifacts() {
     const artifacts = state.doc ? Studio.artifacts.collect(state.doc.messages) : [];
     return artifacts.concat(
@@ -1665,7 +2103,7 @@
   function previewIcon(kind) {
     return {
       html: "preview", svg: "preview", mermaid: "layout", markdown: "book", table: "table",
-      image: "eye", json: "code", code: "code", file: "file",
+      image: "eye", json: "code", code: "code", file: "file", document: "book",
     }[kind] || "preview";
   }
 
@@ -1742,7 +2180,7 @@
 
   function renderPreviewModes(artifact) {
     const root = Studio.ui.render($("chat-preview-modes"));
-    if (!artifact || !artifact.previewable || artifact.kind === "image") return;
+    if (!artifact || !artifact.previewable || artifact.kind === "image" || artifact.kind === "document") return;
     const group = h("div", { class: "segmented", role: "group", "aria-label": "Preview mode" });
     for (const [value, label] of [["preview", "Preview"], ["source", "Source"]]) {
       group.append(h("button", {
@@ -1764,7 +2202,8 @@
     state.preview.count = artifacts.length;
     $("chat-preview-toggle").classList.toggle("has-artifacts", Boolean(artifacts.length));
     updatePreviewControls(layout && layout.read());
-    $("chat-preview-copy").disabled = !selected || (!selected.source && (!selected.data_url || selected.kind === "image"));
+    $("chat-preview-copy").disabled = !selected || selected.kind === "document"
+      || (!selected.source && (!selected.data_url || selected.kind === "image"));
     $("chat-preview-download").disabled = !selected || (!selected.source && !selected.data_url);
     $("chat-preview-title").textContent = selected ? selected.title : "Preview";
     $("chat-preview-subtitle").textContent = selected
@@ -1777,10 +2216,11 @@
       ? `${selected.id}:${state.preview.view}:${selected.version || 0}` : "empty";
     const changed = renderKey !== state.preview.rendered;
     const body = $("chat-preview-body");
+    let keptViewer = false;
     if (!selected) {
       Studio.ui.render(body, Studio.ui.empty({
         compact: true, icon: "preview", title: "Nothing to preview yet",
-        text: "Ask for a design or code block, attach an image, or let a swarm write a file in the conversation workspace. Previews also appear here from every reply in the conversation.",
+        text: "Ask for a design or code block, attach an image or document, or let a swarm write a file in the conversation workspace. Previews also appear here from every reply in the conversation.",
         actions: [
           Studio.ui.button("Attach a file", { small: true, kind: "primary", onclick: () => $("chat-file-input").click() }),
           Studio.ui.button(state.autoPreview ? "Turn off automatic previews" : "Open previews automatically", {
@@ -1788,10 +2228,24 @@
           }),
         ],
       }));
+    } else if (Studio.documents && selected.kind === "document") {
+      if (selected.document) {
+        const element = ensureDocumentViewer(selected);
+        keptViewer = body.childElementCount === 1 && body.firstElementChild === element;
+        paintViewerInto(body, element);
+      } else {
+        triggerDocumentHydration(selected);
+        Studio.ui.render(body, h("div", { class: "chat-artifact-source" },
+          h("p", { class: "muted small", text: "Preparing the document preview…" })));
+      }
+    } else if (Studio.documents && selected.kind === "mermaid" && state.preview.view !== "source") {
+      const element = ensureMermaidViewer(selected);
+      keptViewer = body.childElementCount === 1 && body.firstElementChild === element;
+      paintViewerInto(body, element);
     } else {
       Studio.ui.render(body, Studio.artifacts.render(selected, state.preview.view));
     }
-    if (changed) {
+    if (changed && !keptViewer) {
       body.scrollTop = 0;
       state.preview.rendered = renderKey;
     }
@@ -2031,6 +2485,7 @@
     state.preview.view = "preview";
     state.preview.rendered = "";
     state.preview.workspace = new Map();
+    clearPreviewViewers();
     resetComposer();
     history.replaceState(null, "", `#/chat${Studio.query({ model: state.doc.model, new: "1" })}`);
     Studio.ui.fillModels($("chat-model"), { filter: entry => entry.capabilities.chat, value: state.doc.model, includeUnavailable: true });
@@ -2064,6 +2519,7 @@
     state.preview.closedIds = new Set();
     state.preview.view = "preview";
     state.preview.rendered = "";
+    clearPreviewViewers();
     const pendingSave = savesById.get(id);
     if (pendingSave) await pendingSave.catch(() => null);
     if (token !== state.loadToken) return;
@@ -2117,6 +2573,7 @@
         if (state.doc && state.doc.id === id) refreshPreviewSelection();
       });
     }
+    hydrateDocumentAttachments(state.doc);
   }
 
   function setStreaming(value) {
@@ -2400,8 +2857,12 @@
       if (assistant.swarm && assistant.swarm.agents.length) {
         assistant.notice = assistant.notice
           || "The swarm was stopped before the leader synthesised a result. Agent findings are kept below.";
-        assistant.swarm.meta.finished = true;
-        assistant.swarm.meta.status = "cancelled";
+        if (Studio.swarm && typeof Studio.swarm.markStopped === "function") {
+          Studio.swarm.markStopped(assistant.swarm);
+        } else {
+          assistant.swarm.meta.finished = true;
+          assistant.swarm.meta.status = "cancelled";
+        }
       } else {
         dropAssistant();
       }
@@ -3402,6 +3863,7 @@
           }
           Studio.ui.fillModels($("chat-model"), { filter: entry => entry.capabilities.chat, value: state.doc.model, includeUnavailable: true });
           if (!state.streaming && state.needsRender) renderMessages();
+          hydrateDocumentAttachments(state.doc);
           updateHeader();
           updateComposerState();
         }

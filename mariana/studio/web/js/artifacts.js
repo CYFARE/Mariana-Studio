@@ -38,8 +38,11 @@
   };
   const LABELS = {
     html: "HTML design", svg: "SVG graphic", mermaid: "Mermaid diagram", markdown: "Markdown",
-    table: "Table", json: "JSON", image: "Image", file: "File", code: "Code",
+    table: "Table", json: "JSON", image: "Image", file: "File", code: "Code", document: "Document",
   };
+  const DOCUMENT_EXTENSIONS = new Set([
+    "pdf", "docx", "xlsx", "pptx", "odt", "ods", "odp", "rtf", "epub",
+  ]);
 
   function text(value) {
     return String(value === undefined || value === null ? "" : value);
@@ -63,6 +66,7 @@
     if (kind === "markdown") return "md";
     if (kind === "table") return "csv";
     if (kind === "json") return "json";
+    if (kind === "document") return "bin";
     return "txt";
   }
 
@@ -81,7 +85,7 @@
     if (["csv", "tsv"].includes(name)) return "table";
     if (["json", "jsonc", "json5"].includes(name)) return "json";
     if (!name && /^\s*<svg[\s>]/i.test(body)) return "svg";
-    if (!name && /^(?:flowchart|graph|sequenceDiagram|pie)\b/im.test(body)) return "mermaid";
+    if (!name && /^(?:flowchart|graph|sequenceDiagram|pie|classDiagram|stateDiagram(?:-v2)?|erDiagram|gantt|journey|mindmap|timeline|gitGraph|quadrantChart|xychart(?:-beta)?)\b/im.test(body)) return "mermaid";
     if (!name && /<\s*(?:!doctype|html|head|body|style|div|main|section|article|header|footer|nav|h[1-6]|p|span|button|table|form|ul|ol|li)\b/i.test(body)) {
       return "html";
     }
@@ -89,7 +93,7 @@
   }
 
   function previewable(kind) {
-    return ["html", "svg", "mermaid", "markdown", "table", "image"].includes(kind);
+    return ["html", "svg", "mermaid", "markdown", "table", "image", "document"].includes(kind);
   }
 
   function labelFor(kind, language) {
@@ -147,9 +151,12 @@
       markdown: "markdown", csv: "csv", tsv: "tsv", json: "json", jsonc: "json",
     }[extension];
     const language = semantic || text(attachment.language);
+    const isDocument = attachment.kind === "document"
+      || (DOCUMENT_EXTENSIONS.has(extension) && attachment.kind !== "text");
     const kind = attachment.kind === "image" ? "image"
-      : attachment.kind === "text" ? kindFor(language, attachment.text) : "file";
-    const source = text(attachment.text);
+      : isDocument ? "document"
+        : attachment.kind === "text" ? kindFor(language, attachment.text) : "file";
+    const source = kind === "document" ? "" : text(attachment.text);
     return {
       id: `attach:${scope}:${position}:${text(attachment.id) || "0"}`,
       scope,
@@ -162,7 +169,13 @@
       size: Number(attachment.size) || source.length || text(attachment.data_url).length,
       source,
       data_url: text(attachment.data_url),
+      document: attachment.document || null,
+      format: attachment.document && attachment.document.format
+        ? text(attachment.document.format) : extension,
+      version: Number(attachment.version) || 0,
+      workspace: text(attachment.workspace),
       attachment: true,
+      attachmentRef: attachment,
       previewable: previewable(kind),
     };
   }
@@ -180,36 +193,58 @@
      /api/chats/{id}/file response; a binary image arrives as a data URL. */
   function workspaceArtifact(file) {
     if (!file || !file.path) return null;
+    const kind = file.kind === "image" ? "image"
+      : file.kind === "document" ? "document" : "text";
     const artifact = attachmentArtifact({
       id: `ws:${file.path}`,
       name: file.name || file.path,
-      kind: file.kind === "image" ? "image" : "text",
+      kind,
       text: file.content || "",
       data_url: file.data_url || "",
+      document: file.document || null,
       mime: file.mime || "",
       size: Number(file.bytes) || 0,
       language: file.language || "",
+      version: Number(file.version) || 0,
+      workspace: file.path,
     }, "workspace", -1, 0);
-    if (artifact) artifact.version = Number(file.version) || 0;
+    if (artifact) {
+      artifact.version = Number(file.version) || 0;
+      artifact.workspace = file.path;
+      artifact.render = file.render || "";
+    }
     return artifact;
   }
 
   const messageCache = new WeakMap();
 
+  function attachmentSignature(list) {
+    return (Array.isArray(list) ? list : []).map(item =>
+      `${text(item && item.id)}:${Number(item && item.version) || 0}:`
+      + `${item && item.document ? 1 : 0}:${text(item && item.data_url).length}:`
+      + `${text(item && item.text).length}`).join("|");
+  }
+
   function messageArtifacts(message, index) {
     if (!message || message.pending) return [];
     const cached = messageCache.get(message);
+    const signature = attachmentSignature(message.attachments);
     if (cached && cached.index === index && cached.content === message.content
-        && cached.role === message.role && cached.attachments === message.attachments) {
+        && cached.role === message.role && cached.attachments === message.attachments
+        && cached.signature === signature) {
       return cached.artifacts;
     }
     const artifacts = fromAttachments(message.attachments, `m${index}`, index)
       .concat(codeArtifacts(message.content, index, message.role));
     messageCache.set(message, {
       index, content: message.content, role: message.role,
-      attachments: message.attachments, artifacts,
+      attachments: message.attachments, artifacts, signature,
     });
     return artifacts;
+  }
+
+  function invalidateMessage(message) {
+    if (message && typeof message === "object") messageCache.delete(message);
   }
 
   function collect(messages) {
@@ -317,7 +352,9 @@
         element.remove();
         continue;
       }
-      for (const attribute of element.attributes) {
+      /* Snapshot the attribute list: removing an attribute mutates the live
+         NamedNodeMap, which would otherwise skip the following entry. */
+      for (const attribute of Array.from(element.attributes)) {
         const name = attribute.name.toLowerCase();
         if (name.startsWith("on") || BLOCKED_ATTRIBUTES.has(name)) {
           element.removeAttribute(attribute.name);
@@ -430,7 +467,21 @@
         ["Size", Studio.format.bytes(artifact.size || 0)],
       ]),
       h("p", { class: "help",
-        text: "Only the file name travels with this message. Attach a text or image file to preview its contents." }));
+        text: "Only the file name travels with this message. Attach a text, image or document file to preview its contents." }));
+  }
+
+  function documentNode(artifact) {
+    if (!artifact.document) {
+      return h("div", { class: "chat-artifact-source" },
+        h("p", { class: "muted small", text: "Preparing the document preview…" }));
+    }
+    const wrap = h("div", { class: "chat-artifact-rendered chat-artifact-document" });
+    if (Studio.documents && Studio.documents.render) {
+      wrap.append(Studio.documents.render(artifact.document, { editable: false }));
+    } else {
+      wrap.append(h("p", { class: "muted small", text: "The document viewer is not available." }));
+    }
+    return wrap;
   }
 
   function mermaidNode(source) {
@@ -513,6 +564,7 @@
     }
     if (artifact.kind === "svg") return svgNode(artifact.source, artifact.title);
     if (artifact.kind === "image") return imageNode(artifact);
+    if (artifact.kind === "document") return documentNode(artifact);
     if (artifact.kind === "mermaid") return mermaidNode(artifact.source);
     if (artifact.kind === "markdown") return markdownNode(artifact.source);
     if (artifact.kind === "table") return tableNode(artifact.source, artifact.language);
@@ -532,6 +584,7 @@
   Studio.artifacts = {
     collect,
     messageArtifacts,
+    invalidateMessage,
     fromAttachments,
     attachmentArtifact,
     workspaceArtifact,

@@ -2116,7 +2116,7 @@
   define({
     id: "mermaid", label: "Mermaid", lineComments: ["%%"],
     strings: [{ open: '"', close: '"', escape: "\\", multiline: false }],
-    keywords: "graph flowchart sequenceDiagram pie participant actor note over of left right loop alt else opt par and rect end subgraph classDef class click style linkStyle direction autonumber activate deactivate",
+    keywords: "graph flowchart sequenceDiagram pie classDiagram stateDiagram stateDiagram-v2 erDiagram gantt journey mindmap timeline gitGraph quadrantChart xychart-beta participant actor note over of left right loop alt else opt par and rect end subgraph classDef class click style linkStyle direction autonumber activate deactivate section title commit branch checkout merge cherry-pick dateFormat axisFormat task", 
     constants: "TD TB BT LR RL true false",
     symbols: true, propertyKeys: false,
   });

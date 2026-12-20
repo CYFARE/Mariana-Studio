@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 
+from ..documents import MAX_DOCUMENT_BYTES
 from ..errors import BadRequestError
 from ..http import Router, created, guarded_stream
 
@@ -93,6 +94,13 @@ def read_chat(app, request):
 def read_chat_file(app, request):
     """Read a file the conversation workspace holds, for the preview panel."""
     return {"file": app.chat_swarm.read_file(request.params["id"], request.arg("path"))}
+
+
+@router.put("/api/chats/{id}/file")
+def save_chat_file(app, request):
+    """Save an accepted document or Mermaid edit into the conversation workspace."""
+    return app.chat_swarm.save_file(
+        request.params["id"], request.large_json(MAX_DOCUMENT_BYTES * 2))
 
 
 @router.put("/api/chats/{id}")

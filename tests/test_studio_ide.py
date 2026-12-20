@@ -284,6 +284,54 @@ def test_workspace_files_expose_source_image_hex_and_metadata_previews(service):
     assert result["output"]["hex"].startswith("00000000") and "data_url" not in result["output"]
 
 
+def test_workspace_documents_preview_source_and_versioned_save(service):
+    from mariana.studio import documents
+    from tests.helpers import minimal_docx, minimal_pdf
+
+    workspace = make_workspace(service)
+    root = service.workspace_path(workspace["id"])
+    (root / "letter.docx").write_bytes(minimal_docx("Hello world", "Title"))
+    (root / "sample.pdf").write_bytes(minimal_pdf("Hello PDF"))
+
+    assert ide_module._render_kind(Path("letter.docx"), "application/octet-stream") == "document"
+    assert ide_module._language(Path("letter.docx")) == "DOCX"
+    assert ide_module._mime(Path("sample.pdf")) == "application/pdf"
+
+    preview = service.preview_file(workspace["id"], "letter.docx")
+    assert preview["render"] == "document" and preview["kind"] == "binary"
+    assert preview["document"]["format"] == "docx"
+    assert preview["document"]["blocks"][1]["text"] == "Hello world"
+    assert preview["version"] and preview["data_url"].startswith("data:application/vnd.openxmlformats")
+    source = service.document_source(workspace["id"], "letter.docx")
+    assert source["version"] == preview["version"] and source["data"].startswith(b"PK")
+
+    edited = minimal_docx("Updated text", "Title")
+    saved = service.save_document(workspace["id"], {
+        "path": "letter.docx",
+        "data_url": documents.encode_data_url(edited, documents.DOCUMENT_MIME["docx"]),
+        "expected_version": preview["version"],
+    })
+    assert saved["written"] is True
+    assert saved["document"]["blocks"][1]["text"] == "Updated text"
+    assert saved["version"] != preview["version"]
+    with pytest.raises(ConflictError):
+        service.save_document(workspace["id"], {
+            "path": "letter.docx",
+            "data_url": documents.encode_data_url(edited, documents.DOCUMENT_MIME["docx"]),
+            "expected_version": preview["version"],
+        })
+    with pytest.raises(BadRequestError, match="Only document files"):
+        service.save_document(workspace["id"], {
+            "path": "notes.txt",
+            "data_url": documents.encode_data_url(b"plain", "text/plain"),
+            "expected_version": "",
+        })
+
+    pdf = service.preview_file(workspace["id"], "sample.pdf")
+    assert pdf["render"] == "document" and pdf["document"]["pages"] == 1
+    assert "Hello PDF" in " ".join(block.get("text", "") for block in pdf["document"]["blocks"])
+
+
 def test_workspace_and_user_skills_are_discovered_and_read(tmp_path):
     user_skills = tmp_path / "user-skills"
     (user_skills / "code-review").mkdir(parents=True)
@@ -2639,6 +2687,71 @@ def test_budget_warns_when_the_prompt_is_clipped(service, monkeypatch):
     assert any("clipped" in warning["text"] for warning in budget["warnings"])
 
 
+def test_a_normal_workspace_prompt_fits_under_the_ceiling(tmp_path):
+    instance = IdeService(tmp_path, ScriptedGateway([]), skills_roots=[], settings=lambda: {
+        "use_global_instructions": False,
+    })
+    try:
+        workspace = instance.create_workspace("normal-prompt", template="python")
+        root = instance.workspace_path(workspace["id"])
+        (root / "AGENTS.md").write_text("Always add a test.\n" * 200, encoding="utf-8")
+        (root / "features").mkdir()
+        for index in range(160):
+            name = f"component_{index:03d}_" + "x" * 30 + ".py"
+            (root / "features" / name).write_text("x = 1\n", encoding="utf-8")
+        instance.write_file(workspace["id"], "notes.txt",
+                            "ACTIVE-MARKER\n" + "y" * 6_000, version="")
+        budget = instance.context_budget(workspace["id"], {
+            "message": "Explain the project", "mode": "auto",
+            "active_file": "notes.txt", "model": "fake-coder",
+        })
+
+        assert budget["truncated"] is False
+        assert not any("character ceiling" in warning["text"]
+                       for warning in budget["warnings"])
+        sections = {section["id"]: section for section in budget["sections"]}
+        assert sections["map"]["chars"] > 5_000
+        assert sections["active"]["clipped"] is False
+        assert sections["map"]["clipped"] is False
+    finally:
+        instance.close()
+
+
+def test_the_ceiling_clips_reference_sections_before_user_context(service, monkeypatch):
+    monkeypatch.setattr(ide_module, "MAX_PROMPT_CHARS", 23_000)
+    workspace = make_workspace(service)
+    root = service.workspace_path(workspace["id"])
+    (root / "features").mkdir()
+    for index in range(160):
+        name = f"component_{index:03d}_" + "x" * 30 + ".py"
+        (root / "features" / name).write_text("x = 1\n", encoding="utf-8")
+    service.write_file(workspace["id"], "notes.txt",
+                       "ACTIVE-MARKER\n" + "y" * 6_000, version="")
+
+    budget = service.context_budget(workspace["id"], {
+        "message": "Explain the project", "mode": "ask",
+        "active_file": "notes.txt", "model": "fake-coder",
+    })
+
+    assert budget["truncated"] is True
+    sections = {section["id"]: section for section in budget["sections"]}
+    assert sections["active"]["clipped"] is False
+    assert sections["map"]["clipped"] is True
+    assert sections["untrusted-boundary"]["clipped"] is False
+    prompt = service._prompt_pieces(
+        workspace["id"], "ask", service._tools_for_mode("ask", workspace["id"]),
+        root, service._active_file(workspace["id"], "notes.txt"), {},
+        "Explain the project", [], {})[1]
+    assert "ACTIVE-MARKER" in prompt
+    assert prompt.rstrip().endswith(ide_module.UNTRUSTED_RULES)
+
+
+def test_the_prompt_ceiling_stays_below_the_gateway_system_limit():
+    from mariana.studio.models import gateway as gateway_module
+
+    assert ide_module.MAX_PROMPT_CHARS + 1_000 <= gateway_module.MAX_SYSTEM_CHARS
+
+
 def test_finished_runs_store_usage_and_publish_a_budget(service):
     workspace = make_workspace(service)
     service.gateway = ScriptedGateway(['{"final": "All done." }'])
@@ -2662,6 +2775,34 @@ def test_project_instructions_are_included_in_the_system_prompt(service):
     )
     assert "Project instructions" in prompt and "Always add a test." in prompt
     assert "file.edit" in prompt and "Current mode: edit" in prompt
+
+
+def test_run_started_event_carries_the_prompt_for_the_3d_graph(service):
+    workspace = make_workspace(service)
+    service.gateway = ScriptedGateway(['{"final": "Done."}'])
+    started = service.start_run(workspace["id"], {
+        "message": "Map the parser", "mode": "ask",
+    })
+    run = run_until_finished(service, started["run"]["id"])
+    event = next(item for item in run["events"] if item["type"] == "run_started")
+    assert event["prompt"] == "Map the parser"
+
+
+def test_swarm_tool_transcript_keeps_verification_for_replay(service):
+    workspace = make_workspace(service)
+    run = ide_module.IdeRun("ide-run-test", "session-1", workspace["id"], "task")
+    session = {"id": "session-1", "transcript": []}
+    verification = [{"command": "python -m pytest -q", "kind": "test", "phase": "work",
+                     "ok": True, "output": "1 passed"}]
+    observation = {
+        "ok": True, "swarm": "swarm-1", "agents": [], "reviews": [],
+        "changed_files": [], "verification": verification,
+    }
+    service._complete_tool(
+        run, session, "agent.swarm", {}, "call-1", 1, observation, True,
+        None, False, "signature", workspace_id=workspace["id"],
+    )
+    assert session["transcript"][-1]["swarmVerification"] == verification
 
 
 def test_shell_is_only_offered_when_the_server_opts_in(service, monkeypatch):

@@ -164,7 +164,7 @@
     return "queued";
   }
 
-  const AGENT_DONE = new Set(["done", "failed"]);
+  const AGENT_DONE = new Set(["done", "failed", "cancelled"]);
   const FINISHED_STATUSES = new Set(["completed", "failed", "cancelled"]);
   const MESSAGE_IDS = new WeakMap();
   const REVIEW_KEYS = new WeakMap();
@@ -239,6 +239,7 @@
   function statusLabel(status) {
     if (status === "done") return "Done";
     if (status === "failed") return "Failed";
+    if (status === "cancelled") return "Stopped";
     if (status === "reviewing") return "Reviewing";
     if (status === "revising") return "Revising";
     if (["running", "thinking", "writing", "tool"].includes(status)) return "Working";
@@ -530,6 +531,23 @@
     return swarm;
   }
 
+  /* A client-side stop closes every agent that has not reached a terminal
+     state, so the kept card does not keep showing Working or a live counter. */
+  function markStopped(value) {
+    const swarm = normalize(value);
+    const meta = swarm.meta;
+    meta.finished = true;
+    if (meta.status !== "failed") meta.status = "cancelled";
+    for (const agent of swarm.agents) {
+      if (!agent) continue;
+      const state = agentState(agent);
+      if (state !== "done" && state !== "failed" && state !== "cancelled") {
+        agent.status = "cancelled";
+      }
+    }
+    return swarm;
+  }
+
   function finish(value, summary) {
     const swarm = normalize(value);
     const meta = swarm.meta;
@@ -764,7 +782,7 @@
     for (const agent of swarm.agents) {
       const value = agentState(agent);
       if (value === "failed") failed += 1;
-      if (value === "done" || value === "failed") settled += 1;
+      if (AGENT_DONE.has(value)) settled += 1;
     }
     const cancelled = meta.status === "cancelled";
     const ok = meta.ok !== false;
@@ -1013,7 +1031,7 @@
               : null),
           Studio.ui.badge(statusLabel(state),
             state === "done" ? "completed" : state === "failed" ? "failed"
-              : state === "queued" ? "muted" : "running")),
+              : state === "queued" || state === "cancelled" ? "muted" : "running")),
         detail);
     };
     for (const group of teamGroups(swarm.agents)) {
@@ -1104,7 +1122,7 @@
 
   Studio.swarm = {
     create, agentState, outcome, phaseLabel, statusLabel, detailsState,
-    applySnapshot, applyEvent, finish, render, teamGroups,
+    applySnapshot, applyEvent, finish, markStopped, render, teamGroups,
     timelineEntries, missionStats, missionProgress, missionStepRow, missionRows,
     criterionNodes, criteriaRows, timelineRows, graphRows,
   };

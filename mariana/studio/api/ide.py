@@ -12,6 +12,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from ..browser import MAX_URL_CHARS
+from ..documents import MAX_DOCUMENT_BYTES
 from ..errors import BadRequestError
 from ..http import EventStream, Response, Router, accepted, created, guarded_stream
 from ..ide import MAX_FILE_BYTES, MAX_READ_LINES
@@ -136,6 +137,13 @@ def preview_file(app, request):
         start=request.int_arg("start", 0, 0, 10**9),
         limit=request.int_arg("limit", 0, 0, MAX_READ_LINES),
     )
+
+
+@router.put("/api/ide/workspaces/{id}/document")
+def save_document(app, request):
+    """Save an accepted document preview back to a workspace file."""
+    return {"preview": app.ide.save_document(
+        request.params["id"], request.large_json(MAX_DOCUMENT_BYTES * 2))}
 
 
 @router.get("/api/ide/workspaces/{id}/skills")

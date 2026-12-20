@@ -40,6 +40,10 @@ from .runtimes import LlamaServer, OllamaServer
 
 MAX_CONTEXT_MESSAGES = 40
 MAX_MESSAGE_CHARS = 24000
+# Code-generated system prompts (IDE, swarm) carry their own ceilings; this sits
+# above the IDE's 40,000-character ceiling so deliberate clipping, which keeps
+# the untrusted-data boundary, is the only cut.
+MAX_SYSTEM_CHARS = 48000
 MAX_LOCAL_MODELS = 2
 WORKSPACE_CACHE_SECONDS = 2.0
 MODEL_CACHE_SECONDS = 300.0
@@ -624,7 +628,8 @@ class ModelGateway:
                         messages.append(message)
                     continue
                 if role in {"user", "assistant", "system"}:
-                    content = _bounded_content(item.get("content"))
+                    limit = MAX_SYSTEM_CHARS if role == "system" else MAX_MESSAGE_CHARS
+                    content = _bounded_content(item.get("content"), limit)
                     if content:
                         message = {"role": role, "content": content}
                         if role == "assistant":
@@ -646,7 +651,7 @@ class ModelGateway:
             raise ModelError("Enter a message first")
         system = str(config.get("system_prompt", "") or "").strip()
         if system and messages[0]["role"] != "system":
-            messages.insert(0, {"role": "system", "content": system[:MAX_MESSAGE_CHARS]})
+            messages.insert(0, {"role": "system", "content": system[:MAX_SYSTEM_CHARS]})
         return messages
 
     def prepare(self, config: dict, cancelled: threading.Event | None = None):
@@ -867,6 +872,10 @@ class ModelGateway:
         """Unload models and stop every runtime Studio owns before the server exits."""
         self.auth.close()
         try:
+            openai.close_idle_connections()
+        except Exception:  # noqa: BLE001 - sockets may already be gone
+            pass
+        try:
             self.llama.close()
         except Exception:  # noqa: BLE001 - a stuck child must not keep models resident
             pass
@@ -910,10 +919,10 @@ def _bounded_tool_calls(value) -> list[dict]:
     return calls
 
 
-def _bounded_content(content):
+def _bounded_content(content, limit: int = MAX_MESSAGE_CHARS):
     """Keep image parts and bound the text of one chat message."""
     if not _content_has_image(content):
-        return _content_text(content)[:MAX_MESSAGE_CHARS]
+        return _content_text(content)[:limit]
     parts = []
     for part in content:
         if not isinstance(part, dict):
@@ -921,7 +930,7 @@ def _bounded_content(content):
         if part.get("type") == "image_url" and isinstance(part.get("image_url"), dict):
             parts.append(part)
         elif part.get("type", "text") == "text":
-            parts.append({"type": "text", "text": str(part.get("text") or "")[:MAX_MESSAGE_CHARS]})
+            parts.append({"type": "text", "text": str(part.get("text") or "")[:limit]})
     return parts or ""
 
 

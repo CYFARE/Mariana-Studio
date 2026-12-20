@@ -43,7 +43,7 @@ MAX_TOOL_ACTIVITY_CHARS = 120_000
 MAX_TOOL_INPUT_CHARS = 4_000
 MAX_TOOL_OUTPUT_CHARS = 8_000
 ROLES = ("system", "user", "assistant")
-ATTACHMENT_KINDS = ("image", "text", "file")
+ATTACHMENT_KINDS = ("image", "text", "file", "document")
 MESSAGE_FIELDS = (
     "model", "model_name", "kind", "usage", "elapsed", "tokens_per_second",
     "first_token_seconds", "reasoning", "notice", "finish_reason", "served_by", "at", "error",
@@ -97,6 +97,35 @@ def _clean_attachments(raw) -> list[dict]:
             if total > MAX_ATTACHMENTS_TOTAL_CHARS:
                 break
             entry["text"] = text
+        elif kind == "document":
+            data_url = item.get("data_url")
+            if (not isinstance(data_url, str) or not data_url.startswith("data:")
+                    or "," not in data_url or data_url.endswith(",")):
+                continue
+            if len(data_url) > MAX_ATTACHMENT_DATA_CHARS:
+                continue
+            allowed = (
+                entry["mime"].lower() == "application/pdf"
+                or entry["mime"].lower().startswith(
+                    ("application/vnd.openxmlformats-officedocument.",
+                     "application/vnd.oasis.opendocument."))
+                or entry["mime"].lower() in {
+                    "application/rtf", "text/rtf", "application/epub+zip",
+                    "application/octet-stream"}
+            )
+            if not allowed:
+                continue
+            total += len(data_url)
+            if total > MAX_ATTACHMENTS_TOTAL_CHARS:
+                break
+            entry["data_url"] = data_url
+            extracted = item.get("text")
+            if isinstance(extracted, str) and extracted.strip():
+                extracted = extracted[:MAX_ATTACHMENT_TEXT_CHARS]
+                if total + len(extracted) > MAX_ATTACHMENTS_TOTAL_CHARS:
+                    extracted = extracted[:max(0, MAX_ATTACHMENTS_TOTAL_CHARS - total)]
+                total += len(extracted)
+                entry["text"] = extracted
         attachments.append(entry)
     return attachments
 

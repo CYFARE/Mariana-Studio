@@ -135,6 +135,33 @@ def test_openai_and_ollama_round_trips_without_streaming_support(gateway):
         assert gateway.test_endpoint(remote["id"])["reply"] == "remote-openai-ok"
 
 
+def test_openai_reuses_keep_alive_connections(gateway):
+    ports = []
+
+    def reply(handler, payload):
+        ports.append(handler.client_address[1])
+        return 200, {
+            "choices": [{"message": {"content": "kept alive"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+        }
+
+    provider = mock_provider({("POST", "/v1/chat/completions"): reply})
+    provider.RequestHandlerClass.protocol_version = "HTTP/1.1"
+    with serving(provider) as base:
+        try:
+            remote = add(gateway, "Keepalive OpenAI", "openai", f"{base}/v1")
+            for _ in range(2):
+                result = gateway.chat({
+                    "model": remote["id"],
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "temperature": 0, "max_tokens": 8,
+                })
+                assert result["reply"] == "kept alive"
+            assert len(ports) == 2 and len(set(ports)) == 1
+        finally:
+            openai.close_idle_connections()
+
+
 def test_openai_streaming_yields_deltas_reasoning_and_usage(gateway):
     provider = mock_provider({
         ("POST", "/v1/chat/completions"): lambda handler, payload: (200, sse(

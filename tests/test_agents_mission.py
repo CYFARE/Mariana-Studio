@@ -124,6 +124,16 @@ def test_graph_frontier_prioritises_open_hints_and_intents():
     assert counts["blocked_intents"] == 1 and counts["blocked_hints"] == 1
 
 
+def test_trace_snippets_are_reused_across_search_and_list():
+    trace = SwarmTrace(max_entries=8)
+    trace.record("reader", "file.read", {"path": "src/a.py"},
+                 "noise line\nparser.py line 42 raises ParseError", step=1)
+    rows = trace.search("ParseError")
+    listed = trace.list(limit=1)
+    assert rows and rows[0]["snippet"] == listed[0]["snippet"]
+    assert "ParseError" in rows[0]["snippet"]
+
+
 def test_trace_search_is_bounded_and_never_returns_the_callers_own_steps():
     trace = SwarmTrace(max_entries=3, max_chars=200)
     trace.record("reader", "file.read", {"path": "src/parser.py"},
@@ -1100,3 +1110,21 @@ def test_graph_search_cache_reflects_node_updates_anchors_and_restores():
     assert cold.search("coldneedle")
     cold.restore_node(archived["id"])
     assert cold.search("coldneedle", include_cold=False)
+
+
+def test_restoring_a_cold_node_reindexes_its_anchors():
+    graph = SwarmGraph(max_nodes=2)
+    goal = graph.add_node("goal", "Goal")
+    first = graph.add_node("fact", "First", "alpha evidence", parent=goal["id"],
+                           anchors=["path:src/a.py"])
+    graph.add_node("fact", "Second", "beta evidence", parent=goal["id"])
+    assert graph.get(first["id"]) is None
+    assert graph.coverage()["files"] == 0
+
+    restored = graph.restore_node(first["id"])
+
+    assert restored and "path:src/a.py" in graph.get(first["id"])["anchors"]
+    assert graph.coverage()["files"] == 1
+    assert graph.coverage()["anchors"] >= 1
+    snapshot = graph.snapshot()
+    assert any(item["ref"] == "path:src/a.py" for item in snapshot["anchors"])

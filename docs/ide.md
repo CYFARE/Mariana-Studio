@@ -235,12 +235,37 @@ images, bare URLs and multi-line HTML comments.
 
 The file bar above the editor switches between **Code**, **Rendered** and
 **Hex** when the file supports more than one view. Markdown renders in place
-(Mermaid fences become flowcharts, sequence diagrams or pie charts),
-`.mmd`/`.mermaid` files render directly, images and SVG show their pixels, and
-CSV/TSV files become a table. Binary files stay read-only and open in Hex by
-default: offsets, bytes and ASCII, plus the file's MIME type, size, modified
-time and image dimensions. The metadata button on the same bar lists the
-complete details; code edits remain a click away on the Code tab.
+(Mermaid fences become flowcharts/graphs, sequence, class, state, entity
+relationship, gantt, journey, mindmap, timeline, gitGraph, quadrant and XY
+charts), `.mmd`/`.mermaid` files render directly, images and SVG show their
+pixels, CSV/TSV files become a table, and common documents open in a structured
+viewer: **PDF**, **DOCX**, **XLSX**, **PPTX**, **ODT**, **ODS**, **ODP**, **RTF**
+and **EPUB**. Pages, slides and sheets keep their headings, lists, tables,
+embedded images and speaker notes; the outline button jumps between headings
+and pages. Parsing runs locally in Python's standard library with bounded size,
+entry and page limits; nothing is extracted to disk and no macro or script runs.
+Legacy binary Office files (`.doc`, `.xls`, `.ppt`) show an actionable message
+to re-save as a modern format. Binary files otherwise stay read-only and open in
+Hex by default: offsets, bytes and ASCII, plus the file's MIME type, size,
+modified time and image dimensions. The metadata button on the same bar lists
+the complete details; code edits remain a click away on the Code tab.
+
+Documents and diagrams edit by marking an area and describing the change. In a
+document viewer, select text inside a paragraph, click a heading or paragraph
+block, or drag across table/spreadsheet cells; in a Mermaid diagram, click a
+node, edge, relationship or diagram element (or the blank canvas for the whole
+diagram). The edit bar below the viewer shows the marked area and takes a natural
+language request. `POST /api/documents/edit` validates the selection against the
+parsed document, streams the model's replacement as server-sent `start`,
+`delta` and `done` events, and the viewer updates the marked text or re-renders
+the diagram live while the reply streams. Nothing is written until **Accept**;
+**Discard** restores the original and **Stop** cancels the stream. On accept the
+IDE saves with optimistic version checking (`PUT
+/api/ide/workspaces/{id}/document` for office/PDF files, the existing file route
+for `.mmd` text), so an external edit conflicts instead of being overwritten.
+DOCX, ODT, XLSX, ODS, PPTX, ODP, RTF and PDF text edits rewrite their owning
+format; PDF edits use a bounded text overlay that also keeps the preview
+consistent on reload. EPUB and corrupt documents stay read-only.
 
 Breadcrumbs share that row: the workspace, folders and file sit on the left and
 the view switcher and metadata on the right. Click a folder to reveal and
@@ -835,28 +860,36 @@ never reported as a pass: for another language the agent must run the project's
 own checker (for example `php -l` or `node --check`) through `shell.exec` when
 it is enabled, and say so when no checker is available. The transcript renders
 tool results as summaries, clickable paths, issues and syntax-coloured content
-instead of one large JSON blob. The transcript uses a Zed-style agent panel:
+instead of one large JSON blob. The transcript uses a compact editor-style
+agent panel:
 user prompts sit in a flat bordered block, replies are plain Markdown without a
 role heading, and completed cards collapse to one-line rows with a chevron,
 icon, past-tense verb, monospace path or command, coloured `+added`/`−removed`
 counts and right-aligned elapsed time. Clicking a file path opens it at the
 relevant line; clicking the rest of the row expands the input, result, a
-colour-coded diff and file actions. A file-changing card also starts collapsed;
-a pending or failed call opens automatically so live output and errors stay
-visible. Edit, delete, subagent and `ask_user` calls use rounded Zed cards;
-shell commands render as a compact clickable status pill (`✓ pytest -q (1.8s)`)
-that expands the terminal output in place. The changed-files section above the
-transcript is one plain line (`1 file changed • +9 -3`) with icon-only Undo
-reject and Revert all actions; each edited file is a rounded card whose header
-shows the file icon, path, compact `+9 -3` pill and Open, Copy and Revert icon
-buttons, followed by a color-only syntax-highlighted diff and compact Input and
-Result icon dropdowns at the bottom-left. Cards use Zed's editor background
-with a subtle 1px border, a blended card header and dashed borders for failed,
-interrupted or stopped calls; read, search and Git rows stay flat with an
-indented output rail. Card and diff colours are copied from Zed's One
-Light (default) and One Dark themes into the `--zed-*` tokens in
-`css/tokens.css`. Tool cards follow the compact
-agent-panel presentation: a running card shows a compact status line unless the tool streams
+colour-coded diff and file actions. A file-changing card opens automatically
+while it is pending or failed and stays open when the live edit completes;
+restored completed cards start collapsed. While a pending edit has no diff yet
+the card shows animated placeholder bars rather than a stale loading label.
+Edit, delete, subagent and `ask_user` calls use rounded cards; shell commands
+render as a compact clickable status pill
+(`✓ pytest -q (1.8s)`) that expands the terminal output in place. Pending edits
+live in the **Edits** activity bar below the transcript (between the thread
+and the composer), collapsed to one row (`Edits • 1 file • +9 −3`) with a
+Review Changes icon and **Reject All** / **Keep All** actions; expanding it
+shows a bounded, scrollable edited-files list whose rows carry the file icon,
+file name, parent folder, `+9 −3` stats and hover/focus **Review**, **Reject**
+and **Keep** actions. The agent panel is one vertical scroll: inline diffs are
+content-sized to fit their content and never create a second vertical scroll
+area. The **Review Changes** action opens an on-demand review dialog with
+per-hunk Reject/Keep, file level actions, color-only syntax-highlighted diffs
+and compact Input and Result dropdowns; when every change is resolved it shows
+**No changes to review** with **Continue Iterating**. Cards use the editor
+background with a subtle 1px border, a blended card header and dashed borders
+for failed, interrupted or stopped calls; read, search and Git rows stay flat
+with an indented output rail. Card and diff colours follow the One Light
+(default) and One Dark themes through the palette tokens in `css/tokens.css`.
+Tool cards follow the compact agent-panel presentation: a running card shows a compact status line unless the tool streams
 output (`shell.exec`, `env.run`, `env.create` and `code.verify` keep a live
 output console); completed cards show elapsed time from one second upward,
 shortened-output markers and notes, retry attempts, and success hints or
@@ -1140,10 +1173,37 @@ collaboration are visible while they happen. Switching the mode on mid-run
 replays the current conversation from the saved transcript and then continues
 live.
 
-- **Drag** orbits the 3D scene, **scroll** or a two-finger pinch zooms, and the
-  arrow keys rotate it when the canvas has focus. `+`/`-` zoom, `0` or `Home`
-  resets and refits the camera, `P` pauses, `[` and `]` cycle nodes, `A` selects
-  the most recently active node, and `Escape` clears the selection.
+- **Camera and direct manipulation.** Drag empty space to orbit, scroll or
+  pinch to zoom, and use arrow keys to rotate while the canvas is focused. Drag
+  a node to move it; dropped nodes stay pinned (with a pin marker) until
+  **Unpin**, **Reset**, `0` or `Home`. Double-click a node or press `F` to tween
+  the camera and centre it; double-click empty space or press **Reset** to refit
+  and clear pins. `+`/`-` and the HUD zoom buttons zoom, `V` or **View** cycles
+  Perspective, Top, Front and Side presets, `O` or **Orbit** toggles the slow
+  auto-orbit, `L` or **Follow** selects and tracks the live node, `P` pauses,
+  `[` and `]` cycle visible nodes, `A` selects the most recently active node,
+  and `Escape` clears the selection and search.
+- **HUD, search and filters.** The floating HUD reports the phase, node and link
+  counts, a live running count, current zoom, quick zoom and view controls,
+  Pause and Reset. The search field matches labels, kinds, statuses, paths and
+  details, rings matching nodes on the canvas and shows a `current/total`
+  counter; **Enter** / **Shift+Enter** jump between matches and focus them, and
+  `/` focuses the search field. The legend is a row of filter chips for Run,
+  Agent, Thought, Tool, File, Verify and Synergy links with live counts;
+  toggling a category hides its nodes and attached links without disturbing the
+  layout or the other categories.
+- **Spatial visuals.** Nodes are 3D-shaded shapes chosen per kind (hexagon,
+  diamond, square, triangle, star or disc) with a small kind glyph, a specular
+  highlight, a status ring (spinning for running, success for done, crossed for
+  failed, dashed for waiting) and a pin marker. Swarm members are grouped by a
+  faint dashed hull, while the background adds a perspective floor grid, a
+  rotating radar sweep, orbital rings, depth glow, a vignette and parallax
+  dust. A live minimap and orientation compass are drawn when the pane is large
+  enough. Selecting a node or link dims unrelated nodes and links, highlights
+  connected neighbourhoods, draws a labelled pill on the selected link and
+  shows a richer inspector card: status pill, group/owner/pinned chips, detail,
+  path with **Open file**, up to eight clickable connections and **Focus** /
+  **Pin** actions. Link inspectors add source and target buttons.
 - **Click a node** for its detail card, or **click a link** for its kind,
   endpoints and recorded detail: a peer-review score, a message or handoff, a
   dependency, a verification check or a conflict. **Enter** or the card's
@@ -1151,7 +1211,7 @@ live.
 - The phase badge follows planning, work, review, verification and synthesis,
   and reports **Failed** or **Cancelled** when a run ends abnormally. **Pause**
   freezes the simulation and the pipeline animation; **Reset** restores and
-  refits the camera.
+  refits the camera and clears pinned nodes.
 - **Live pipelines.** Connectors are true 3D quadratic arcs: their control
   point lifts and shifts laterally in world space, so a link curves and changes
   silhouette as the camera orbits. Active pipes carry glowing packets with a
@@ -1162,14 +1222,15 @@ live.
   data rather than a static line. Pausing or `prefers-reduced-motion` freezes
   them.
 - **Continuous motion.** Releasing a drag keeps a short orbit inertia, wheel
-  zoom eases toward its target, and **Reset**, `0` or `Home` tweens the camera
-  home instead of snapping. New nodes scale and fade in, new links draw
-  themselves along their arc, and each update emits expanding ripples from the
-  node that changed. A selected link keeps its packet animating even after the
-  run finishes (unless paused or reduced motion), and a deterministic field of
-  parallax dust and slowly twinkling depth motes sits behind the constellation.
-  The panel and detail card fade in with the phase badge, while
-  `prefers-reduced-motion` makes all of these instant or static.
+  zoom eases toward its target, focus and view presets tween the camera, and
+  **Reset**, `0` or `Home` tweens the camera home instead of snapping. New nodes
+  scale and fade in, new links draw themselves along their arc, and each update
+  emits expanding ripples and a small starburst from the node that changed. A
+  selected link keeps its packet animating even after the run finishes (unless
+  paused or reduced motion), and a deterministic field of parallax dust and
+  slowly twinkling depth motes sits behind the constellation. The panel, HUD and
+  detail card fade in with the phase badge, while `prefers-reduced-motion` makes
+  all of these instant or static and stops auto-orbit.
 - **Responsive layout.** Node radius, label size, spring distance and the world
   bounds are derived from the pane's width and height and from the node count; a
   narrow agent pane gets smaller nodes and tighter spacing, a wide pane spreads
@@ -1177,9 +1238,10 @@ live.
   a narrow column keeps its frame time for text and layout. The camera refits on
   resize until the reader zooms manually.
 - **Bounds and anti-collision.** Nodes are steered back inside a padded viewport
-  that leaves the HUD and legend clear, and overlapping nodes are separated in
-  screen space at any orbit angle. Labels avoid each other, clamp to the canvas
-  and flip below a node near the top edge.
+  that leaves the HUD, minimap and legend clear, and overlapping nodes are
+  separated in screen space at any orbit angle. A dragged node is fixed while
+  neighbours move around it. Labels avoid each other, clamp to the canvas, draw
+  a readable panel pill and flip below a node near the top edge.
 - **Bounded work.** Nodes and edges are capped (180 nodes, 520 links). Spatial
   hashing limits force and collision checks to nearby nodes, the camera basis and
   projections are reused per frame, node glows are drawn from cached sprites,
@@ -1193,11 +1255,15 @@ live.
   the cap holds without removing the current run. Streaming token deltas are
   batched a few times per second instead of restarting the layout per token.
   The oldest thoughts, tools and file satellites are dropped first, while the
-  task, leader, members and result remain.
+  task, leader, members and result remain. The minimap reuses the cached
+  projections and is skipped on small panes; swarm hulls are derived from the
+  member links already in the model.
 - The canvas is keyboard focusable; nodes can be selected and announced
-  without a pointer, links can be inspected by clicking or tapping, the
-  accessible name carries the node/link count and phase, and the invisible
-  status line announces the selected node or link.
+  without a pointer, links can be inspected by clicking or tapping, filter chips
+  expose `aria-pressed` state with counts, search results are announced on
+  navigation, the accessible name carries the node/link count, phase, hidden
+  filters and active search, and the invisible status line announces the
+  selected node, link and view changes.
 
 ### Terminal
 
@@ -1310,7 +1376,14 @@ skill bodies are never in the prompt. Up to four other open files contribute
 context adds up to 24 files with 4,000 characters each, capped at 12,000
 characters total. Typed context items add up to 20,000 characters total; each
 item is read from its authoritative source at request time. The whole prompt is
-capped at 23,000 characters so it survives the chat gateway's message limit. The
+capped at 40,000 characters, below the model gateway's 48,000-character
+system-message safety clamp so the IDE's own clipping stays in control. Prompt
+pieces are assembled in priority order: task anchor, agent instructions and
+instruction files, selected, pinned and active/open-file context, then the plan,
+session progress, memory, lessons and skills, and finally the project map and
+host inventory; when the ceiling cuts the prompt those trailing reference
+sections are clipped first and the untrusted-data boundary rules are always
+kept. The
 selected model's output budget is reserved as well: a request that would leave
 no room for the reply is flagged in the token dialog and consolidated before
 sending when possible. Tool observations are capped at 16,000 characters per call
@@ -1524,21 +1597,23 @@ Agent-panel diffs are color-only: no line numbers, no `+`/`-` gutter markers and
 no visible hunk or file headers. Additions and deletions are communicated by
 subtle full-row background tints behind syntax-highlighted code, with paired
 removed/added lines also marking differing tokens. The exact colours come from
-Zed's One Light (default) and One Dark themes: added rows tint `#2e9e48` at 16%
+the One Light (default) and One Dark themes: added rows tint `#2e9e48` at 16%
 (light) or 12% (dark) and deleted rows tint `#78081a` at 16% or 12%; paired
 removed/added lines highlight differing tokens with
 `version_control_word_deleted` (`#f85149cc` light, `#78081bcc` dark) and
 `version_control_word_added` (`#2ea04859`), and the compact diff card header
 uses the `+added`/`−removed` stats colours `#27a657` and `#e06c76`. Tool cards use
-the matching Zed surfaces: editor background `#fafafa` (light) or `#282c33`
+the matching surfaces: editor background `#fafafa` (light) or `#282c33`
 (dark), card border `#c9c9cacc` or `#464b57cc`, terminal border `#c9c9ca99` or
-`#464b5799` and header background `#e6e6e7` or `#313741`. A completed
-file-changing call starts collapsed inside its card; expanding the card shows
-the bare color-only diff directly under the card header, a bottom-left Input and
-Result icon dropdown pair (with exact JSON on demand) and the surrounding
-context rows so a reader can see where the edit landed without opening the file.
-The same diff view is used in the changed-files card and when a review hunk is
-shown.
+`#464b5799` and header background `#e6e6e7` or `#313741`. Expanding a
+file-changing card shows the bare color-only diff directly under the card
+header, a bottom-left Input and Result icon dropdown pair (with exact JSON on
+demand) and the surrounding context rows so a reader can see where the edit
+landed without opening the file. The same diff view is used in the on-demand
+review dialog. Review metadata loads with a bounded timeout and request token:
+a slow or stale reply is discarded, a timeout or failure clears the loader and
+offers **Retry**, and the diff stored on the session is rendered immediately so
+the panel can never stay pinned on a loading state.
 
 ---
 
@@ -1697,7 +1772,7 @@ A run streams server-sent events:
 
 | Event | Meaning |
 |---|---|
-| `run_started` | Model, mode and the granted tools; also `effort`, `fast`, `auto_continue`, `autonomous`, `max_steps`, `max_seconds` and the attachment count. |
+| `run_started` | Model, mode and the granted tools; also `prompt` (the task text for the 3D Agents view), `effort`, `fast`, `auto_continue`, `autonomous`, `max_steps`, `max_seconds` and the attachment count. |
 | `assistant_start`, `assistant_delta`, `reasoning_delta`, `assistant_end` | Model output as it arrives. |
 | `user_message` | A steering message was appended to the conversation; `steering` is true. |
 | `tool_call`, `tool_result` | One tool, including `change` for writes. `tool_result` also carries `elapsed` (seconds), a `stopped` flag for a command stopped by the user, and an inline `preview` (`data_url`, `path`, `width`, `height`) for visual tools; the IDE shows a live mm:ss timer while the call is running. |
@@ -1748,7 +1823,10 @@ All routes are loopback-only and follow Studio's error contract
 | `GET` | `/api/ide/workspaces/{id}/changes?since=` | Paths changed on disk after `since`; `reset` asks for a tree and clean-tab reload, `ready` is false during the first scan. |
 | `GET` | `/api/ide/workspaces/{id}/files?query=&limit=` | File and folder name lookup for filters and @-mentions. |
 | `GET` | `/api/ide/workspaces/{id}/file?path=` | Read a file and its version; `start` and `limit` read a line range. |
-| `GET` | `/api/ide/workspaces/{id}/preview?path=` | Metadata plus a source, image or hex preview for any file, including binary; `start`/`limit` apply to text. |
+| `GET` | `/api/ide/workspaces/{id}/preview?path=` | Metadata plus a source, image, hex or structured document preview for any file, including binary; `start`/`limit` apply to text. Document responses carry `render: "document"` and a normalised `document` block model (`blocks`, `outline`, `editable`, pages/slides/sheet data) with a version for saving. |
+| `PUT` | `/api/ide/workspaces/{id}/document` | Save an accepted document preview `{path, data_url, expected_version}`; checks the version, writes atomically and returns the refreshed preview. |
+| `POST` | `/api/documents/inspect` | Parse an uploaded document `{name, mime?, data_url}` into the same normalised preview model (used by Chat attachments). |
+| `POST` | `/api/documents/edit` | Server-sent `start`/`delta`/`done` events for a marked-area edit `{kind: "document"|"mermaid", model, instruction, selection, source}`; `source` is a data URL, Mermaid text, or a workspace/chat file reference. Returns the updated preview bytes for acceptance and never writes the file itself. |
 | `GET` | `/api/ide/workspaces/{id}/skills` | Workspace and user skills the coding agent can load. |
 | `GET` | `/api/ide/workspaces/{id}/skills/{name}` | One skill with its editable instructions. |
 | `POST` | `/api/ide/workspaces/{id}/skills` | Create `{id?, name, description?, instructions, scope?}`. |
@@ -1858,7 +1936,11 @@ curl -sN $BASE/api/ide/runs/$RUN/events
   `docs/skills-marketplace.md`.
 - The preview route resolves workspace paths with the same sandbox as the
   editor. Binary files are read-only, image data URLs are size-capped, and HTML
-  or SVG is shown as an image rather than executed as a document.
+  or SVG is shown as an image rather than executed as a document. Document
+  previews use bounded standard-library parsers (ZIP entry limits, page/block
+  limits, image budgets); accepted document edits re-check the file version
+  before an atomic write, and only supported document extensions can use the
+  document save route.
 - The agent has no HTTP tool by default. Give it a URL-reading ability by
   building an AML agent if a task needs the web, and review the policy first.
 - Importing a folder copies its files into the workspace, including dotfiles

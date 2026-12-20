@@ -132,17 +132,22 @@ def _terms(text: str) -> list[str]:
     """Unique lowercase index terms, including path components."""
     found: list[str] = []
     seen: set[str] = set()
-    for match in _TOKEN.finditer(str(text or "").lower()):
-        token = match.group(0).strip("._-/\\")
+    lowered = str(text or "").lower()
+    for token in _TOKEN.findall(lowered):
+        if token[-1] in "._-/\\":
+            token = token.rstrip("._-/\\")
+            if not token:
+                continue
         if len(token) < 2 or token in _STOPWORDS:
             continue
         if token not in seen:
             seen.add(token)
             found.append(token)
-        for part in _PART.split(token):
-            if len(part) >= 3 and part not in _STOPWORDS and part not in seen:
-                seen.add(part)
-                found.append(part)
+        if not token.isalnum():
+            for part in _PART.split(token):
+                if len(part) >= 3 and part not in _STOPWORDS and part not in seen:
+                    seen.add(part)
+                    found.append(part)
         if len(found) >= 64:
             break
     return found
@@ -262,6 +267,17 @@ class SwarmGraph:
                 return False
             self._revision += 1
             return True
+
+    def anchor_many(self, node_id: str, refs) -> list[str]:
+        """Tie several refs to one node in a single lock and revision pass."""
+        added: list[str] = []
+        with self._lock:
+            for ref in refs:
+                if self._anchor_locked(node_id, ref):
+                    added.append(_clean(ref, 240))
+            if added:
+                self._revision += 1
+        return added
 
     def add_edge(self, source: str, target: str, kind: str = "related",
                  label: str = "") -> bool:
@@ -388,7 +404,9 @@ class SwarmGraph:
             node = entry["node"]
             self._nodes[node["id"]] = node
             self._index_node_locked(node)
-            for ref in list(node.get("anchors") or []):
+            saved_anchors = list(node.get("anchors") or [])
+            node["anchors"] = []
+            for ref in saved_anchors:
                 self._anchor_locked(node["id"], ref)
             for edge in entry.get("edges") or []:
                 self._add_edge_locked(edge.get("source"), edge.get("target"),
@@ -672,8 +690,23 @@ class SwarmGraph:
                  f"{coverage['anchors']} anchors ({coverage['files']} files, "
                  f"{coverage['tools']} tools).")
             ]
-            criteria = [node for node in self._nodes.values()
-                        if node["kind"] == "criterion"]
+            criteria: list[dict] = []
+            criteria_open: list[dict] = []
+            others: list[dict] = []
+            recent: list[dict] = []
+            for node in self._nodes.values():
+                kind = node["kind"]
+                status = node["status"]
+                if kind == "criterion":
+                    criteria.append(node)
+                    if status in {"open", "active", "blocked"}:
+                        criteria_open.append(node)
+                elif kind in {"fact", "finding"}:
+                    recent.append(node)
+                elif ((kind == "intent"
+                       and status in {"open", "active", "blocked"})
+                      or (kind == "hint" and status in {"open", "blocked"})):
+                    others.append(node)
             if criteria:
                 met = sum(1 for node in criteria if node["status"] == "done")
                 open_labels = [f"{node['id']} {node['label']}" for node in criteria
@@ -681,20 +714,6 @@ class SwarmGraph:
                 lines.append(f"Criteria: {met}/{len(criteria)} met"
                              + ((": " + "; ".join(open_labels)) if open_labels else "."))
             chosen: list[dict] = []
-            criteria_open = [node for node in self._nodes.values()
-                             if node["kind"] == "criterion"
-                             and node["status"] in {"open", "active", "blocked"}]
-            others = [node for node in self._nodes.values()
-                      if ((node["kind"] == "intent"
-                           and node["status"] in {"open", "active", "blocked"})
-                          or (node["kind"] == "hint"
-                              and node["status"] in {"open", "blocked"}))]
-            recent = []
-            for node in reversed(self._nodes.values()):
-                if len(recent) >= limit:
-                    break
-                if node["kind"] in {"fact", "finding"}:
-                    recent.append(node)
             # Criteria drive the acceptance decision; keep them even when a
             # long run has produced more hints or intents than the digest fits.
             chosen.extend(criteria_open[:limit])
@@ -702,8 +721,8 @@ class SwarmGraph:
             if room and others:
                 chosen.extend(others[-room:])
             room = max(0, limit - len(chosen))
-            if room:
-                chosen.extend(reversed(recent[:room]))
+            if room and recent:
+                chosen.extend(recent[-room:])
             for node in chosen:
                 anchors = ""
                 if node["anchors"]:
@@ -1311,12 +1330,14 @@ class SwarmTrace:
         with self._lock:
             self._counter += 1
             identifier = f"tr-{self._counter}"
+            snippet = _snippet(result, terms, lowered=lowered)
             entry = {
                 "id": identifier, "member": member_id, "intent": _clean(intent, 48),
                 "tool": tool_id, "input": inputs, "result": result, "ok": bool(ok),
                 "phase": _clean(phase, 24) or "work", "round": _int(round_no, 0),
                 "step": _int(step, 0), "cached": bool(cached),
                 "at": _now(), "terms": terms, "lowered": lowered,
+                "snippet": snippet,
             }
             self._entries[identifier] = entry
             for term in terms:
@@ -1487,12 +1508,15 @@ class SwarmTrace:
 
     # -- internals -------------------------------------------------------
     def _summary_locked(self, entry: dict) -> dict:
+        snippet = entry.get("snippet")
+        if snippet is None:
+            snippet = _snippet(entry["result"], entry["terms"],
+                               lowered=entry.get("lowered"))
         return {
             "id": entry["id"], "member": entry["member"], "tool": entry["tool"],
             "phase": entry["phase"], "round": entry["round"], "step": entry["step"],
             "ok": entry["ok"], "cached": entry["cached"], "at": entry["at"],
-            "snippet": _snippet(entry["result"], entry["terms"],
-                                lowered=entry.get("lowered")),
+            "snippet": snippet,
         }
 
     def _entry_locked(self, entry: dict) -> dict:
@@ -1516,6 +1540,8 @@ class SwarmTrace:
                 entry = self._entries.get(identifier)
                 if entry is not None and term in entry["terms"]:
                     entry["terms"].remove(term)
+                    entry["snippet"] = _snippet(
+                        entry["result"], entry["terms"], lowered=entry.get("lowered"))
 
 
 def _snippet(text: str, terms: list[str], limit: int = 280,
@@ -1560,6 +1586,7 @@ class SwarmTodos:
         self._revision = 0
         self._progress_cache: tuple[int, dict] | None = None
         self._frontier_cache: tuple[int, list[dict]] | None = None
+        self._digest_cache: tuple[int, int, str] | None = None
 
     def export_state(self) -> dict:
         """Serialise the todolist (steps preserve owner, evidence and blockers)."""
@@ -1592,6 +1619,7 @@ class SwarmTodos:
         self._revision += 1
         self._progress_cache = None
         self._frontier_cache = None
+        self._digest_cache = None
 
     def replace(self, value) -> list[dict]:
         """Replace the list while preserving known statuses by id or text."""
@@ -1918,7 +1946,11 @@ class SwarmTodos:
             }
 
     def digest(self, limit: int = 16) -> str:
+        take = max(1, int(limit or 16))
         with self._lock:
+            cached = self._digest_cache
+            if cached is not None and cached[:2] == (self._revision, take):
+                return cached[2]
             if not self._steps:
                 return "(no mission todolist)"
             done = {step["id"] for step in self._steps if step["status"] == "done"}
@@ -1926,7 +1958,7 @@ class SwarmTodos:
                      if step["status"] in {"pending", "active"}
                      and all(dep in done for dep in step["depends_on"])}
             lines = []
-            for step in self._steps[:max(1, int(limit or 16))]:
+            for step in self._steps[:take]:
                 owner = f" @{step['owner']}" if step["owner"] else ""
                 deps = (f" after {', '.join(step['depends_on'])}"
                         if step["depends_on"] else "")
@@ -1937,7 +1969,9 @@ class SwarmTodos:
                 marker = "*" if step["id"] in ready else " "
                 lines.append(f"-{marker}[{step['status']}] {step['id']}: {step['text']}"
                              f"{owner}{priority}{deps}{evidence}{reason}")
-            return "\n".join(lines)[:2_800]
+            result = "\n".join(lines)[:2_800]
+            self._digest_cache = (self._revision, take, result)
+            return result
 
     def __len__(self) -> int:
         with self._lock:
@@ -2058,6 +2092,7 @@ class SwarmTimeline:
         self._entries: list[dict] = []
         self._counts: dict[str, int] = {}
         self._counter = 0
+        self._digest_cache: tuple[int, int, str] | None = None
 
     def record(self, kind: str, text, *, actor: str = "", ref: str = "",
                round_no: int = 0) -> dict | None:
@@ -2082,6 +2117,7 @@ class SwarmTimeline:
             if len(self._entries) > self.limit:
                 del self._entries[:len(self._entries) - self.limit]
             self._counts[kind] = self._counts.get(kind, 0) + 1
+            self._digest_cache = None
             return dict(entry)
 
     def list(self, limit: int = 20, *, kinds=None) -> list[dict]:
@@ -2111,13 +2147,20 @@ class SwarmTimeline:
         return rows[-1] if rows else None
 
     def digest(self, limit: int = 6) -> str:
-        rows = self.list(limit=limit)
-        if not rows:
-            return "(no mission activity)"
-        return "\n".join(
-            f"- [{entry['kind']}] {entry['text']}"
-            + (f" ({entry['actor']})" if entry["actor"] else "")
-            for entry in rows)[:2_000]
+        take = max(1, min(self.limit, int(limit or 6)))
+        with self._lock:
+            cached = self._digest_cache
+            if cached is not None and cached[:2] == (self._counter, take):
+                return cached[2]
+            rows = self._entries[-take:]
+            if not rows:
+                return "(no mission activity)"
+            result = "\n".join(
+                f"- [{entry['kind']}] {entry['text']}"
+                + (f" ({entry['actor']})" if entry["actor"] else "")
+                for entry in rows)[:2_000]
+            self._digest_cache = (self._counter, take, result)
+            return result
 
     def stats(self) -> dict:
         with self._lock:
@@ -2163,6 +2206,7 @@ class SwarmTimeline:
             self._entries = prepared
             self._counts = counts
             self._counter = max(counter, source_counter)
+            self._digest_cache = None
             return self
 
     def __len__(self) -> int:

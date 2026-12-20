@@ -123,6 +123,9 @@
   --graph-memory: var(--syntax-keyword);
   --graph-gate: var(--warning);
   --graph-message: var(--muted);
+  --graph-grid: var(--border-bright);
+  --graph-sheen: #ffffff;
+  --graph-shadow: #000000;
 
   /* type: body text is never below 12px */
   --font-sans: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;

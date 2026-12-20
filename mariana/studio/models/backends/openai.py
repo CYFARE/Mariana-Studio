@@ -7,8 +7,14 @@ and parameters a provider rejects are dropped or renamed and the call retried.
 
 from __future__ import annotations
 
+import http.client
 import json
+import select
 import socket
+import ssl
+import sys
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -28,6 +34,16 @@ from . import (
 
 TIMEOUT = 300
 MAX_PARAMETER_RETRIES = 3
+# Keep-alive pool for OpenAI-compatible providers.  A swarm of dozens of
+# members otherwise performs a fresh TCP + TLS handshake for every model turn;
+# reusing an idle HTTP/1.1 connection removes that cost from the critical path.
+_MAX_IDLE_CONNECTIONS = 32
+_IDLE_SECONDS = 90.0
+_POOL_LOCK = threading.Lock()
+_CONNECTIONS: dict[tuple[str, str, int], list[tuple[http.client.HTTPConnection, float]]] = {}
+_SSL_LOCK = threading.Lock()
+_SSL_CONTEXT: ssl.SSLContext | None = None
+_ORIGINAL_URLOPEN = urllib.request.urlopen
 DEEPSEEK_EFFORT_MAP = {
     "minimal": "low", "low": "low", "medium": "high", "high": "high",
     "xhigh": "high", "max": "max", "ultra": "max",
@@ -168,15 +184,217 @@ def chat_url(base_url: str, api_path: str = "") -> str:
     return base + ("" if path.startswith("/") else "/") + path
 
 
-def open_json(url: str, payload: dict | None, headers: dict, timeout: float = TIMEOUT,
-              method: str | None = None):
-    """Open a JSON request and return the live response, mapping failures to Studio errors."""
-    body = json.dumps(payload).encode("utf-8") if payload is not None else None
-    request = urllib.request.Request(
-        url, data=body, method=method or ("POST" if body is not None else "GET"),
-        headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
-                 **headers},
-    )
+def close_idle_connections() -> None:
+    """Close every idle pooled provider connection (shutdown and tests)."""
+    with _POOL_LOCK:
+        connections = [connection
+                       for idle in _CONNECTIONS.values()
+                       for connection, _stamp in idle]
+        _CONNECTIONS.clear()
+    for connection in connections:
+        _discard(connection)
+
+
+def _tls_context() -> ssl.SSLContext:
+    global _SSL_CONTEXT
+    context = _SSL_CONTEXT
+    if context is None:
+        with _SSL_LOCK:
+            context = _SSL_CONTEXT
+            if context is None:
+                context = ssl.create_default_context()
+                _SSL_CONTEXT = context
+    return context
+
+
+def _pooled_url(url: str):
+    """Parsed URL when it is safe to use the keep-alive transport, else ``None``."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+            or parsed.username or parsed.password):
+        return None
+    try:
+        proxies = urllib.request.getproxies()
+        proxy = proxies.get(parsed.scheme)
+        if proxy and not urllib.request.proxy_bypass(parsed.hostname):
+            return None
+    except Exception:  # noqa: BLE001 - ambiguous proxy config keeps urllib's path
+        return None
+    return parsed
+
+
+def _connection_key(parsed) -> tuple[str, str, int]:
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    return parsed.scheme, str(parsed.hostname or ""), port
+
+
+def _new_connection(parsed, timeout: float) -> http.client.HTTPConnection:
+    key = _connection_key(parsed)
+    if parsed.scheme == "https":
+        return http.client.HTTPSConnection(
+            key[1], key[2], timeout=timeout, context=_tls_context())
+    return http.client.HTTPConnection(key[1], key[2], timeout=timeout)
+
+
+def _discard(connection: http.client.HTTPConnection) -> None:
+    try:
+        connection.close()
+    except Exception:  # noqa: BLE001 - closing a dead socket must not fail a call
+        pass
+
+
+def _checkout(key, parsed, timeout: float):
+    """Return ``(connection, reused)`` using an idle healthy connection if any."""
+    now = time.monotonic()
+    with _POOL_LOCK:
+        idle = _CONNECTIONS.get(key)
+        while idle:
+            connection, stamp = idle.pop()
+            if now - stamp > _IDLE_SECONDS or connection.sock is None:
+                _discard(connection)
+                continue
+            try:
+                readable, _, _ = select.select([connection.sock], [], [], 0)
+            except (OSError, ValueError):
+                readable = [True]
+            if readable:  # server closed the idle socket or sent unsolicited bytes
+                _discard(connection)
+                continue
+            try:
+                connection.sock.settimeout(timeout)
+                connection.timeout = timeout
+            except OSError:
+                _discard(connection)
+                continue
+            return connection, True
+    return _new_connection(parsed, timeout), False
+
+
+def _checkin(key, connection: http.client.HTTPConnection, reusable: bool) -> None:
+    if not reusable:
+        _discard(connection)
+        return
+    with _POOL_LOCK:
+        idle = _CONNECTIONS.setdefault(key, [])
+        if len(idle) >= _MAX_IDLE_CONNECTIONS:
+            _discard(connection)
+            return
+        idle.append((connection, time.monotonic()))
+
+
+class _PooledResponse:
+    """urllib-compatible response proxy that returns keep-alive connections."""
+
+    __slots__ = ("_response", "_key", "_connection", "_complete", "_closed",
+                 "status", "headers")
+
+    def __init__(self, response: http.client.HTTPResponse, key, connection):
+        self._response = response
+        self._key = key
+        self._connection = connection
+        self._complete = False
+        self._closed = False
+        self.status = response.status
+        self.headers = response.headers
+
+    def read(self, amt: int | None = None) -> bytes:
+        data = self._response.read(amt)
+        if self._response.isclosed():
+            self._complete = True
+        return data
+
+    def readline(self, limit: int = -1) -> bytes:
+        data = self._response.readline(limit)
+        if self._response.isclosed():
+            self._complete = True
+        return data
+
+    def __iter__(self):
+        for line in self._response:
+            yield line
+        self._complete = True
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._response.close()
+        finally:
+            reusable = (self._complete and not self._response.will_close
+                        and self._connection.sock is not None)
+            _checkin(self._key, self._connection, reusable)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+        return False
+
+    def getcode(self):
+        return self._response.status
+
+    def getheader(self, name, default=None):
+        return self._response.getheader(name, default)
+
+    def info(self):
+        return self._response.headers
+
+
+def _pooled_open_json(url: str, body: bytes | None, method: str,
+                      headers: dict, timeout: float):
+    parsed = _pooled_url(url)
+    if parsed is None:
+        return None
+    key = _connection_key(parsed)
+    path = parsed.path or "/"
+    if parsed.query:
+        path += "?" + parsed.query
+    for attempt in range(2):
+        connection, reused = _checkout(key, parsed, timeout)
+        try:
+            connection.request(method, path, body=body, headers=headers)
+            raw = connection.getresponse()
+        except (http.client.RemoteDisconnected, http.client.BadStatusLine,
+                http.client.CannotSendRequest, http.client.ResponseNotReady,
+                BrokenPipeError, ConnectionResetError) as error:
+            _discard(connection)
+            if reused and attempt == 0:
+                continue
+            raise UnavailableError(f"Cannot reach endpoint: {error}") from error
+        except (TimeoutError, socket.timeout) as error:
+            _discard(connection)
+            raise UpstreamError("Endpoint timed out") from error
+        except OSError as error:
+            _discard(connection)
+            raise UnavailableError(f"Cannot reach endpoint: {error}") from error
+        response = _PooledResponse(raw, key, connection)
+        if 300 <= response.status < 400:
+            # Rare endpoint redirect: let urllib handle Location exactly as before.
+            response.close()
+            return None
+        if response.status >= 400:
+            try:
+                detail = response.read().decode("utf-8", errors="replace")[:600]
+            except OSError:
+                detail = ""
+            finally:
+                response.close()
+            raise UpstreamError(
+                f"Endpoint returned HTTP {response.status}: {error_text(detail)}",
+                detail={"status": response.status, "body": detail},
+            )
+        return response
+    raise UnavailableError("Cannot reach endpoint: connection could not be established")
+
+
+def _urllib_open_json(url: str, body: bytes | None, method: str,
+                      headers: dict, timeout: float):
+    request = urllib.request.Request(url, data=body, method=method, headers=headers)
     try:
         return urllib.request.urlopen(request, timeout=timeout)
     except urllib.error.HTTPError as error:
@@ -189,6 +407,24 @@ def open_json(url: str, payload: dict | None, headers: dict, timeout: float = TI
         raise UnavailableError(f"Cannot reach endpoint: {error.reason}") from error
     except (TimeoutError, socket.timeout) as error:
         raise UpstreamError("Endpoint timed out") from error
+
+
+def open_json(url: str, payload: dict | None, headers: dict, timeout: float = TIMEOUT,
+              method: str | None = None):
+    """Open a JSON request and return the live response, mapping failures to Studio errors."""
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    verb = method or ("POST" if body is not None else "GET")
+    request_headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+    request_headers.update(headers or {})
+    request_headers.setdefault("User-Agent", f"Python-urllib/{sys.version_info.major}.{sys.version_info.minor}")
+    if urllib.request.urlopen is _ORIGINAL_URLOPEN:
+        pooled = _pooled_open_json(url, body, verb, request_headers, timeout)
+        if pooled is not None:
+            return pooled
+    return _urllib_open_json(url, body, verb, request_headers, timeout)
 
 
 def error_text(body: str) -> str:

@@ -32,6 +32,7 @@ from mariana.agents.swarm import (
     _elide,
     _finish_reserve,
     _GatewayCallPool,
+    _SwarmCancel,
     _json_object,
     _normalise_tool_arguments,
     _relative_target,
@@ -1085,6 +1086,25 @@ def test_channel_rejects_unknown_recipients_oversize_and_quota():
         channel.send("a", "b", "one")
     with pytest.raises(SwarmLimitError, match="quota"):
         channel.send("a", "b", "too many")
+
+
+def test_channel_caches_digest_lines_and_tracks_pending_deliveries():
+    channel = SwarmChannel(["a", "b"], SwarmLimits(max_messages=40, max_message_chars=400))
+    first = channel.send("a", "all", "hello " + "x" * 10)
+    second = channel.send("leader", "b", "second message")
+    stats = channel.stats()
+    assert stats["sent"] == 2 and stats["pending"] == 3
+
+    digest = channel.digest("b", limit=10)
+    assert first["id"] in digest and second["id"] in digest
+    assert "hello xxxxxxxxxx" in digest
+    assert channel.digest("b") == "(no unread messages)"
+    stats = channel.stats()
+    assert stats["delivered"] == 2 and stats["pending"] == 1
+    assert [item["id"] for item in channel.history(limit=10)] == [
+        first["id"], second["id"]]
+    assert channel.unread("leader")[0]["text"].startswith("hello")
+    assert channel.stats()["pending"] == 0
 
 
 def test_blackboard_versions_limits_and_digest():
@@ -2515,6 +2535,47 @@ def test_blackboard_digest_can_skip_prefetched_results():
     assert board.digest(skip=("finding.", "result.")) == "(no other shared notes)"
 
 
+def test_blackboard_caches_invalidate_on_write_and_delete():
+    board = SwarmBlackboard(max_entries=6, max_chars=2000)
+    board.write("a1", "finding.retry", "retry helper in backoff.py", note="must verify")
+    board.write("a2", "finding.docs", "docs mention setup")
+    first = board.recall("trace the retry helper", limit=3, value_chars=200)
+    assert first.splitlines()[0].startswith("- finding.retry")
+    assert board.recall("trace the retry helper", limit=3, value_chars=200) == first
+    digest = board.digest(limit=5, value_chars=200)
+    assert "finding.retry" in digest
+
+    board.write("a1", "finding.retry", "retry helper moved to timeout.py",
+                note="must verify")
+    updated = board.recall("trace the retry helper", limit=3, value_chars=200)
+    assert "timeout.py" in updated and "backoff.py" not in updated
+    assert "timeout.py" in board.digest(limit=5, value_chars=200)
+    assert board.delete("finding.docs")
+    assert "finding.docs" not in board.digest(limit=5, value_chars=200)
+
+
+def test_a_message_backlog_drains_in_one_member_observation():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-ipc-backlog", goal="answer",
+        model="fake", tools=[], limits=SwarmLimits(
+            max_agents=2, max_steps=2, max_rounds=0, max_seconds=20,
+            max_messages=60, max_message_chars=200),
+    )
+    specs = coordinator._normalise_agents([
+        {"id": "a1", "task": "answer"},
+        {"id": "a2", "task": "assist"},
+    ])
+    coordinator._build_members(specs)
+    member = coordinator._members[0]
+    for index in range(10):
+        coordinator._channel.send("a2", "a1", f"update {index}")
+
+    observation = coordinator._member_observation(member, "work")
+    assert all(f"update {index}" in observation for index in range(10))
+    assert "New messages" in observation
+    assert "update 0" not in coordinator._member_observation(member, "work")
+
+
 def test_member_observation_repeats_the_blackboard_only_when_it_changes():
     coordinator = SwarmCoordinator(
         gateway=SwarmGateway(), swarm_id="swarm-incremental", goal="understand x",
@@ -3343,6 +3404,42 @@ def test_the_run_result_and_snapshot_report_context_usage():
     snapshot = coordinator.snapshot()
     assert snapshot["context"]["capacity"] == 40_000
     assert snapshot["context_items"] >= 1
+
+
+def test_peer_digest_cache_follows_replaced_outputs():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-peer-cache", goal="fix the bug",
+        model="fake", tools=[], limits=SwarmLimits(max_prompt_chars=1_000),
+    )
+    specs = coordinator._normalise_agents([
+        {"id": "a1", "task": "trace the retry backoff"},
+        {"id": "a2", "task": "check docs"},
+    ])
+    coordinator._build_members(specs)
+    viewer, other = coordinator._members
+    other.output = "retry helper lives in backoff.py"
+    first = coordinator._peer_digest(viewer, limit=2, chars=80)
+    assert "backoff.py" in first
+    assert coordinator._peer_digest(viewer, limit=2, chars=80) == first
+
+    other.output = "retry helper moved to timeout.py"
+    second = coordinator._peer_digest(viewer, limit=2, chars=80)
+    assert "timeout.py" in second and "backoff.py" not in second
+
+
+def test_evidence_lines_cache_refreshes_after_new_anchors():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-evidence-cache", goal="answer",
+        model="fake", tools=[], limits=LIMITS,
+    )
+    assert coordinator._evidence_lines() == ""
+    coordinator._remember_evidence(anchors=["path:src/a.py"])
+    first = coordinator._evidence_lines()
+    assert "src/a.py" in first
+    assert coordinator._evidence_lines() == first
+    coordinator._remember_evidence(anchors=["path:src/b.py"])
+    second = coordinator._evidence_lines()
+    assert "src/a.py" in second and "src/b.py" in second
 
 
 def test_peer_digest_ranks_results_against_the_members_task():
@@ -4781,6 +4878,27 @@ def test_a_realistic_long_swarm_keeps_mission_traces_and_prompts_consistent():
     assert len(events) >= 150
 
 
+def test_cancel_proxy_enforces_its_deadline_without_a_timer_thread():
+    cancel = _SwarmCancel(None)
+    cancel.deadline = time.monotonic() + 0.02
+    assert not cancel.expired and not cancel.is_set()
+    time.sleep(0.03)
+    assert cancel.expired and cancel.is_set()
+
+
+def test_a_member_turn_accepts_sixteen_batched_tool_calls():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-batch-calls", goal="answer",
+        model="fake", tools=[], limits=LIMITS,
+    )
+    actions = coordinator._normalise_actions({
+        "calls": [{"tool": "file.read", "input": {"path": f"{index}.txt"}}
+                  for index in range(20)],
+    }, "work")
+    assert len(actions) == 16
+    assert actions[-1]["input"]["path"] == "15.txt"
+
+
 def test_a_reflection_round_records_self_identified_gaps_as_hints():
     """Looped thinking: members critique their own work before peer review."""
     events = []
@@ -4831,6 +4949,180 @@ def test_a_reflection_round_records_self_identified_gaps_as_hints():
     assert any("missing citation" in (h.get("text") or "") for h in hints)
     assert any("src/claim.py" in str(h.get("anchors") or []) for h in hints)
     assert result["mission"]["convergence"] >= 0.0
+
+
+def test_reflection_and_review_assignment_share_one_parallel_provider_batch():
+    """Self-checks and review planning overlap in a single parallel batch."""
+    barrier = threading.Barrier(3)
+    lock = threading.Lock()
+    state = {"participants": 0, "broken": False}
+
+    def meet() -> None:
+        with lock:
+            state["participants"] += 1
+        try:
+            barrier.wait(timeout=2.0)
+        except threading.BrokenBarrierError:
+            with lock:
+                state["broken"] = True
+
+    class BatchedGateway(SwarmGateway):
+        def chat(self, config):
+            system = config["messages"][0]["content"]
+            user = config["messages"][-1]["content"]
+            if "Plan a focused team" in system:
+                self.calls.append(copy.deepcopy(config))
+                return {"reply": json.dumps({
+                    "strategy": "peer_review", "rounds": 1,
+                    "agents": [
+                        {"id": "a1", "label": "Alpha", "role": "reader",
+                         "task": "read first"},
+                        {"id": "a2", "label": "Beta", "role": "checker",
+                         "task": "check first"},
+                    ],
+                }), "usage": {}}
+            if "Critically review your own finished answer" in system:
+                meet()
+                return {"reply": json.dumps({
+                    "self_score": 4, "gap": "", "evidence": ""}), "usage": {}}
+            if "Assign focused peer reviews" in system:
+                meet()
+                return {"reply": json.dumps({"reviews": [
+                    {"reviewer": "a1", "target": "a2", "focus": "accuracy"},
+                    {"reviewer": "a2", "target": "a1", "focus": "completeness"},
+                ]}), "usage": {}}
+            if "You are one member of the swarm" in system:
+                if "Phase: revise" in user:
+                    return {"reply": json.dumps({"final": "revised"}), "usage": {}}
+                return {"reply": json.dumps({"final": "findings"}), "usage": {}}
+            return super().chat(config)
+
+    coordinator = SwarmCoordinator(
+        gateway=BatchedGateway(), swarm_id="swarm-batched-reflect",
+        goal="answer", model="fake", tools=[],
+        limits=SwarmLimits(max_agents=2, max_steps=3, max_rounds=1,
+                           max_seconds=20, max_reviews=2),
+    )
+    result = coordinator.run(strategy="peer_review", rounds=1)
+
+    assert result["ok"] is True, result.get("error")
+    assert state == {"participants": 3, "broken": False}
+    assert result["cache"]["parallel_batches"] >= 2
+    assert result["cache"]["largest_batch"] >= 3
+    assert result["cache"]["model_peak_concurrency"] >= 3
+
+
+def test_one_reviewer_handles_several_peer_reviews_in_parallel():
+    """Multiple assignments for one reviewer run together without losing stats."""
+    barrier = threading.Barrier(2)
+    lock = threading.Lock()
+    state = {"reviews": 0, "broken": False}
+
+    class FanoutGateway(SwarmGateway):
+        def chat(self, config):
+            system = config["messages"][0]["content"]
+            if "Plan a focused team" in system:
+                self.calls.append(copy.deepcopy(config))
+                return {"reply": json.dumps({
+                    "strategy": "map_reduce", "rounds": 1,
+                    "agents": [
+                        {"id": "a1", "label": "Alpha", "role": "reader",
+                         "task": "read first"},
+                        {"id": "a2", "label": "Beta", "role": "reader",
+                         "task": "read second"},
+                        {"id": "a3", "label": "Gamma", "role": "checker",
+                         "task": "check both"},
+                    ],
+                }), "usage": {}}
+            if "Assign focused peer reviews" in system:
+                return {"reply": json.dumps({"reviews": [
+                    {"reviewer": "a1", "target": "a2", "focus": "accuracy"},
+                    {"reviewer": "a1", "target": "a3", "focus": "coverage"},
+                ]}), "usage": {}}
+            if "Critically review your own finished answer" in system:
+                return {"reply": json.dumps({
+                    "self_score": 4, "gap": "", "evidence": ""}), "usage": {}}
+            if "You are reviewing" in system:
+                with lock:
+                    state["reviews"] += 1
+                try:
+                    barrier.wait(timeout=2.0)
+                except threading.BrokenBarrierError:
+                    with lock:
+                        state["broken"] = True
+                target = "a3" if "reviewing Gamma" in system else "a2"
+                return {"reply": json.dumps({"review": {
+                    "target": target, "score": 4, "strengths": ["clear"],
+                    "issues": [], "suggestions": [], "summary": "looks solid",
+                }}), "usage": {"prompt_tokens": 3, "completion_tokens": 2}}
+            if "You are one member of the swarm" in system:
+                return {"reply": json.dumps({"final": "findings"}), "usage": {}}
+            return super().chat(config)
+
+    coordinator = SwarmCoordinator(
+        gateway=FanoutGateway(), swarm_id="swarm-review-fanout", goal="audit",
+        model="fake", tools=[],
+        limits=SwarmLimits(max_agents=3, max_steps=3, max_rounds=1,
+                           max_seconds=20, max_reviews=2),
+    )
+    result = coordinator.run(strategy="map_reduce", rounds=1)
+
+    assert result["ok"] is True, result.get("error")
+    assert state == {"reviews": 2, "broken": False}
+    agent = next(item for item in result["agents"] if item["id"] == "a1")
+    assert agent["steps"] == 3
+    assert agent["usage"]["prompt_tokens"] >= 6
+    assert result["cache"]["model_peak_concurrency"] >= 2
+
+
+def test_dependents_start_as_soon_as_their_own_dependencies_finish():
+    """A slow unrelated member no longer delays a dependency chain."""
+    checker_started = threading.Event()
+    state = {"checker_during_slow": False, "slow_finished": False}
+    events = []
+
+    class DependencyOverlapGateway(SwarmGateway):
+        def chat(self, config):
+            system = config["messages"][0]["content"]
+            if "Plan a focused team" in system:
+                self.calls.append(copy.deepcopy(config))
+                return {"reply": json.dumps({
+                    "strategy": "map_reduce", "rounds": 0,
+                    "agents": [
+                        {"id": "fast", "label": "Fast", "role": "reader",
+                         "task": "answer quickly"},
+                        {"id": "slow", "label": "Slow", "role": "reader",
+                         "task": "answer slowly"},
+                        {"id": "checker", "label": "Checker", "role": "checker",
+                         "task": "check fast", "depends_on": ["fast"]},
+                    ],
+                }), "usage": {}}
+            if "You are Slow (slow)" in system:
+                state["checker_during_slow"] = checker_started.wait(timeout=2.0)
+                state["slow_finished"] = True
+                return {"reply": json.dumps({"final": "slow finding"}), "usage": {}}
+            if "You are Checker (checker)" in system:
+                checker_started.set()
+                return {"reply": json.dumps({"final": "checked"}), "usage": {}}
+            if "You are one member of the swarm" in system:
+                return {"reply": json.dumps({"final": "fast finding"}), "usage": {}}
+            return super().chat(config)
+
+    coordinator = SwarmCoordinator(
+        gateway=DependencyOverlapGateway(), swarm_id="swarm-dynamic-deps",
+        goal="answer", model="fake", tools=[],
+        limits=SwarmLimits(max_agents=3, max_steps=2, max_rounds=0,
+                           max_seconds=10, max_reviews=0),
+        on_event=lambda kind, **fields: events.append((kind, fields)),
+    )
+    result = coordinator.run(strategy="map_reduce", rounds=0)
+
+    assert result["ok"] is True, result.get("error")
+    assert state == {"checker_during_slow": True, "slow_finished": True}
+    assert all(agent["status"] == "done" for agent in result["agents"])
+    wave = next(fields for kind, fields in events
+                if kind == "swarm_leader" and fields.get("wave") == 2)
+    assert "dependencies finished" in wave["message"]
 
 
 def test_convergence_stops_the_feedback_loop_when_the_graph_stabilises():
@@ -5075,6 +5367,81 @@ def test_verification_runs_after_a_write_and_is_reported(tmp_path):
     assert result["verified"] is True
     verify_events = [fields for kind, fields in events if kind == "swarm_verify"]
     assert verify_events and verify_events[0]["ok"] is True
+
+
+def test_verification_overlaps_reflection_and_finishes_before_review():
+    barrier = threading.Barrier(3)
+    lock = threading.Lock()
+    state = {"broken": False}
+    review_prompts = []
+
+    def meet() -> None:
+        try:
+            barrier.wait(timeout=2.0)
+        except threading.BrokenBarrierError:
+            with lock:
+                state["broken"] = True
+
+    class OverlapGateway(SwarmGateway):
+        def chat(self, config):
+            system = config["messages"][0]["content"]
+            user = config["messages"][-1]["content"]
+            if "Critically review your own finished answer" in system:
+                meet()
+                return {"reply": json.dumps({
+                    "self_score": 4, "gap": "", "evidence": ""}), "usage": {}}
+            if "Assign focused peer reviews" in system:
+                return {"reply": json.dumps({"reviews": [
+                    {"reviewer": "writer", "target": "checker", "focus": "accuracy"},
+                    {"reviewer": "checker", "target": "writer", "focus": "coverage"},
+                ]}), "usage": {}}
+            if "You are reviewing" in system:
+                with lock:
+                    review_prompts.append(user)
+                target = "checker" if "reviewing Checker" in system else "writer"
+                return {"reply": json.dumps({"review": {
+                    "target": target, "score": 4, "strengths": ["clear"],
+                    "issues": [], "suggestions": [], "summary": "solid",
+                }}), "usage": {}}
+            if "You are one member of the swarm" in system:
+                if "Phase: revise" in user:
+                    return {"reply": json.dumps({"final": "revised"}), "usage": {}}
+                if "You are Writer (writer)" in system:
+                    if "returned" in user:
+                        return {"reply": json.dumps({"final": "edited"}), "usage": {}}
+                    return {"reply": json.dumps({
+                        "tool": "file.write",
+                        "input": {"path": "src/a.py", "content": "value = 1\n"},
+                    }), "usage": {}}
+                return {"reply": json.dumps({"final": "checked"}), "usage": {}}
+            return super().chat(config)
+
+    def verifier(command):
+        meet()
+        return {"returncode": 1, "stderr": "1 failed"}
+
+    coordinator = SwarmCoordinator(
+        gateway=OverlapGateway(), swarm_id="swarm-verify-overlap",
+        goal="edit and verify", model="fake",
+        tools=[{"id": "file.write", "type": "file.write"}],
+        executor=lambda member, tool_id, arguments: (
+            {"path": arguments["path"], "written": True, "ok": True}, True),
+        limits=SwarmLimits(max_agents=2, max_steps=3, max_rounds=1, max_seconds=20),
+        allow_write=True, verify=["python -m pytest -q"], verifier=verifier,
+    )
+    result = coordinator.run(agents=[
+        {"id": "writer", "label": "Writer", "role": "coder",
+         "task": "edit src/a.py", "tools": ["file.write"], "writes": ["src/a.py"]},
+        {"id": "checker", "label": "Checker", "role": "reviewer",
+         "task": "check the edit", "tools": []},
+    ], strategy="peer_review", rounds=1)
+
+    assert result["ok"] is True, result.get("error")
+    assert state["broken"] is False
+    assert result["verification"][0]["ok"] is False
+    assert review_prompts
+    assert any("Fix failing check: python -m pytest -q" in prompt
+               for prompt in review_prompts)
 
 
 def test_a_failed_check_becomes_a_gap_and_an_unmet_criterion(tmp_path):
@@ -6312,3 +6679,310 @@ def test_swarm_import_state_is_atomic_when_a_later_component_is_corrupt():
     assert coordinator.import_state(state) is False
     assert coordinator.goal == "old goal"
     assert coordinator.export_state() == before
+
+
+def test_blackboard_cache_ignores_a_stale_digest_after_delete_and_rewrite(monkeypatch):
+    import mariana.agents.swarm as swarm_module
+
+    board = SwarmBlackboard(max_entries=4, max_chars=500)
+    board.write("a", "note", "old-" + "x" * 120)
+    entered = threading.Event()
+    release = threading.Event()
+    original = swarm_module.compress_text
+
+    def slow(text, limit, name):
+        if name == "note":
+            entered.set()
+            release.wait(2.0)
+        return original(text, limit, name)
+
+    monkeypatch.setattr(swarm_module, "compress_text", slow)
+    outcome: dict = {}
+
+    def run():
+        outcome["digest"] = board.digest(limit=5, value_chars=20)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert entered.wait(2.0)
+    board.delete("note")
+    board.write("b", "note", "new-" + "y" * 120)
+    release.set()
+    thread.join(2.0)
+    assert not thread.is_alive()
+
+    digest = board.digest(limit=5, value_chars=20)
+    assert "new-" in digest and "old-" not in digest
+
+
+def test_expired_gateway_calls_are_not_submitted():
+    class CountingGateway:
+        def __init__(self):
+            self.calls = 0
+
+        def chat(self, config):
+            self.calls += 1
+            return {"reply": "late", "usage": {}}
+
+    gateway = CountingGateway()
+    coordinator = SwarmCoordinator(
+        gateway=gateway, swarm_id="swarm-expired-call", goal="x", model="fake",
+        limits=SwarmLimits(max_agents=1),
+    )
+    cancel = _SwarmCancel(None)
+    try:
+        with pytest.raises(SwarmTimeout):
+            coordinator._call_gateway_before_deadline(
+                {"messages": []}, cancel, time.monotonic() - 1)
+        time.sleep(0.05)
+        assert gateway.calls == 0
+        assert coordinator._gateway_pool._pending == 0
+    finally:
+        coordinator._gateway_pool.close()
+
+
+def test_an_abandoned_queued_provider_call_is_skipped():
+    started = threading.Event()
+    release = threading.Event()
+    calls: list[str] = []
+
+    class BlockingGateway:
+        def chat(self, config):
+            calls.append(str(config.get("id")))
+            if config.get("id") == "first":
+                started.set()
+                release.wait(2.0)
+            return {"reply": "ok", "usage": {}}
+
+    pool = _GatewayCallPool(BlockingGateway(), "test-pool", max_workers=1, spare=0)
+    try:
+        _box1, done1 = pool.submit({"id": "first"})
+        assert started.wait(2.0)
+        box2, done2 = pool.submit({"id": "second"})
+        pool.abandon(box2)
+        release.set()
+        assert done1.wait(2.0) and done2.wait(2.0)
+        assert calls == ["first"]
+    finally:
+        release.set()
+        pool.close()
+
+
+def test_member_tool_checks_the_work_deadline_after_waiting_for_a_slot():
+    called: list = []
+    coordinator = SwarmCoordinator(
+        gateway=None, swarm_id="swarm-tool-slot-deadline", goal="answer", model="fake",
+        tools=[{"id": "file.read", "type": "file.read"}],
+        executor=lambda *arguments: called.append(arguments) or ({"content": "x"}, True),
+        limits=SwarmLimits(max_agents=1),
+    )
+
+    class LateSlot:
+        def __init__(self, owner):
+            self.owner = owner
+            self.released = 0
+
+        def acquire(self, timeout=None):
+            self.owner.work_deadline = time.monotonic() - 1
+            return True
+
+        def release(self):
+            self.released += 1
+
+    slot = LateSlot(coordinator)
+    coordinator._tool_slots = slot
+    member = SwarmMember(id="a1", label="A", role="reader", task="answer",
+                         tools=["file.read"])
+    reply = coordinator._member_tool(
+        member, {"tool": "file.read", "input": {"path": "x.txt"}}, {}, 1)
+
+    assert called == []
+    assert slot.released == 1
+    assert coordinator.timed_out is True
+    assert "work budget" in reply.lower()
+
+
+def test_write_guard_serialises_a_shell_command_against_file_writes():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-write-gate", goal="x", model="fake",
+        tools=[{"id": "file.write", "type": "file.write"},
+               {"id": "shell.exec", "type": "shell.exec"}],
+        limits=SwarmLimits(max_agents=2),
+    )
+    assert (coordinator._write_lock_for("file.patch", {"path": "a.py"})
+            is coordinator._write_lock_for("file.write", {"path": "a.py"}))
+    assert (coordinator._write_lock_for("file.move", {"from": "a.py", "to": "b.py"})
+            is coordinator._write_lock)
+    first_entered = threading.Event()
+    release = threading.Event()
+    shell_entered = threading.Event()
+
+    def writer():
+        with coordinator._write_guard("file.write", {"path": "a.py"}):
+            first_entered.set()
+            release.wait(2.0)
+
+    def shell():
+        with coordinator._write_guard("shell.exec", {"command": "echo hi"}):
+            shell_entered.set()
+
+    first = threading.Thread(target=writer)
+    first.start()
+    assert first_entered.wait(2.0)
+    second = threading.Thread(target=shell)
+    second.start()
+    assert not shell_entered.wait(0.1)
+    release.set()
+    first.join(2.0)
+    second.join(2.0)
+    assert shell_entered.is_set()
+
+
+def test_work_phase_records_parallel_batch_stats():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-work-batch", goal="answer", model="fake",
+        tools=[], limits=SwarmLimits(max_agents=2, max_steps=2, max_rounds=0, max_seconds=20),
+    )
+    result = coordinator.run(strategy="peer_review", rounds=0)
+
+    assert result["ok"] is True, result.get("error")
+    assert result["cache"]["parallel_batches"] >= 1
+    assert result["cache"]["largest_batch"] >= 2
+
+
+def test_autonomous_work_rolls_the_deadline_between_dependency_waves():
+    ran: list[str] = []
+    coordinator = SwarmCoordinator(
+        gateway=None, swarm_id="swarm-autonomous-work", goal="answer", model="fake",
+        limits=SwarmLimits(max_agents=2, max_steps=2, max_rounds=0, max_seconds=5,
+                           autonomous=True),
+    )
+    coordinator.started = time.time()
+    coordinator._started_monotonic = time.monotonic()
+    coordinator.deadline = coordinator._started_monotonic + 5
+    coordinator.work_deadline = coordinator._started_monotonic + 5
+    coordinator._build_members(coordinator._normalise_agents([
+        {"id": "a", "task": "first"},
+        {"id": "b", "task": "second", "depends_on": ["a"]},
+    ]))
+
+    def fake_member(member, phase, feedback=None):
+        ran.append(member.id)
+        member.steps += 1
+        if member.id == "a":
+            coordinator.work_deadline = time.monotonic() - 1
+
+    coordinator._run_member_guarded = fake_member
+    coordinator._run_work()
+
+    assert sorted(ran) == ["a", "b"]
+    assert coordinator.timed_out is False
+    assert coordinator._autonomous_rolls >= 1
+
+
+def test_prefetched_review_assignment_usage_is_accounted_immediately():
+    class UsageGateway(SwarmGateway):
+        def chat(self, config):
+            system = config["messages"][0]["content"]
+            if "Critically review your own finished answer" in system:
+                return {"reply": json.dumps({"self_score": 5, "gap": "", "evidence": ""}),
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+            if "Assign focused peer reviews" in system:
+                return {"reply": json.dumps({"reviews": [
+                    {"reviewer": "a1", "target": "a2", "focus": "x"},
+                    {"reviewer": "a2", "target": "a1", "focus": "y"},
+                ]}), "usage": {"prompt_tokens": 11, "completion_tokens": 3}}
+            return super().chat(config)
+
+    coordinator = SwarmCoordinator(
+        gateway=UsageGateway(), swarm_id="swarm-prefetch-usage", goal="x", model="fake",
+        tools=[], limits=SwarmLimits(max_agents=2, max_steps=2, max_rounds=1,
+                                     max_seconds=20, max_reviews=2),
+    )
+    coordinator.started = time.time()
+    coordinator._started_monotonic = time.monotonic()
+    coordinator.deadline = coordinator._started_monotonic + 20
+    coordinator.work_deadline = coordinator._started_monotonic + 20
+    coordinator._build_members(coordinator._normalise_agents([
+        {"id": "a1", "task": "one"}, {"id": "a2", "task": "two"},
+    ]))
+    for member in coordinator._members:
+        member.status = "done"
+        member.output = "answer"
+    prefetch: dict = {}
+    coordinator.reflection = True
+    coordinator._reflection_round(1, prefetch=prefetch)
+
+    outcome = prefetch.get("review_assignment")
+    assert outcome and outcome.get("usage_accounted") is True
+    assert coordinator.usage["prompt_tokens"] == 13
+    assert coordinator.usage["completion_tokens"] == 5
+
+
+def test_a_timed_out_review_is_reported_as_failed():
+    events: list = []
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-review-timeout", goal="x", model="fake",
+        tools=[], dry_run=True,
+        limits=SwarmLimits(max_agents=2, max_reviews=2, max_seconds=20),
+        on_event=lambda kind, **fields: events.append((kind, fields)),
+    )
+    coordinator.started = time.time()
+    coordinator._started_monotonic = time.monotonic()
+    coordinator.deadline = coordinator._started_monotonic + 20
+    coordinator.work_deadline = coordinator._started_monotonic + 20
+    coordinator._build_members(coordinator._normalise_agents([
+        {"id": "a1", "task": "one"}, {"id": "a2", "task": "two"},
+    ]))
+    for member in coordinator._members:
+        member.status = "done"
+        member.output = "answer"
+
+    def fake_review(reviewer, target, assignment, round_no, renew=True):
+        if reviewer.id == "a1":
+            raise SwarmTimeout("Swarm time budget exhausted")
+
+    coordinator._run_member_review_only = fake_review
+    assert coordinator._review_round(1) is False
+    ends = {fields["agent"]: fields for kind, fields in events
+            if kind == "swarm_agent_end"}
+    assert ends["a1"]["ok"] is False
+    assert ends["a1"]["error"]
+    assert coordinator.timed_out is True
+
+
+def test_await_verification_timeout_keeps_collected_work_and_stops_the_thread():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-verify-overrun", goal="x", model="fake",
+        limits=SwarmLimits(max_agents=1),
+    )
+    stop = threading.Event()
+    job = {"done": threading.Event(), "error": None, "stop": stop}
+    coordinator.deadline = time.monotonic() - 1
+
+    coordinator._await_verification(job)
+
+    assert coordinator.timed_out is True
+    assert stop.is_set()
+    assert any("verification" in warning.lower() for warning in coordinator.warnings)
+
+
+def test_verification_ignores_a_result_after_it_was_stopped():
+    stop = threading.Event()
+
+    def verifier(command):
+        stop.set()
+        return {"ok": True, "stdout": "late"}
+
+    coordinator = SwarmCoordinator(
+        gateway=None, swarm_id="swarm-verify-stop", goal="x", model="fake", tools=[],
+        limits=SwarmLimits(max_agents=1), allow_write=True,
+        verify=["python -m pytest -q"], verifier=verifier,
+    )
+    coordinator.work_deadline = time.monotonic() + 20
+    coordinator._verification_pending = True
+
+    coordinator._verification_round("work", stop=stop)
+
+    assert stop.is_set()
+    assert coordinator.verification == []

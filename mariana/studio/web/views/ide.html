@@ -244,7 +244,6 @@
             </div>
           </div>
         </header>
-        <section id="ide-change-review" class="ide-change-review hidden" aria-label="Files changed by this conversation"></section>
         <div class="ide-transcript-wrap">
           <div id="ide-run-strip" class="ide-run-strip hidden" role="status" aria-live="polite">
             <span class="ide-run-strip-item ide-run-strip-steps">
@@ -260,31 +259,63 @@
               title="Stop after the current step finishes">Stop after step</button>
           </div>
           <div id="ide-3d-graph" class="ide-3d-graph hidden" role="group" aria-label="3D Agents graph">
-            <canvas id="ide-3d-canvas" class="ide-3d-canvas" tabindex="0" role="application"
-              aria-label="Interactive 3D graph of the agent run"
-              aria-describedby="ide-3d-help"></canvas>
-            <div class="ide-3d-hud">
-              <span id="ide-3d-phase" class="ide-3d-phase" data-phase="idle">Idle</span>
-              <span id="ide-3d-count" class="badge">0 nodes</span>
-              <span class="spacer"></span>
-              <button id="ide-3d-reset" class="button small ghost" type="button"
-                title="Reset the camera and layout">Reset</button>
-              <button id="ide-3d-pause" class="button small ghost" type="button"
-                aria-pressed="false" title="Pause the graph animation">Pause</button>
-              <button id="ide-3d-close" class="icon-button small" type="button"
-                aria-label="Return to the transcript" title="Return to the transcript"></button>
-            </div>
-            <div id="ide-3d-inspector" class="ide-3d-inspector hidden" aria-live="polite"></div>
-            <div class="ide-3d-foot">
-              <div class="ide-3d-legend" aria-label="Graph legend">
-                <span class="ide-3d-legend-item"><span class="ide-3d-dot task"></span>Run</span>
-                <span class="ide-3d-legend-item"><span class="ide-3d-dot agent"></span>Agent</span>
-                <span class="ide-3d-legend-item"><span class="ide-3d-dot thought"></span>Thought</span>
-                <span class="ide-3d-legend-item"><span class="ide-3d-dot tool"></span>Tool</span>
-                <span class="ide-3d-legend-item"><span class="ide-3d-dot file"></span>File</span>
-                <span class="ide-3d-legend-item"><span class="ide-3d-dot synergy"></span>Synergy</span>
+            <div class="ide-3d-stage">
+              <div class="ide-3d-atmosphere" aria-hidden="true"></div>
+              <canvas id="ide-3d-canvas" class="ide-3d-canvas" tabindex="0" role="application"
+                aria-label="Interactive 3D graph of the agent run"
+                aria-describedby="ide-3d-help"></canvas>
+              <div class="ide-3d-hud">
+                <div class="ide-3d-hud-row">
+                  <span id="ide-3d-phase" class="ide-3d-phase" data-phase="idle">Idle</span>
+                  <span id="ide-3d-count" class="badge">0 nodes</span>
+                  <span id="ide-3d-activity" class="ide-3d-activity badge hidden"></span>
+                  <span class="spacer"></span>
+                  <span id="ide-3d-zoom-level" class="ide-3d-zoom-level numeric tiny" title="Current zoom">100%</span>
+                  <button id="ide-3d-zoom-out" class="button small ghost ide-3d-hud-button" type="button"
+                    aria-label="Zoom out" title="Zoom out (-)">−</button>
+                  <button id="ide-3d-zoom-in" class="button small ghost ide-3d-hud-button" type="button"
+                    aria-label="Zoom in" title="Zoom in (+)">+</button>
+                  <button id="ide-3d-reset" class="button small ghost" type="button"
+                    title="Reset the camera, layout and pins">Reset</button>
+                  <button id="ide-3d-pause" class="button small ghost" type="button"
+                    aria-pressed="false" title="Pause the graph animation">Pause</button>
+                  <button id="ide-3d-close" class="icon-button small" type="button"
+                    aria-label="Return to the transcript" title="Return to the transcript"></button>
+                </div>
+                <div class="ide-3d-hud-row ide-3d-hud-secondary">
+                  <input id="ide-3d-search" class="ide-3d-search" type="search"
+                    placeholder="Search nodes…" aria-label="Search graph nodes"
+                    aria-controls="ide-3d-canvas" autocomplete="off" spellcheck="false">
+                  <span id="ide-3d-search-count" class="ide-3d-search-count numeric tiny hidden" aria-live="polite"></span>
+                  <span class="spacer"></span>
+                  <button id="ide-3d-view" class="button small ghost" type="button"
+                    title="Cycle camera view (V)">View</button>
+                  <button id="ide-3d-orbit" class="button small ghost" type="button"
+                    aria-pressed="true" title="Auto-orbit is on (O)">Orbit</button>
+                  <button id="ide-3d-follow" class="button small ghost" type="button"
+                    aria-pressed="false" title="Follow live activity (L)">Follow</button>
+                </div>
               </div>
-              <span id="ide-3d-help" class="ide-3d-help muted tiny">Drag to orbit · scroll or pinch to zoom · click a node or link · [ ] cycle · A active · Enter opens its file</span>
+              <div id="ide-3d-inspector" class="ide-3d-inspector hidden" aria-live="polite"></div>
+            </div>
+            <div class="ide-3d-foot">
+              <div id="ide-3d-filters" class="ide-3d-legend" role="group" aria-label="Filter graph categories">
+                <button class="ide-3d-legend-item ide-3d-filter" type="button" data-filter="run"
+                  aria-pressed="true" title="Show or hide run, task, plan and result nodes"><span class="ide-3d-dot task" aria-hidden="true"></span>Run<span class="ide-3d-filter-count"></span></button>
+                <button class="ide-3d-legend-item ide-3d-filter" type="button" data-filter="agent"
+                  aria-pressed="true" title="Show or hide agent nodes"><span class="ide-3d-dot agent" aria-hidden="true"></span>Agent<span class="ide-3d-filter-count"></span></button>
+                <button class="ide-3d-legend-item ide-3d-filter" type="button" data-filter="thought"
+                  aria-pressed="true" title="Show or hide thought nodes"><span class="ide-3d-dot thought" aria-hidden="true"></span>Thought<span class="ide-3d-filter-count"></span></button>
+                <button class="ide-3d-legend-item ide-3d-filter" type="button" data-filter="tool"
+                  aria-pressed="true" title="Show or hide tool nodes"><span class="ide-3d-dot tool" aria-hidden="true"></span>Tool<span class="ide-3d-filter-count"></span></button>
+                <button class="ide-3d-legend-item ide-3d-filter" type="button" data-filter="file"
+                  aria-pressed="true" title="Show or hide file nodes"><span class="ide-3d-dot file" aria-hidden="true"></span>File<span class="ide-3d-filter-count"></span></button>
+                <button class="ide-3d-legend-item ide-3d-filter" type="button" data-filter="verify"
+                  aria-pressed="true" title="Show or hide verification, conflict and memory nodes"><span class="ide-3d-dot verify" aria-hidden="true"></span>Verify<span class="ide-3d-filter-count"></span></button>
+                <button class="ide-3d-legend-item ide-3d-filter" type="button" data-filter="synergy"
+                  aria-pressed="true" title="Show or hide synergy links"><span class="ide-3d-dot synergy" aria-hidden="true"></span>Synergy<span class="ide-3d-filter-count"></span></button>
+              </div>
+              <span id="ide-3d-help" class="ide-3d-help muted tiny">Drag to orbit · scroll or pinch to zoom · click a node or link · double-click to focus · [ ] cycle · A active · F focus · V view · O orbit · L follow · Enter opens its file</span>
             </div>
             <p id="ide-3d-status" class="sr-only" role="status"></p>
           </div>
@@ -309,6 +340,7 @@
               aria-label="Scroll to the latest output" title="Scroll to the latest output"><svg class="icon small" aria-hidden="true" focusable="false"><use href="#i-arrow-down"></use></svg></button>
           </div>
         </div>
+        <section id="ide-change-review" class="ide-change-review hidden" aria-label="Files changed by this conversation"></section>
         <div class="ide-compose">
           <div id="ide-compact-banner" class="ide-compact-banner hidden" role="status"></div>
           <div id="ide-queue" class="ide-queue hidden" role="list" aria-label="Queued messages"></div>

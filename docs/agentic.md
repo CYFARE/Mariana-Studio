@@ -77,7 +77,14 @@ every call with its elapsed time and any changed files, and those files join the
 preview panel. Each turn is bounded to eight rounds and 180 seconds by default;
 both can be raised per request (`max_steps` up to 24, `max_seconds` up to 1800).
 File writes remain opt-in, public web retrieval is on by default, and OS access
-remains the server-wide setting described above.
+remains the server-wide setting described above. Attachments also accept common
+documents (PDF, DOCX, XLSX, PPTX, ODT, ODS, ODP, RTF, EPUB): the preview panel
+renders them as structured pages, slides and sheets, their extracted text joins
+the model prompt, and marking text, a block or cell range lets the model rewrite
+that area with a live preview accepted or discarded before the conversation is
+saved. Mermaid diagrams in replies or `.mmd` attachments render the same common
+diagram types as the IDE and can be edited by clicking a diagram element and
+describing the change.
 
 ## Unattended long runs
 
@@ -323,8 +330,11 @@ one headline per agent that delivered, the agents that did not finish, and a
 pointer to the card. The card keeps every full hand-off behind its agent row and
 lists run notes in a collapsible section. Files a swarm writes are added to
 Chat's preview panel; when automatic previews are on, the last previewable file
-opens as soon as the run finishes, so a built page, design or image is visible
-without selecting it by hand.
+opens as soon as the run finishes, so a built page, design, document or image is
+visible without selecting it by hand. Workspace documents and Mermaid files
+get the same mark-and-describe editing flow as attachments, with accepted edits
+saved through `PUT /api/chats/{id}/file` using the file's version to detect
+conflicts.
 
 The run also carries a bounded mission ledger. An exploration graph records
 `goal`, `criterion`, `intent`, `fact`, `finding` and `hint` nodes with
@@ -353,8 +363,9 @@ A swarm reuses work instead of repeating it. Known read-only tools (file
 list/read/search/tree/inspect, diagnostics, `git.inspect`, CSV and skill search/reads,
 and the web/browser fetchers) keep a bounded, in-memory result cache for the run.
 Concurrent identical calls are single-flight: one member executes, the others
-wait and reuse the result. Independent reads in one batched tool call run in
-parallel up to eight at a time; writes stay ordered and serialised. A successful
+wait and reuse the result. A member turn accepts up to 16 batched tool calls and
+independent reads in one call run in parallel up to 16 at a time; writes stay
+ordered and serialised. A successful
 write, edit, delete or shell call clears the cache and invalidates in-flight
 read results, so a later read never sees a stale file. Failures are not cached;
 network entries expire after 30 seconds and local entries after two minutes.
@@ -420,10 +431,55 @@ around a few cheap primitives rather than polling:
   no longer creates and joins a thread; a call that misses its deadline is
   abandoned and its worker replaced, up to a hard multiple of the
   model-concurrency limit, so a client that ignores its socket timeout cannot
-  monopolise the pool or create unbounded threads.
+  monopolise the pool or create unbounded threads. The deadline lives on the
+  cancel proxy checked by the stream and blocking call loops instead of a
+  per-call `threading.Timer` thread. OpenAI-compatible transports keep a bounded
+  pool of idle HTTP/1.1 keep-alive connections (with the urllib path as a safe
+  fallback for proxies and redirects), so a large swarm reuses provider TCP/TLS
+  sessions across member turns and retries. Member prompt tails and provider
+  prompt-cache keys are cached per unique stable system prompt, and prompt
+  fitting returns the existing message list when everything already fits.
+- **Provider batching** keeps the critical path short. Every work phase fans
+  out its ready members; feedback rounds run all eligible members' reflection
+  self-checks in one parallel batch and overlap the leader's review-assignment
+  call with that batch, because the assignment depends on finished work rather
+  than reflection hints. Peer-review assignments fan out per assignment, so a
+  reviewer with two targets calls the provider for both at once with
+  per-member state guards preventing lost step, usage or trace counters.
+  Dependency work starts as soon as a member's own prerequisites finish instead
+  of waiting for unrelated slow members in the same topological layer, while
+  the emitted wave number still equals the dependency depth. Synthesis group
+  summaries run concurrently as before. `cache` reports `model_calls`,
+  `model_peak_concurrency`, `parallel_batches` and `largest_batch` alongside
+  the existing reuse counters, and the model/tool concurrency caps still bound
+  every batch.
+- **Verification overlap** runs post-write checks on a daemon thread while the
+  first reflection round calls the provider, then joins before graph
+  consolidation and peer review. Reviewers still see every verification gap
+  and todolist failure, while a slow test command costs no critical-path time
+  behind a slower reflection batch. Large teams coalesce the per-member
+  completion mission event to avoid a burst of ledger snapshots; small teams
+  keep one event per member.
 - **Member phases** wait on one completion event. The previous loop joined
   every worker with a 20 ms timeout, which woke the coordinator up to 50 times
   per second per thread just to re-check cancellation and the deadline.
+- **Swarm IPC and shared memory** keep message passing and prompt assembly off
+  the lock-heavy path. `SwarmChannel` validates input, creates message ids and
+  preformats digest lines before taking its lock, keeps quota checks plus O(1)
+  queue/index/counter updates under it, drains unread messages directly into
+  those cached lines, and tracks pending counts incrementally. A member tool
+  observation can drain 20 queued messages and a phase or review prompt 12, so
+  an addressed backlog does not need several model rounds to arrive.
+  `SwarmBlackboard` caches each entry's token set, marker flag and rendered
+  value, caches per-epoch recall/digest results, formats selected rows with one
+  lock pass while compressing outside it, uses scalar fast paths for JSON
+  values, and returns bounded tails without copying the whole board. Peer digest
+  ranking caches lowercased outputs, topic words, extracted anchors and
+  relevance scores by immutable input, so repeated prompt construction is
+  dictionary lookup and string joins. Evidence anchors, trace snippets, todo,
+  timeline and graph digests are revision/snippet cached; bounded UI snapshots
+  request only the tail they render. Dependency waiting blocks on condition
+  notifications and the work deadline rather than polling.
 - **Shared memory** keeps the blackboard in an insertion-ordered dict with a
   per-key `(version, terms, haystack)` cache. A write drops one slot in O(1)
   instead of scanning every cached token set, digest/recall render and tokenise

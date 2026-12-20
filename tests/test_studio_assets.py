@@ -217,27 +217,42 @@ def test_frontend_modules_load_in_dependency_order():
 def test_ide_3d_agents_toggle_and_graph_panel_are_wired():
     page = render_index()
     for dom_id in ("ide-3d-toggle", "ide-3d-graph", "ide-3d-canvas", "ide-3d-inspector",
-                   "ide-3d-status", "ide-3d-reset", "ide-3d-pause", "ide-3d-close"):
+                   "ide-3d-status", "ide-3d-reset", "ide-3d-pause", "ide-3d-close",
+                   "ide-3d-activity", "ide-3d-zoom-level", "ide-3d-zoom-in",
+                   "ide-3d-zoom-out", "ide-3d-view", "ide-3d-orbit", "ide-3d-follow",
+                   "ide-3d-search", "ide-3d-search-count", "ide-3d-filters"):
         assert f'id="{dom_id}"' in page, dom_id
     assert 'aria-label="Interactive 3D graph of the agent run"' in page
     assert "pinch to zoom" in page and "click a node or link" in page
+    for group in ("run", "agent", "thought", "tool", "file", "verify", "synergy"):
+        assert f'data-filter="{group}"' in page, group
     scripts = re.findall(r'<script src="([^"]+)"', page)
     assert scripts.index("/js/agent-graph.js") < scripts.index("/js/views/ide.js")
     source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
     for token in ("function toggleGraphMode", "Studio.agentGraph.mount",
                   '"ide-3d-agents"', "graphView.push(event)", "3D Agents graph",
-                  "const isCurrent = Boolean(current && current.id === project.id);"):
+                  "const isCurrent = Boolean(current && current.id === project.id);",
+                  "function updateGraphControls", "view.toggleFilter",
+                  "view.setQuery", "view.searchNext", "orbitButton", "followButton",
+                  "viewButton", "zoomInButton", "zoomOutButton"):
         assert token in source, token
     graph = (WEB / "js/agent-graph.js").read_text(encoding="utf-8")
     for token in ("function hitTestEdge", "function selectEdge", "function cycleNode",
                   "function selectActive", "function sampleAt", "function flowBudget",
                   "function advanceCamera", "function edgeReveal", "state.edgePaths",
-                  "state.dust", "pointerId"):
+                  "state.dust", "pointerId", "function traceShape", "function drawGlyph",
+                  "function drawClusters", "function drawEdgeLabel", "function drawMinimap",
+                  "function drawCompass", "function focusNode", "function setQuery",
+                  "function toggleFilter", "function cycleView", "function setFollowLive"):
         assert token in graph, token
     css = (WEB / "css/ide.css").read_text(encoding="utf-8")
     assert "@container ide-graph" in css
     assert "clip-path: inset(50%);" in css
     assert '.ide-3d-phase[data-phase="cancelled"]' in css
+    for selector in (".ide-3d-stage", ".ide-3d-hud-row", ".ide-3d-search",
+                     ".ide-3d-filter-count", ".ide-3d-inspector-actions",
+                     ".ide-3d-link-row", ".ide-3d-status-pill.status-running"):
+        assert selector in css, selector
 
 
 def test_lock_screen_and_floating_panels_are_wired():
@@ -1650,6 +1665,225 @@ console.log(JSON.stringify({
         "pathSamples": True,
     }
     assert edges > 100
+
+
+def test_agent_graph_hud_filters_search_focus_views_and_dragging():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+function element() {
+  return {
+    className: "", textContent: "", type: "", children: [], dataset: {}, style: {},
+    attrs: {}, listeners: {},
+    classList: { add() {}, remove() {}, toggle() {} },
+    replaceChildren(...children) { this.children = children; },
+    append(...children) { this.children.push(...children); },
+    addEventListener(type, handler) { this.listeners[type] = handler; },
+    setAttribute(name, value) { this.attrs[name] = String(value); },
+  };
+}
+function gradient() { return { addColorStop() {} }; }
+const context = {
+  fillRect() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {},
+  quadraticCurveTo() {}, stroke() {}, fill() {}, arc() {}, save() {}, restore() {},
+  clip() {}, rect() {}, setTransform() {}, setLineDash() {}, fillText() {},
+  drawImage() {}, createRadialGradient: gradient,
+  fillStyle: "", strokeStyle: "", lineWidth: 1, globalAlpha: 1, font: "",
+  textAlign: "", textBaseline: "", lineDashOffset: 0, lineCap: "butt",
+  measureText: text => ({ width: String(text).length * 7 }),
+};
+const listeners = {};
+let time = 0;
+let frame = null;
+const canvas = {
+  width: 0, height: 0, style: {}, clientWidth: 640, clientHeight: 360,
+  getContext: () => context,
+  getBoundingClientRect: () => ({ width: 640, height: 360, left: 0, top: 0 }),
+  addEventListener: (type, handler) => { listeners[type] = handler; },
+  setPointerCapture() {}, releasePointerCapture() {}, focus() {}, parentElement: null,
+};
+const sandbox = {
+  window: {
+    Studio: {}, devicePixelRatio: 1, matchMedia: () => ({ matches: false }),
+    requestAnimationFrame: callback => { frame = callback; return 1; },
+    cancelAnimationFrame() {}, getComputedStyle: () => ({ getPropertyValue: () => "" }),
+  },
+  document: { documentElement: {}, createElement: element },
+  console, performance: { now: () => time }, AbortController,
+  ResizeObserver: class { observe() {} disconnect() {} },
+};
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const api = sandbox.window.Studio.agentGraph;
+const inspector = element();
+const status = element();
+const count = element();
+const phase = element();
+const activity = element();
+const zoomLevel = element();
+const searchCount = element();
+const searchInput = element();
+const orbitButton = element();
+const followButton = element();
+const viewButton = element();
+const zoomInButton = element();
+const zoomOutButton = element();
+const statsEvents = [];
+const view = api.mount(canvas, { inspector, status, count, phase, activity, zoomLevel,
+  searchCount, searchInput, orbitButton, followButton, viewButton, zoomInButton, zoomOutButton,
+  onStats: stats => statsEvents.push(stats) });
+view.push({ type: "run_started", model: "m", mode: "edit" });
+view.push({ type: "user_message", message: "Fix the parser" });
+view.push({ type: "tool_call", call: "c1", tool: "file.read", input: { path: "a.py" } });
+view.push({ type: "swarm_start", swarm: "s", leader: "lead", strategy: "peer_review",
+  agents: [{ id: "a", label: "Worker A" }, { id: "b", label: "Worker B" }] });
+view.push({ type: "swarm_agent_start", swarm: "s", agent: "a", task: "Edit parser" });
+view.setVisible(true);
+function runFrames(total) {
+  for (let index = 0; index < total; index += 1) {
+    time += 16;
+    const callback = frame;
+    frame = null;
+    if (callback) callback(time);
+  }
+}
+runFrames(120);
+const initial = view.stats();
+const statsSeen = statsEvents.length > 0
+  && statsEvents[statsEvents.length - 1].nodes === initial.nodes;
+const minimap = view.layout().minimap;
+const toolHidden = view.toggleFilter("tool");
+const afterHide = view.stats();
+view.toggleFilter("tool");
+const afterShow = view.stats();
+const matches = view.setQuery("worker");
+const searchStart = searchCount.textContent;
+view.searchNext(1);
+const firstMatch = view.selection();
+const firstCount = searchCount.textContent;
+view.searchNext(1);
+const secondMatch = view.selection();
+view.setQuery("");
+view.setPaused(true);
+orbitButton.listeners.click();
+const orbitPressed = orbitButton.attrs["aria-pressed"];
+const orbitYaw = view.layout().camera.yaw;
+runFrames(20);
+const orbitStable = Math.abs(view.layout().camera.yaw - orbitYaw) < 1e-6;
+viewButton.listeners.click();
+runFrames(50);
+const topCamera = view.layout().camera;
+const viewTitle = viewButton.title;
+const zoomBefore = view.layout().zoom;
+zoomInButton.listeners.click();
+runFrames(45);
+const zoomGrew = view.layout().zoom > zoomBefore + 0.05;
+view.resetCamera();
+runFrames(50);
+view.select("run");
+view.setFollowLive(true);
+const followPressed = followButton.attrs["aria-pressed"];
+view.push({ type: "swarm_agent_status", swarm: "s", agent: "b", status: "running" });
+runFrames(12);
+const followSelection = view.selection();
+view.setFollowLive(false);
+view.resetCamera();
+runFrames(50);
+view.select("agent:s:a");
+const beforeFocus = view.layout().camera;
+view.focusSelected();
+runFrames(40);
+const focusedLayout = view.layout();
+const focusedPoint = focusedLayout.nodes.find(node => node.id === "agent:s:a");
+const focusedCenter = Boolean(focusedPoint)
+  && Math.abs(focusedPoint.x - 320) < 18 && Math.abs(focusedPoint.y - 174) < 18;
+const focusedPan = Math.abs(focusedLayout.camera.panX - beforeFocus.panX)
+  + Math.abs(focusedLayout.camera.panY - beforeFocus.panY) > 2;
+view.resetCamera();
+runFrames(50);
+const resetCam = view.layout().camera;
+const resetPan = Math.abs(resetCam.panX) < 0.01 && Math.abs(resetCam.panY) < 0.01;
+const dragLayout = view.layout();
+const dragNode = dragLayout.nodes.find(node => node.id === "agent:s:a");
+const dragX = dragNode.x > 320 ? -42 : 42;
+const dragY = dragNode.y > 180 ? -20 : 20;
+listeners.pointerdown({ button: 0, clientX: dragNode.x, clientY: dragNode.y, pointerId: 71 });
+listeners.pointermove({ clientX: dragNode.x + dragX, clientY: dragNode.y + dragY, pointerId: 71 });
+listeners.pointerup({ clientX: dragNode.x + dragX, clientY: dragNode.y + dragY, pointerId: 71 });
+runFrames(12);
+const draggedLayout = view.layout();
+const dragged = draggedLayout.nodes.find(node => node.id === "agent:s:a");
+const pinned = draggedLayout.pinned.includes("agent:s:a");
+const moved = Math.hypot(dragged.x - dragNode.x, dragged.y - dragNode.y) > 12;
+view.select("agent:s:a");
+const nodeInspector = inspector.children.length;
+const nodeBody = inspector.children[1];
+const edge = draggedLayout.edges[0];
+view.selectEdge(edge.id);
+const edgeInspector = inspector.children.length;
+view.resetCamera();
+const pinsCleared = view.layout().pinned.length === 0;
+console.log(JSON.stringify({
+  nodes: initial.nodes,
+  statsSeen,
+  minimapVisible: minimap.visible,
+  toolHidden,
+  toolFilterOff: afterHide.filters.tool === false,
+  fewerVisible: afterHide.visible === initial.visible - 1,
+  restored: afterShow.filters.tool === true && afterShow.visible === initial.visible,
+  matches,
+  searchStart,
+  searchFirst: firstCount,
+  firstAgent: firstMatch.id.includes("agent:"),
+  secondDiffers: secondMatch.id !== firstMatch.id,
+  orbitPressed,
+  orbitStable,
+  topPitch: Math.round(topCamera.pitch * 100) / 100,
+  viewTitle,
+  zoomGrew,
+  followPressed,
+  followAgentB: followSelection.id.includes("agent:s:b"),
+  focusedCenter,
+  focusedPan,
+  resetPan,
+  pinned,
+  moved,
+  nodeInspector,
+  nodeBodyRich: nodeBody && nodeBody.children.length >= 2,
+  edgeInspector,
+  pinsCleared,
+}));
+"""
+    result = node_script(script, WEB / "js/agent-graph.js")
+    assert result == {
+        "nodes": 6,
+        "statsSeen": True,
+        "minimapVisible": True,
+        "toolHidden": False,
+        "toolFilterOff": True,
+        "fewerVisible": True,
+        "restored": True,
+        "matches": 2,
+        "searchStart": "0/2",
+        "searchFirst": "1/2",
+        "firstAgent": True,
+        "secondDiffers": True,
+        "orbitPressed": "false",
+        "orbitStable": True,
+        "topPitch": 1.16,
+        "viewTitle": "Camera view: Top (V cycles)",
+        "zoomGrew": True,
+        "followPressed": "true",
+        "followAgentB": True,
+        "focusedCenter": True,
+        "focusedPan": True,
+        "resetPan": True,
+        "pinned": True,
+        "moved": True,
+        "nodeInspector": 2,
+        "nodeBodyRich": True,
+        "edgeInspector": 3,
+        "pinsCleared": True,
+    }
 
 
 def test_theme_defaults_to_the_system_and_restores_a_stored_choice():
@@ -3493,7 +3727,8 @@ console.log(JSON.stringify({
     diagrams.render("sequenceDiagram\n A->>B: Hi").tagName,
     diagrams.render("pie title X\n \"A\" : 1").tagName,
   ],
-  unsupported: diagrams.parse("classDiagram\n  A <|-- B")
+  unsupported: diagrams.parse("notADiagram\n  A --> B"),
+  classDiagram: diagrams.parse("classDiagram\n  A <|-- B")
 }));
 """
     result = node_script(script, WEB / "js/diagrams.js")
@@ -3508,6 +3743,163 @@ console.log(JSON.stringify({
     assert result["pieTitle"] == "Traffic" and result["pieTotal"] == 100
     assert result["rendered"] == ["svg", "svg", "svg"]
     assert result["unsupported"] is None
+    assert result["classDiagram"]["type"] == "class"
+    relation = result["classDiagram"]["relationships"][0]
+    assert (relation["from"], relation["to"], relation["arrow"]) == ("A", "B", "<|--")
+    assert relation["line"] == 2
+
+
+def test_diagrams_support_common_types_with_source_mapping():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+class Element {
+  constructor(tag) { this.tagName = tag; this.attrs = {}; this.children = []; this.textContent = ""; }
+  setAttribute(key, value) { this.attrs[key] = String(value); }
+  append(...children) { this.children.push(...children); }
+}
+const sandbox = {
+  window: { Studio: {} },
+  document: { createElementNS(namespace, tag) { return new Element(tag); } },
+  console,
+};
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const diagrams = sandbox.window.Studio.diagrams;
+const samples = {
+  classDiagram: "classDiagram\n class Animal {\n  +String name\n  +eat()\n }\n Animal <|-- Dog : inherits\n Dog : +bark()",
+  stateDiagram: "stateDiagram-v2\n [*] --> Idle\n Idle --> Running : start\n Running --> [*]",
+  erDiagram: "erDiagram\n CUSTOMER {\n  string name PK\n }\n ORDER {\n  int id PK\n }\n CUSTOMER ||--o{ ORDER : places",
+  gantt: "gantt\n title Plan\n section Build\n Task A :a1, 2024-01-01, 5d\n Task B :after a1, 3d",
+  journey: "journey\n title Path\n section Sign in\n Log in: 4: User",
+  mindmap: "mindmap\n root((App))\n  Branch A\n   Leaf 1",
+  timeline: "timeline\n title History\n 2020 : Alpha : Beta",
+  gitGraph: "gitGraph\n commit id:\"a\"\n branch dev\n commit id:\"b\"\n checkout main\n merge dev",
+  quadrantChart: "quadrantChart\n title Reach\n x-axis Low --> High\n y-axis Low --> High\n Quadrant: [0.8, 0.7]",
+  xychart: "xychart-beta\n title Sales\n x-axis [Jan, Feb, Mar]\n y-axis \"Revenue\" 0 --> 100\n bar [30, 60, 90]\n line [20, 50, 80]",
+};
+function attrsOf(element, out) {
+  if (element && element.attrs && element.attrs["data-diagram-line"]) out.push(element.attrs);
+  for (const child of (element && element.children) || []) attrsOf(child, out);
+  return out;
+}
+const result = {};
+for (const [name, source] of Object.entries(samples)) {
+  const model = diagrams.parse(source);
+  const rendered = diagrams.render(source);
+  const mapped = attrsOf(rendered, []);
+  result[name] = {
+    type: model && model.type,
+    tag: rendered && rendered.tagName,
+    lines: mapped.length,
+    kinds: [...new Set(mapped.map(item => item["data-diagram-kind"]))],
+    classes: model && model.classes ? [...model.classes.keys()] : [],
+    entities: model && model.entities ? [...model.entities.keys()] : [],
+    commits: model && model.commits ? model.commits.length : 0,
+    tasks: model && model.tasks ? model.tasks.length : 0,
+    points: model && model.points ? model.points.length : 0,
+    series: model && model.series ? model.series.length : 0,
+  };
+}
+const flow = diagrams.parse("flowchart LR\n A[Start] --> B[End]");
+const sequence = diagrams.parse("sequenceDiagram\n A->>B: Hi\n loop Retry\n B-->>A: Ok\n end");
+console.log(JSON.stringify({ result, flowLines: [...flow.nodes.values()].map(node => node.line),
+  edgeLine: flow.edges[0].line, blocks: sequence.blocks.length }));
+"""
+    result = node_script(script, WEB / "js/diagrams.js")
+    types = {name: item["type"] for name, item in result["result"].items()}
+    assert types == {
+        "classDiagram": "class", "stateDiagram": "state", "erDiagram": "er",
+        "gantt": "gantt", "journey": "journey", "mindmap": "mindmap",
+        "timeline": "timeline", "gitGraph": "gitGraph",
+        "quadrantChart": "quadrant", "xychart": "xy",
+    }
+    for name, item in result["result"].items():
+        assert item["tag"] == "svg", name
+        assert item["lines"] > 0, name
+    assert "class" in result["result"]["classDiagram"]["kinds"]
+    assert "relationship" in result["result"]["classDiagram"]["kinds"]
+    assert result["result"]["classDiagram"]["classes"] == ["Animal", "Dog"]
+    assert result["result"]["erDiagram"]["entities"] == ["CUSTOMER", "ORDER"]
+    assert result["result"]["gantt"]["tasks"] == 2
+    assert result["result"]["gitGraph"]["commits"] == 3
+    assert result["result"]["quadrantChart"]["points"] == 1
+    assert result["result"]["xychart"]["series"] == 2
+    assert result["flowLines"] == [2, 2] and result["edgeLine"] == 2
+    assert result["blocks"] == 1
+
+
+def test_document_frontend_helpers_patch_selections_and_format_text():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const docs = sandbox.window.Studio.documents;
+const model = {
+  format: "docx", kind: "document", editable: true, blocks: [
+    { id: "b0", type: "heading", level: 1, text: "Title" },
+    { id: "b1", type: "paragraph", text: "Hello world" },
+    { id: "b2", type: "list_item", level: 1, text: "Item" },
+    { id: "b3", type: "table", rows: [["A", "B"], ["C", "D"]], header_row: true },
+    { id: "b4", type: "sheet", name: "Sheet1", rows: [["1", "2"]] },
+  ],
+};
+const patchedText = docs.patchDocument(model, { kind: "text", block_id: "b1", start: 6, end: 11 }, "there");
+const patchedCells = docs.patchDocument(model, { kind: "cells", block_id: "b3", range: { row_start: 1, row_end: 1, col_start: 0, col_end: 1 } }, "X\tY");
+console.log(JSON.stringify({
+  plain: docs.plainText(model),
+  text: patchedText.blocks[1].text,
+  cells: patchedCells.blocks[3].rows[1],
+  original: model.blocks[1].text,
+  cleanText: docs.cleanSelection({ kind: "text", block_id: "b1", text: "Hello", start: 0, end: 5, block: { big: true } }),
+  cleanCells: docs.cleanSelection({ kind: "cells", block_id: "b3", range: { row_start: 0, row_end: 0, col_start: 0, col_end: 1 } }),
+  cleanMermaid: docs.cleanSelection({ kind: "mermaid", whole: false, line_start: 2, line_end: 2, label: "B", element_kind: "node", element_id: "B" }),
+  summary: docs.selectionSummary({ kind: "cells", range: { row_start: 0, row_end: 1, col_start: 0, col_end: 1 } }),
+  format: docs.formatLabel("pdf"), column: docs.columnName(27),
+}));
+"""
+    result = node_script(script, WEB / "js/documents.js")
+    assert "# Title" in result["plain"] and "- Item" in result["plain"]
+    assert "A\tB" in result["plain"]
+    assert result["text"] == "Hello there" and result["original"] == "Hello world"
+    assert result["cells"] == ["X", "Y"]
+    assert result["cleanText"] == {"kind": "text", "block_id": "b1", "text": "Hello", "start": 0, "end": 5}
+    assert result["cleanCells"]["range"]["col_end"] == 1
+    assert result["cleanMermaid"]["line_start"] == 2 and result["cleanMermaid"]["whole"] is False
+    assert result["summary"] == "Cells A1:B2"
+    assert result["format"] == "PDF" and result["column"] == "AB"
+
+
+def test_document_and_mermaid_viewers_are_wired_into_ide_and_chat():
+    page = render_index()
+    scripts = re.findall(r'<script src="([^"]+)"', page)
+    assert scripts.index("/js/diagrams.js") < scripts.index("/js/documents.js")
+    assert scripts.index("/js/documents.js") < scripts.index("/js/views/chat.js")
+    assert scripts.index("/js/documents.js") < scripts.index("/js/views/ide.js")
+    assert '<link rel="stylesheet" href="/css/documents.css">' in page
+    ide = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in (
+        "Studio.documents.create", "documentViewerFor", "mermaidViewerFor",
+        "/api/documents/edit", "/api/ide/workspaces/${encodeURIComponent(project.id)}/document",
+        "Mark an area to edit with AI", "defaultView", 'tab.render === "document"',
+    ):
+        assert marker in ide, marker
+    chat = (WEB / "js/views/chat.js").read_text(encoding="utf-8")
+    for marker in (
+        "inspectDocumentAttachment", "hydrateDocumentAttachments", "ensureDocumentViewer",
+        "ensureMermaidViewer", "applyDocumentDraft", "applyMermaidDraft",
+        "/api/documents/inspect", "/api/documents/edit", "replaceCodeFenceSource",
+        "Attached document", "Document preview", "MAX_DOCUMENT_BYTES",
+    ):
+        assert marker in chat, marker
+    artifacts = (WEB / "js/artifacts.js").read_text(encoding="utf-8")
+    for marker in ("DOCUMENT_EXTENSIONS", "documentNode", "invalidateMessage", 'kind === "document"',
+                   "classDiagram|stateDiagram"):
+        assert marker in artifacts, marker
+    css = (WEB / "css/documents.css").read_text(encoding="utf-8")
+    for marker in (".doc-viewer", ".doc-page", ".doc-slide", ".doc-sheet", ".doc-edit-bar",
+                   ".doc-mermaid-diagram", ".diagram-selected", ".doc-cell.selected-cell"):
+        assert marker in css, marker
 
 
 def test_editor_autopairs_toggles_comments_and_opens_context_menu():
@@ -4026,15 +4418,22 @@ def test_ide_queue_threads_review_and_agent_settings_are_wired():
         "reviewHunkBlock", "setReview", "alt+up", "alt+down", "mod+alt+j", "jumpMessage",
         "Copy message as Markdown", "Copy reply as Markdown",
         "ide-autonomous", "autonomous: Boolean(project.autonomous)",
+        "function diffLoadingBars", "function editedFileRow", "function openReviewDialog",
+        "function refreshReviewDialog", "function reviewSignature", "REVIEW_LOAD_TIMEOUT",
+        "editsExpanded: false", "Wait until file edits are complete.", "Review Changes",
+        "Reject All", "Keep All", "showRejectToast", "ide-diff-loading",
     ):
         assert marker in source, marker
-    # Reviewing happens inside the agent panel, not in a modal or an editor bar.
-    for stale in ("function openReview", "renderChangeSummary", "refreshInlineReview",
-                  "scheduleInlineReview", "ide-review-bar", "ide-change-summary"):
+    # Edits live in Zed's bottom activity bar; the full hunk review opens on demand.
+    for stale in ("function openReview(", "renderChangeSummary", "refreshInlineReview",
+                  "scheduleInlineReview", "ide-review-bar", "ide-change-summary",
+                  "Loading diff…"):
         assert stale not in source, stale
     css = (WEB / "css/ide.css").read_text(encoding="utf-8")
     for marker in (".ide-queue-item", ".ide-attachment", ".ide-change-review",
-                   ".ide-change-head", ".ide-change-row", ".ide-change-hunk",
+                   ".ide-change-head", ".ide-change-toggle", ".ide-change-row",
+                   ".ide-change-hunk", ".ide-edited-actions", ".ide-review-dialog",
+                   ".ide-diff-loading", ".ide-diff-loading-bar",
                    ".ide-tree-row.file.added", ".ide-tree-row.file.modified",
                    ".ide-tree-row.file.deleted", ".ide-tree-row.dir.has-changes",
                    ".review-add", ".review-del"):
@@ -5690,6 +6089,398 @@ def test_ide_thread_search_slash_commands_and_compact_banner_are_wired():
         assert marker in css, marker
 
 
+def test_ide_edits_activity_bar_keeps_one_thread_scroll_and_zed_parity():
+    page = render_index()
+    transcript = page.index('id="ide-transcript"')
+    wrap = page.index('class="ide-transcript-wrap"')
+    edits = page.index('id="ide-change-review"')
+    compose = page.index('<div class="ide-compose">')
+    assert wrap < transcript < edits < compose
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in (
+        "editsExpanded: false", "REVIEW_LOAD_TIMEOUT = 8000",
+        "function diffLoadingBars", "function reviewErrorNotice",
+        "function editedFileRow", "function openReviewDialog",
+        "function refreshReviewDialog", "function resetReviewState",
+        'text: "Edits"', '"Review Changes"',
+        'text: "Reject All"', 'text: "Keep All"',
+        "Wait until file edits are complete.", "No changes to review",
+        "Continue Iterating", "Agent changes rejected",
+        "diffLoadingBars(\"Preparing changes\")",
+    ):
+        assert marker in source, marker
+    assert "Loading diff…" not in source
+    assert "Studio.ui.loading(project.reviewLoading" not in source
+    css = (WEB / "css/ide.css").read_text(encoding="utf-8")
+    review_rules = re.findall(r"\.ide-change-review\s*\{([^}]*)\}", css, re.S)
+    assert review_rules
+    for body in review_rules:
+        assert "max-height: 44%" not in body and "max-height: 42%" not in body
+        assert "max-height: 36%" not in body and "overflow: auto" not in body
+    assert any("contain: layout paint" in body for body in review_rules)
+    list_rule = re.search(r"\.ide-agent \.ide-change-list[^{]*\{([^}]*)\}", css, re.S)
+    assert list_rule and "max-height: 10rem" in list_rule.group(1)
+    assert "overflow-y: auto" in list_rule.group(1)
+    diff_rules = re.findall(r"\.ide-agent \.ide-diff\s*,[^{]*\{([^}]*)\}", css, re.S)
+    assert diff_rules and any("max-height: none" in body and "overflow-y: hidden" in body
+                              for body in diff_rules)
+    assert "max-height: 340px" not in css and "max-height: 190px" not in css
+
+
+def test_ide_review_loader_is_bounded_and_edits_bar_matches_zed_actions():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const source = fs.readFileSync(process.argv[1], "utf8");
+const stored = {};
+const elements = new Map();
+let apiHandler = () => Promise.resolve({});
+let activeElement = null;
+const timers = new Map();
+let timerSeq = 1;
+function setTimeoutStub(fn, ms) { const id = timerSeq++; timers.set(id, { fn, ms: Number(ms) || 0 }); return id; }
+function clearTimeoutStub(id) { timers.delete(id); }
+function runTimers(max) {
+  for (const [id, item] of Array.from(timers.entries())) {
+    if (item.ms <= max) { timers.delete(id); item.fn(); }
+  }
+}
+function flatten(value, out) {
+  if (value === null || value === undefined || value === false || value === "") return out;
+  if (Array.isArray(value)) { value.forEach(item => flatten(item, out)); return out; }
+  if (value && value.nodeType === 11) { value.children.forEach(item => flatten(item, out)); return out; }
+  out.push(value);
+  return out;
+}
+function matches(node, selector) {
+  if (!node || node.nodeType !== 1) return false;
+  if (selector.startsWith(".")) return node.classList.contains(selector.slice(1));
+  if (selector.startsWith("#")) return node.id === selector.slice(1);
+  const match = /^([a-zA-Z0-9-]+)?(\.[\w-]+)?$/.exec(selector);
+  return Boolean(match) && (!match[1] || node.tag === match[1])
+    && (!match[2] || node.classList.contains(match[2].slice(1)));
+}
+function walk(node, out) {
+  for (const child of node.children || []) {
+    if (child && child.nodeType === 1) { out.push(child); walk(child, out); }
+  }
+  return out;
+}
+function select(root, selector) {
+  let current = [root];
+  for (const part of selector.trim().split(/\s+/)) {
+    const next = [];
+    for (const base of current) {
+      for (const node of walk(base, [])) {
+        if (matches(node, part) && !next.includes(node)) next.push(node);
+      }
+    }
+    current = next;
+  }
+  return current;
+}
+function makeNode(tag, attrs, ...children) {
+  const classes = new Set();
+  if (attrs && attrs.class) String(attrs.class).split(/\s+/).filter(Boolean).forEach(name => classes.add(name));
+  const node = {
+    tag, nodeType: 1, attrs: { ...(attrs || {}) }, children: [], parentNode: null,
+    textContent: attrs && attrs.text !== undefined ? String(attrs.text) : "",
+    id: attrs && attrs.id !== undefined ? String(attrs.id) : "",
+    title: attrs && attrs.title !== undefined ? String(attrs.title) : "",
+    disabled: Boolean(attrs && attrs.disabled),
+    hidden: Boolean(attrs && attrs.hidden),
+    open: Boolean(attrs && attrs.open),
+    dataset: { ...(attrs && attrs.dataset || {}) },
+    onclick: attrs && typeof attrs.onclick === "function" ? attrs.onclick : null,
+    focused: false,
+    classList: {
+      contains(name) { return classes.has(name); },
+      add(name) { classes.add(name); },
+      remove(name) { classes.delete(name); },
+      toggle(name, force) {
+        const on = force === undefined ? !classes.has(name) : Boolean(force);
+        if (on) classes.add(name); else classes.delete(name);
+        return on;
+      },
+    },
+    get className() { return Array.from(classes).join(" "); },
+    get lastChild() { return this.children.length ? this.children[this.children.length - 1] : null; },
+    append(...items) {
+      for (const item of flatten(items, [])) {
+        if (item && typeof item === "object") item.parentNode = node;
+        node.children.push(item);
+      }
+      return node;
+    },
+    prepend(...items) { node.children.unshift(...flatten(items, [])); },
+    replaceChildren(...items) {
+      node.children = flatten(items, []);
+      for (const item of node.children) if (item && typeof item === "object") item.parentNode = node;
+    },
+    insertBefore(item, reference) {
+      const index = node.children.indexOf(reference);
+      if (index >= 0) node.children.splice(index, 0, item); else node.children.push(item);
+    },
+    remove() { if (node.parentNode) node.parentNode.children = node.parentNode.children.filter(item => item !== node); },
+    setAttribute(name, value) { node.attrs[name] = String(value); if (name === "id") node.id = String(value); },
+    getAttribute(name) { return name in node.attrs ? String(node.attrs[name]) : ""; },
+    querySelector(selector) { return select(node, selector)[0] || null; },
+    querySelectorAll(selector) { return select(node, selector); },
+    closest(selector) {
+      let current = node;
+      while (current) { if (matches(current, selector)) return current; current = current.parentNode; }
+      return null;
+    },
+    contains(other) {
+      if (other === node) return true;
+      return node.children.some(child => child && typeof child.contains === "function" && child.contains(other));
+    },
+    focus() { activeElement = node; node.focused = true; },
+    blur() { if (activeElement === node) activeElement = null; },
+    addEventListener(type, fn) { if (type === "click") node.onclick = fn; },
+    removeEventListener() {}, click() { if (node.onclick) node.onclick({}); },
+    scrollIntoView() {}, scrollTo() {}, select() {},
+    style: {}, scrollTop: 0, scrollHeight: 0, clientHeight: 0,
+  };
+  node.append(...children);
+  return node;
+}
+function flattenValue(value) { return Array.isArray(value) ? flatten(value, []) : [value]; }
+function textOf(value) {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "string") return value;
+  let text = value.textContent || "";
+  for (const child of value.children || []) {
+    if (child && typeof child === "object") text += " " + textOf(child);
+  }
+  return text;
+}
+function buttonWith(root, label) {
+  return select(root, "button").find(item => textOf(item).replace(/\s+/g, " ").trim() === label) || null;
+}
+const document = {
+  body: makeNode("body"), hidden: false, activeElement: null,
+  createElement(tag) { return makeNode(tag); },
+  createElementNS(ns, tag) { return makeNode(tag); },
+  createTextNode(text) { return { nodeType: 3, textContent: String(text), children: [] }; },
+  createDocumentFragment() { return { nodeType: 11, children: [], append(...items) { this.children.push(...flatten(items, [])); } }; },
+  querySelector() { return null; }, querySelectorAll() { return []; },
+  getElementById(id) { return elements.get(id) || null; },
+  addEventListener() {}, removeEventListener() {},
+  contains() { return false; },
+};
+Object.defineProperty(document, "activeElement", { get() { return activeElement; } });
+const element = id => {
+  if (!elements.has(id)) elements.set(id, makeNode("div", { id }));
+  return elements.get(id);
+};
+const Studio = {
+  store: {
+    get(key, fallback) { return key in stored ? stored[key] : fallback; },
+    set(key, value) { stored[key] = value; },
+    remove(key) { delete stored[key]; }, removePrefix() {},
+  },
+  ui: {
+    render(root, ...children) { if (root) root.replaceChildren(...children); return root; },
+    empty(options) {
+      return makeNode("div", { class: "empty" }, makeNode("h3", { text: options && options.title || "" }),
+        makeNode("p", { text: options && options.text || "" }), ...(options && options.actions || []));
+    },
+    button(label, options = {}) {
+      const node = makeNode("button", { class: "button", text: label, ...options });
+      return node;
+    },
+    badge(text, tone) { return makeNode("span", { class: `badge ${tone || ""}`, text }); },
+    loading(text) { return makeNode("div", { class: "loading", text }); },
+    liveClock() { return makeNode("span", { class: "live-clock", text: "0:00" }); },
+    selectOptions() {}, fillModels() {},
+  },
+  views: { register(name, view) { Studio.__view = view; } },
+  h(tag, attrs, ...children) { return makeNode(tag, attrs, ...children); },
+  $: element,
+  api(...args) { return apiHandler(...args); },
+  format: {
+    ago() { return "now"; }, seconds(value) { return `${value}s`; },
+    compact(value) { return String(value); }, number(value) { return String(value); },
+    duration(value) { return `${value || 0}s`; }, title(value) { return String(value); },
+  },
+  icon(name, cls) { return makeNode("svg", { class: cls || "", "data-icon": name }); },
+  toast(message, kind) {
+    const item = makeNode("div", { class: `toast ${kind || "info"}`, text: message });
+    item.append(makeNode("span", { class: "toast-text", text: message }),
+      makeNode("button", { class: "icon-button small" }));
+    return item;
+  },
+  confirm() { return Promise.resolve(true); },
+  subscribe() { return { close() {} }; },
+  query() { return ""; }, markdown: {}, models: { ensure() { return Promise.resolve(); } },
+  agentOutput: {
+    diffStats(text) {
+      const lines = String(text || "").split("\n");
+      return { added: lines.filter(line => line.startsWith("+")).length,
+        removed: lines.filter(line => line.startsWith("-")).length };
+    },
+    diffRows(text, limit) {
+      return String(text || "").split("\n").slice(0, limit || 500).map(line => ({
+        kind: line.startsWith("+") ? "add" : line.startsWith("-") ? "del"
+          : line.startsWith("@@") ? "hunk" : "context",
+        text: line.replace(/^[+-]/, ""),
+      }));
+    },
+    reasoningText(value) { return String(value || ""); },
+    guessLanguage() { return "text"; },
+  },
+  highlight: { resolve() { return "text"; }, hasGrammar() { return false; } },
+  overlay: {
+    modal(options) {
+      const handle = {
+        dialog: { open: true, close() { handle.dialog.open = false; } },
+        body: makeNode("div", { class: "dialog-body" }),
+        footer: makeNode("div", { class: "dialog-footer" }),
+        close() { handle.dialog.open = false; if (options.onClose) options.onClose(); },
+      };
+      return handle;
+    },
+  },
+};
+const window = {
+  Studio, addEventListener() {}, innerWidth: 1200, innerHeight: 800,
+  requestAnimationFrame(fn) { fn(); return 1; },
+};
+const sandbox = {
+  window, document, console, Studio, Map, Set, Proxy, Promise,
+  setTimeout: setTimeoutStub, clearTimeout: clearTimeoutStub, clearInterval: clearTimeoutStub,
+  requestAnimationFrame: window.requestAnimationFrame, cancelAnimationFrame() {},
+  navigator: {}, performance: { now: () => 0 }, AbortController: undefined,
+};
+vm.createContext(sandbox);
+const injected = source.replace(/\}\)\(\);\s*$/, `
+  window.__ide = { state, ensureWorkspace, addAgentTab, renderChangeReview,
+    loadChangeReview, resetReviewState, reviewSignature, pendingChanges,
+    openReviewDialog, renderReviewDialogBody, diffLoadingBars, reviewRequest,
+    editedFileRow, changeReviewRow, activeProject, closeReviewDialog };
+})();`);
+vm.runInContext(injected, sandbox);
+const api = window.__ide;
+const flush = async () => { for (let i = 0; i < 8; i += 1) await Promise.resolve(); };
+(async () => {
+  api.state.info = { workspaces: [{ id: "ws", name: "WS" }] };
+  api.state.projects = ["ws"];
+  const base = api.ensureWorkspace("ws");
+  base.loaded = true;
+  const view = api.addAgentTab("ws");
+  api.state.active = view.viewId;
+  view.followOutput = false;
+  const change = { path: "src/app.py", added: 2, removed: 1, diff: "-old\n+new\n",
+    existed: true, line: 1, tracked: true, deleted: false, truncated: false };
+  view.session = { id: "s1", transcript: [], changes: { "src/app.py": { ...change } } };
+  api.renderChangeReview(view);
+  const root = element("ide-change-review");
+  const summary = textOf(root).replace(/\s+/g, " ");
+  const collapsed = {
+    hidden: root.classList.contains("hidden"),
+    edits: summary.includes("Edits"),
+    count: summary.includes("1 file"),
+    stats: summary.includes("+2") && summary.includes("−1"),
+    noList: !root.querySelector(".ide-change-list"),
+    rejectAll: Boolean(buttonWith(root, "Reject All")),
+    keepAll: Boolean(buttonWith(root, "Keep All")),
+    review: select(root, "button").some(item => item.getAttribute("aria-label") === "Review Changes"),
+  };
+  root.querySelector(".ide-change-toggle").onclick();
+  const expanded = {
+    flag: view.editsExpanded === true,
+    row: Boolean(root.querySelector(".ide-change-row")),
+    actions: ["Review", "Reject", "Keep"].every(label => Boolean(buttonWith(root, label))),
+  };
+  let deferred = {};
+  deferred.promise = new Promise((resolve, reject) => { deferred.resolve = resolve; deferred.reject = reject; });
+  apiHandler = () => deferred.promise;
+  runTimers(200);
+  const loading = view.reviewLoading === true;
+  runTimers(8000);
+  await flush();
+  const timedOut = {
+    cleared: view.reviewLoading === false,
+    error: String(view.reviewError).includes("took too long"),
+    keyed: view.reviewErrorKey === api.reviewSignature(view),
+  };
+  api.openReviewDialog(view);
+  const dialogBody = view.reviewDialog.body;
+  const fallback = {
+    diff: Boolean(dialogBody.querySelector(".ide-diff")),
+    retry: Boolean(buttonWith(dialogBody, "Retry")),
+    noLoaderText: !textOf(dialogBody).includes("Loading diff…"),
+  };
+  deferred.resolve({ files: [{ path: "src/app.py" }] });
+  await flush();
+  const lateIgnored = view.reviewData === null;
+  api.closeReviewDialog(view);
+  api.resetReviewState(view);
+  let staleDeferred = {};
+  staleDeferred.promise = new Promise((resolve, reject) => { staleDeferred.resolve = resolve; staleDeferred.reject = reject; });
+  apiHandler = () => staleDeferred.promise;
+  const staleRequest = api.loadChangeReview(view, { force: true });
+  await flush();
+  const staleLoading = view.reviewLoading === true;
+  view.session = { id: "s2", transcript: [], changes: {} };
+  api.resetReviewState(view);
+  staleDeferred.resolve({ files: [{ path: "old.py" }] });
+  await staleRequest;
+  await flush();
+  const stale = { loading: staleLoading, cleared: view.reviewLoading === false,
+    discarded: view.reviewData === null && view.reviewKey === "" };
+  view.session = { id: "s3", transcript: [], changes: { "src/app.py": { ...change } } };
+  view.editsExpanded = true;
+  const reviewFile = { path: "src/app.py", hunks: [{ index: 0, header: "@@ -1 +1 @@",
+    lines: ["-old\n", "+new\n"], new_start: 1, added: 1, removed: 1 }],
+    accepted_hunks: [], added: 1, removed: 1, deleted: false, tracked: true, truncated: false };
+  apiHandler = (path, options) => {
+    const url = String(path || "");
+    if (url.endsWith("/review")) return Promise.resolve({ files: [reviewFile] });
+    if (url.includes("/changes/keep")) return Promise.resolve({ files: [] });
+    return Promise.resolve({ session: { id: "s3", transcript: [], changes: {}, plan: [] } });
+  };
+  await api.loadChangeReview(view, { force: true });
+  await flush();
+  const reviewLoaded = Boolean(view.reviewData && view.reviewData.files.length === 1);
+  api.renderChangeReview(view);
+  const keepButton = buttonWith(root.querySelector(".ide-change-row"), "Keep");
+  keepButton.onclick({ stopPropagation() {} });
+  await flush();
+  await flush();
+  const kept = { hidden: root.classList.contains("hidden"), pending: api.pendingChanges(view).length === 0,
+    changes: Object.keys(view.session.changes || {}).length === 0 };
+  const bars = api.diffLoadingBars("Preparing changes");
+  const skeleton = { bars: bars.children.length === 5, label: bars.getAttribute("aria-label") };
+  view.session = { id: "s4", transcript: [], changes: { "empty.py": { path: "empty.py", added: 0,
+    removed: 0, diff: "", existed: true, line: 0, tracked: false, deleted: false } } };
+  api.resetReviewState(view);
+  view.reviewLoading = true;
+  api.openReviewDialog(view);
+  const skeletonRow = view.reviewDialog.body;
+  const loadingSkeleton = Boolean(skeletonRow.querySelector(".ide-diff-loading"))
+    && skeletonRow.querySelectorAll(".ide-diff-loading-bar").length === 5;
+  console.log(JSON.stringify({ collapsed, expanded, loading, timedOut, fallback,
+    lateIgnored, stale, reviewLoaded, kept, skeleton, loadingSkeleton }));
+})().catch(error => { console.error(error && error.stack || error); throw error; });
+"""
+    result = node_script(script, WEB / "js/views/ide.js")
+    assert result == {
+        "collapsed": {"hidden": False, "edits": True, "count": True, "stats": True,
+                      "noList": True, "rejectAll": True, "keepAll": True, "review": True},
+        "expanded": {"flag": True, "row": True, "actions": True},
+        "loading": True,
+        "timedOut": {"cleared": True, "error": True, "keyed": True},
+        "fallback": {"diff": True, "retry": True, "noLoaderText": True},
+        "lateIgnored": True,
+        "stale": {"loading": True, "cleared": True, "discarded": True},
+        "reviewLoaded": True,
+        "kept": {"hidden": True, "pending": True, "changes": True},
+        "skeleton": {"bars": True, "label": "Preparing changes"},
+        "loadingSkeleton": True,
+    }
+
+
 def test_ide_inline_edit_retry_and_review_shortcuts_are_wired():
     source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
     for marker in (
@@ -6750,4 +7541,392 @@ vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
         "title": "Some optional features are unavailable on this platform",
         "subtitle": "Unavailable: transformers. Studio will not retry them automatically.",
         "actions": ["Retry anyway", "Dismiss"],
+    }
+
+
+def test_agent_graph_uses_the_run_prompt_and_settles_swarm_verification():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const api = sandbox.window.Studio.agentGraph;
+const model = new api.GraphModel();
+const before = model.updated;
+model.push({ type: "run_started", model: "m", mode: "edit", prompt: "Fix the parser" });
+const tasks = () => [...model.nodes.values()].filter(node => node.kind === "task");
+const firstTask = tasks()[0];
+const taskActive = Boolean(firstTask) && model.active === firstTask.id;
+model.push({ type: "swarm_start", swarm: "s", leader: "lead", strategy: "peer_review",
+  agents: [{ id: "a", label: "A" }] });
+model.push({ type: "swarm_leader", swarm: "s", text: "planning", phase: "work" });
+model.push({ type: "swarm_memory", swarm: "s", action: "set", key: "fact" });
+model.push({ type: "swarm_agent_start", swarm: "s", agent: "a", label: "A", phase: "work" });
+model.push({ type: "swarm_verify", swarm: "s", command: "pytest -q", check_kind: "test",
+  ok: true, output: "1 passed", phase: "work", round: 0 });
+model.push({ type: "swarm_end", swarm: "s", ok: true, status: "completed",
+  output: "Done", verification: [{ command: "pytest -q", kind: "test", phase: "work",
+    ok: true, output: "1 passed" }] });
+const snap = model.snapshot();
+const verify = snap.nodes.filter(node => node.kind === "verify");
+const running = snap.nodes.filter(node => node.status === "running").map(node => node.id);
+const leader = snap.nodes.find(node => node.id === "leader:s");
+const memory = snap.nodes.find(node => node.id === "memory:s");
+const agent = snap.nodes.find(node => node.id === "agent:s:a");
+console.log(JSON.stringify({
+  taskLabel: firstTask ? firstTask.label : "",
+  taskActive,
+  updatedChanged: model.updated > before,
+  verifyNodes: verify.length,
+  verifyStatus: verify[0] ? verify[0].status : "",
+  verifyEdges: snap.edges.filter(edge => edge.kind === "verify").length,
+  leaderStatus: leader ? leader.status : "missing",
+  memoryStatus: memory ? memory.status : "missing",
+  agentStatus: agent ? agent.status : "missing",
+  running,
+}));
+"""
+    result = node_script(script, WEB / "js/agent-graph.js")
+    assert result == {
+        "taskLabel": "Fix the parser",
+        "taskActive": True,
+        "updatedChanged": True,
+        "verifyNodes": 1,
+        "verifyStatus": "done",
+        "verifyEdges": 1,
+        "leaderStatus": "done",
+        "memoryStatus": "done",
+        "agentStatus": "done",
+        "running": ["run", "task:1"],
+    }
+
+
+def test_agent_graph_seed_recreates_verification_and_synergy_links():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const api = sandbox.window.Studio.agentGraph;
+const model = new api.GraphModel();
+model.seed({ name: "Replay", running: false, entries: [
+  { role: "user", text: "Work" },
+  { role: "tool", tool: "agent.swarm", input: {}, output: {},
+    swarmAgents: [
+      { id: "a", label: "A", status: "done", writes: ["shared.py"] },
+      { id: "b", label: "B", status: "done", writes: ["shared.py"] },
+    ],
+    swarmMeta: { leader: "Lead", strategy: "map_reduce", finished: true, ok: true, final: "Done" },
+    swarmChanged: ["shared.py"],
+    swarmVerification: [{ command: "pytest -q", kind: "test", ok: true, output: "1 passed" }],
+  },
+] });
+const snap = model.snapshot();
+const synergy = snap.edges.filter(edge => edge.kind === "synergy");
+const verify = snap.nodes.filter(node => node.kind === "verify");
+console.log(JSON.stringify({
+  tasks: snap.nodes.filter(node => node.kind === "task").length,
+  verify: verify.length,
+  verifyStatus: verify[0] ? verify[0].status : "",
+  synergy: synergy.length,
+  synergyBetweenAgents: synergy.every(edge => edge.source.startsWith("agent:")
+    && edge.target.startsWith("agent:")),
+  agents: snap.nodes.filter(node => node.kind === "agent").map(node => node.status).sort(),
+  files: snap.nodes.filter(node => node.kind === "file").map(node => node.label),
+  leader: snap.nodes.find(node => node.kind === "leader").status,
+}));
+"""
+    result = node_script(script, WEB / "js/agent-graph.js")
+    assert result == {
+        "tasks": 1,
+        "verify": 1,
+        "verifyStatus": "done",
+        "synergy": 1,
+        "synergyBetweenAgents": True,
+        "agents": ["done", "done"],
+        "files": ["shared.py"],
+        "leader": "done",
+    }
+
+
+def test_agent_graph_keyboard_zoom_and_drag_threshold_are_consistent():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+function element() {
+  return {
+    className: "", textContent: "", type: "", children: [], dataset: {}, style: {},
+    classList: { add() {}, remove() {}, toggle() {} },
+    replaceChildren(...children) { this.children = children; },
+    append(...children) { this.children.push(...children); },
+    addEventListener() {}, setAttribute() {},
+  };
+}
+function gradient() { return { addColorStop() {} }; }
+const context = {
+  fillRect() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {},
+  quadraticCurveTo() {}, stroke() {}, fill() {}, arc() {}, save() {}, restore() {},
+  clip() {}, rect() {}, setTransform() {}, setLineDash() {}, fillText() {},
+  drawImage() {}, createRadialGradient: gradient,
+  fillStyle: "", strokeStyle: "", lineWidth: 1, globalAlpha: 1,
+  font: "", textAlign: "", textBaseline: "", lineDashOffset: 0,
+  shadowColor: "", shadowBlur: 0, lineCap: "butt",
+  measureText: text => ({ width: String(text).length * 7 }),
+};
+const listeners = {};
+const canvas = {
+  width: 0, height: 0, style: {}, clientWidth: 640, clientHeight: 360,
+  getContext: () => context,
+  getBoundingClientRect: () => ({ width: 640, height: 360, left: 0, top: 0 }),
+  addEventListener: (type, handler) => { listeners[type] = handler; },
+  setPointerCapture() {}, releasePointerCapture() {}, focus() {}, parentElement: null,
+};
+let time = 0;
+let frame = null;
+const sandbox = {
+  window: {
+    Studio: {}, devicePixelRatio: 1, matchMedia: () => ({ matches: false }),
+    requestAnimationFrame: callback => { frame = callback; return 1; },
+    cancelAnimationFrame() {}, getComputedStyle: () => ({ getPropertyValue: () => "" }),
+  },
+  document: { documentElement: {}, createElement: element },
+  console, performance: { now: () => time }, AbortController,
+  ResizeObserver: class { observe() {} disconnect() {} },
+};
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const api = sandbox.window.Studio.agentGraph;
+const view = api.mount(canvas, { inspector: element(), count: element(), phase: element(),
+  status: element() });
+view.push({ type: "run_started", model: "m", mode: "edit" });
+view.push({ type: "user_message", message: "Fix it" });
+view.push({ type: "tool_call", call: "1", tool: "file.read", input: { path: "a.py" } });
+view.setVisible(true);
+function frames(total) {
+  for (let index = 0; index < total; index += 1) {
+    time += 16;
+    const callback = frame;
+    frame = null;
+    if (callback) callback(time);
+  }
+}
+frames(90);
+const before = view.layout().zoom;
+listeners.keydown({ key: "+", preventDefault() {} });
+frames(60);
+const zoomed = view.layout().zoom;
+listeners.keydown({ key: "-", preventDefault() {} });
+frames(60);
+const shrunk = view.layout().zoom;
+const target = view.layout().nodes.find(node => node.id === "task:1");
+listeners.pointerdown({ button: 0, clientX: target.x, clientY: target.y, pointerId: 5 });
+listeners.pointermove({ clientX: target.x + 3, clientY: target.y, pointerId: 5 });
+listeners.pointerup({ clientX: target.x + 3, clientY: target.y, pointerId: 5 });
+console.log(JSON.stringify({
+  zoomed: zoomed > before + 0.02,
+  shrunk: shrunk < zoomed - 0.02,
+  selection: view.selection().id,
+  pinned: view.pinned().length,
+}));
+"""
+    result = node_script(script, WEB / "js/agent-graph.js")
+    assert result == {
+        "zoomed": True,
+        "shrunk": True,
+        "selection": "task:1",
+        "pinned": 0,
+    }
+
+
+def test_swarm_mark_stopped_settles_agents_and_updates_labels():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const swarmModule = sandbox.window.Studio.swarm;
+const swarm = swarmModule.create();
+swarmModule.applyEvent(swarm, { type: "swarm_plan", agents: [
+  { id: "a", label: "A", status: "running" },
+  { id: "b", label: "B", status: "done" },
+] });
+swarmModule.markStopped(swarm);
+const outcome = swarmModule.outcome(swarm.meta, true, swarm.agents);
+console.log(JSON.stringify({
+  status: swarm.meta.status,
+  finished: swarm.meta.finished,
+  agents: swarm.agents.map(agent => agent.status),
+  labels: swarm.agents.map(agent => swarmModule.statusLabel(agent.status)),
+  finishedCount: outcome.finishedCount,
+  cancelled: outcome.cancelled,
+}));
+"""
+    result = node_script(script, WEB / "js/swarm.js")
+    assert result == {
+        "status": "cancelled",
+        "finished": True,
+        "agents": ["cancelled", "done"],
+        "labels": ["Stopped", "Done"],
+        "finishedCount": 2,
+        "cancelled": True,
+    }
+
+
+def test_diagrams_separate_state_markers_and_label_selection_metadata():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+class Element {
+  constructor(tag) { this.tagName = tag; this.attrs = {}; this.children = []; this.textContent = ""; }
+  setAttribute(key, value) { this.attrs[key] = String(value); }
+  append(...children) { this.children.push(...children); }
+}
+const sandbox = {
+  window: { Studio: {} },
+  document: { createElementNS(namespace, tag) { return new Element(tag); } },
+  console,
+};
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const diagrams = sandbox.window.Studio.diagrams;
+function mapped(element, out = []) {
+  if (element && element.attrs && element.attrs["data-diagram-kind"]) out.push(element.attrs);
+  for (const child of (element && element.children) || []) mapped(child, out);
+  return out;
+}
+const state = diagrams.parse("stateDiagram-v2\n [*] --> Idle\n Idle --> Running : start\n Running --> [*]");
+const stateAttrs = mapped(diagrams.render("stateDiagram-v2\n [*] --> Idle\n Idle --> Running : start\n Running --> [*]"));
+const classAttrs = mapped(diagrams.render("classDiagram\n Animal <|-- Dog : inherits"));
+const erAttrs = mapped(diagrams.render("erDiagram\n CUSTOMER ||--o{ ORDER : places"));
+const seqAttrs = mapped(diagrams.render("sequenceDiagram\n A->>A: self"));
+const labels = (attrs, label) => attrs.filter(item => item["data-diagram-label"] === label).length;
+console.log(JSON.stringify({
+  states: [...state.states.keys()].sort(),
+  stateIds: stateAttrs.filter(item => item["data-diagram-kind"] === "state")
+    .map(item => item["data-diagram-id"]).sort(),
+  transitions: stateAttrs.filter(item => item["data-diagram-kind"] === "transition").length,
+  startLabel: labels(stateAttrs, "start"),
+  classInherits: labels(classAttrs, "inherits"),
+  erPlaces: labels(erAttrs, "places"),
+  sequenceSelf: labels(seqAttrs, "self"),
+}));
+"""
+    result = node_script(script, WEB / "js/diagrams.js")
+    assert result == {
+        "states": ["Idle", "Running", "__end__", "__start__"],
+        "stateIds": ["Idle", "Running", "__end__", "__start__"],
+        "transitions": 4,
+        "startLabel": 2,
+        "classInherits": 2,
+        "erPlaces": 2,
+        "sequenceSelf": 2,
+    }
+
+
+def test_chat_ui_attachment_caches_and_design_sanitizer_fixes_are_present():
+    chat = (WEB / "js/views/chat.js").read_text(encoding="utf-8")
+    artifacts = (WEB / "js/artifacts.js").read_text(encoding="utf-8")
+    ide = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in ("attachmentCacheSignature", "cache.attachmentState === attachmentState",
+                   "state.doc.id !== chatId", "Studio.swarm.markStopped"):
+        assert marker in chat, marker
+    assert "for (const attribute of Array.from(element.attributes))" in artifacts
+    assert "target.swarmVerification = event.output.verification" in ide
+
+
+def test_agent_graph_reseed_and_new_run_invalidate_cached_nodes_and_pins():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+function element() {
+  return {
+    className: "", textContent: "", type: "", children: [], dataset: {}, style: {},
+    classList: { add() {}, remove() {}, toggle() {} },
+    replaceChildren(...children) { this.children = children; },
+    append(...children) { this.children.push(...children); },
+    addEventListener() {}, setAttribute() {},
+  };
+}
+function gradient() { return { addColorStop() {} }; }
+const context = {
+  fillRect() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {},
+  quadraticCurveTo() {}, stroke() {}, fill() {}, arc() {}, save() {}, restore() {},
+  clip() {}, rect() {}, setTransform() {}, setLineDash() {}, fillText() {},
+  drawImage() {}, createRadialGradient: gradient,
+  fillStyle: "", strokeStyle: "", lineWidth: 1, globalAlpha: 1,
+  font: "", textAlign: "", textBaseline: "", lineDashOffset: 0,
+  shadowColor: "", shadowBlur: 0, lineCap: "butt",
+  measureText: text => ({ width: String(text).length * 7 }),
+};
+const listeners = {};
+const canvas = {
+  width: 0, height: 0, style: {}, clientWidth: 640, clientHeight: 360,
+  getContext: () => context,
+  getBoundingClientRect: () => ({ width: 640, height: 360, left: 0, top: 0 }),
+  addEventListener: (type, handler) => { listeners[type] = handler; },
+  setPointerCapture() {}, releasePointerCapture() {}, focus() {}, parentElement: null,
+};
+let time = 0;
+let frame = null;
+const sandbox = {
+  window: {
+    Studio: {}, devicePixelRatio: 1, matchMedia: () => ({ matches: false }),
+    requestAnimationFrame: callback => { frame = callback; return 1; },
+    cancelAnimationFrame() {}, getComputedStyle: () => ({ getPropertyValue: () => "" }),
+  },
+  document: { documentElement: {}, createElement: element },
+  console, performance: { now: () => time }, AbortController,
+  ResizeObserver: class { observe() {} disconnect() {} },
+};
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const api = sandbox.window.Studio.agentGraph;
+const inspector = element();
+const view = api.mount(canvas, { inspector, count: element(), phase: element(), status: element() });
+function frames(total) {
+  for (let index = 0; index < total; index += 1) {
+    time += 16;
+    const callback = frame;
+    frame = null;
+    if (callback) callback(time);
+  }
+}
+view.setVisible(true);
+view.seed({ name: "One", running: false, entries: [{ role: "user", text: "First" }] });
+frames(20);
+const firstIds = view.layout().nodes.map(node => node.id).sort();
+view.seed({ name: "Two", running: false, entries: [{ role: "assistant", text: "Second" }] });
+frames(20);
+const secondIds = view.layout().nodes.map(node => node.id).sort();
+view.push({ type: "run_started", model: "m", mode: "edit", prompt: "New task" });
+view.push({ type: "tool_call", call: "1", tool: "file.read", input: { path: "a.py" } });
+frames(40);
+const target = view.layout().nodes.find(node => node.id === "task:1");
+listeners.pointerdown({ button: 0, clientX: target.x, clientY: target.y, pointerId: 7 });
+listeners.pointermove({ clientX: target.x + 42, clientY: target.y + 20, pointerId: 7 });
+listeners.pointerup({ clientX: target.x + 42, clientY: target.y + 20, pointerId: 7 });
+frames(5);
+view.select("task:1");
+const pinnedBefore = view.pinned().length;
+const selectedBefore = view.selection().id;
+view.push({ type: "run_started", model: "m2", mode: "edit", prompt: "Next task" });
+frames(10);
+console.log(JSON.stringify({
+  firstIds,
+  secondIds,
+  pinnedBefore,
+  selectedBefore,
+  pinnedAfter: view.pinned().length,
+  selectionAfter: view.selection().id,
+  inspectorChildren: inspector.children.length,
+  taskLabel: (view.snapshot().nodes.find(node => node.kind === "task") || {}).label || "",
+}));
+"""
+    result = node_script(script, WEB / "js/agent-graph.js")
+    assert result == {
+        "firstIds": ["run", "task:seed:1"],
+        "secondIds": ["answer:seed:1", "run"],
+        "pinnedBefore": 1,
+        "selectedBefore": "task:1",
+        "pinnedAfter": 0,
+        "selectionAfter": "",
+        "inspectorChildren": 0,
+        "taskLabel": "Next task",
     }

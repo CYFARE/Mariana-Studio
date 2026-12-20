@@ -38,6 +38,7 @@ import time
 import uuid
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -201,6 +202,9 @@ HOT_REUSE_TOOLS = frozenset({
     "file.read", "file.inspect", "code.outline", "csv.read",
 })
 MAX_PARALLEL_READS = 16
+# One member turn may batch this many independent calls; the parallel read pool
+# still bounds actual concurrent tool executions.
+MAX_TURN_CALLS = 16
 MAX_PLAN_READS = 32
 # Autonomous swarms lift the routine step/time ceilings while still checking
 # cancellation, limits and progress on every stage.
@@ -235,6 +239,10 @@ CONVERGENCE_STOP_THRESHOLD = 0.92
 # Maximum consecutive rounds whose convergence stays above the threshold before
 # forcing a stop, even if open criteria remain.
 MAX_STABLE_ROUNDS = 2
+# IPC delivery keeps per-turn prompt blocks bounded without making a member
+# wait many model turns to drain a backlog of addressed messages.
+IPC_PROMPT_MESSAGES = 12
+IPC_OBSERVATION_MESSAGES = 20
 # Loop reflection reserves a bounded slice of the per-member budget for a
 # tool-free self-check after the work phase and before peer review.
 REFLECTION_MAX_TOKENS = 2_500
@@ -270,21 +278,40 @@ class SwarmLimitError(SwarmError):
 
 
 class _SwarmCancel:
-    """Cancellation proxy that keeps a normal stream end separate from a cancel."""
+    """Cancellation proxy that keeps a normal stream end separate from a cancel.
+
+    The deadline is checked from ``expired``/``is_set`` instead of spawning a
+    ``threading.Timer`` thread for every model call.  A 64-agent swarm makes
+    hundreds of calls; eliminating those short-lived timer threads removes a
+    large share of orchestration CPU and thread churn.
+    """
 
     def __init__(self, cancelled: Callable[[], bool] | None):
         self._cancelled = cancelled
         self._request = threading.Event()
-        self.expired = False
+        self._expired = False
+        self.deadline: float | None = None
+
+    @property
+    def expired(self) -> bool:
+        if self._expired:
+            return True
+        deadline = self.deadline
+        return deadline is not None and time.monotonic() >= deadline
+
+    @expired.setter
+    def expired(self, value: bool) -> None:
+        self._expired = bool(value)
 
     def is_set(self) -> bool:
-        return self._request.is_set() or bool(self._cancelled and self._cancelled())
+        return (self._request.is_set() or self.expired
+                or bool(self._cancelled and self._cancelled()))
 
     def set(self) -> None:
         self._request.set()
 
     def expire(self) -> None:
-        self.expired = True
+        self._expired = True
         self._request.set()
 
 
@@ -331,6 +358,13 @@ class _GatewayCallPool:
             if item is None:
                 return
             config, box, done = item
+            with self._lock:
+                cancelled = bool(box.get("cancelled"))
+                if cancelled:
+                    self._pending -= 1
+            if cancelled:
+                done.set()
+                continue
             try:
                 box["result"] = self.gateway.chat(config)
             except BaseException as failure:  # noqa: BLE001 - re-raised on the caller thread
@@ -342,7 +376,7 @@ class _GatewayCallPool:
 
     def submit(self, config: dict):
         """Queue one call and return ``(result_box, done_event)``."""
-        box: dict = {}
+        box: dict = {"cancelled": False}
         done = threading.Event()
         with self._lock:
             if self._closed:
@@ -353,9 +387,11 @@ class _GatewayCallPool:
         self._queue.put((config, box, done))
         return box, done
 
-    def abandon(self) -> None:
-        """Account for a caller that stopped waiting on a running call."""
+    def abandon(self, box: dict | None = None) -> None:
+        """Cancel a queued call and account for a caller that stopped waiting."""
         with self._lock:
+            if box is not None:
+                box["cancelled"] = True
             if not self._closed and self._workers < self.max_total:
                 self._spawn_locked()
 
@@ -404,9 +440,11 @@ def _int_value(value, default: int = 0) -> int:
 
 def _clean_text(value, limit: int) -> str:
     """Untrusted text from a model: no control characters, bounded, read as data."""
-    text = _CONTROL.sub("", str(value or ""))
-    if "  " in text or "\t" in text:
-        text = _SPACE.sub(" ", text)
+    text = str(value or "")
+    if not (text.isprintable() and "  " not in text and "\t" not in text):
+        text = _CONTROL.sub("", text)
+        if "  " in text or "\t" in text:
+            text = _SPACE.sub(" ", text)
     text = text.strip()
     if len(text) > limit:
         text = text[: max(0, limit - 1)].rstrip() + "…"
@@ -531,6 +569,20 @@ def _finish_reserve(seconds: float) -> float:
 
 def _json_value(value, limit: int):
     """JSON-safe value with a hard serialized-size limit; ``None`` when too large."""
+    # Scalars are already JSON values after validation, so they skip the
+    # parse-back copy that mutable containers need for deep isolation.
+    if value is None or isinstance(value, (bool, int, float)):
+        try:
+            encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        except (TypeError, ValueError):
+            encoded = json.dumps(str(value), ensure_ascii=False)
+        return None if len(encoded) > limit else value
+    if isinstance(value, str):
+        try:
+            encoded = json.dumps(value, ensure_ascii=False)
+        except (TypeError, ValueError):
+            encoded = json.dumps(str(value), ensure_ascii=False)
+        return None if len(encoded) > limit else value
     try:
         encoded = json.dumps(value, ensure_ascii=False, default=str,
                              separators=(",", ":"))
@@ -789,6 +841,14 @@ class SwarmContextPool:
             self._used = max(0, self._used - released)
             return released
 
+    def report(self, member_id: str | None = None) -> tuple[int, int, int]:
+        """Return ``(held_for_member, free, capacity)`` in one lock pass."""
+        with self._lock:
+            used = self._used
+            held = (int(self._grants.get(str(member_id), 0))
+                    if member_id is not None else used)
+            return held, max(0, self.capacity - used), self.capacity
+
     def snapshot(self) -> dict:
         with self._lock:
             used = self._used
@@ -953,14 +1013,18 @@ class SwarmBlackboard:
         self._lock = threading.Lock()
         self._entries: OrderedDict[str, dict] = OrderedDict()
         self._epoch = 0
-        # Recall tokenises every entry.  Cache (version, terms, haystack) per
-        # key: a write replaces the entry and drops one dict slot in O(1),
-        # instead of scanning every cached token set under the lock.
-        self._tokens: dict[str, tuple[int, frozenset[str], str]] = {}
+        # Recall tokenises every entry.  Cache (version, terms, haystack,
+        # rendered value, marker flag, term count) per key: a write replaces
+        # the entry and drops one dict slot in O(1).
+        self._tokens: dict[str, tuple[int, frozenset[str], str, str, bool, int]] = {}
         # Entries are immutable between writes, so their rendered JSON and
         # compressed prompt form can be reused across member turns and
         # digest/recall calls.  A write or delete drops the one key.
         self._value_cache: dict[str, tuple[int, dict]] = {}
+        # Identical digest and recall calls from many members in one epoch are
+        # common; cache the final prompt strings and clear them on any write.
+        self._digest_cache: dict[tuple, str] = {}
+        self._recall_cache: dict[tuple, str] = {}
 
     @property
     def epoch(self) -> int:
@@ -979,6 +1043,9 @@ class SwarmBlackboard:
             raise SwarmLimitError(
                 f"A memory value must serialize to at most {self.max_chars} characters"
             )
+        clean_note = _clean_text(note, 300)
+        clean_tags = [str(item)[:40] for item in _as_list(tags)[:8]]
+        updated = _now()
         with self._lock:
             previous = self._entries.get(name)
             if previous is None and len(self._entries) >= self.max_entries:
@@ -991,14 +1058,16 @@ class SwarmBlackboard:
                 "value": bounded,
                 "version": (previous.get("version", 0) + 1) if previous else 1,
                 "author": author,
-                "note": _clean_text(note, 300),
-                "tags": [str(item)[:40] for item in _as_list(tags)[:8]],
-                "updated": _now(),
+                "note": clean_note,
+                "tags": clean_tags,
+                "updated": updated,
             }
             self._entries[name] = entry
             self._entries.move_to_end(name)
             self._tokens.pop(name, None)
             self._value_cache.pop(name, None)
+            self._digest_cache.clear()
+            self._recall_cache.clear()
             self._epoch += 1
             return dict(entry)
 
@@ -1014,6 +1083,8 @@ class SwarmBlackboard:
             if existed:
                 self._tokens.pop(name, None)
                 self._value_cache.pop(name, None)
+                self._digest_cache.clear()
+                self._recall_cache.clear()
                 self._epoch += 1
             return existed
 
@@ -1032,34 +1103,65 @@ class SwarmBlackboard:
                     break
         return result
 
+    def _format_values(self, items: list[tuple[dict, str | None]],
+                       value_chars: int, epoch: int | None = None) -> list[str]:
+        """Rendered and compressed values, cached by entry version.
+
+        One lock pass checks every selected entry, compression runs outside the
+        lock and one lock pass stores the misses, so a digest/recall with ten
+        rows no longer acquires the board lock twenty times.
+        """
+        results: list[str | None] = [None] * len(items)
+        pending: list[tuple[int, str, int, str]] = []
+        with self._lock:
+            guard = self._epoch if epoch is None else int(epoch)
+            fresh = guard == self._epoch
+            for index, (entry, rendered) in enumerate(items):
+                name = entry["key"]
+                version = int(entry.get("version") or 0)
+                if fresh:
+                    cached = self._value_cache.get(name)
+                    if cached is not None and cached[0] == version:
+                        bucket = cached[1]
+                        if rendered is None:
+                            rendered = bucket.get("raw")
+                        if rendered is not None:
+                            value = bucket.get(value_chars)
+                            if value is not None:
+                                results[index] = value
+                                continue
+                if rendered is None:
+                    rendered = _string(entry.get("value"))
+                pending.append((index, name, version, rendered))
+        if pending:
+            computed: list[tuple[int, str, int, str, str]] = []
+            for index, name, version, rendered in pending:
+                value = (compress_text(rendered, value_chars, name)
+                         if len(rendered) > value_chars else rendered)
+                results[index] = value
+                computed.append((index, name, version, rendered, value))
+            with self._lock:
+                # The epoch changes on every write/delete, and a deleted key
+                # restarts at version 1, so a version match alone cannot prove
+                # the snapshot is still the current entry.  A stale worker must
+                # never poison the cache for the recreated key.
+                if guard == self._epoch:
+                    for _index, name, version, rendered, value in computed:
+                        current = self._entries.get(name)
+                        if current is None or int(current.get("version") or 0) != version:
+                            continue
+                        cached = self._value_cache.get(name)
+                        if cached is None or cached[0] != version:
+                            cached = (version, {})
+                            self._value_cache[name] = cached
+                        cached[1]["raw"] = rendered
+                        cached[1][value_chars] = value
+        return [value if value is not None else "" for value in results]
+
     def _format_value(self, name: str, entry: dict, value_chars: int,
                       rendered: str | None = None) -> str:
-        """Rendered and compressed value, cached by entry version."""
-        version = int(entry.get("version") or 0)
-        with self._lock:
-            cached = self._value_cache.get(name)
-            if cached is not None and cached[0] == version:
-                bucket = cached[1]
-                if rendered is None:
-                    rendered = bucket.get("raw")
-                if rendered is not None:
-                    value = bucket.get(value_chars)
-                    if value is not None:
-                        return value
-        if rendered is None:
-            rendered = _string(entry.get("value"))
-        value = (compress_text(rendered, value_chars, name)
-                 if len(rendered) > value_chars else rendered)
-        with self._lock:
-            current = self._entries.get(name)
-            if current is not None and int(current.get("version") or 0) == version:
-                cached = self._value_cache.get(name)
-                if cached is None or cached[0] != version:
-                    cached = (version, {})
-                    self._value_cache[name] = cached
-                cached[1]["raw"] = rendered
-                cached[1][value_chars] = value
-        return value
+        """Single-entry compatibility wrapper around :meth:`_format_values`."""
+        return self._format_values([(entry, rendered)], value_chars)[0]
 
     def digest(self, limit: int = 18, value_chars: int = 320,
                skip: tuple[str, ...] = ()) -> str:
@@ -1068,24 +1170,34 @@ class SwarmBlackboard:
         ``skip`` omits key prefixes already summarised elsewhere, such as the
         automatic ``result.`` entries carried by the peer digest.
         """
+        take = max(1, limit)
+        skip_key = (skip if isinstance(skip, tuple)
+                    else (skip,) if isinstance(skip, str) else tuple(skip or ()))
+        cache_key = (take, value_chars, skip_key)
         with self._lock:
+            cached = self._digest_cache.get(cache_key)
+            if cached is not None:
+                return cached
+            epoch = self._epoch
             if not self._entries:
                 return "(the shared blackboard is empty)"
             names = [name for name in self._entries
                      if not skip or not name.startswith(skip)]
             if not names:
                 return "(no other shared notes)"
-            selected = [(name, self._entries[name])
-                        for name in names[-max(1, limit):]]
+            selected = [(self._entries[name], None) for name in names[-take:]]
         # Entry dicts are immutable after write, so rendering and compression
         # can run outside the lock; a long digest must not stall writers.
-        lines = []
-        for name, entry in selected:
-            rendered = self._format_value(name, entry, value_chars)
-            lines.append(
-                f"- {name} (v{entry['version']}, {entry['author']}): {rendered}"
-            )
-        return "\n".join(lines)
+        values = self._format_values(selected, value_chars, epoch)
+        result = "\n".join(
+            f"- {entry['key']} (v{entry['version']}, {entry['author']}): {value}"
+            for (entry, _rendered), value in zip(selected, values))
+        with self._lock:
+            if self._epoch == epoch:
+                if len(self._digest_cache) >= 64:
+                    self._digest_cache.clear()
+                self._digest_cache[cache_key] = result
+        return result
 
     def recall(self, query: str, limit: int = 8, value_chars: int = 240,
                skip: tuple[str, ...] = ()) -> str:
@@ -1096,9 +1208,20 @@ class SwarmBlackboard:
         team has written; this keeps the prompt small while preferring the
         evidence that matches the question.
         """
-        wanted = {word for word in _QUERY_TOKEN.findall(str(query or "").lower())
+        query_text = str(query or "")
+        wanted = {word for word in _QUERY_TOKEN.findall(query_text.lower())
                   if len(word) >= 3 and word not in {"the", "and", "for", "with", "that"}}
+        take = max(1, min(24, int(limit or 8)))
+        skip_key = (skip if isinstance(skip, tuple)
+                    else (skip,) if isinstance(skip, str) else tuple(skip or ()))
+        query_key = hashlib.sha1(
+            query_text.encode("utf-8", "surrogatepass")).digest()
+        cache_key = (query_key, take, value_chars, skip_key)
         with self._lock:
+            cached = self._recall_cache.get(cache_key)
+            if cached is not None:
+                return cached
+            epoch = self._epoch
             snapshot = [(name, entry, self._tokens.get(name))
                         for name, entry in self._entries.items()
                         if not skip or not name.startswith(skip)]
@@ -1108,41 +1231,62 @@ class SwarmBlackboard:
         rows = []
         misses = []
         total = max(1, len(snapshot))
+        wanted_count = max(1, len(wanted))
         for index, (name, entry, cached) in enumerate(snapshot):
             version = int(entry.get("version") or 0)
             if cached is not None and cached[0] == version:
-                words, haystack = cached[1], cached[2]
-                rendered = None
+                words, rendered = cached[1], cached[3]
+                marked, words_count = cached[4], cached[5]
             else:
                 rendered = _string(entry.get("value"))
                 haystack = " ".join((name, rendered, str(entry.get("note") or ""),
                                      " ".join(entry.get("tags") or []))).lower()
                 words = frozenset(_QUERY_TOKEN.findall(haystack))
-                misses.append((name, version, words, haystack))
+                marked = any(token in haystack for token in
+                             ("must", "never", "verified", "decision"))
+                words_count = max(1, len(words))
+                misses.append((name, version, words, haystack, rendered,
+                               marked, words_count))
             overlap = len(wanted & words)
-            lexical = (overlap / math.sqrt(max(1, len(wanted)) * max(1, len(words)))
+            lexical = (overlap / math.sqrt(wanted_count * words_count)
                        if wanted else 0.0)
-            marker = 0.04 if any(token in haystack for token in
-                                 ("must", "never", "verified", "decision")) else 0.0
             recency = (index + 1) / total
-            score = 0.65 * lexical + 0.2 * recency + marker
+            score = 0.65 * lexical + 0.2 * recency + (0.04 if marked else 0.0)
             if wanted and overlap == 0:
                 score *= 0.35
             rows.append((score, entry, rendered))
         if misses:
             with self._lock:
-                for name, version, words, haystack in misses:
-                    current = self._entries.get(name)
-                    if current is not None and int(current.get("version") or 0) == version:
-                        self._tokens[name] = (version, words, haystack)
+                if self._epoch == epoch:
+                    for (name, version, words, haystack, rendered,
+                         marked, words_count) in misses:
+                        current = self._entries.get(name)
+                        if current is not None and int(current.get("version") or 0) == version:
+                            self._tokens[name] = (version, words, haystack, rendered,
+                                                  marked, words_count)
         rows.sort(key=lambda item: -item[0])
-        selected = rows[:max(1, min(24, int(limit or 8)))]
-        lines = []
-        for _score, entry, rendered in selected:
-            rendered = self._format_value(entry["key"], entry, value_chars, rendered)
-            lines.append(f"- {entry['key']} (v{entry['version']}, {entry['author']}): "
-                         f"{rendered}")
-        return "\n".join(lines) if lines else "(no relevant shared notes)"
+        selected = rows[:take]
+        if not selected:
+            return "(no relevant shared notes)"
+        values = self._format_values(
+            [(entry, rendered) for _score, entry, rendered in selected], value_chars,
+            epoch)
+        result = "\n".join(
+            f"- {entry['key']} (v{entry['version']}, {entry['author']}): {value}"
+            for (_score, entry, _rendered), value in zip(selected, values))
+        with self._lock:
+            if self._epoch == epoch:
+                if len(self._recall_cache) >= 128:
+                    self._recall_cache.clear()
+                self._recall_cache[cache_key] = result
+        return result
+
+    def recent(self, limit: int = 30) -> list[dict]:
+        """The newest entries in insertion order, for bounded UI snapshots."""
+        take = max(1, int(limit or 30))
+        with self._lock:
+            entries = list(self._entries.values())[-take:]
+        return [dict(entry) for entry in entries]
 
     def snapshot(self) -> list[dict]:
         with self._lock:
@@ -1175,10 +1319,15 @@ class SwarmChannel:
         self._changed = threading.Condition(self._lock)
         self._messages: list[dict] = []
         self._index: dict[str, dict] = {}
+        self._digest_lines: dict[str, str] = {}
         self._inboxes: dict[str, deque] = {
             member: deque() for member in self.members}
+        self._others = {
+            member: tuple(other for other in self._inboxes if other != member)
+            for member in self.members}
         self._sent: dict[str, int] = {member: 0 for member in self.members}
         self._stats = {"sent": 0, "delivered": 0}
+        self._pending = 0
 
     @property
     def per_member_quota(self) -> int:
@@ -1202,16 +1351,38 @@ class SwarmChannel:
         kind = str(kind or "message").lower()
         if kind not in MESSAGE_KINDS:
             raise SwarmLimitError(f"Message kind must be one of {', '.join(MESSAGE_KINDS)}")
-        raw = _CONTROL.sub("", str(text or ""))
-        if len(raw) > self.limits.max_message_chars:
-            raise SwarmLimitError(
-                f"A message may contain at most {self.limits.max_message_chars} characters"
-            )
-        body = _clean_text(raw, self.limits.max_message_chars)
+        raw_text = str(text or "")
+        limit_chars = self.limits.max_message_chars
+        if len(raw_text) > limit_chars:
+            raw_text = _CONTROL.sub("", raw_text)
+            if len(raw_text) > limit_chars:
+                raise SwarmLimitError(
+                    f"A message may contain at most {limit_chars} characters"
+                )
+        body = _clean_text(raw_text, limit_chars)
         if not body:
             raise SwarmLimitError("A message needs some text")
         if reply_to:
             reply_to = str(reply_to).strip()
+        # Build everything that does not need the lock off-lock: JSON validation,
+        # id/time creation and the cached digest line.  The lock then only covers
+        # quota checks and the O(1) queue/index updates.
+        bounded_meta = _json_value(meta or {}, min(2_000, limit_chars))
+        identifier = f"msg-{uuid.uuid4().hex[:10]}"
+        message = {
+            "id": identifier,
+            "from": sender,
+            "to": to,
+            "kind": kind,
+            "text": body,
+            "meta": bounded_meta,
+            "reply_to": reply_to or None,
+            "round": int(round_no or 0),
+            "at": _now(),
+        }
+        digest_text = _clean_text(body, 500)
+        digest_line = (f"- {identifier} from {sender} to {to} "
+                       f"[{kind}]: {digest_text}")
         with self._changed:
             if len(self._messages) >= self.limits.max_messages:
                 raise SwarmLimitError(
@@ -1228,26 +1399,15 @@ class SwarmChannel:
                     raise SwarmLimitError("reply_to names no message in this swarm")
                 if parent["from"] != sender and parent["to"] not in {sender, "all"}:
                     raise SwarmLimitError("reply_to must reference a message you received")
-            bounded_meta = _json_value(meta or {}, min(2_000, self.limits.max_message_chars))
             if bounded_meta is None:
                 raise SwarmLimitError("Message metadata is too large")
-            message = {
-                "id": f"msg-{uuid.uuid4().hex[:10]}",
-                "from": sender,
-                "to": to,
-                "kind": kind,
-                "text": body,
-                "meta": bounded_meta,
-                "reply_to": reply_to or None,
-                "round": int(round_no or 0),
-                "at": _now(),
-            }
             self._messages.append(message)
-            self._index[message["id"]] = message
-            recipients = ([member for member in self._inboxes if member != sender]
-                          if to == "all" else [to])
+            self._index[identifier] = message
+            self._digest_lines[identifier] = digest_line
+            recipients = self._others[sender] if to == "all" else (to,)
             for member in recipients:
                 self._inboxes[member].append(message)
+            self._pending += len(recipients)
             self._sent[sender] = self._sent.get(sender, 0) + 1
             self._stats["sent"] += 1
             self._changed.notify_all()
@@ -1277,7 +1437,9 @@ class SwarmChannel:
                     else:
                         keep.append(message)
                 inbox.extendleft(reversed(keep))
-            self._stats["delivered"] += len(selected)
+            count = len(selected)
+            self._stats["delivered"] += count
+            self._pending = max(0, self._pending - count)
         return [dict(message) for message in selected]
 
     def wait(self, member: str, timeout: float = 1.0) -> bool:
@@ -1299,22 +1461,32 @@ class SwarmChannel:
             return {
                 "sent": self._stats["sent"],
                 "delivered": self._stats["delivered"],
-                "pending": sum(len(inbox) for inbox in self._inboxes.values()),
+                "pending": self._pending,
                 "history": len(self._messages),
                 "quota": self.per_member_quota,
             }
 
     def digest(self, member: str, limit: int = 6) -> str:
-        messages = self.unread(member, limit=limit)
-        if not messages:
+        inbox = self._inboxes.get(str(member or ""))
+        if inbox is None:
             return "(no unread messages)"
-        lines = []
-        for message in messages:
-            text = _clean_text(message["text"], 500)
-            lines.append(
-                f"- {message['id']} from {message['from']} to {message['to']} "
-                f"[{message['kind']}]: {text}"
-            )
+        take = max(1, min(40, int(limit)))
+        with self._lock:
+            if not inbox:
+                return "(no unread messages)"
+            messages = []
+            while inbox and len(messages) < take:
+                messages.append(inbox.popleft())
+            self._stats["delivered"] += len(messages)
+            self._pending = max(0, self._pending - len(messages))
+            lines = []
+            for message in messages:
+                line = self._digest_lines.get(message["id"])
+                if line is None:
+                    text = _clean_text(message["text"], 500)
+                    line = (f"- {message['id']} from {message['from']} to {message['to']} "
+                            f"[{message['kind']}]: {text}")
+                lines.append(line)
         return "\n".join(lines)
 
     def history(self, limit: int = 100, member: str | None = None) -> list[dict]:
@@ -1565,6 +1737,10 @@ class SwarmCoordinator:
         # in parallel without two agents interleaving edits on the same file.
         self._path_locks: dict[str, threading.Lock] = {}
         self._path_locks_guard = threading.Lock()
+        self._write_condition = threading.Condition()
+        self._write_readers = 0
+        self._write_writer = False
+        self._write_waiting = 0
         # A large team is safe only if the provider and the disk are not hit by every
         # agent at the same instant.  Agents still all run; these gates meter the
         # calls inside them.
@@ -1584,8 +1760,21 @@ class SwarmCoordinator:
         # limit; timed-out calls are replaced up to a hard multiple of it.
         self._gateway_pool = _GatewayCallPool(
             gateway, f"{self.id}-model",
-            max_workers=max(1, min(32, self.limits.max_model_concurrency)),
+            max_workers=max(1, min(64, self.limits.max_model_concurrency)),
         )
+        # Live provider-call concurrency for observability and the completion
+        # snapshot.  Provider calls fan out in batches (members, reflections,
+        # peer reviews, synthesis groups), so the peak shows the real dispatch
+        # width an operator's model endpoint sustained.
+        self._batch_lock = threading.Lock()
+        self._batch_stats = {
+            "active": 0, "peak": 0, "calls": 0, "waves": 0, "max_wave": 0,
+        }
+        self._autonomous_lock = threading.Lock()
+        # Per-member state locks let one reviewer handle several peer assignments
+        # concurrently without losing step, usage or trace-count increments.
+        self._member_locks: dict[str, threading.Lock] = {}
+        self._member_locks_guard = threading.Lock()
         self._members: list[SwarmMember] = []
         self._by_id: dict[str, SwarmMember] = {}
         self._abandoned: set[str] = set()
@@ -1603,6 +1792,19 @@ class SwarmCoordinator:
         # Stable per-member system prompts and run-scoped read-only tool reuse.
         # The cache is in memory only: file contents never leave the process.
         self._system_cache: dict[str, str] = {}
+        # Member system prompts are byte-identical across turns; cache the
+        # boundary-rules tail and provider prompt-cache key once per unique text
+        # instead of rebuilding and SHA-256 hashing multi-KB prompts every call.
+        self._tailed_system_cache: dict[str, str] = {}
+        self._prompt_cache_key_cache: dict[tuple, str] = {}
+        self._mission_emitted = 0.0
+        # Peer prompt assembly runs for every member on every turn.  Cache the
+        # lowercased output, topic words and extracted anchors by immutable input
+        # so a repeated digest is a string join instead of rescanning outputs.
+        self._peer_output_cache: dict[str, tuple[str, str, str]] = {}
+        self._peer_anchor_cache: dict[str, tuple[str, list[str]]] = {}
+        self._peer_words_cache: dict[tuple[str, str, str], tuple[str, ...]] = {}
+        self._peer_score_cache: dict[tuple[str, str], tuple[str, tuple[str, ...], int]] = {}
         self._tool_cache: OrderedDict[str, tuple[float, bool, str, float]] = OrderedDict()
         self._tool_cache_chars = 0
         self._tool_cache_lock = threading.Lock()
@@ -1612,6 +1814,8 @@ class SwarmCoordinator:
         # CRAFT memory: anchors seen anywhere in the run and compaction counters.
         self._evidence: OrderedDict[str, int] = OrderedDict()
         self._evidence_lock = threading.Lock()
+        self._evidence_revision = 0
+        self._evidence_cache: tuple[int, int, int, str] | None = None
         self._compression = {"raw_chars": 0, "compact_chars": 0, "episodes": 0}
         self._compression_lock = threading.Lock()
         self._workspace_revision = 0
@@ -1695,32 +1899,58 @@ class SwarmCoordinator:
             if (self._members and not self.timed_out
                     and all(member.status == "failed" for member in self._members)):
                 raise SwarmError("Every swarm member failed")
-            self._verification_round("work")
+            # Work verification runs on a daemon thread while the first reflection
+            # round calls the provider; the coordinator joins it before graph
+            # consolidation and peer review, so reviewers still see every failed
+            # check with zero extra critical-path time when reflection is slower.
+            verification_job = None
+            if (self.strategy != "delegate" and self._requested_rounds > 0
+                    and self._verification_ready()):
+                verification_job = self._start_verification("work")
+            else:
+                self._verification_round("work")
             # Loop: reflection -> review -> revise -> convergence check.
-            if self.strategy != "delegate":
-                for round_no in range(1, self._requested_rounds + 1):
-                    self._roll_autonomous_deadline()
-                    if self.timed_out or time.monotonic() >= self.work_deadline:
-                        self.timed_out = True
-                        self._emit("swarm_round", swarm=self.id, round=round_no, phase="stop",
-                                   message="The work budget is reserved for the final answer; "
-                                           "the feedback loop was skipped")
-                        break
-                    self._check_cancel()
-                    self._reflection_round(round_no)
-                    self._consolidate_graph(round_no)
-                    if not self._review_round(round_no):
-                        break
-                    self._revise_round(round_no)
-                    self._verification_round("revise")
-                    # Record the graph state after this round so convergence compares
-                    # round-to-round snapshots rather than the volatile work phase.
-                    self._graph.record_round()
-                    if (round_no < self._requested_rounds
-                            and not self._should_continue(round_no)):
-                        self._emit("swarm_round", swarm=self.id, round=round_no,
-                                   phase="stop", message="Leader stopped the feedback loop")
-                        break
+            try:
+                if self.strategy != "delegate":
+                    for round_no in range(1, self._requested_rounds + 1):
+                        self._roll_autonomous_deadline()
+                        if self.timed_out or time.monotonic() >= self.work_deadline:
+                            self.timed_out = True
+                            self._emit("swarm_round", swarm=self.id, round=round_no, phase="stop",
+                                       message="The work budget is reserved for the final answer; "
+                                               "the feedback loop was skipped")
+                            if verification_job is not None:
+                                self._await_verification(verification_job)
+                                verification_job = None
+                            break
+                        self._check_cancel()
+                        prefetched: dict = {}
+                        self._reflection_round(round_no, prefetch=prefetched)
+                        if verification_job is not None:
+                            self._await_verification(verification_job)
+                            verification_job = None
+                        self._consolidate_graph(round_no)
+                        if not self._review_round(
+                                round_no,
+                                assignment_outcome=prefetched.get("review_assignment")):
+                            break
+                        self._revise_round(round_no)
+                        self._verification_round("revise")
+                        # Record the graph state after this round so convergence compares
+                        # round-to-round snapshots rather than the volatile work phase.
+                        self._graph.record_round()
+                        if (round_no < self._requested_rounds
+                                and not self._should_continue(round_no)):
+                            self._emit("swarm_round", swarm=self.id, round=round_no,
+                                       phase="stop", message="Leader stopped the feedback loop")
+                            break
+            finally:
+                if verification_job is not None:
+                    # Exception/cancel path: stop the daemon thread and give it a
+                    # bounded grace to observe cancellation without masking the error.
+                    verification_job.get("stop").set()
+                    verification_job["done"].wait(timeout=0.2)
+                    verification_job = None
             if self.timed_out:
                 # Finish every member before synthesis: a worker that never started or
                 # never answered must not stay "running" in the result.
@@ -1837,9 +2067,9 @@ class SwarmCoordinator:
                 "shared_memory": self.shared_memory,
                 "agents": [member.to_dict(output_limit=3_000) for member in self._members],
                 "messages": [self._snapshot_message(item)
-                             for item in self._channel.snapshot()[-30:]],
+                             for item in self._channel.history(limit=30)],
                 "blackboard": [self._snapshot_entry(item)
-                               for item in self._blackboard.snapshot()[-30:]]
+                               for item in self._blackboard.recent(30)]
                 if self.shared_memory else [],
                 "reviews": [self._snapshot_review(item)
                             for item in self._all_reviews()[-20:]],
@@ -2717,8 +2947,9 @@ class SwarmCoordinator:
                 status="open", parent=goal["id"], edge_kind="spawns",
                 anchors=[f"member:{member.id}"])
             member.intent_id = intent["id"]
-            for scope in member.writes[:8]:
-                self._graph.anchor(member.intent_id, f"path:{scope}")
+            if member.writes:
+                self._graph.anchor_many(
+                    member.intent_id, [f"path:{scope}" for scope in member.writes[:8]])
         # A second pass can link a subagent to a lead that appears later in the
         # plan.  The graph then shows the team hierarchy, not just a flat wave.
         for member in self._members:
@@ -2743,7 +2974,7 @@ class SwarmCoordinator:
         if debounce:
             with self._mission_lock:
                 now = time.monotonic()
-                if now - getattr(self, "_mission_emitted", 0.0) < 0.5:
+                if now - self._mission_emitted < 0.5:
                     return
                 self._mission_emitted = now
         payload = mission_snapshot(
@@ -2922,37 +3153,201 @@ class SwarmCoordinator:
                 actor="leader", round_no=self.round)
             self._emit_mission("Leader verified the success criteria", debounce=True)
 
+    def _dependency_depths(self) -> dict[str, int]:
+        """Topological depth per member, matching the dependency wave numbers."""
+        by_id = {member.id: member for member in self._members}
+        depths: dict[str, int] = {}
+
+        def depth(member_id: str, trail: set[str]) -> int:
+            if member_id in depths:
+                return depths[member_id]
+            member = by_id.get(member_id)
+            if member is None or member_id in trail:
+                return 0
+            trail.add(member_id)
+            value = 1
+            for dependency in member.depends_on:
+                value = max(value, depth(dependency, trail) + 1)
+            trail.discard(member_id)
+            depths[member_id] = value
+            return value
+
+        for member in self._members:
+            depth(member.id, set())
+        return depths
+
     def _run_work(self) -> None:
-        """Run members in dependency waves; independent members still share threads."""
+        """Start each member as soon as its own dependencies finish.
+
+        Independent members still share one parallel batch, while a member whose
+        dependencies completed no longer waits for unrelated slow members in the
+        same topological layer.  The emitted wave number is the plan's dependency
+        depth, so the event contract matches the old wave scheduler.
+        """
+        if not self._members:
+            return
+        self._roll_autonomous_deadline()
+        if self.timed_out or time.monotonic() >= self.work_deadline:
+            self.timed_out = True
+            self.warnings.append(
+                "The work budget ended before every dependency wave ran; the "
+                "remaining agents were skipped.")
+            return
+        self._check_cancel()
+        depths = self._dependency_depths()
         remaining = list(self._members)
         done: set[str] = set()
-        wave = 0
-        while remaining:
-            self._roll_autonomous_deadline()
-            if self.timed_out or time.monotonic() >= self.work_deadline:
-                self.timed_out = True
-                self.warnings.append(
-                    "The work budget ended before every dependency wave ran; the "
-                    "remaining agents were skipped.")
-                break
-            self._check_cancel()
-            ready = [member for member in remaining
-                     if all(dep in done for dep in member.depends_on)]
-            if not ready:
-                for member in remaining:
-                    member.depends_on = []
-                self.warnings.append(
-                    "Work could not be ordered by dependencies; the remaining agents ran in "
-                    "parallel.")
-                ready = list(remaining)
-            wave += 1
-            if wave > 1 or any(member.depends_on for member in ready):
-                self._emit("swarm_leader", swarm=self.id, phase="work", wave=wave,
-                           message=(f"Work wave {wave}: {len(ready)} agent(s) "
+        errors: list[BaseException] = []
+        announced: set[int] = set()
+        announce_lock = threading.Lock()
+        condition = threading.Condition()
+        running = 0
+        active = max(1, min(len(remaining), self._max_workers))
+        began = False
+        aborted = False
+        work_deadline_hit = False
+        finished = threading.Event()
+
+        def pick_ready() -> SwarmMember | None:
+            """Return the first member whose dependencies finished; caller locks."""
+            for item in remaining:
+                if all(dep in done for dep in item.depends_on):
+                    remaining.remove(item)
+                    return item
+            return None
+
+        def announce(member: SwarmMember) -> None:
+            depth = depths.get(member.id, 1)
+            with announce_lock:
+                if depth in announced:
+                    return
+                announced.add(depth)
+            width = sum(1 for item in self._members
+                        if depths.get(item.id, 1) == depth)
+            self._note_batch(width)
+            self._emit("swarm_round", swarm=self.id, round=self.round, phase="work",
+                       message=f"Work phase: {width} agent(s)")
+            if depth > 1:
+                self._emit("swarm_leader", swarm=self.id, phase="work", wave=depth,
+                           message=(f"Work wave {depth}: {width} agent(s) "
                                     "after their dependencies finished"))
-            self._run_phase("work", ready)
-            done.update(member.id for member in ready)
-            remaining = [member for member in remaining if member not in ready]
+
+        def consume() -> None:
+            nonlocal active, running, began, work_deadline_hit
+            try:
+                while True:
+                    member = None
+                    with condition:
+                        while member is None:
+                            if aborted:
+                                return
+                            if time.monotonic() >= self.work_deadline:
+                                if self._roll_autonomous_deadline():
+                                    continue
+                                if remaining:
+                                    if not work_deadline_hit:
+                                        work_deadline_hit = True
+                                        self.timed_out = True
+                                        self.warnings.append(
+                                            "The work budget ended before every dependency "
+                                            "wave ran; the remaining agents were skipped.")
+                                    return
+                                if running == 0:
+                                    return
+                                condition.wait(timeout=max(
+                                    0.01, self.work_deadline - time.monotonic()))
+                                continue
+                            member = pick_ready()
+                            if member is not None:
+                                break
+                            if not remaining and running == 0:
+                                return
+                            if not remaining:
+                                condition.wait(timeout=max(
+                                    0.01, self.work_deadline - time.monotonic()))
+                                continue
+                            if running == 0:
+                                # A malformed dependency graph could not be ordered:
+                                # drop the edges and run everything left together.
+                                for item in remaining:
+                                    item.depends_on = []
+                                self.warnings.append(
+                                    "Work could not be ordered by dependencies; the "
+                                    "remaining agents ran in parallel.")
+                                continue
+                            condition.wait(timeout=max(
+                                0.01, self.work_deadline - time.monotonic()))
+                        running += 1
+                        began = True
+                    announce(member)
+                    control_failure = False
+                    try:
+                        self._run_member_guarded(member, "work")
+                    except (SwarmCancelled, SwarmTimeout) as failure:
+                        control_failure = True
+                        with condition:
+                            errors.append(failure)
+                        return
+                    except Exception as failure:  # noqa: BLE001 - reported to the caller
+                        with condition:
+                            errors.append(failure)
+                    finally:
+                        with condition:
+                            if not control_failure:
+                                done.add(member.id)
+                            running -= 1
+                            condition.notify_all()
+            finally:
+                with condition:
+                    active -= 1
+                    if active == 0:
+                        finished.set()
+
+        threads = [threading.Thread(target=consume, name=f"{self.id}-work-{index}",
+                                    daemon=True) for index in range(active)]
+        for thread in threads:
+            try:
+                thread.start()
+            except RuntimeError:
+                with condition:
+                    active -= 1
+                    if active == 0:
+                        finished.set()
+                raise
+        try:
+            while not finished.is_set():
+                if self._is_cancelled():
+                    with condition:
+                        aborted = True
+                        condition.notify_all()
+                    finished.wait(timeout=0.05)
+                    raise SwarmCancelled()
+                if time.monotonic() > self.deadline and began:
+                    if self._roll_autonomous_deadline(hard=True):
+                        continue
+                    with condition:
+                        aborted = True
+                        condition.notify_all()
+                    finished.wait(timeout=0.05)
+                    raise SwarmTimeout("Swarm time budget exhausted")
+                finished.wait(timeout=0.1)
+        except SwarmTimeout:
+            self.timed_out = True
+            self.warnings.append(
+                "The time budget ended while agents were still working; the swarm "
+                "continues with the results it has.")
+            return
+        if any(isinstance(item, SwarmCancelled) for item in errors):
+            raise SwarmCancelled()
+        if any(isinstance(item, SwarmTimeout) for item in errors):
+            self.timed_out = True
+            self.warnings.append(
+                "The time budget ended while agents were still working; the swarm "
+                "continues with the results it has.")
+        elif self.timed_out and not work_deadline_hit:
+            self.warnings.append(
+                "The time budget ended while agents were still working; the swarm "
+                "continues with the results it has.")
 
     # -- work, review, revise --------------------------------------------
     def _run_phase(self, phase: str, members: list[SwarmMember] | None = None,
@@ -2973,36 +3368,10 @@ class SwarmCoordinator:
         self._emit("swarm_round", swarm=self.id, round=self.round, phase=phase,
                    message=f"{phase.title()} phase: {len(selected)} agent(s)")
         errors: list[BaseException] = []
+        self._note_batch(len(selected))
 
         def worker(member: SwarmMember) -> None:
-            try:
-                self._run_member(member, phase, (feedback or {}).get(member.id, []))
-            except (SwarmCancelled, SwarmTimeout):
-                raise
-            except Exception as failure:  # noqa: BLE001 - one member must not fail the swarm
-                member.status = "failed"
-                member.error = str(failure) or type(failure).__name__
-                member.ended = time.time()
-                self._context_pool.release(member.id)
-                member.context_granted = 0
-                # This worker never reached _finish_member, so the mission would
-                # otherwise keep its intent and owned steps active forever.
-                self._mark_intent(member, "blocked")
-                self._record_hint(member.id, member.error, parent=member.intent_id,
-                                  status="blocked")
-                if self._todos.mark_owner(member.id, "blocked"):
-                    self._timeline.record(
-                        "todo", f"{member.label} failed: {member.error}",
-                        actor=member.id, ref=member.id, round_no=self.round)
-                self._emit_mission(f"{member.label} failed", debounce=True)
-                self._emit("swarm_agent_end", swarm=self.id, agent=member.id,
-                           label=member.label, lead=member.lead,
-                           ok=False, error=member.error,
-                           elapsed=round((member.ended or time.time()) - (member.started or time.time()), 2),
-                           round=self.round, phase=phase,
-                           tool_calls=member.tool_calls, tool_failures=member.tool_failures,
-                           tool_retries=member.tool_retries,
-                           message=f"{member.label} failed")
+            self._run_member_guarded(member, phase, (feedback or {}).get(member.id, []))
 
         try:
             errors = self._run_workers(selected, worker, "member")
@@ -3026,7 +3395,44 @@ class SwarmCoordinator:
                 "The time budget ended while agents were still working; the swarm "
                 "continues with the results it has.")
 
-    def _run_workers(self, items, worker, name: str) -> list[BaseException]:
+    def _run_member_guarded(self, member: SwarmMember, phase: str,
+                            feedback: list[dict] | None = None) -> None:
+        """Run one member phase; a plain failure fails only that member."""
+        try:
+            self._run_member(member, phase, feedback or [])
+        except (SwarmCancelled, SwarmTimeout):
+            raise
+        except Exception as failure:  # noqa: BLE001 - one member must not fail the swarm
+            self._fail_member(member, phase, failure)
+
+    def _fail_member(self, member: SwarmMember, phase: str, failure: Exception) -> None:
+        """Mark one member failed and close the mission state it owns."""
+        member.status = "failed"
+        member.error = str(failure) or type(failure).__name__
+        member.ended = time.time()
+        self._context_pool.release(member.id)
+        member.context_granted = 0
+        # This worker never reached _finish_member, so the mission would
+        # otherwise keep its intent and owned steps active forever.
+        self._mark_intent(member, "blocked")
+        self._record_hint(member.id, member.error, parent=member.intent_id,
+                          status="blocked")
+        if self._todos.mark_owner(member.id, "blocked"):
+            self._timeline.record(
+                "todo", f"{member.label} failed: {member.error}",
+                actor=member.id, ref=member.id, round_no=self.round)
+        self._emit_mission(f"{member.label} failed", debounce=True)
+        self._emit("swarm_agent_end", swarm=self.id, agent=member.id,
+                   label=member.label, lead=member.lead,
+                   ok=False, error=member.error,
+                   elapsed=round((member.ended or time.time()) - (member.started or time.time()), 2),
+                   round=self.round, phase=phase,
+                   tool_calls=member.tool_calls, tool_failures=member.tool_failures,
+                   tool_retries=member.tool_retries,
+                   message=f"{member.label} failed")
+
+    def _run_workers(self, items, worker, name: str,
+                     extra_workers: int = 0) -> list[BaseException]:
         """Run ``worker(item)`` on daemon threads and collect their exceptions."""
         queue_items = deque(items)
         if not queue_items:
@@ -3059,7 +3465,8 @@ class SwarmCoordinator:
                     if active == 0:
                         finished.set()
 
-        count = max(1, min(len(queue_items), self._max_workers))
+        count = max(1, min(len(queue_items),
+                           self._max_workers + max(0, int(extra_workers))))
         active = count
         finished = threading.Event()
         threads = [threading.Thread(target=consume, name=f"{self.id}-{name}-{index}",
@@ -3535,7 +3942,7 @@ class SwarmCoordinator:
         operations: list[dict] = []
         raw = action.get("actions")
         if isinstance(raw, list):
-            for item in raw[:12]:
+            for item in raw[:MAX_TURN_CALLS]:
                 if not isinstance(item, dict):
                     continue
                 kind = str(item.get("type") or item.get("action") or "").lower()
@@ -3594,7 +4001,7 @@ class SwarmCoordinator:
         if isinstance(calls, dict):
             calls = [calls]
         if isinstance(calls, list) and calls:
-            for call in calls[:8]:
+            for call in calls[:MAX_TURN_CALLS]:
                 if not isinstance(call, dict):
                     continue
                 function = (call.get("function")
@@ -4144,7 +4551,8 @@ class SwarmCoordinator:
             return json.dumps(self._context_status(member), ensure_ascii=False)
         if action in {"release", "free"}:
             released = self._context_pool.release(member.id)
-            member.context_granted = 0
+            with self._member_lock(member):
+                member.context_granted = 0
             pool = self._context_pool.snapshot()
             self._emit("swarm_context", swarm=self.id, agent=member.id, action="release",
                        released=released, round=self.round, phase=member.phase,
@@ -4186,7 +4594,8 @@ class SwarmCoordinator:
         granted = self._context_pool.grant(member.id, wanted)
         if not granted:
             return
-        member.context_granted = self._context_pool.used(member.id)
+        with self._member_lock(member):
+            member.context_granted = self._context_pool.used(member.id)
         self._emit("swarm_context", swarm=self.id, agent=member.id, action="grant",
                    granted=granted, round=self.round, phase=phase or member.phase,
                    context=self._context_pool.snapshot(),
@@ -4215,7 +4624,8 @@ class SwarmCoordinator:
         requested = max(1, min(requested, self.limits.max_context_item_chars,
                                length - offset))
         granted = self._context_pool.grant(member.id, requested)
-        member.context_granted = self._context_pool.used(member.id)
+        with self._member_lock(member):
+            member.context_granted = self._context_pool.used(member.id)
         pool = self._context_pool.snapshot()
         if granted <= 0:
             held = int(pool["agents"].get(member.id, 0))
@@ -4468,19 +4878,67 @@ class SwarmCoordinator:
             # invalidate a sibling file's entry too, which is safe and cheap.
             TOOL_HOT_CACHE.invalidate(self._hot_scope + "\x1f")
 
+    def _path_lock(self, path: str) -> threading.Lock:
+        with self._path_locks_guard:
+            lock = self._path_locks.get(path)
+            if lock is None:
+                lock = threading.Lock()
+                self._path_locks[path] = lock
+            return lock
+
     def _write_lock_for(self, tool_id: str, arguments: dict):
         """One lock per target file; shell commands keep the global write lock."""
-        if tool_id in {"file.write", "file.edit", "file.delete"} \
-                and isinstance(arguments, dict):
-            path = _relative_target(arguments.get("path"))
-            if path and path != "../":
-                with self._path_locks_guard:
-                    lock = self._path_locks.get(path)
-                    if lock is None:
-                        lock = threading.Lock()
-                        self._path_locks[path] = lock
-                    return lock
+        if isinstance(arguments, dict):
+            targets = tool_write_targets(tool_id, arguments)
+            if len(targets) == 1:
+                path = _relative_target(targets[0])
+                if path and path != "../":
+                    return self._path_lock(path)
+            if tool_id in {"file.write", "file.edit", "file.delete"}:
+                path = _relative_target(arguments.get("path"))
+                if path and path != "../":
+                    return self._path_lock(path)
         return self._write_lock
+
+    @contextmanager
+    def _write_guard(self, tool_id: str, arguments: dict):
+        """Serialise writes that share a target; a shell command excludes all."""
+        paths = (tool_write_targets(tool_id, arguments)
+                 if isinstance(arguments, dict) else [])
+        locks = [self._path_lock(path) for path in sorted(set(paths))
+                 if path and path != "../"]
+        if locks:
+            # Reader/writer gate: disjoint file writes run together, while a
+            # shell command (which can touch any file) waits for all of them.
+            with self._write_condition:
+                while self._write_writer or self._write_waiting:
+                    self._write_condition.wait()
+                self._write_readers += 1
+            try:
+                with ExitStack() as stack:
+                    for lock in locks:
+                        stack.enter_context(lock)
+                    yield
+            finally:
+                with self._write_condition:
+                    self._write_readers -= 1
+                    self._write_condition.notify_all()
+            return
+        with self._write_condition:
+            self._write_waiting += 1
+            try:
+                while self._write_writer or self._write_readers:
+                    self._write_condition.wait()
+                self._write_writer = True
+            finally:
+                self._write_waiting -= 1
+        try:
+            with self._write_lock:
+                yield
+        finally:
+            with self._write_condition:
+                self._write_writer = False
+                self._write_condition.notify_all()
 
     def _is_write_operation(self, operation: dict) -> bool:
         tool_id = str(operation.get("tool") or operation.get("name") or "")
@@ -4506,13 +4964,20 @@ class SwarmCoordinator:
                 self._evidence.move_to_end(anchor)
             while len(self._evidence) > 160:
                 self._evidence.popitem(last=False)
+            self._evidence_revision += 1
+            self._evidence_cache = None
 
     def _evidence_lines(self, limit: int = 18, chars: int = 900) -> str:
         with self._evidence_lock:
+            if not self._evidence:
+                return ""
+            cached = self._evidence_cache
+            if cached is not None and cached[:3] == (self._evidence_revision, limit, chars):
+                return cached[3]
             rows = sorted(self._evidence.items(), key=lambda item: (-item[1], item[0]))
-        if not rows:
-            return ""
-        return " | ".join(anchor for anchor, _count in rows[:limit])[:chars]
+            result = " | ".join(anchor for anchor, _count in rows[:limit])[:chars]
+            self._evidence_cache = (self._evidence_revision, limit, chars, result)
+            return result
 
     def _record_compression(self, raw: int, compact: int, episode: bool = False) -> None:
         with self._compression_lock:
@@ -4520,6 +4985,25 @@ class SwarmCoordinator:
             self._compression["compact_chars"] += max(0, int(compact))
             if episode:
                 self._compression["episodes"] += 1
+
+    def _member_lock(self, member: SwarmMember) -> threading.Lock:
+        """Return the per-member state lock used by parallel review turns."""
+        with self._member_locks_guard:
+            lock = self._member_locks.get(member.id)
+            if lock is None:
+                lock = threading.Lock()
+                self._member_locks[member.id] = lock
+            return lock
+
+    def _note_batch(self, size: int) -> None:
+        """Record one parallel provider-call batch for the cache snapshot."""
+        width = max(0, int(size))
+        if width < 2:
+            return
+        with self._batch_lock:
+            self._batch_stats["waves"] += 1
+            if width > self._batch_stats["max_wave"]:
+                self._batch_stats["max_wave"] = width
 
     def _cache_stats(self) -> dict:
         prompt = _int_value(self.usage.get("prompt_tokens"), 0)
@@ -4548,6 +5032,12 @@ class SwarmCoordinator:
         with self._hot_stats_lock:
             stats["reuse_hits"] = self._hot_stats["hits"]
             stats["reuse_saved_seconds"] = round(self._hot_stats["saved_seconds"], 3)
+        with self._batch_lock:
+            batch = dict(self._batch_stats)
+        stats["model_calls"] = batch["calls"]
+        stats["model_peak_concurrency"] = batch["peak"]
+        stats["parallel_batches"] = batch["waves"]
+        stats["largest_batch"] = batch["max_wave"]
         hot_tools = TOOL_HOT_CACHE.stats()
         stats["reuse_entries"] = hot_tools["entries"]
         stats["reuse_stores"] = hot_tools["stores"]
@@ -4564,10 +5054,11 @@ class SwarmCoordinator:
     def _member_tool(self, member: SwarmMember, operation: dict,
                      duplicate_counts: dict[str, int], iteration: int) -> str:
         self._roll_autonomous_deadline()
+        budget_message = ("The work budget is over; do not call more tools. Report the findings "
+                          "you already have.")
         if time.monotonic() >= self.work_deadline:
             self.timed_out = True
-            return ("The work budget is over; do not call more tools. Report the findings "
-                    "you already have.")
+            return budget_message
         tool_id = str(operation.get("tool") or operation.get("name") or "").strip()
         arguments = operation.get("input", operation.get("arguments", operation.get("args", {})))
         if isinstance(arguments, str):
@@ -4673,6 +5164,15 @@ class SwarmCoordinator:
                 cached, cache_event, cache_leader = self._tool_cache_begin(cache_key)
                 if cached is None and not cache_leader:
                     cached = self._tool_cache_wait(cache_key, cache_event)
+        if cached is None and time.monotonic() >= self.work_deadline:
+            self.timed_out = True
+            if cache_leader:
+                self._tool_cache_finish(
+                    cache_key, cache_event, encoded=None, elapsed=0.0, ok=False,
+                    tool_id=tool_id, revision=cache_revision, tool_type=tool_type,
+                )
+                cache_leader = False
+            return budget_message
 
         attempts = 0
         observation: dict | object = {}
@@ -4689,6 +5189,10 @@ class SwarmCoordinator:
             started = time.monotonic()
             try:
                 while True:
+                    if time.monotonic() >= self.work_deadline:
+                        self.timed_out = True
+                        observation, ok = {"error": budget_message}, False
+                        break
                     attempts += 1
                     if self.executor is None:
                         observation, ok = {"error": "This swarm has no tool executor."}, False
@@ -4701,9 +5205,12 @@ class SwarmCoordinator:
                         else:
                             try:
                                 self._check_cancel()
-                                if tool_id in WRITE_TOOLS or tool_type in WRITE_TOOLS:
-                                    lock = self._write_lock_for(tool_type or tool_id, arguments)
-                                    with lock:
+                                if time.monotonic() >= self.work_deadline:
+                                    self.timed_out = True
+                                    observation, ok = {"error": budget_message}, False
+                                elif (tool_id in WRITE_TOOLS
+                                      or tool_type in WRITE_TOOLS):
+                                    with self._write_guard(tool_type or tool_id, arguments):
                                         observation, ok = self.executor(
                                             member.to_dict(), tool_id, arguments)
                                 else:
@@ -4724,7 +5231,8 @@ class SwarmCoordinator:
                              if isinstance(observation, dict) else observation)
                     if not retryable_tool_failure(error):
                         break
-                    if time.monotonic() >= self.deadline - 0.5:
+                    if time.monotonic() >= self.work_deadline:
+                        self.timed_out = True
                         break
                     with self._tool_stats_lock:
                         member.tool_retries += 1
@@ -4800,7 +5308,8 @@ class SwarmCoordinator:
                 member.id, tool_id, arguments, bounded, ok=ok, phase=member.phase,
                 round_no=self.round, step=iteration, cached=cache_hit,
                 intent=member.intent_id, inputs_json=arguments_json)
-            member.trace_count += 1
+            with self._member_lock(member):
+                member.trace_count += 1
             self._record_tool_anchors(member, tool_id, arguments, bounded)
         except Exception:  # noqa: BLE001 - the mission ledger must never stop a tool
             pass
@@ -4826,7 +5335,6 @@ class SwarmCoordinator:
         """Tie a member's intent to the files and tools its steps touched."""
         if not member.intent_id:
             return
-        self._graph.anchor(member.intent_id, f"tool:{tool_id}")
         refs: list[str] = []
 
         def collect(value, depth: int = 0) -> None:
@@ -4853,8 +5361,9 @@ class SwarmCoordinator:
             for key in ("path", "files", "changed_files", "matches", "results"):
                 if key in observation:
                     collect(observation[key])
-        for ref in dict.fromkeys(refs):
-            self._graph.anchor(member.intent_id, f"path:{ref}")
+        anchors = [f"tool:{tool_id}"]
+        anchors.extend(f"path:{ref}" for ref in dict.fromkeys(refs))
+        self._graph.anchor_many(member.intent_id, anchors)
 
     def _member_review(self, member: SwarmMember, operation: dict, phase: str) -> str:
         if phase != "review":
@@ -5017,7 +5526,8 @@ class SwarmCoordinator:
                     "todo", f"{member.label} {'finished' if ok else 'blocked'}",
                     actor=member.id, ref=member.id, round_no=self.round)
                 self._emit_mission(
-                    f"{member.label} {'finished' if ok else 'blocked'}")
+                    f"{member.label} {'finished' if ok else 'blocked'}",
+                    debounce=len(self._members) > 8)
         self._emit("swarm_agent_end", swarm=self.id, agent=member.id, label=member.label,
                    lead=member.lead,
                    ok=ok, status=member.status,
@@ -5052,15 +5562,20 @@ class SwarmCoordinator:
                    message=f"{member.label}'s result is shared on the blackboard")
 
     # -- feedback loop ---------------------------------------------------
-    def _review_round(self, round_no: int) -> bool:
+    def _review_members(self) -> list[SwarmMember]:
+        """Members with finished work that can be reviewed this round."""
+        return [member for member in self._members
+                if member.status == "done" and member.output]
+
+    def _review_round(self, round_no: int,
+                      assignment_outcome: dict | None = None) -> bool:
         if self.limits.max_reviews <= 0:
             return False
         if time.monotonic() >= self.work_deadline:
             self.timed_out = True
             self.warnings.append("The work budget ended before peer review; reviews were skipped.")
             return False
-        members = [member for member in self._members
-                   if member.status == "done" and member.output]
+        members = self._review_members()
         if len(members) < 2:
             return False
         self.round = round_no
@@ -5069,7 +5584,8 @@ class SwarmCoordinator:
         self._emit("swarm_leader", swarm=self.id, phase="review",
                    message="Leader is assigning peer reviews")
         try:
-            assignments = self._assign_reviews(members, round_no)
+            assignments = self._assign_reviews(members, round_no,
+                                               outcome=assignment_outcome)
         except SwarmTimeout:
             self.timed_out = True
             self.warnings.append(
@@ -5080,38 +5596,93 @@ class SwarmCoordinator:
         self._emit("swarm_round", swarm=self.id, round=round_no, phase="review",
                    reviews=len(assignments),
                    message=f"Feedback round {round_no}: {len(assignments)} review(s)")
-        by_reviewer: dict[str, list[dict]] = {}
+        reviewers: list[SwarmMember] = []
+        seen_reviewers: set[str] = set()
+        items: list[tuple[SwarmMember, SwarmMember, dict]] = []
         for assignment in assignments:
-            by_reviewer.setdefault(assignment["reviewer"], []).append(assignment)
+            reviewer = self._by_id.get(assignment["reviewer"])
+            target = self._by_id.get(assignment["target"])
+            if reviewer is None or target is None:
+                continue
+            if reviewer.id not in seen_reviewers:
+                seen_reviewers.add(reviewer.id)
+                reviewers.append(reviewer)
+                self._renew_context(reviewer, "review")
+            reviewer.started = reviewer.started or time.time()
+            items.append((reviewer, target, assignment))
+        if not items:
+            return False
+        self._note_batch(len(items))
+        state_lock = threading.Lock()
+        review_failed: dict[str, bool] = {}
+        review_errors: dict[str, str] = {}
+        started_reviewers: set[str] = set()
+        active_reviews: dict[str, int] = {}
 
         def worker(item) -> None:
-            reviewer, tasks = item
-            reviewer.started = reviewer.started or time.time()
-            review_ok = True
+            reviewer, target, assignment = item
+            with state_lock:
+                started_reviewers.add(reviewer.id)
+                active_reviews[reviewer.id] = active_reviews.get(reviewer.id, 0) + 1
             try:
-                for assignment in tasks:
-                    target = self._by_id.get(assignment["target"])
-                    if target is None:
-                        continue
-                    reviewer.phase = "review"
-                    reviewer.status = "reviewing"
-                    try:
-                        self._run_member_review_only(reviewer, target, assignment, round_no)
-                    except (SwarmCancelled, SwarmTimeout):
-                        raise
-                    except Exception as failure:  # noqa: BLE001 - keep other assignments
-                        review_ok = False
-                        reviewer.error = str(failure) or type(failure).__name__
-                        self.warnings.append(f"{reviewer.id}'s review failed for "
-                                             f"{target.id}: {reviewer.error}")
-            except (SwarmCancelled, SwarmTimeout):
-                review_ok = False
-                raise
-            except Exception as failure:  # noqa: BLE001 - a failed review is data
-                review_ok = False
-                reviewer.error = str(failure) or type(failure).__name__
-                self.warnings.append(f"{reviewer.id}'s review failed: {reviewer.error}")
+                try:
+                    self._run_member_review_only(
+                        reviewer, target, assignment, round_no, renew=False)
+                except (SwarmCancelled, SwarmTimeout) as failure:
+                    error = str(failure) or type(failure).__name__
+                    with state_lock:
+                        review_failed[reviewer.id] = True
+                        review_errors.setdefault(reviewer.id, error)
+                    raise
+                except Exception as failure:  # noqa: BLE001 - keep other assignments
+                    error = str(failure) or type(failure).__name__
+                    with state_lock:
+                        review_failed[reviewer.id] = True
+                        review_errors.setdefault(reviewer.id, error)
+                    self.warnings.append(f"{reviewer.id}'s review failed for "
+                                         f"{target.id}: {error}")
             finally:
+                with state_lock:
+                    left = active_reviews.get(reviewer.id, 1) - 1
+                    if left <= 0:
+                        active_reviews.pop(reviewer.id, None)
+                    else:
+                        active_reviews[reviewer.id] = left
+
+        try:
+            try:
+                errors = self._run_workers(items, worker, "review")
+            except SwarmTimeout:
+                self.timed_out = True
+                self.warnings.append(
+                    "The work budget ended during peer review; remaining reviews were skipped.")
+                return False
+            if any(isinstance(item, SwarmCancelled) for item in errors):
+                raise SwarmCancelled()
+            if any(isinstance(item, SwarmTimeout) for item in errors):
+                self.timed_out = True
+                self.warnings.append(
+                    "The work budget ended during peer review; remaining reviews were skipped.")
+                return False
+            return bool(self._round_reviews(round_no))
+        finally:
+            with state_lock:
+                started = set(started_reviewers)
+                failed = dict(review_failed)
+                errors_by_reviewer = dict(review_errors)
+                still_active = set(active_reviews)
+            for reviewer in reviewers:
+                if reviewer.id not in started:
+                    self._context_pool.release(reviewer.id)
+                    reviewer.context_granted = 0
+                    continue
+                review_ok = not failed.get(reviewer.id) and reviewer.id not in still_active
+                error = errors_by_reviewer.get(reviewer.id)
+                if not review_ok and not error:
+                    error = ("Review stopped at the time budget" if self.timed_out
+                             else "Review did not finish")
+                if error:
+                    reviewer.error = error
                 # A failed review must not erase work the member already delivered.
                 self._context_pool.release(reviewer.id)
                 reviewer.context_granted = 0
@@ -5125,63 +5696,68 @@ class SwarmCoordinator:
                            phase="review", round=round_no, score=reviewer.score,
                            message=f"{reviewer.label} finished reviewing")
 
-        items = [(reviewer, tasks) for reviewer_id, tasks in by_reviewer.items()
-                 if (reviewer := self._by_id.get(reviewer_id)) is not None]
-        try:
-            errors = self._run_workers(items, worker, "review")
-        except SwarmTimeout:
-            self.timed_out = True
-            self.warnings.append(
-                "The work budget ended during peer review; remaining reviews were skipped.")
-            return False
-        if any(isinstance(item, SwarmCancelled) for item in errors):
-            raise SwarmCancelled()
-        if any(isinstance(item, SwarmTimeout) for item in errors):
-            self.timed_out = True
-            self.warnings.append(
-                "The work budget ended during peer review; remaining reviews were skipped.")
-            return False
-        return bool(self._round_reviews(round_no))
+    def _review_assignment_prompt(self, members: list[SwarmMember],
+                                  round_no: int) -> list[dict]:
+        """Leader prompt that asks for focused peer-review assignments."""
+        budget = self._prompt_budget(None, self.leader_model, 1_500)
+        share = max(500, min(4_000, (budget - 4_000) // max(1, len(members))))
+        rows = "\n".join(
+            f"- {member.id} ({member.role}"
+            + (f", team lead {member.lead}" if member.lead else "")
+            + f"): score {member.score if member.score is not None else 'n/a'}; "
+            f"output: {member.output[:share]}" for member in members
+        )
+        return [
+            {"role": "system", "content": (
+                "You are the leader of a Mariana review swarm. Assign focused peer reviews. "
+                "Team leads (members named by another member's lead field) must review "
+                "their own subagents first; fill remaining slots with cross-team checks "
+                "that catch integration errors. "
+                "Reply with only one JSON object: "
+                '{"reviews": [{"reviewer": "<member id>", "target": "<other member id>", '
+                '"focus": "<what to verify>"}], "reason": "<short reason>"}. '
+                "Use no self-reviews, at most two reviewers per target, and at most "
+                f"{self.limits.max_reviews} assignments."
+            )},
+            {"role": "user", "content": (
+                f"Goal: {self.goal[:4_000]}\nFeedback round: {round_no}\nMembers:\n{rows}\n\n"
+                f"Operator notes:\n{self._operator_notes() or '(none)'}\n\n"
+                "Every target should receive at least one review. Prefer the member best "
+                "placed to catch errors, and ask for concrete verification."
+            )},
+        ]
 
-    def _assign_reviews(self, members: list[SwarmMember], round_no: int) -> list[dict]:
+    def _complete_review_assignment(self, members: list[SwarmMember],
+                                    round_no: int) -> tuple[str, dict]:
+        """One leader provider call that selects the peer reviews for a round."""
+        return self._complete(
+            self.leader_model,
+            self._review_assignment_prompt(members, round_no),
+            temperature=0.1, max_tokens=1_500, label="leader", phase="review-plan",
+            deadline=self.work_deadline)
+
+    def _assign_reviews(self, members: list[SwarmMember], round_no: int,
+                        outcome: dict | None = None) -> list[dict]:
         if not self.dry_run:
-            budget = self._prompt_budget(None, self.leader_model, 1_500)
-            share = max(500, min(4_000, (budget - 4_000) // max(1, len(members))))
-            rows = "\n".join(
-                f"- {member.id} ({member.role}"
-                + (f", team lead {member.lead}" if member.lead else "")
-                + f"): score {member.score if member.score is not None else 'n/a'}; "
-                f"output: {member.output[:share]}" for member in members
-            )
-            prompt = [
-                {"role": "system", "content": (
-                    "You are the leader of a Mariana review swarm. Assign focused peer reviews. "
-                    "Team leads (members named by another member's lead field) must review "
-                    "their own subagents first; fill remaining slots with cross-team checks "
-                    "that catch integration errors. "
-                    "Reply with only one JSON object: "
-                    '{"reviews": [{"reviewer": "<member id>", "target": "<other member id>", '
-                    '"focus": "<what to verify>"}], "reason": "<short reason>"}. '
-                    "Use no self-reviews, at most two reviewers per target, and at most "
-                    f"{self.limits.max_reviews} assignments."
-                )},
-                {"role": "user", "content": (
-                    f"Goal: {self.goal[:4_000]}\nFeedback round: {round_no}\nMembers:\n{rows}\n\n"
-                    f"Operator notes:\n{self._operator_notes() or '(none)'}\n\n"
-                    "Every target should receive at least one review. Prefer the member best "
-                    "placed to catch errors, and ask for concrete verification."
-                )},
-            ]
-            try:
-                reply, usage = self._complete(self.leader_model, prompt, temperature=0.1,
-                                              max_tokens=1_500, label="leader", phase="review-plan",
-                                              deadline=self.work_deadline)
-            except (SwarmCancelled, SwarmTimeout):
-                raise
-            except Exception as failure:  # noqa: BLE001 - a failed leader falls back to a ring
-                self.warnings.append(f"Leader review assignment failed: {failure}; using a ring.")
-                reply, usage = "", {}
-            self._add_usage(usage)
+            reply, usage = "", {}
+            if outcome is not None and outcome.get("timeout"):
+                raise SwarmTimeout("Swarm time budget exhausted")
+            if outcome is not None and outcome.get("error"):
+                self.warnings.append(
+                    f"Leader review assignment failed: {outcome['error']}; using a ring.")
+            elif outcome is not None:
+                reply = str(outcome.get("reply") or "")
+                usage = dict(outcome.get("usage") or {})
+            else:
+                try:
+                    reply, usage = self._complete_review_assignment(members, round_no)
+                except (SwarmCancelled, SwarmTimeout):
+                    raise
+                except Exception as failure:  # noqa: BLE001 - a failed leader falls back to a ring
+                    self.warnings.append(f"Leader review assignment failed: {failure}; using a ring.")
+                    reply, usage = "", {}
+            if not (outcome is not None and outcome.get("usage_accounted")):
+                self._add_usage(usage)
             action = _json_object(reply) if reply else None
             if action:
                 self.reason = _clean_text(action.get("reason") or self.reason, 400)
@@ -5315,12 +5891,14 @@ class SwarmCoordinator:
         return result
 
     def _run_member_review_only(self, reviewer: SwarmMember, target: SwarmMember,
-                                assignment: dict, round_no: int) -> None:
+                                assignment: dict, round_no: int,
+                                renew: bool = True) -> None:
         phase = "review"
         reviewer.started = reviewer.started or time.time()
         reviewer.phase = phase
         reviewer.status = "reviewing"
-        self._renew_context(reviewer, phase)
+        if renew:
+            self._renew_context(reviewer, phase)
         self._emit("swarm_agent_start", swarm=self.id, agent=reviewer.id,
                    label=reviewer.label, lead=reviewer.lead,
                    role=reviewer.role, task=reviewer.task,
@@ -5329,7 +5907,8 @@ class SwarmCoordinator:
         messages = self._review_messages(reviewer, target, assignment, round_no)
         for iteration in range(1, min(self.limits.max_steps, 3) + 1):
             self._check_cancel()
-            reviewer.steps += 1
+            with self._member_lock(reviewer):
+                reviewer.steps += 1
             self._emit("swarm_agent_step", swarm=self.id, agent=reviewer.id,
                        iteration=iteration, phase=phase, round=round_no,
                        message=f"{reviewer.label} reviews {target.label}")
@@ -5341,8 +5920,9 @@ class SwarmCoordinator:
                                           effort=self._turn_effort(phase, iteration),
                                           deadline=self.work_deadline, capture=capture)
             reviewer_reasoning = str(capture.get("reasoning") or "")
-            for key in reviewer.usage:
-                reviewer.usage[key] += _int_value(usage.get(key), 0)
+            with self._member_lock(reviewer):
+                for key in reviewer.usage:
+                    reviewer.usage[key] += _int_value(usage.get(key), 0)
             self._add_usage(usage)
             action = self._model_action(reply)
             if action is None:
@@ -5417,7 +5997,8 @@ class SwarmCoordinator:
 
     def _review_messages(self, reviewer: SwarmMember, target: SwarmMember,
                          assignment: dict, round_no: int) -> list[dict]:
-        inbox = self._channel.digest(reviewer.id, limit=6) if self.allow_ipc else "(messaging disabled)"
+        inbox = (self._channel.digest(reviewer.id, limit=IPC_PROMPT_MESSAGES)
+                 if self.allow_ipc else "(messaging disabled)")
         memory = (self._blackboard.recall(
             f"{self.goal} {target.task}", limit=14, value_chars=260,
             skip=RESULT_KEY_PREFIXES) if self.shared_memory else "(disabled)")
@@ -5623,13 +6204,19 @@ class SwarmCoordinator:
             return
         self._run_phase("revise", targets, feedback)
 
-    def _reflection_round(self, round_no: int) -> None:
+    def _reflection_round(self, round_no: int,
+                          prefetch: dict | None = None) -> None:
         """Looped thinking: each member critiques its own work before peer review.
 
         A member records a self-identified gap as a mission hint and, if it has not
         already reflected, asks itself once whether its output is complete against
         its plan and the success criteria.  This surfaces problems early so peers
         review a self-checked answer instead of a first draft.
+
+        All eligible members self-check in one parallel batch.  When a caller
+        supplies ``prefetch``, the leader's review-assignment call runs in the
+        same batch because it depends on finished work rather than reflection
+        hints, removing one full provider round-trip from every feedback round.
         """
         self.phase = "reflect"
         self.round = round_no
@@ -5637,10 +6224,56 @@ class SwarmCoordinator:
             return
         self._emit("swarm_round", swarm=self.id, round=round_no, phase="reflect",
                    message=f"Reflection: {len(self._members)} agent(s) self-check")
-        for member in self._members:
-            if member.status not in {"done", "failed"}:
-                continue
-            self._member_reflect(member, round_no)
+        eligible = [member for member in self._members
+                    if member.status == "done" and not member.reflected]
+        review_members: list[SwarmMember] = []
+        if prefetch is not None and not self.dry_run and self.limits.max_reviews > 0:
+            review_members = self._review_members()
+            if len(review_members) < 2:
+                review_members = []
+        items: list[tuple[str, object]] = [("reflect", member) for member in eligible]
+        if review_members:
+            items.append(("assign", review_members))
+        if not items:
+            self._emit_mission("Reflection round complete", debounce=True)
+            return
+        self._note_batch(len(items))
+        assignment_lock = threading.Lock()
+
+        def worker(item) -> None:
+            kind, payload = item
+            if kind == "reflect":
+                self._member_reflect(payload, round_no)
+                return
+            try:
+                reply, usage = self._complete_review_assignment(payload, round_no)
+            except SwarmCancelled:
+                raise
+            except SwarmTimeout:
+                outcome = {"timeout": True}
+            except Exception as failure:  # noqa: BLE001 - the ring fallback follows
+                outcome = {"error": str(failure) or type(failure).__name__}
+            else:
+                self._add_usage(usage)
+                outcome = {"reply": reply, "usage": usage, "usage_accounted": True}
+            with assignment_lock:
+                prefetch["review_assignment"] = outcome
+        try:
+            errors = self._run_workers(
+                items, worker, "reflect", extra_workers=1 if review_members else 0)
+        except SwarmCancelled:
+            raise
+        except SwarmTimeout:
+            self.timed_out = True
+            self.warnings.append(
+                "The time budget ended during reflection; the feedback round continues.")
+            return
+        if any(isinstance(item, SwarmCancelled) for item in errors):
+            raise SwarmCancelled()
+        if any(isinstance(item, SwarmTimeout) for item in errors):
+            self.timed_out = True
+            self.warnings.append(
+                "The time budget ended during reflection; the feedback round continues.")
         self._emit_mission("Reflection round complete", debounce=True)
 
     def _member_reflect(self, member: SwarmMember, round_no: int) -> None:
@@ -5743,6 +6376,7 @@ class SwarmCoordinator:
         self._emit("swarm_leader", swarm=self.id, phase="synthesis",
                    message=(f"Condensing {len(members)} agent reports into "
                             f"{len(groups)} parallel group summaries"))
+        self._note_batch(len(groups))
         rows = [""] * len(groups)
 
         def summarize(index: int, group: list[SwarmMember]) -> None:
@@ -6212,9 +6846,66 @@ class SwarmCoordinator:
             )},
         ]
 
+    def _peer_meta(self, member: SwarmMember) -> tuple[str, str]:
+        """Fingerprint and lowered output, cached by string identity."""
+        output = member.output
+        cached = self._peer_output_cache.get(member.id)
+        if cached is not None and cached[0] is output:
+            return cached[1], cached[2]
+        fingerprint = output[:2_000]
+        lowered = output.lower()
+        self._peer_output_cache[member.id] = (output, fingerprint, lowered)
+        return fingerprint, lowered
+
+    def _peer_anchors(self, member: SwarmMember) -> list[str]:
+        """Evidence anchors for a member output, cached by string identity."""
+        output = member.output
+        cached = self._peer_anchor_cache.get(member.id)
+        if cached is not None and cached[0] is output:
+            return cached[1]
+        anchors = extract_anchors(output, limit=16)
+        self._peer_anchor_cache[member.id] = (output, anchors)
+        return anchors
+
+    def _peer_words(self, member: SwarmMember) -> tuple[str, ...]:
+        """Ranking terms for one member's task, stable across turns."""
+        key = (member.id, member.task, member.role)
+        cached = self._peer_words_cache.get(key)
+        if cached is not None:
+            return cached
+        task = f"{member.task} {member.role}".lower()
+        words = tuple(sorted(
+            {word for word in _WORD_SPLIT.split(task) if len(word) >= 3},
+            key=len, reverse=True)[:16])
+        self._peer_words_cache[key] = words
+        return words
+
+    def _peer_score(self, member: SwarmMember, other: SwarmMember) -> int:
+        """Relevance score for one peer output against a member's task.
+
+        ``_peer_updates`` rescans all unseen peers on every tool observation;
+        caching the score by output identity and task term tuple makes that a
+        dictionary lookup instead of thousands of substring counts.
+        """
+        output = other.output
+        words = self._peer_words(member)
+        key = (member.id, other.id)
+        cached = self._peer_score_cache.get(key)
+        if cached is not None and cached[0] is output and cached[1] is words:
+            return cached[2]
+        if words:
+            _fingerprint, lowered = self._peer_meta(other)
+            count = lowered.count
+            score = sum(count(word) for word in words)
+        else:
+            score = 0
+        self._peer_score_cache[key] = (output, words, score)
+        return score
+
     def _member_messages(self, member: SwarmMember, phase: str,
                          feedback: list[dict]) -> list[dict]:
-        inbox = self._channel.digest(member.id, limit=6) if self.allow_ipc else "(messaging disabled)"
+        inbox = (self._channel.digest(member.id, limit=IPC_PROMPT_MESSAGES)
+                 if self.allow_ipc else "(messaging disabled)")
         epoch = self._blackboard.epoch if self.shared_memory else 0
         has_survey = bool(self.read_survey and any(
             tool in member.tools for tool in ("file.read", "file.inspect")))
@@ -6279,9 +6970,9 @@ class SwarmCoordinator:
             '{"tool": "file.read", "input": {"path": "src/main.py"}}; never wrap them in '
             "another input or arguments object. Native tool calls pass those keys directly "
             "as arguments. Required keys are marked (required) in the tool list.",
-            "Batch independent tool calls in one turn with the calls form: one turn is one "
-            "step, so batching leaves more rounds for the actual research. Stop as soon as "
-            "the observations answer the task.",
+            "Batch independent tool calls in one turn with the calls form (up to "
+            f"{MAX_TURN_CALLS} calls): one turn is one step, so batching leaves more rounds "
+            "for the actual research. Stop as soon as the observations answer the task.",
             "Before your final answer, write any required hand-off file or blackboard note; "
             "the tool-free wrap-up cannot call tools.",
             "For multi-step work, send a plan action first and mark exactly one step active. "
@@ -6361,6 +7052,7 @@ class SwarmCoordinator:
         if system_text is None:
             system_text = self._cap_prompt("\n".join(system), member)
             self._system_cache[member.id] = system_text
+            self._tailed_system_cache[system_text] = system_tail(system_text)
         task = f"Goal: {self.goal}\nYour task: {member.task}\nPhase: {phase}."
         if pipeline_prior:
             task += "\n\nPrevious stages to build on:\n" + "\n\n".join(
@@ -6495,29 +7187,25 @@ class SwarmCoordinator:
         """Ranked peer-result rows: the member and its formatted digest line."""
         limit = max(1, int(limit))
         excluded = {str(item) for item in exclude or ()}
-        task = f"{member.task} {member.role}".lower()
-        words = sorted({word for word in _WORD_SPLIT.split(task) if len(word) >= 3},
-                       key=len, reverse=True)[:16]
-        rows: list[tuple[int, int, SwarmMember, str]] = []
+        rows: list[tuple[int, int, SwarmMember]] = []
         seen: set[str] = set()
         for index, other in enumerate(self._members):
             if other.id == member.id or other.id in excluded or not other.output:
                 continue
-            fingerprint = other.output[:2_000]
+            fingerprint, _lowered = self._peer_meta(other)
             if fingerprint in seen:
                 continue
             seen.add(fingerprint)
-            lowered = other.output.lower()
-            score = sum(lowered.count(word) for word in words)
-            rows.append((score, index, other, other.output))
+            rows.append((self._peer_score(member, other), index, other))
         rows.sort(key=lambda row: (-row[0], row[1]))
         entries: list[tuple[SwarmMember, str]] = []
-        for _score, _index, other, body in rows[:limit]:
+        for _score, _index, other in rows[:limit]:
             full = f" (full text: {other.result_handle})" if other.result_handle else ""
+            anchors = self._peer_anchors(other) if len(other.output) > chars else None
             line = (
                 f"- {other.label} ({other.id}, {other.role}, v{other.version}, "
                 f"score {other.score if other.score is not None else 'n/a'}): "
-                f"{compress_text(body, chars, member.task)}{full}")
+                f"{compress_text(other.output, chars, member.task, anchors=anchors)}{full}")
             entries.append((other, line))
         return entries
 
@@ -6551,22 +7239,18 @@ class SwarmCoordinator:
             candidates.append((other, index))
         if not candidates:
             return ""
-        task = f"{member.task} {member.role}".lower()
-        words = sorted({word for word in _WORD_SPLIT.split(task) if len(word) >= 3},
-                       key=len, reverse=True)[:16]
         rows = []
         for other, index in candidates:
-            lowered = other.output.lower()
-            score = sum(lowered.count(word) for word in words)
-            rows.append((score, index, other))
+            rows.append((self._peer_score(member, other), index, other))
         rows.sort(key=lambda row: (-row[0], row[1]))
         lines = []
         for _score, _index, other in rows[:max(1, int(limit))]:
             member.peer_seen[other.id] = other.version
             full = f" (full text: {other.result_handle})" if other.result_handle else ""
+            anchors = self._peer_anchors(other) if len(other.output) > chars else None
             lines.append(
                 f"- {other.label} ({other.id}, v{other.version}): "
-                f"{compress_text(other.output, chars, member.task)}{full}")
+                f"{compress_text(other.output, chars, member.task, anchors=anchors)}{full}")
         return "\n".join(lines)
 
     def _context_lines(self, member: SwarmMember) -> str:
@@ -6574,11 +7258,10 @@ class SwarmCoordinator:
         if not self._context_enabled:
             return ("Dynamic context is disabled for this swarm; work from the tool results, "
                     "messages and blackboard digest in this prompt.")
-        pool = self._context_pool.snapshot()
-        held = int(pool["agents"].get(member.id, 0))
+        held, free, capacity = self._context_pool.report(member.id)
         lines = [
-            f"Context pool: you hold {held:,} extra characters; {pool['free']:,} of "
-            f"{pool['capacity']:,} are free for this swarm.",
+            f"Context pool: you hold {held:,} extra characters; {free:,} of "
+            f"{capacity:,} are free for this swarm.",
             "A result, peer summary or memory digest may be shortened. Never guess the "
             "missing part: request it and read the reply. Extra context is granted while "
             "the pool has space, and a request can read any slice:",
@@ -6695,14 +7378,14 @@ class SwarmCoordinator:
                 blocks.append("Evidence anchors from these results:\n" + anchors)
             self._record_compression(
                 raw_total, sum(len(piece) for piece in pieces) + (len(anchors) if anchors else 0))
-        held = self._context_pool.used(member.id)
+        held, free, _capacity = self._context_pool.report(member.id)
         if held:
             blocks.append(
                 f"Context pool: you hold {held:,} extra characters and "
-                f"{self._context_pool.free():,} remain free. Request another slice with a "
+                f"{free:,} remain free. Request another slice with a "
                 "context get, or release the grant when you are done with it.")
         if self.allow_ipc:
-            digest = self._channel.digest(member.id, limit=6)
+            digest = self._channel.digest(member.id, limit=IPC_OBSERVATION_MESSAGES)
             if digest != "(no unread messages)":
                 blocks.append("New messages:\n" + digest)
         if len(self._members) > 1:
@@ -6881,6 +7564,10 @@ class SwarmCoordinator:
         that ignores its socket timeout therefore cannot hold the coordinator
         past the run budget, while normal calls pay no thread creation.
         """
+        if self._is_cancelled():
+            raise SwarmCancelled("Swarm cancelled")
+        if time.monotonic() >= limit or cancel.expired:
+            raise SwarmTimeout("Swarm time budget exhausted")
         outcome, finished = self._gateway_pool.submit(config)
         try:
             while True:
@@ -6894,7 +7581,7 @@ class SwarmCoordinator:
                 self._check_cancel()
         except BaseException:
             if not finished.is_set():
-                self._gateway_pool.abandon()
+                self._gateway_pool.abandon(outcome)
             raise
         if cancel.expired:
             raise SwarmTimeout("Swarm time budget exhausted")
@@ -6970,11 +7657,16 @@ class SwarmCoordinator:
                 effort = member.effort
         fitted = self._fit_messages(
             messages, self._prompt_budget(member, model, max_tokens))
-        prepared_messages = [
-            ({**item, "content": system_tail(item.get("content"))}
-             if item.get("role") == "system" else item)
-            for item in fitted
-        ]
+        prepared_messages = []
+        for item in fitted:
+            if item.get("role") == "system":
+                content = str(item.get("content") or "")
+                tailed = self._tailed_system_cache.get(content)
+                if tailed is None:
+                    tailed = system_tail(content)
+                prepared_messages.append({**item, "content": tailed})
+            else:
+                prepared_messages.append(item)
         config = {
             "model": model,
             "messages": prepared_messages,
@@ -7000,29 +7692,37 @@ class SwarmCoordinator:
         )
         if system_text:
             # A stable prefix is what makes a provider prompt cache useful.  The
-            # member system prompt is byte-identical across phases and tool turns.
+            # member system prompt is byte-identical across phases and tool turns,
+            # so its provider key is cached instead of hashed on every call.
             tools = config.get("tools") or []
-            material = json.dumps({
-                "model": model, "system": system_text,
-                "tools": [tool.get("id") or tool.get("type") for tool in tools],
-            }, sort_keys=True)
+            tool_ids = tuple(tool.get("id") or tool.get("type") for tool in tools)
+            key_material = (model, tool_ids, system_text)
+            cache_keys = self._prompt_cache_key_cache
+            cache_key = cache_keys.get(key_material)
+            if cache_key is None:
+                material = json.dumps({
+                    "model": model, "system": system_text,
+                    "tools": list(tool_ids),
+                }, sort_keys=True)
+                cache_key = hashlib.sha256(
+                    material.encode("utf-8"),
+                ).hexdigest()[:32]
+                if len(cache_keys) >= 512:
+                    cache_keys.clear()
+                cache_keys[key_material] = cache_key
             config["prompt_cache"] = True
-            config["prompt_cache_key"] = hashlib.sha256(
-                material.encode("utf-8"),
-            ).hexdigest()[:32]
+            config["prompt_cache_key"] = cache_key
         cancel = _SwarmCancel(self._cancelled)
         limit = self.deadline if deadline is None else min(self.deadline, float(deadline))
         remaining = limit - time.monotonic()
         if remaining <= 0:
             raise SwarmTimeout("Swarm time budget exhausted")
-        timer = threading.Timer(remaining, cancel.expire)
-        timer.daemon = True
-        timer.start()
+        cancel.deadline = limit
         parts: list[str] = []
         result: dict = {}
-        pending = ""
+        pending_parts: list[str] = []
         emitted = 0.0
-        reasoning_pending = ""
+        reasoning_parts_pending: list[str] = []
         reasoning_emitted = 0.0
         reasoning_noted = False
         reasoning_parts: list[str] = []
@@ -7047,7 +7747,16 @@ class SwarmCoordinator:
             wait = max(0.01, limit - time.monotonic())
             if not self._model_slots.acquire(timeout=wait):
                 raise SwarmTimeout("Model concurrency is saturated and the time budget ended")
+            with self._batch_lock:
+                self._batch_stats["active"] += 1
+                self._batch_stats["calls"] += 1
+                if self._batch_stats["active"] > self._batch_stats["peak"]:
+                    self._batch_stats["peak"] = self._batch_stats["active"]
             try:
+                if self._is_cancelled():
+                    raise SwarmCancelled("Swarm cancelled")
+                if cancel.expired or time.monotonic() >= limit:
+                    raise SwarmTimeout("Swarm time budget exhausted")
                 stream = getattr(self.gateway, "stream", None)
                 if callable(stream):
                     for event in stream(config, cancel):
@@ -7062,19 +7771,20 @@ class SwarmCoordinator:
                             text = str(event.get("text") or "")
                             parts.append(text)
                             if member is not None:
-                                pending += text
+                                pending_parts.append(text)
                                 if time.time() - emitted >= 0.12:
-                                    emit_delta(pending)
-                                    pending, emitted = "", time.time()
+                                    emit_delta("".join(pending_parts))
+                                    pending_parts.clear()
+                                    emitted = time.time()
                         elif kind == "reasoning":
                             text = str(event.get("text") or "")
                             if text:
                                 reasoning_parts.append(text)
                             if member is not None and text:
-                                reasoning_pending += text
+                                reasoning_parts_pending.append(text)
                                 if time.time() - reasoning_emitted >= 0.12:
-                                    emit_reasoning(reasoning_pending)
-                                    reasoning_pending = ""
+                                    emit_reasoning("".join(reasoning_parts_pending))
+                                    reasoning_parts_pending.clear()
                                     reasoning_emitted = time.time()
                             if member is not None and not reasoning_noted:
                                 reasoning_noted = True
@@ -7095,14 +7805,16 @@ class SwarmCoordinator:
                     if not isinstance(result, dict):
                         result = {}
             finally:
+                with self._batch_lock:
+                    self._batch_stats["active"] = max(0, self._batch_stats["active"] - 1)
                 self._model_slots.release()
         finally:
-            timer.cancel()
-            if reasoning_pending and member is not None:
-                emit_reasoning(reasoning_pending)
-                reasoning_pending = ""
-            if pending and member is not None:
-                emit_delta(pending)
+            if reasoning_parts_pending and member is not None:
+                emit_reasoning("".join(reasoning_parts_pending))
+                reasoning_parts_pending.clear()
+            if pending_parts and member is not None:
+                emit_delta("".join(pending_parts))
+                pending_parts.clear()
         if cancel.expired:
             raise SwarmTimeout("Swarm time budget exhausted")
         if self._is_cancelled():
@@ -7186,9 +7898,18 @@ class SwarmCoordinator:
         system = messages[0] if messages and messages[0].get("role") == "system" else None
         reserve = min(4_000, max(1_000, budget // 5))
         if system is not None:
+            raw_system = str(system.get("content") or "")
             system_limit = max(500, budget - reserve)
-            system = {**system,
-                      "content": _elide(str(system.get("content") or ""), system_limit)}
+            if len(raw_system) <= system_limit:
+                body = messages[1:]
+                if (all(str(item.get("content") or "") for item in body)
+                        and len(raw_system) + sum(
+                            len(str(item.get("content") or "")) for item in body)
+                        <= budget):
+                    # Everything already fits: skip rebuilding every message dict
+                    # on each tool turn of a long conversation.
+                    return messages
+            system = {**system, "content": _elide(raw_system, system_limit)}
         body = messages[1:] if system is not None else list(messages)
         body_budget = budget - (len(system["content"]) if system is not None else 0)
         fitted = []
@@ -7219,10 +7940,10 @@ class SwarmCoordinator:
             self.updated = time.time()
             if self.status in {"completed", "failed", "cancelled"} and event_type != "swarm_end":
                 return  # a late event from an abandoned worker must not reopen a finished run
-            payload = {"swarm": self.id, "phase": self.phase, "round": self.round}
-            payload.update(fields)
             callback = self._on_event
             if callback:
+                payload = {"swarm": self.id, "phase": self.phase, "round": self.round}
+                payload.update(fields)
                 try:
                     callback(event_type, **payload)
                 except Exception:  # noqa: BLE001 - a failed UI callback must not fail the swarm
@@ -7251,7 +7972,63 @@ class SwarmCoordinator:
                     return tool_id, wanted
         return "", ""
 
-    def _verification_round(self, phase: str) -> None:
+    def _verification_ready(self) -> bool:
+        return (self.allow_write and bool(self.check_commands)
+                and self._verification_pending)
+
+    def _start_verification(self, phase: str) -> dict:
+        """Run verification on a daemon thread so reflection overlaps it."""
+        job: dict = {"done": threading.Event(), "error": None,
+                     "stop": threading.Event()}
+
+        def run() -> None:
+            try:
+                self._verification_round(phase, track_phase=False, stop=job["stop"])
+            except BaseException as failure:  # noqa: BLE001 - re-raised on the coordinator
+                job["error"] = failure
+            finally:
+                job["done"].set()
+
+        thread = threading.Thread(target=run, name=f"{self.id}-verify", daemon=True)
+        job["thread"] = thread
+        thread.start()
+        return job
+
+    def _await_verification(self, job: dict) -> None:
+        """Wait for a background verification job under the run's cancel/deadline."""
+        done = job["done"]
+        stop = job.get("stop")
+
+        def halt() -> None:
+            if stop is not None:
+                stop.set()
+
+        while not done.is_set():
+            if self._is_cancelled():
+                halt()
+                raise SwarmCancelled("Swarm cancelled")
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                halt()
+                self.timed_out = True
+                self.warnings.append(
+                    "The time budget ended during verification; remaining checks were skipped.")
+                return
+            if done.wait(timeout=min(0.1, remaining)):
+                break
+        error = job.get("error")
+        if isinstance(error, SwarmCancelled):
+            raise error
+        if isinstance(error, SwarmTimeout):
+            self.timed_out = True
+            self.warnings.append(
+                "The time budget ended during verification; remaining checks were skipped.")
+            return
+        if error is not None:
+            raise error
+
+    def _verification_round(self, phase: str, *, track_phase: bool = True,
+                            stop: threading.Event | None = None) -> None:
         """Run the project's checks after a write phase and feed failures back.
 
         Every check is an author-supplied or project-detected command, never a
@@ -7277,13 +8054,17 @@ class SwarmCoordinator:
             self._verified_revision = self._workspace_revision
             self._verification_pending = False
             return
-        self.phase = "verifying"
-        self.status = "running"
+        if track_phase:
+            self.phase = "verifying"
+            self.status = "running"
         self._emit("swarm_round", swarm=self.id, round=self.round, phase="verify",
                    message=f"Verifying {len(self.check_commands)} check(s) after {phase}")
         self._timeline.record("review", f"Verification started after {phase}",
                               actor="verifier", round_no=self.round)
+        stopped = (lambda: bool(stop is not None and stop.is_set()))
         for item in self.check_commands[:VERIFY_MAX_COMMANDS]:
+            if stopped():
+                return
             if time.monotonic() >= self.work_deadline:
                 self.warnings.append(
                     "Verification stopped at the work deadline; remaining checks were skipped.")
@@ -7335,6 +8116,10 @@ class SwarmCoordinator:
             except Exception as failure:  # noqa: BLE001 - a check must not stop the run
                 record["ok"] = False
                 detail = str(failure)
+            if stopped():
+                # The run aborted or ran out of time while this check was in
+                # flight; a late result must not mutate a finished mission.
+                return
             record["elapsed"] = round(time.monotonic() - started, 2)
             record["output"] = _verification_output(observation, detail)
             self.verification.append(record)
@@ -7364,9 +8149,12 @@ class SwarmCoordinator:
             self._timeline.record("review", gap[:300], actor="verifier",
                                   round_no=self.round)
             self._emit_mission("Verification failed")
+        if stopped():
+            return
         self._verified_revision = self._workspace_revision
         self._verification_pending = False
-        self.phase = phase
+        if track_phase:
+            self.phase = phase
 
     def _apply_expected_hash(self, member: SwarmMember, tool_id: str,
                              arguments: dict) -> dict:
@@ -7491,24 +8279,25 @@ class SwarmCoordinator:
         """Extend an autonomous swarm's deadline while it is still progressing."""
         if not self.limits.autonomous:
             return False
-        current = time.monotonic() if now is None else float(now)
-        boundary = self.deadline if hard else self.work_deadline
-        if current < boundary:
-            return False
-        span = current - self._started_monotonic
-        if span >= AUTONOMOUS_MAX_SECONDS:
-            return False
-        snapshot = self._progress_snapshot()
-        if snapshot == self._autonomous_last_progress:
-            return False
-        self._autonomous_last_progress = snapshot
-        segment = max(1.0, float(self.limits.max_seconds))
-        bonus = min(segment, AUTONOMOUS_MAX_SECONDS - span)
-        if bonus <= 0:
-            return False
-        self.deadline += bonus
-        self.work_deadline += bonus
-        self._autonomous_rolls += 1
+        with self._autonomous_lock:
+            current = time.monotonic() if now is None else float(now)
+            boundary = self.deadline if hard else self.work_deadline
+            if current < boundary:
+                return False
+            span = current - self._started_monotonic
+            if span >= AUTONOMOUS_MAX_SECONDS:
+                return False
+            snapshot = self._progress_snapshot()
+            if snapshot == self._autonomous_last_progress:
+                return False
+            self._autonomous_last_progress = snapshot
+            segment = max(1.0, float(self.limits.max_seconds))
+            bonus = min(segment, AUTONOMOUS_MAX_SECONDS - span)
+            if bonus <= 0:
+                return False
+            self.deadline += bonus
+            self.work_deadline += bonus
+            self._autonomous_rolls += 1
         self._emit("swarm_round", swarm=self.id, round=self.round, phase="budget",
                    message=(f"Autonomous mode extended the time budget by {bonus:.0f}s "
                             f"to {self.deadline - self._started_monotonic:.0f}s total"))

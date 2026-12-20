@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import mimetypes
+import os
 import queue
 import re
 import threading
@@ -32,6 +33,7 @@ from ..agents.swarm import (
 )
 from ..agents.untrusted import system_tail
 from ..workspace import chat_files_path
+from . import documents as document_lib
 from .chat_tools import (
     CHAT_ID_PATTERN,
     MAX_REPLY_CHARS,
@@ -68,6 +70,18 @@ MAX_WARNINGS = 8
 MAX_PREVIEW_BYTES = 1_000_000
 MAX_PREVIEW_CHARS = 200_000
 MAX_PREVIEW_IMAGE_BYTES = 2_000_000
+MAX_DOCUMENT_PREVIEW_URL_BYTES = 4_000_000
+
+
+def _workspace_version(info) -> int:
+    """A JavaScript-safe file version derived from the nanosecond mtime.
+
+    ``st_mtime_ns`` is about 1.7e18 today, above ``Number.MAX_SAFE_INTEGER``,
+    so JSON parsing in the browser rounds it and an optimistic save can never
+    match.  Microseconds stay exact for centuries and remain unique enough for
+    the version-conflict check.
+    """
+    return max(1, int(info.st_mtime_ns) // 1_000)
 _END = object()
 _TOP_HEADING = re.compile(
     r"^(?:top|key|main|lead|headlines?|findings|results?)\b", re.IGNORECASE)
@@ -259,13 +273,8 @@ class ChatSwarm:
             messages=messages,
         )
 
-    def read_file(self, chat_id: str, relative: str) -> dict:
-        """Read one file from a conversation workspace for the Chat preview panel.
-
-        The response is a small, bounded preview record: UTF-8 text or source,
-        or a data URL for a bitmap image.  The path is resolved inside the
-        conversation workspace, so a request cannot escape it.
-        """
+    def _workspace_file(self, chat_id: str, relative: str) -> tuple[Path, Path, str]:
+        """Resolve one conversation workspace file without escaping its root."""
         chat_id = str(chat_id or "")
         if not CHAT_ID_PATTERN.fullmatch(chat_id):
             raise BadRequestError("Invalid conversation id; open the conversation again")
@@ -285,6 +294,84 @@ class ChatSwarm:
                 "That path is outside the conversation workspace; use a relative path") from None
         if not path.is_file():
             raise NotFoundError(f"File not found: {raw}")
+        return root, path, raw
+
+    def document_source(self, chat_id: str, relative: str) -> dict:
+        """Load one conversation workspace file as bytes for document editing."""
+        root, path, raw = self._workspace_file(chat_id, relative)
+        try:
+            info = path.stat()
+        except OSError:
+            raise NotFoundError(f"File not found: {raw}") from None
+        if info.st_size > document_lib.MAX_DOCUMENT_EDIT_BYTES:
+            raise BadRequestError(
+                f"{path.name} is {info.st_size // 1_000_000} MB; document edits load up to "
+                f"{document_lib.MAX_DOCUMENT_EDIT_BYTES // 1_000_000} MB")
+        try:
+            payload = path.read_bytes()
+        except OSError as error:
+            raise BadRequestError(f"{path.name} could not be read: {error}") from None
+        return {
+            "path": path.relative_to(root).as_posix(),
+            "name": path.name,
+            "data": payload,
+            "bytes": len(payload),
+            "version": _workspace_version(info),
+            "mime": mimetypes.guess_type(path.name)[0] or "application/octet-stream",
+        }
+
+    def save_file(self, chat_id: str, body: dict) -> dict:
+        """Save an accepted document or Mermaid edit into the conversation workspace."""
+        if not isinstance(body, dict):
+            raise BadRequestError("A file save must be a JSON object")
+        relative = str(body.get("path") or "").strip()
+        if not relative:
+            raise BadRequestError("A file path is required to save a workspace file")
+        root, path, raw = self._workspace_file(chat_id, relative)
+        try:
+            info = path.stat()
+        except OSError:
+            raise NotFoundError(f"File not found: {raw}") from None
+        expected = body.get("expected_version")
+        if expected is not None and str(expected) != str(_workspace_version(info)):
+            raise ConflictError(
+                f"{path.name} changed in the workspace; discard this preview or reload before saving")
+        if isinstance(body.get("data_url"), str):
+            try:
+                payload, mime = document_lib.decode_data_url(
+                    body["data_url"], limit=document_lib.MAX_DOCUMENT_EDIT_BYTES)
+            except document_lib.DocumentError as error:
+                raise BadRequestError(str(error)) from None
+            if not document_lib.is_document(path.name, mime, payload):
+                raise BadRequestError(
+                    "Only document files (PDF, DOCX, XLSX, PPTX, ODT, ODS, ODP, RTF or EPUB) "
+                    "can be saved as binary workspace documents")
+        elif isinstance(body.get("content"), str):
+            payload = body["content"].encode("utf-8")
+            if len(payload) > document_lib.MAX_DOCUMENT_EDIT_BYTES:
+                raise BadRequestError("The saved file is too large for the conversation workspace")
+        else:
+            raise BadRequestError("Provide content or a document data URL to save")
+        temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            temporary.write_bytes(payload)
+            os.replace(temporary, path)
+        except OSError as error:
+            raise BadRequestError(f"{path.name} could not be saved: {error}") from None
+        finally:
+            temporary.unlink(missing_ok=True)
+        return {"file": self.read_file(chat_id, path.relative_to(root).as_posix())}
+
+    def read_file(self, chat_id: str, relative: str) -> dict:
+        """Read one file from a conversation workspace for the Chat preview panel.
+
+        The response is a bounded preview record: UTF-8 text or source, a data
+        URL for a bitmap image, or the normalised block model for common
+        documents (PDF, DOCX, XLSX, PPTX, ODT, ODS, ODP, RTF, EPUB).  The path
+        is resolved inside the conversation workspace, so a request cannot
+        escape it.
+        """
+        root, path, raw = self._workspace_file(chat_id, relative)
         try:
             stat = path.stat()
         except OSError:
@@ -298,7 +385,7 @@ class ChatSwarm:
             "path": path.relative_to(root).as_posix(),
             "name": name,
             "bytes": size,
-            "version": stat.st_mtime_ns,
+            "version": _workspace_version(stat),
             "mime": mime,
             "language": suffix,
             "kind": "image" if bitmap else "text",
@@ -316,6 +403,27 @@ class ChatSwarm:
             record["data_url"] = (f"data:{mime};base64,"
                                   + base64.b64encode(payload).decode("ascii"))
             return record
+        if document_lib.is_document(name, mime):
+            if size > document_lib.MAX_DOCUMENT_BYTES:
+                raise BadRequestError(
+                    f"{name} is {size // 1_000_000} MB; document previews load up to "
+                    f"{document_lib.MAX_DOCUMENT_BYTES // 1_000_000} MB")
+            try:
+                payload = path.read_bytes()
+            except OSError:
+                raise BadRequestError(f"{name} could not be read; try again") from None
+            detected = document_lib.document_mime(name, mime, payload)
+            model = document_lib.parse_document(payload, name, detected)
+            record.update({
+                "kind": "document",
+                "render": "document",
+                "mime": detected,
+                "language": model.get("format", suffix),
+                "document": model,
+            })
+            if size <= MAX_DOCUMENT_PREVIEW_URL_BYTES:
+                record["data_url"] = document_lib.encode_data_url(payload, detected)
+            return record
         try:
             with path.open("rb") as handle:
                 payload = handle.read(MAX_PREVIEW_BYTES)
@@ -323,10 +431,12 @@ class ChatSwarm:
             raise BadRequestError(f"{name} could not be read; try again") from None
         if b"\x00" in payload[:4096]:
             raise BadRequestError(
-                f"{name} is binary; the Chat preview shows text, code and images")
+                f"{name} is binary; the Chat preview shows text, code, images and documents")
         content = payload.decode("utf-8", errors="replace")
         record["content"] = content[:MAX_PREVIEW_CHARS]
         record["truncated"] = size > len(payload) or len(content) > MAX_PREVIEW_CHARS
+        if path.suffix.lower() in {".mmd", ".mermaid"}:
+            record["render"] = "mermaid"
         return record
 
     # -- streaming -------------------------------------------------------

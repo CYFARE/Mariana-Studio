@@ -2,6 +2,132 @@
 
 All notable changes to Mariana Studio are recorded here, newest first.
 
+## v2.4.2 — 2026-12-20
+
+### Agents
+
+- Swarm runtime hardening: a deleted-and-reinstated blackboard key can no
+  longer be poisoned by a stale concurrent digest/recall (epoch-guarded cache
+  write-back); expired provider calls are rejected before submission and an
+  abandoned queued call is cancelled instead of still running; tool calls
+  re-check the work deadline after waiting for a concurrency slot, a shared
+  cache result or a retry; every file-target write tool shares per-path locks
+  and a shell command excludes all path writes; work-phase batches and
+  autonomous deadline rolls are accounted for; prefetched review-assignment
+  usage is recorded immediately and timed-out reviews report `ok: false`;
+  background verification cancellation can no longer abort a run or mutate
+  the ledger after it finishes; restored cold mission nodes re-index their
+  anchors.
+- Swarm critical-path latency dropped further: model calls no longer spawn a
+  `threading.Timer` thread (deadlines live on the cancel proxy), a member turn
+  accepts up to 16 batched tool calls with 16 parallel reads, prompt-fit
+  checks use a zero-copy fast path, member prompt boundary tails and provider
+  prompt-cache keys are cached, and large teams coalesce completion mission
+  events. OpenAI-compatible provider calls now reuse a bounded pool of HTTP/1.1
+  keep-alive connections with automatic stale-socket recovery (urllib remains
+  the proxy/redirect fallback). Post-write verification overlaps the first
+  reflection round and joins before consolidation and peer review, so test
+  commands no longer add critical-path time behind reflection. Graph anchor
+  updates batch through one lock/revision pass.
+- Swarm IPC and shared-memory hot paths are now cached and lock-lean: channel
+  sends build ids, metadata validation and digest lines off-lock while digest
+  drains preformatted unread lines directly and tracks pending messages
+  incrementally; message backlogs drain up to 20 per tool observation and 12
+  per phase or review prompt. Blackboard recall/digest cache tokenisation,
+  marker flags, rendered values and per-epoch results with batch formatting in
+  one lock pass; peer digest ranking caches lowercased outputs, topic words,
+  extracted anchors and relevance scores by immutable input; trace snippets
+  are computed once; evidence, todo, timeline and graph digests are
+  revision-cached; UI snapshots copy only their rendered tails; and dependency
+  waits block on condition notifications instead of polling.
+- Swarm execution batches provider calls across phases: reflection runs every
+  eligible member's self-check concurrently and overlaps the leader's
+  review-assignment call with that batch, peer-review assignments fan out even
+  when one reviewer has several targets, dependency waves start each member as
+  soon as its own prerequisites finish, and synthesis groups stay parallel.
+  `cache` now reports `model_calls`, `model_peak_concurrency`,
+  `parallel_batches` and `largest_batch`; the model and tool concurrency caps
+  are unchanged.
+
+### Studio
+
+- 3D Agents bug fixes: a new run's prompt now creates the task node (the
+  `run_started` event carries `prompt`), a re-seeded or restarted graph can no
+  longer reuse cached projections from an earlier run, `run_started` clears
+  stale pins/selection/inspector, `swarm_end` settles leader, memory, member
+  and verification nodes with duplicate verification records collapsed,
+  keyboard zoom keeps its target instead of snapping back, a small pointer
+  jitter no longer pins a node on a click, and seeded swarm cards keep
+  verification nodes and synergy links. Chat swarm cancellation now marks
+  unfinished agents as stopped, attachment prompt/context caches refresh
+  after edits or hydration, workspace document saves ignore a stale
+  conversation after navigation, and the design preview sanitizer no longer
+  skips attributes while removing them. Diagram state start/end markers are
+  distinct and class/state/ER/sequence edge labels carry selection metadata.
+- Conversation workspace file versions use microsecond timestamps, so the
+  browser's JSON round-trip matches the optimistic version check on save.
+- 3D Agents gets a large visual and interaction upgrade: a two-row glass HUD
+  with phase, node/link counts, live running badge, zoom percentage, zoom
+  buttons, view presets, auto-orbit and follow-live toggles, Pause and Reset;
+  a node search field with match rings and `current/total` navigation; and
+  clickable legend filters with live counts for Run, Agent, Thought, Tool,
+  File, Verify and synergy links. Nodes now render as kind-specific 3D shapes
+  with inner glyphs, specular highlights, animated status rings, pinned
+  markers and labels with pill backdrops; swarm members get dashed hulls; the
+  scene adds a perspective floor grid, radar sweep, orbital rings, depth glow,
+  vignette, a live minimap and an orientation compass. Nodes can be dragged
+  and pinned in place, double-clicked or focused to centre the camera, and
+  the camera supports Perspective/Top/Front/Side presets, eased pan/zoom
+  focus, and an auto-orbit toggle. Selecting a node or link dims unrelated
+  elements, highlights its neighbourhood and opens a richer inspector with a
+  status pill, metadata chips, clickable connections, source/target buttons,
+  Focus, Pin and Open file actions. Reduced motion disables the new
+  animations and camera tweens.
+- Document viewing and AI-assisted editing in the IDE and Chat: PDF, DOCX,
+  XLSX, PPTX, ODT, ODS, ODP, RTF and EPUB files render as structured pages,
+  slides and sheets through a bounded standard-library parser (no new
+  dependency), embedded images and speaker notes included. Marking text, a
+  block, table/spreadsheet cells or a diagram element and describing a change
+  streams a live preview through `POST /api/documents/edit`; the marked area
+  updates while the model replies and nothing is written until **Accept**, with
+  **Discard**/**Stop** and optimistic version checks on save. DOCX/ODT/XLSX/ODS/
+  PPTX/ODP/RTF rewrite their owning format, PDF edits use a consistent text
+  overlay, and legacy `.doc`/`.xls`/`.ppt` files explain how to re-save.
+- Mermaid support expanded across the IDE and Chat preview panel: class, state,
+  entity-relationship, gantt, journey, mindmap, timeline, gitGraph,
+  quadrantChart and xyChart diagrams join flowcharts, sequence diagrams and pie
+  charts, with source-line metadata on rendered elements so clicking a node,
+  edge or label marks its source lines for live AI editing. The same viewer
+  edits `.mmd` files in the IDE, Mermaid code blocks in Chat replies, `.mmd`
+  attachments and conversation-workspace files.
+- Chat attachments accept documents, extract their text for both Solo and Swarm
+  prompts, persist the document bytes with the conversation, and hydrate
+  previews lazily after reload; conversation workspace document reads and saves
+  are available through `PUT /api/chats/{id}/file` with version conflict checks.
+
+- IDE agent panel: pending edits now live in the bottom **Edits** activity
+  bar (collapsed by default, bounded edited-files list with Review / Reject /
+  Keep actions and Review Changes / Reject All / Keep All controls) instead of
+  an always-visible diff pane above the transcript. The conversation is one
+  vertical scroll, inline edit cards stay open when a live edit completes, and
+  color-only diffs are content-sized rather than nested vertical scrollers.
+- IDE diff loading can no longer pin the panel: review requests carry a
+  session/change signature, abort and time out after 8 seconds, discard stale
+  replies on session switches and render the session's diff immediately while
+  review metadata loads. Pending edits and missing review hunks use animated
+  skeleton bars with an actionable Retry state instead of a stuck
+  `Loading diff…` label.
+- The IDE system prompt ceiling is now 40,000 characters (the model gateway
+  caps system messages at 48,000, leaving ordinary messages at 24,000), so a
+  normal workspace with project
+  instructions, a full project map and an active file no longer trips the
+  "later sections are clipped" warning. Prompt pieces are ordered by priority:
+  task, instructions and instruction files, selected/pinned/active/open-file
+  context, plan and session state, then map and host inventory, with the
+  untrusted-data boundary always last; when the ceiling is genuinely reached
+  the trailing reference sections are clipped before the user's context, and
+  the token dialog counts sections in the same order as the live prompt.
+
 ## v2.4.1 — 2026-12-18
 
 ### Agents
@@ -295,7 +421,7 @@ All notable changes to Mariana Studio are recorded here, newest first.
   composer with one action row and icon-only actions, with reasoning effort,
   fast mode and autonomous mode in the model-options popover.
 - Agent cards, inline word-level diff ranges and code diffs follow the One
-  Light/One Dark `--zed-*` palette, and change review stays inline in the
+  Light/One Dark palette tokens, and change review stays inline in the
   transcript.
 
 ## v2.3.8 — 2026-12-16

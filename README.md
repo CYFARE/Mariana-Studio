@@ -11,7 +11,7 @@
   <strong>A one-stop research and development studio for language models.</strong>
 </p>
 <p align="center">
-  <a href="VERSION.txt"><img src="https://img.shields.io/badge/version-2.4.1-4c64c5?labelColor=2f343e" alt="Version 2.4.1"></a>
+  <a href="VERSION.txt"><img src="https://img.shields.io/badge/version-2.4.2-4c64c5?labelColor=2f343e" alt="Version 2.4.2"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-4c64c5?labelColor=2f343e" alt="License: AGPL-3.0"></a>
   <img src="https://img.shields.io/badge/python-3.10%2B-4c64c5?labelColor=2f343e&logo=python&logoColor=white" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/devices-CUDA%20%7C%20XPU%20%7C%20MPS%20%7C%20CPU-4c64c5?labelColor=2f343e" alt="CUDA, XPU, MPS and CPU">
@@ -104,7 +104,7 @@ flowchart LR
 | 🧠 | **Models** | Discover and download checkpoints, GGUF/ONNX models, Hugging Face repos, Ollama and llama.cpp models, and OpenAI-compatible endpoints. Claude, Kimi and Gemini plans can also be connected with a direct sign-in instead of an API key. |
 | 📈 | **Train** | Corpus inspection, Smart Options, Sprint-DRV/Legacy/NCM training, the AXIOM corpus codec, live loss, pause/save and a direct handoff to Chat. |
 | 🎛️ | **Fine-tune** | LoRA, final-layer or full fine-tuning for Mariana and Hugging Face models, with dataset discovery and a validated plan. |
-| 💬 | **Chat** | Persistent streaming chats with local or remote models, images and file previews, dictation, a context meter, and a leader-planned agent swarm or Solo mode. |
+| 💬 | **Chat** | Persistent streaming chats with local or remote models, image and document previews (PDF, DOCX, ODT, XLSX, PPTX, RTF, EPUB), Mermaid diagrams and live mark-and-describe editing, dictation, a context meter, and a leader-planned agent swarm or Solo mode. |
 | 🤖 | **Agents** | Canvas-first AML/AMP agent designer with debugger, schedules, templates and live runs. |
 | 💻 | **IDE** | Agentic coding in project workspaces with skills, diagnostics, snapshots, revert and Ask/Edit/Auto modes. Remote folders open over SSH, SFTP, SCP, FTP or FTPS as local-speed mirrored workspaces with auto-push and conflict-aware sync. Panels resize, stack, swap sides and dock the terminal, browser and team room from top-right controls; the terminal accepts natural-language commands for review. MCP servers and ACP agents appear as agent tools, and VNC/RDP launch from the team panel. |
 | 🧰 | **Workbench** | A Studio-wide dock available in every workspace: a persistent project terminal, the shared authenticated browser, and a Mariana assistant that can read the open page and terminal output. Panels float, collapse, dock and resize from every side. Capture a page as Markdown or draft a reviewed skill from it, including from Skills. |

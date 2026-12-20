@@ -82,6 +82,7 @@
   const SCROLL_SLACK = 48;
   const SCROLL_TOP_LOAD = 48;
   const MAX_TRANSCRIPT_DOM = 1000;
+  const REVIEW_LOAD_TIMEOUT = 8000;
   /* Re-rendering a transcript (session switch, run finish) used to tokenize
      the same tool output again.  Keep a small LRU of token ranges so only new
      output pays for scanning.  Sources are keyed directly (no large combined
@@ -108,9 +109,10 @@
     "draft", "messageCursor", "mention", "searchOpen", "searchQuery", "searchIndex",
     "searchMatches", "searchSavedFollow", "searchOpenPrevFocus", "queue", "queueCollapsed",
     "immediate", "composerExpanded", "attachments", "effort", "fast", "titleAttempted",
-    "review", "reviewData", "slashItems", "slashIndex", "slashQuery", "slashKey",
-    "compactDismissed", "compactBannerKey", "reviewExpanded", "reviewCollapsed", "reviewAutoKey",
-    "reviewLoading", "reviewToken", "reviewTimer", "changePaths", "changedDirs",
+    "review", "reviewData", "reviewKey", "reviewError", "reviewErrorKey", "reviewLoading",
+    "reviewToken", "reviewLoadToken", "reviewTimer", "reviewTimeout", "reviewAbort", "reviewPromise",
+    "reviewDialog", "editsExpanded", "slashItems", "slashIndex", "slashQuery", "slashKey",
+    "compactDismissed", "compactBannerKey", "changePaths", "changedDirs",
     "changeViewFrame", "changeViewOptions", "wakeLock", "statusText", "model", "profile",
     "mode",
     "context", "preview", "previewToken", "previewTimer", "contextTimer", "voice",
@@ -302,18 +304,24 @@
       titleAttempted: new Set(),
       review: null,
       reviewData: null,
+      reviewKey: "",
+      reviewError: "",
+      reviewErrorKey: "",
+      reviewLoading: false,
+      reviewToken: 0,
+      reviewLoadToken: 0,
+      reviewTimer: null,
+      reviewTimeout: null,
+      reviewAbort: null,
+      reviewPromise: null,
+      reviewDialog: null,
+      editsExpanded: false,
       slashItems: [],
       slashIndex: 0,
       slashQuery: "",
       slashKey: "",
       compactDismissed: null,
       compactBannerKey: "",
-      reviewExpanded: new Set(),
-      reviewCollapsed: false,
-      reviewAutoKey: "",
-      reviewLoading: false,
-      reviewToken: 0,
-      reviewTimer: null,
       changePaths: new Map(),
       changedDirs: new Set(),
       changeViewFrame: null,
@@ -712,6 +720,12 @@
 
   function previewUrl(id, path, query) {
     return `/api/ide/workspaces/${encodeURIComponent(id)}/preview${Studio.query({ path, ...(query || {}) })}`;
+  }
+
+  function editModelFor(project) {
+    if (!project) return "";
+    return project.model || state.model
+      || (isActive(project) && $("ide-model") ? $("ide-model").value : "") || "";
   }
 
   function treeUrl(id, path, depth) {
@@ -2205,7 +2219,8 @@
       cancelScheduledChangeViews(view);
       if (view.previewTimer) clearTimeout(view.previewTimer);
       if (view.contextTimer) clearTimeout(view.contextTimer);
-      if (view.reviewTimer) clearTimeout(view.reviewTimer);
+      clearReviewTimers(view);
+      closeReviewDialog(view);
     } catch (error) {
       console.error("Could not detach an agent tab", error);
     }
@@ -4119,8 +4134,8 @@
 
   /* -- tabs and editor ------------------------------------------------------ */
   function defaultView(data) {
+    if (data.render === "document" || ["markdown", "mermaid", "svg"].includes(data.render)) return "render";
     if (data.kind === "binary") return data.render === "image" || data.render === "svg" ? "render" : "hex";
-    if (["markdown", "mermaid", "svg"].includes(data.render)) return "render";
     return "code";
   }
 
@@ -4142,6 +4157,14 @@
       hex: data.hex || "",
       hexBytes: data.hex_bytes || 0,
       dimensions: data.dimensions || null,
+      document: data.document || null,
+      documentViewer: null,
+      documentViewerModel: null,
+      documentViewerVersion: "",
+      documentViewerEditable: null,
+      mermaidViewer: null,
+      mermaidViewerSource: null,
+      mermaidViewerEditable: null,
       dirty: false,
       readonly: !text || Boolean(data.truncated) || data.editable === false,
       partial: text && Boolean(data.truncated),
@@ -4283,6 +4306,10 @@
   function viewLabel(tab, id) {
     if (id === "code") return "Code";
     if (id === "hex") return "Hex";
+    if (id === "render" && tab.render === "document") {
+      const format = tab.document && tab.document.format;
+      return format ? String(format).toUpperCase() : "Document";
+    }
     return {
       image: "Image", svg: "Preview", markdown: "Rendered", mermaid: "Diagram", table: "Table",
     }[tab.render] || VIEW_LABELS.render;
@@ -4290,7 +4317,8 @@
 
   function viewIds(tab) {
     const ids = tab.kind === "text" ? ["code"] : [];
-    if (tab.render && (tab.kind === "text" || tab.render === "image" || tab.render === "svg")) ids.push("render");
+    if (tab.render && (tab.kind === "text" || tab.render === "image"
+        || tab.render === "svg" || tab.render === "document")) ids.push("render");
     ids.push("hex");
     return ids;
   }
@@ -4464,8 +4492,149 @@
     if (tab.dimensions) rows.push(["Dimensions", `${tab.dimensions.width} × ${tab.dimensions.height}`]);
     if (tab.kind === "text" && tab.totalLines) rows.push(["Lines", String(tab.totalLines)]);
     if (tab.kind === "text") rows.push(["Encoding", "UTF-8"]);
+    if (tab.render === "document" && tab.document) {
+      rows.push(["Format", Studio.documents
+        ? Studio.documents.formatLabel(tab.document.format) : String(tab.document.format || "Document").toUpperCase()]);
+      if (tab.document.pages) rows.push(["Pages", String(tab.document.pages)]);
+      if (tab.document.slide_count) rows.push(["Slides", String(tab.document.slide_count)]);
+      if (tab.document.kind === "spreadsheet") {
+        const count = (tab.document.blocks || []).filter(block => block.type === "sheet").length;
+        rows.push(["Sheets", String(count)]);
+      }
+      rows.push(["Document editing", tab.document.editable
+        ? "Mark an area to edit with AI" : "Read-only preview"]);
+    }
     if (tab.render) rows.push(["Viewer", viewLabel(tab, "render")]);
     return Studio.ui.kv(rows);
+  }
+
+  function mermaidEditRequest(project, tab, selection, instruction) {
+    const model = editModelFor(project);
+    if (!model) throw new Error("Choose a model in the toolbar before editing a diagram.");
+    return {
+      url: "/api/documents/edit",
+      body: {
+        kind: "mermaid", model, name: tab.path, instruction,
+        selection: Studio.documents.cleanSelection(selection),
+        source: { name: tab.path, text: tab.content || "" },
+      },
+    };
+  }
+
+  async function applyTabMermaid(project, tab, draft) {
+    const content = Studio.editor.encodeEol(draft.source || "", "\n");
+    const result = await api(`/api/ide/workspaces/${encodeURIComponent(project.id)}/file`, {
+      method: "PUT",
+      body: { path: tab.path, content, version: tab.version },
+    });
+    tab.content = content;
+    tab.version = result.version;
+    tab.bytes = result.bytes || tab.bytes;
+    tab.modified = result.modified || tab.modified;
+    tab.dirty = false;
+    tab.stale = false;
+    tab.partial = false;
+    tab.readonly = false;
+    tab.mermaidViewerSource = content;
+    if (tab.editor) {
+      tab.editor.setValue(content, { keepScroll: true });
+      tab.editor.setReadOnly(false);
+    }
+    const view = activeWorkspaceView(project);
+    if (view) {
+      renderTabs(view);
+      renderViewBar(view);
+      renderNotice(view);
+      updateWorkspaceState();
+    }
+    if (draft.changed !== false) Studio.toast(`Saved ${tab.path}`, "success");
+  }
+
+  function mermaidViewerFor(project, tab) {
+    if (!Studio.documents) return null;
+    const source = tab.content || "";
+    const editable = !tab.readonly && !tab.partial && !tab.tooLarge;
+    if (!tab.mermaidViewer) {
+      tab.mermaidViewer = Studio.documents.create({
+        kind: "mermaid", source, name: tab.path, editable,
+        request: (selection, instruction) => mermaidEditRequest(project, tab, selection, instruction),
+        onApply: draft => applyTabMermaid(project, tab, draft),
+      });
+      tab.mermaidViewerSource = source;
+      tab.mermaidViewerEditable = editable;
+      return tab.mermaidViewer.element;
+    }
+    if (tab.mermaidViewerSource !== source || tab.mermaidViewerEditable !== editable) {
+      tab.mermaidViewer.update({ kind: "mermaid", source, name: tab.path, editable });
+      tab.mermaidViewerSource = source;
+      tab.mermaidViewerEditable = editable;
+    }
+    return tab.mermaidViewer.element;
+  }
+
+  function documentEditRequest(project, tab, selection, instruction) {
+    const model = editModelFor(project);
+    if (!model) throw new Error("Choose a model in the toolbar before editing a document.");
+    return {
+      url: "/api/documents/edit",
+      body: {
+        kind: "document", model, name: tab.path, instruction,
+        selection: Studio.documents.cleanSelection(selection),
+        source: { workspace_id: project.id, path: tab.path },
+      },
+    };
+  }
+
+  async function applyTabDocument(project, tab, draft) {
+    const result = await api(`/api/ide/workspaces/${encodeURIComponent(project.id)}/document`, {
+      method: "PUT",
+      body: { path: tab.path, data_url: draft.data_url, expected_version: tab.version },
+    });
+    const preview = result && result.preview ? result.preview : {};
+    tab.document = preview.document || draft.document;
+    tab.version = preview.version || "";
+    tab.bytes = preview.bytes || tab.bytes;
+    tab.modified = preview.modified || tab.modified;
+    tab.mime = preview.mime || tab.mime;
+    tab.documentViewerModel = tab.document;
+    tab.documentViewerVersion = tab.version;
+    tab.partial = Boolean(preview.truncated);
+    tab.tooLarge = false;
+    tab.dirty = false;
+    tab.stale = false;
+    const view = activeWorkspaceView(project);
+    if (view) {
+      renderTabs(view);
+      renderViewBar(view);
+      renderNotice(view);
+      updateWorkspaceState();
+    }
+    if (draft.changed !== false) Studio.toast(`Saved ${tab.path}`, "success");
+  }
+
+  function documentViewerFor(project, tab) {
+    if (!Studio.documents || !tab.document) return null;
+    const name = tab.path;
+    const editable = Boolean(tab.document.editable) && !tab.partial && !tab.tooLarge;
+    if (!tab.documentViewer) {
+      tab.documentViewer = Studio.documents.create({
+        kind: "document", model: tab.document, name, editable,
+        request: (selection, instruction) => documentEditRequest(project, tab, selection, instruction),
+        onApply: draft => applyTabDocument(project, tab, draft),
+      });
+      tab.documentViewerModel = tab.document;
+      tab.documentViewerVersion = tab.version;
+      tab.documentViewerEditable = editable;
+      return tab.documentViewer.element;
+    }
+    if (tab.documentViewerModel !== tab.document || tab.documentViewerVersion !== tab.version
+        || tab.documentViewerEditable !== editable) {
+      tab.documentViewer.update({ kind: "document", model: tab.document, name, editable });
+      tab.documentViewerModel = tab.document;
+      tab.documentViewerVersion = tab.version;
+      tab.documentViewerEditable = editable;
+    }
+    return tab.documentViewer.element;
   }
 
   function renderPreview(project, tab) {
@@ -4487,12 +4656,21 @@
       Studio.markdown.into(rendered, tab.content);
       body.append(rendered);
     } else if (tab.render === "mermaid") {
-      const holder = h("div", { class: "ide-rendered" });
-      const svg = Studio.diagrams ? Studio.diagrams.render(tab.content) : null;
-      if (svg) holder.append(h("div", { class: "diagram" }, svg));
-      else holder.append(h("p", { class: "help", text: "This diagram could not be rendered. Supported previews: flowchart/graph, sequenceDiagram and pie." }),
-        syntaxPre(tab.content, "mermaid"));
-      body.append(holder);
+      const viewer = mermaidViewerFor(project, tab);
+      if (viewer) {
+        body.append(viewer);
+      } else {
+        const holder = h("div", { class: "ide-rendered" });
+        const svg = Studio.diagrams ? Studio.diagrams.render(tab.content) : null;
+        if (svg) holder.append(h("div", { class: "diagram" }, svg));
+        else holder.append(h("p", { class: "help", text: "This diagram could not be rendered. Use Code to fix the Mermaid syntax." }),
+          syntaxPre(tab.content, "mermaid"));
+        body.append(holder);
+      }
+    } else if (tab.render === "document") {
+      const viewer = documentViewerFor(project, tab);
+      body.append(viewer || h("p", { class: "help",
+        text: tab.document ? "The document viewer is not available." : "No document preview is available for this file." }));
     } else if (tab.render === "table") {
       body.append(tablePreview(project, tab));
     } else {
@@ -4502,6 +4680,20 @@
   }
 
   function mountPreview(project, tab, host) {
+    if (tab.view !== "hex" && tab.render === "document" && Studio.documents && tab.document) {
+      const viewer = documentViewerFor(project, tab);
+      if (viewer) {
+        host.replaceChildren(viewer);
+        return;
+      }
+    }
+    if (tab.view === "render" && tab.render === "mermaid" && Studio.documents) {
+      const viewer = mermaidViewerFor(project, tab);
+      if (viewer) {
+        host.replaceChildren(viewer);
+        return;
+      }
+    }
     const preview = h("div", { class: "ide-preview" });
     if (tab.view === "hex") {
       const note = tab.hexBytes && tab.bytes > tab.hexBytes
@@ -4526,6 +4718,13 @@
     if (tab.dimensions) rows.push(["Dimensions", `${tab.dimensions.width} × ${tab.dimensions.height}`]);
     if (tab.kind === "text") rows.push(["Lines", String(tab.totalLines || "unknown")]);
     if (tab.render) rows.push(["Rendered as", viewLabel(tab, "render")]);
+    if (tab.render === "document" && tab.document) {
+      rows.push(["Format", Studio.documents
+        ? Studio.documents.formatLabel(tab.document.format) : String(tab.document.format || "document")]);
+      rows.push(["Document editing", tab.document.editable ? "Yes (mark an area and describe changes)" : "No (read-only)"]);
+      if (tab.document.pages) rows.push(["Pages", String(tab.document.pages)]);
+      if (tab.document.slide_count) rows.push(["Slides", String(tab.document.slide_count)]);
+    }
     rows.push(["Editable", tab.readonly ? "No (read-only preview)" : "Yes"]);
     view.body.append(Studio.ui.kv(rows));
     view.footer.append(Studio.ui.button("Copy path", { small: true, onclick: () => Studio.copy(tab.path) }));
@@ -4855,6 +5054,8 @@
         ? { data_url: data.data_url || "", dimensions: data.dimensions || null } : null;
       tab.language = data.language || tab.language;
       tab.render = data.render || tab.render;
+      if (data.document) tab.document = data.document;
+      if (data.version && tab.kind !== "text") tab.version = data.version;
       if (tab.kind === "text") {
         tab.content = Studio.editor.encodeEol(data.content || "", "\n");
         tab.version = data.version || "";
@@ -4917,7 +5118,7 @@
         accepted: false,
         accepted_hunks: [],
       };
-      project.reviewData = null;
+      resetReviewState(project, { keepExpanded: true });
     }
     if (isActive(project)) {
       scheduleChangeViews(project, { editor: false });
@@ -5930,7 +6131,8 @@
       project.session = session;
       project.renderLimit = MAX_RENDERED_ENTRIES;
       project.sessionId = session.id;
-      project.reviewData = null;
+      resetReviewState(project, { keepExpanded: false });
+      closeReviewDialog(project);
       project.plan = session.plan || [];
       project.spokenText = "";
       project.usage = session.usage && typeof session.usage === "object" ? session.usage : null;
@@ -5959,12 +6161,8 @@
       project.pendingTools.clear();
       project.live = null;
       project.liveText = "";
-      project.reviewData = null;
-      project.reviewExpanded = new Set();
       project.changePaths = new Map();
       project.changedDirs = new Set();
-      clearTimeout(project.reviewTimer);
-      project.reviewAutoKey = "";
       project.statusText = project.runId ? "Resuming the live run…" : "";
       rememberProject(project);
       closeFeed(project);
@@ -6045,12 +6243,10 @@
     project.renderLimit = MAX_RENDERED_ENTRIES;
     project.sessionId = "";
     project.profile = "";
-    project.reviewData = null;
-    project.reviewExpanded = new Set();
+    resetReviewState(project, { keepExpanded: false });
+    closeReviewDialog(project);
     project.changePaths = new Map();
     project.changedDirs = new Set();
-    clearTimeout(project.reviewTimer);
-    project.reviewAutoKey = "";
     cancelScheduledChangeViews(project);
     project.plan = [];
     project.runId = "";
@@ -7191,28 +7387,122 @@
     return `${sessionUrl(project.session.id)}/review`;
   }
 
-  async function ensureReviewData(project, force = false) {
-    if (!project || !project.session || !project.session.id) return null;
-    if (project.reviewData && !force) return project.reviewData;
-    project.reviewData = await api(reviewUrl(project));
-    if (isActive(project)) renderChangeReview(project);
-    return project.reviewData;
+  function reviewSignature(project) {
+    const entries = pendingChanges(project);
+    const sessionId = project && project.session ? project.session.id || "" : "";
+    return `${sessionId}|${entries.map(({ path, change }) => {
+      const diff = typeof change.diff === "string" ? change.diff : "";
+      return [path, Number(change.added) || 0, Number(change.removed) || 0, diff.length,
+        change.truncated ? 1 : 0, change.deleted ? 1 : 0,
+        change.existed === false ? 1 : 0, change.tracked === false ? 1 : 0].join(":");
+    }).join(",")}`;
   }
 
-  async function loadChangeReview(project) {
-    if (!isActive(project) || !project.session || !project.session.id
-        || project.reviewLoading) return;
-    const sessionId = project.session.id;
-    project.reviewLoading = true;
-    try {
-      await ensureReviewData(project, true);
-    } catch (error) {
-      Studio.toast(error.message, "error");
-    } finally {
-      project.reviewLoading = false;
+  function clearReviewTimers(project) {
+    if (!project) return;
+    if (project.reviewTimer) clearTimeout(project.reviewTimer);
+    project.reviewTimer = null;
+    if (project.reviewTimeout) clearTimeout(project.reviewTimeout);
+    project.reviewTimeout = null;
+    if (project.reviewAbort && typeof project.reviewAbort.abort === "function") {
+      try { project.reviewAbort.abort(); } catch (error) { /* already settled */ }
     }
-    if (!isActive(project) || !project.session || project.session.id !== sessionId) return;
-    renderChangeReview(project);
+    project.reviewAbort = null;
+    project.reviewPromise = null;
+  }
+
+  /* A session switch or a new edit invalidates every in-flight review response;
+     otherwise a slow reply can attach one conversation's diff to another. */
+  function resetReviewState(project, options = {}) {
+    if (!project) return;
+    clearReviewTimers(project);
+    project.reviewToken = (Number(project.reviewToken) || 0) + 1;
+    project.reviewLoadToken = (Number(project.reviewLoadToken) || 0) + 1;
+    project.reviewData = null;
+    project.reviewKey = "";
+    project.reviewError = "";
+    project.reviewErrorKey = "";
+    project.reviewLoading = false;
+    if (!options.keepExpanded) project.editsExpanded = false;
+  }
+
+  /* A review reply is only a convenience: the per-edit diffs already live in
+     the transcript and session.changes.  The request is therefore bounded and
+     token-checked so a hanging or stale reply can never pin the UI on a loader. */
+  function loadChangeReview(project, options = {}) {
+    if (!project || !project.session || !project.session.id) return Promise.resolve(null);
+    const sessionId = project.session.id;
+    const key = reviewSignature(project);
+    if (!options.force && project.reviewData && project.reviewKey === key) {
+      return Promise.resolve(project.reviewData);
+    }
+    if (!options.force && project.reviewPromise && project.reviewPromise.key === key
+        && project.reviewPromise.sessionId === sessionId) {
+      return project.reviewPromise.promise;
+    }
+    clearReviewTimers(project);
+    const token = ++project.reviewLoadToken;
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    project.reviewAbort = controller;
+    project.reviewLoading = true;
+    project.reviewError = "";
+    let timedOut = false;
+    let timeoutId = null;
+    const request = Promise.resolve().then(() => api(reviewUrl(project),
+      controller ? { signal: controller.signal } : undefined));
+    request.catch(() => { /* handled by the race below */ });
+    const timeout = new Promise((resolve, reject) => {
+      timeoutId = setTimeout(() => {
+        timedOut = true;
+        if (controller && typeof controller.abort === "function") {
+          try { controller.abort(); } catch (error) { /* already settled */ }
+        }
+        reject(new Error("The diff took too long to load. Select Retry to try again."));
+      }, REVIEW_LOAD_TIMEOUT);
+    });
+    const promise = Promise.race([request, timeout]).then(data => {
+      if (token !== project.reviewLoadToken || !project.session
+          || project.session.id !== sessionId) return project.reviewData;
+      project.reviewData = data && typeof data === "object" ? data : { files: [] };
+      project.reviewKey = key;
+      project.reviewError = "";
+      project.reviewErrorKey = "";
+      return project.reviewData;
+    }).catch(error => {
+      if (token === project.reviewLoadToken && project.session
+          && project.session.id === sessionId) {
+        const detail = error && error.message ? error.message : String(error || "");
+        project.reviewError = timedOut
+          ? "The diff took too long to load. Select Retry to try again."
+          : (detail || "The diff could not be loaded. Select Retry to try again.");
+        project.reviewErrorKey = key;
+        if (options.announce) Studio.toast(project.reviewError, "error");
+      }
+      return null;
+    }).finally(() => {
+      if (timeoutId) clearTimeout(timeoutId);
+      if (token !== project.reviewLoadToken) return;
+      if (project.reviewTimeout === timeoutId) project.reviewTimeout = null;
+      project.reviewAbort = null;
+      project.reviewPromise = null;
+      project.reviewLoading = false;
+      if (isActive(project) && project.session && project.session.id === sessionId) {
+        renderChangeReview(project);
+        void refreshEditorReview(project);
+      }
+    });
+    project.reviewTimeout = timeoutId;
+    project.reviewPromise = { key, sessionId, promise };
+    return promise;
+  }
+
+  async function ensureReviewData(project, force = false) {
+    if (!project || !project.session || !project.session.id) return null;
+    const key = reviewSignature(project);
+    if (!force && project.reviewData && project.reviewKey === key) return project.reviewData;
+    if (!force && project.reviewError && project.reviewErrorKey === key) return null;
+    await loadChangeReview(project, { force, silent: true });
+    return project.reviewData;
   }
 
   function scheduleChangeReview(project) {
@@ -7220,18 +7510,27 @@
     clearTimeout(project.reviewTimer);
     project.reviewTimer = setTimeout(() => {
       project.reviewTimer = null;
-      if (!project.reviewData) void loadChangeReview(project);
+      if (!isActive(project) || !project.session || !project.session.id) return;
+      const key = reviewSignature(project);
+      if (project.reviewData && project.reviewKey === key) return;
+      if (project.reviewLoading) return;
+      if (project.reviewError && project.reviewErrorKey === key) return;
+      void loadChangeReview(project);
     }, 180);
   }
 
-  async function refreshSessionChanges(project) {
+  async function refreshSessionChanges(project, options = {}) {
     if (!project || !project.session || !project.session.id) return;
     try {
       const data = await api(sessionUrl(project.session.id));
       project.session = data.session;
       project.sessionId = data.session.id;
       project.plan = data.session.plan || project.plan;
-      project.reviewData = null;
+      resetReviewState(project, { keepExpanded: true });
+      if (options.review) {
+        project.reviewData = options.review;
+        project.reviewKey = reviewSignature(project);
+      }
       cancelScheduledChangeViews(project);
       refreshChangeViews(project);
       if (isActive(project)) renderPlan(project);
@@ -7240,8 +7539,27 @@
     }
   }
 
+  function attachUndoAction(item, project) {
+    if (!item || typeof item.append !== "function") return;
+    const undo = h("button", {
+      class: "link-button toast-action", type: "button", text: "Undo",
+      title: "Undo reject (Shift+Alt+U)",
+      onclick: () => {
+        if (typeof item.remove === "function") item.remove();
+        void undoLastReject(project);
+      },
+    });
+    if (item.lastChild && typeof item.insertBefore === "function") {
+      item.insertBefore(undo, item.lastChild);
+    } else item.append(undo);
+  }
+
+  function showRejectToast(project) {
+    attachUndoAction(Studio.toast("Agent changes rejected", "info"), project);
+  }
+
   async function reviewRequest(project, path, action, hunks = []) {
-    if (!project || !project.session || !project.session.id) return;
+    if (!project || !project.session || !project.session.id) return null;
     try {
       let result;
       if (action === "keep" || action === "revert") {
@@ -7254,15 +7572,19 @@
           body: { path, action: action === "keep-hunk" ? "keep" : "revert", hunks },
         });
       }
-      project.reviewData = result && result.review ? result.review : result;
-      await refreshSessionChanges(project);
-      project.reviewData = result && result.review ? result.review : result;
+      const review = result && result.review
+        ? result.review : (result && Array.isArray(result.files) ? result : null);
       if (action === "revert" || action === "revert-hunk") {
         const tab = project.open.find(item => item.path === path);
         if (tab && !tab.dirty) await reloadOpenFile(project, path);
         else if (tab) tab.stale = true;
       }
-      if (isActive(project)) renderChangeReview(project);
+      await refreshSessionChanges(project, { review });
+      if (action === "revert" || action === "revert-hunk") showRejectToast(project);
+      if (isActive(project)) {
+        renderChangeReview(project);
+        refreshReviewDialog(project);
+      }
       return project.reviewData;
     } catch (error) {
       Studio.toast(error.message, "error");
@@ -7350,11 +7672,59 @@
       hasOutput ? button("output", "arrow-up", "result") : null);
   }
 
+  function reviewFileMap(project) {
+    const files = new Map();
+    for (const file of (project && project.reviewData && project.reviewData.files) || []) {
+      if (file && file.path) files.set(file.path, file);
+    }
+    return files;
+  }
+
+  function fileCountLabel(count) {
+    return `${count} file${count === 1 ? "" : "s"}`;
+  }
+
+  /* Zed's edit card and diff editor show animated placeholder bars while the
+     edit is still being prepared.  It is purely decorative: the real diff is
+     rendered immediately when the tool or session already carries one. */
+  function diffLoadingBars(label = "Loading diff") {
+    const widths = ["w-4-5", "w-1-4", "w-2-4", "w-3-5", "w-2-5"];
+    return h("div", { class: "ide-diff-loading", role: "status", "aria-label": label },
+      widths.map(width => h("span", { class: `ide-diff-loading-bar ${width}` })));
+  }
+
+  function reviewErrorNotice(project) {
+    return h("div", { class: "ide-review-error", role: "alert" },
+      h("span", { class: "grow", text: project.reviewError
+        || "The diff could not be loaded. Select Retry to try again." }),
+      h("button", {
+        class: "button small ghost", type: "button", text: "Retry",
+        title: "Load the review data again",
+        onclick: () => {
+          project.reviewError = "";
+          project.reviewErrorKey = "";
+          void loadChangeReview(project, { force: true });
+        },
+      }));
+  }
+
   function changeReviewHunk(project, path, file, hunk, index) {
     const accepted = (file.accepted_hunks || []).includes(hunk.index);
     const blocked = Boolean(project.running || file.truncated || file.tracked === false);
     const deleted = Boolean(file.deleted);
     const total = (file.hunks || []).length;
+    const revert = async () => {
+      if (await reviewRequest(project, path, "revert-hunk", [hunk.index])) {
+        renderChangeReview(project);
+        refreshReviewDialog(project);
+      }
+    };
+    const keep = async () => {
+      if (await reviewRequest(project, path, "keep-hunk", [hunk.index])) {
+        renderChangeReview(project);
+        refreshReviewDialog(project);
+      }
+    };
     return h("div", { class: "ide-change-hunk",
       dataset: { path, hunk: String(hunk.index) } },
     h("div", { class: "ide-change-hunk-head" },
@@ -7365,32 +7735,44 @@
         disabled: deleted,
         onclick: () => openFile(path, Number(hunk.new_start) || 0),
       }, icon("external", "small")),
+      h("span", { class: "grow" }),
       accepted ? h("span", { class: "sr-only", text: "kept" }) : null,
-      changeReviewAction(project, "check", `Keep hunk ${index + 1} of ${path}`, async () => {
-        if (await reviewRequest(project, path, "keep-hunk", [hunk.index])) renderChangeReview(project);
-      }, { disabled: accepted || blocked, title: accepted ? "Hunk already kept" : "Keep hunk" }),
-      changeReviewAction(project, "undo", `Revert hunk ${index + 1} of ${path}`, async () => {
-        if (await reviewRequest(project, path, "revert-hunk", [hunk.index])) renderChangeReview(project);
-      }, { disabled: blocked, title: "Revert hunk" })),
+      h("button", {
+        class: "button small ghost ide-hunk-action", type: "button", text: "Reject",
+        title: blocked ? "Wait until file edits are complete." : "Revert this hunk",
+        "aria-label": `Revert hunk ${index + 1} of ${path}`,
+        disabled: blocked, onclick: () => { void revert(); },
+      }),
+      h("button", {
+        class: "button small ghost ide-hunk-action", type: "button", text: "Keep",
+        title: accepted ? "Hunk already kept" : (blocked ? "Wait until file edits are complete." : "Keep this hunk"),
+        "aria-label": `Keep hunk ${index + 1} of ${path}`,
+        disabled: accepted || blocked, onclick: () => { void keep(); },
+      })),
     reviewHunkBlock(hunk, path));
   }
 
+  /* A review-dialog card for one changed file: keep/revert hunks individually
+     or the file as a whole.  The activity bar itself never renders a second
+     scrolling diff pane; this card appears only in the on-demand review view. */
   function changeReviewRow(project, entry, files) {
     const { path, change, status } = entry;
-    const file = files.get(path);
+    const file = files ? files.get(path) : null;
     const hunks = (file && file.hunks) || [];
     const deleted = status === "deleted";
+    const blocked = Boolean(project.running);
     const diffText = copyDiffText(change, file);
     const toolEntry = changeToolEntry(project, path) || { input: { path }, output: change };
+    const openLine = Number((hunks[0] && hunks[0].new_start) || change.line) || 0;
     const row = h("div", { class: "ide-change-row ide-change-card",
       dataset: { path } },
     h("div", { class: "ide-change-row-head" },
       h("button", {
         class: "ide-change-file", type: "button",
-        title: deleted ? `${path} — deleted by this conversation` : `Open ${path}`,
+        title: deleted ? `${path} — deleted by this conversation` : `Go to File\n${path}`,
         "aria-label": `${CHANGE_LABELS[status] || "Changed"} file ${path}${deleted ? "" : "; open"}`,
         disabled: deleted,
-        onclick: () => openFile(path),
+        onclick: () => openFile(path, openLine),
       }, icon("file", "small"), h("span", { class: "truncate", text: path })),
       h("span", { class: "ide-change-pill", title: "Lines added and removed" },
         h("span", { class: "diff-stat add", text: `+${Number(change.added) || 0}` }),
@@ -7400,7 +7782,7 @@
         h("button", {
           class: "icon-button small", type: "button",
           title: `Open ${path}`, "aria-label": `Open ${path}`, disabled: deleted,
-          onclick: event => { event.stopPropagation(); openFile(path); },
+          onclick: event => { event.stopPropagation(); openFile(path, openLine); },
         }, icon("external", "small")),
         h("button", {
           class: "icon-button small", type: "button",
@@ -7414,23 +7796,48 @@
             void Studio.copy(diffText, "Diff copied");
           },
         }, icon("copy", "small")),
-        changeReviewAction(project, "undo", `Revert file ${path}`, async () => {
-          if (await reviewRequest(project, path, "revert")) renderChangeReview(project);
-        }, { title: "Restore this file to its pre-agent content" }))));
+        h("button", {
+          class: "button small ghost ide-edited-action", type: "button", text: "Reject",
+          title: blocked ? "Wait until file edits are complete." : `Revert ${path}`,
+          "aria-label": `Revert file ${path}`, disabled: blocked,
+          onclick: event => {
+            event.stopPropagation();
+            void reviewRequest(project, path, "revert");
+          },
+        }),
+        h("button", {
+          class: "button small ghost ide-edited-action", type: "button", text: "Keep",
+          title: blocked ? "Wait until file edits are complete." : `Keep ${path}`,
+          "aria-label": `Keep file ${path}`, disabled: blocked,
+          onclick: event => {
+            event.stopPropagation();
+            void reviewRequest(project, path, "keep");
+          },
+        }))));
     const body = h("div", { class: "ide-change-body" });
-    if (!file) {
-      body.append(Studio.ui.loading(project.reviewLoading ? "Loading diff…" : "Diff not loaded."));
-      if (!project.reviewLoading) {
-        body.append(Studio.ui.button("Load diff", {
-          small: true, onclick: () => loadChangeReview(project),
-        }));
-      }
-    } else if (!hunks.length) {
-      body.append(h("p", { class: "help", text: change.deleted
-        ? "This file was deleted by the conversation."
-        : "No textual hunks; keep or revert the whole file." }));
-    } else {
+    if (hunks.length) {
       hunks.forEach((hunk, index) => body.append(changeReviewHunk(project, path, file, hunk, index)));
+    } else if (diffText) {
+      body.append(diffLines(diffText, 500, { path }));
+      if (file) {
+        body.append(h("p", { class: "help", text: change.deleted
+          ? "This file was deleted by the conversation."
+          : "No textual hunks; keep or revert the whole file." }));
+      } else if (project.reviewLoading) {
+        body.append(diffLoadingBars("Loading hunk controls"));
+      } else if (project.reviewError) {
+        body.append(reviewErrorNotice(project));
+      }
+    } else if (project.reviewLoading) {
+      body.append(diffLoadingBars("Loading diff"));
+    } else if (project.reviewError) {
+      body.append(reviewErrorNotice(project));
+    } else {
+      body.append(h("p", { class: "help", text: change.tracked === false
+        ? "Binary, large or ignored file; review it as a whole."
+        : change.deleted
+          ? "This file was deleted by the conversation."
+          : "No textual hunks; keep or revert the whole file." }));
     }
     if (file && file.truncated) {
       body.append(h("p", { class: "help", text: "The diff is too large for hunk review; keep or revert the whole file." }));
@@ -7444,8 +7851,161 @@
     return row;
   }
 
-  /* The conversation's pending edits live in the agent panel itself instead
-     of a separate review modal or editor bar. */
+  /* One compact row in Zed's "Edits" activity bar: file name, parent folder,
+     diff stat and hover/focus Review / Reject / Keep actions. */
+  function editedFileRow(project, entry) {
+    const { path, change, status } = entry;
+    const deleted = status === "deleted";
+    const blocked = Boolean(project.running);
+    const slash = path.lastIndexOf("/");
+    const name = slash >= 0 ? path.slice(slash + 1) : path;
+    const dir = slash > 0 ? path.slice(0, slash + 1) : "";
+    const line = Number(change.line) || 0;
+    const open = () => { if (!deleted) openFile(path, line); };
+    const disabledTitle = "Wait until file edits are complete.";
+    return h("div", { class: "ide-change-row ide-edited-row", dataset: { path }, role: "listitem" },
+    h("button", {
+      class: "ide-change-file", type: "button",
+      title: deleted ? `${path} — deleted by this conversation` : `Go to File\n${path}`,
+      "aria-label": `${CHANGE_LABELS[status] || "Changed"} file ${path}${deleted ? "" : "; open"}`,
+      disabled: deleted, onclick: open,
+    }, icon("file", "small"),
+    h("span", { class: "ide-edited-name", text: name }),
+    dir ? h("span", { class: "ide-edited-dir", text: dir }) : null),
+    h("span", { class: "grow" }),
+    h("span", { class: "ide-change-pill", title: "Lines added and removed" },
+      h("span", { class: "diff-stat add", text: `+${Number(change.added) || 0}` }),
+      h("span", { class: "diff-stat del", text: `−${Number(change.removed) || 0}` })),
+    h("div", { class: "ide-diff-actions ide-edited-actions" },
+      h("button", {
+        class: "button small ghost ide-edited-action", type: "button", text: "Review",
+        title: deleted ? "Deleted by this conversation" : `Review ${path}`,
+        disabled: deleted,
+        onclick: event => { event.stopPropagation(); open(); },
+      }),
+      h("button", {
+        class: "button small ghost ide-edited-action", type: "button", text: "Reject",
+        title: blocked ? disabledTitle : `Reject ${path}`,
+        "aria-label": `Revert file ${path}`, disabled: blocked,
+        onclick: event => { event.stopPropagation(); void reviewRequest(project, path, "revert"); },
+      }),
+      h("button", {
+        class: "button small ghost ide-edited-action", type: "button", text: "Keep",
+        title: blocked ? disabledTitle : `Keep ${path}`,
+        "aria-label": `Keep file ${path}`, disabled: blocked,
+        onclick: event => { event.stopPropagation(); void reviewRequest(project, path, "keep"); },
+      })));
+  }
+
+  function renderReviewDialogBody(project) {
+    const dialog = project && project.reviewDialog;
+    if (!dialog || !dialog.dialog || !dialog.dialog.open) return;
+    const footer = dialog.footer || dialog.handle.footer;
+    Studio.ui.render(dialog.body);
+    Studio.ui.render(footer);
+    const entries = pendingChanges(project);
+    const blocked = Boolean(project.running);
+    if (!entries.length) {
+      Studio.ui.render(dialog.body, Studio.ui.empty({
+        compact: true, icon: "check", title: "No changes to review",
+        text: "Every edit from this conversation has been kept or rejected.",
+        actions: [Studio.ui.button("Continue Iterating", {
+          kind: "primary", small: true, onclick: () => {
+            if (dialog.handle && typeof dialog.handle.close === "function") dialog.handle.close();
+          },
+        })],
+      }));
+      footer.append(Studio.ui.button("Done", {
+        small: true, kind: "primary", onclick: () => {
+          if (dialog.handle && typeof dialog.handle.close === "function") dialog.handle.close();
+        },
+      }));
+      return;
+    }
+    const files = reviewFileMap(project);
+    const added = entries.reduce((sum, entry) => sum + (Number(entry.change.added) || 0), 0);
+    const removed = entries.reduce((sum, entry) => sum + (Number(entry.change.removed) || 0), 0);
+    const summary = h("div", { class: "ide-review-summary" },
+      h("span", { class: "ide-change-total" },
+        h("span", { class: "ide-change-label", text: "Edits" }),
+        h("span", { class: "ide-change-dot", "aria-hidden": "true", text: "•" }),
+        h("span", { class: "ide-change-count", text: fileCountLabel(entries.length) }),
+        h("span", { class: "ide-change-dot", "aria-hidden": "true", text: "•" }),
+        h("span", { class: "diff-stat add", text: `+${added}` }),
+        h("span", { class: "diff-stat del", text: `−${removed}` })));
+    const list = h("div", { class: "ide-review-list" });
+    for (const entry of entries) list.append(changeReviewRow(project, entry, files));
+    Studio.ui.render(dialog.body, summary, list);
+    footer.append(
+      Studio.ui.button("Reject All", {
+        small: true, disabled: blocked,
+        title: blocked ? "Wait until file edits are complete." : "Reject All (Alt+Shift+Z)",
+        onclick: () => { void rejectAllChanges(project); },
+      }),
+      Studio.ui.button("Keep All", {
+        small: true, disabled: blocked,
+        title: blocked ? "Wait until file edits are complete." : "Keep All (Alt+Shift+Y)",
+        onclick: () => { void keepAllChanges(project); },
+      }),
+      Studio.ui.button("Done", {
+        small: true, kind: "primary", onclick: () => {
+          if (dialog.handle && typeof dialog.handle.close === "function") dialog.handle.close();
+        },
+      }));
+    const key = reviewSignature(project);
+    if (project.reviewKey !== key && !project.reviewLoading
+        && project.reviewErrorKey !== key) scheduleChangeReview(project);
+  }
+
+  function refreshReviewDialog(project) {
+    if (!project || !project.reviewDialog) return;
+    const dialog = project.reviewDialog;
+    if (!dialog.dialog || !dialog.dialog.open) {
+      project.reviewDialog = null;
+      return;
+    }
+    renderReviewDialogBody(project);
+  }
+
+  function closeReviewDialog(project) {
+    const dialog = project && project.reviewDialog;
+    if (project) project.reviewDialog = null;
+    if (dialog && dialog.handle && typeof dialog.handle.close === "function") dialog.handle.close();
+  }
+
+  function openReviewDialog(project) {
+    if (!project || !project.session) return false;
+    if (!Studio.overlay || typeof Studio.overlay.modal !== "function") {
+      project.editsExpanded = true;
+      renderChangeReview(project);
+      return false;
+    }
+    if (project.reviewDialog && project.reviewDialog.dialog && project.reviewDialog.dialog.open) {
+      refreshReviewDialog(project);
+      return true;
+    }
+    const body = h("div", { class: "ide-agent ide-review-dialog" });
+    const key = `ide-review-changes:${project.viewId || project.id || "ide"}`;
+    const handle = Studio.overlay.modal({
+      key, title: "Review Changes", wide: true,
+      subtitle: "Pending edits from this conversation", content: [body],
+      onClose: () => {
+        if (project.reviewDialog && project.reviewDialog.handle === handle) {
+          project.reviewDialog = null;
+        }
+      },
+    });
+    project.reviewDialog = { handle, dialog: handle.dialog, body,
+      footer: handle.footer, sessionId: project.session.id };
+    renderReviewDialogBody(project);
+    const first = body.querySelector(".ide-change-file");
+    if (first && typeof first.focus === "function") first.focus({ preventScroll: true });
+    return true;
+  }
+
+  /* The conversation's pending edits live in Zed's bottom "Edits" activity
+     bar, collapsed by default; per-edit diffs are inline in the transcript and
+     the full hunk review opens on demand. */
   function renderChangeReview(project) {
     if (!isActive(project)) return;
     const root = $("ide-change-review");
@@ -7454,50 +8014,63 @@
     const entries = pendingChanges(project);
     root.classList.toggle("hidden", !entries.length);
     if (!entries.length) {
-      project.reviewExpanded = new Set();
-      project.reviewAutoKey = "";
       Studio.ui.render(root);
+      refreshReviewDialog(project);
+      if (project.followOutput) scrollTranscript(project);
       return;
     }
-    const files = new Map(((project.reviewData && project.reviewData.files) || [])
-      .map(file => [file.path, file]));
+    const key = reviewSignature(project);
     const added = entries.reduce((sum, entry) => sum + (Number(entry.change.added) || 0), 0);
     const removed = entries.reduce((sum, entry) => sum + (Number(entry.change.removed) || 0), 0);
+    const expanded = Boolean(project.editsExpanded);
+    const blocked = Boolean(project.running);
+    const disabledTitle = "Wait until file edits are complete.";
     const head = h("div", { class: "ide-change-head" },
+      h("button", {
+        class: "ide-change-toggle", type: "button",
+        "aria-expanded": String(expanded), "aria-controls": "ide-change-list",
+        title: expanded ? "Collapse edited files" : "Expand edited files",
+        onclick: () => {
+          project.editsExpanded = !project.editsExpanded;
+          renderChangeReview(project);
+        },
+      },
+      h("span", { class: "ide-chevron" }, icon(expanded ? "chevron-down" : "chevron-right", "small")),
       h("span", { class: "ide-change-total" },
-        h("span", { class: "ide-change-count",
-          text: `${entries.length} file${entries.length === 1 ? "" : "s"} changed` }),
+        h("span", { class: "ide-change-label", text: "Edits" }),
+        h("span", { class: "ide-change-dot", "aria-hidden": "true", text: "•" }),
+        h("span", { class: "ide-change-count", text: fileCountLabel(entries.length) }),
         h("span", { class: "ide-change-dot", "aria-hidden": "true", text: "•" }),
         h("span", { class: "diff-stat add", text: `+${added}` }),
-        h("span", { class: "diff-stat del", text: `−${removed}` })),
+        h("span", { class: "diff-stat del", text: `−${removed}` }))),
       h("span", { class: "grow" }),
       h("div", { class: "ide-change-head-actions" },
         h("button", {
           class: "icon-button small ide-change-action", type: "button",
-          "aria-label": "Undo reject",
-          disabled: Boolean(project.running)
-            || !(project.reviewData && project.reviewData.undo_available),
-          title: "Undo reject: undo the last rejected file or hunk change (Shift+Alt+U)",
-          onclick: () => { void undoLastReject(project); },
-        }, icon("redo", "small")),
+          "aria-label": "Review Changes", title: "Review Changes",
+          onclick: () => focusChangeReview(project),
+        }, icon("list", "small")),
+        h("span", { class: "ide-action-sep", "aria-hidden": "true" }),
         h("button", {
-          class: "icon-button small ide-change-action", type: "button",
-          "aria-label": "Revert all",
-          disabled: Boolean(project.running),
-          title: project.running ? "Stop the run before reverting"
-            : "Revert all: restore every file to its pre-agent content (Alt+Shift+Z)",
-          onclick: () => { void rejectAllChanges(project); },
-        }, icon("undo", "small"))));
-    const list = h("div", { class: "ide-change-list" });
-    for (const entry of entries) list.append(changeReviewRow(project, entry, files));
-    Studio.ui.render(root, head, list);
-    if (!project.reviewData && !project.reviewLoading) {
-      const key = `${project.session ? project.session.id : ""}:${entries.map(entry => entry.path).join("|")}`;
-      if (project.reviewAutoKey !== key) {
-        project.reviewAutoKey = key;
-        scheduleChangeReview(project);
-      }
+          class: "button small ghost ide-change-action", type: "button", text: "Reject All",
+          title: blocked ? disabledTitle : "Reject All (Alt+Shift+Z)",
+          disabled: blocked, onclick: () => { void rejectAllChanges(project); },
+        }),
+        h("button", {
+          class: "button small ghost ide-change-action", type: "button", text: "Keep All",
+          title: blocked ? disabledTitle : "Keep All (Alt+Shift+Y)",
+          disabled: blocked, onclick: () => { void keepAllChanges(project); },
+        })));
+    const children = [head];
+    if (expanded) {
+      const list = h("div", { id: "ide-change-list", class: "ide-change-list", role: "list" });
+      for (const entry of entries) list.append(editedFileRow(project, entry));
+      children.push(list);
     }
+    Studio.ui.render(root, ...children);
+    if (project.reviewKey !== key && !project.reviewLoading
+        && project.reviewErrorKey !== key) scheduleChangeReview(project);
+    refreshReviewDialog(project);
     if (project.followOutput) scrollTranscript(project);
   }
 
@@ -7510,19 +8083,40 @@
       Studio.toast("This conversation has no pending changes.", "info");
       return;
     }
-    project.reviewCollapsed = false;
-    renderChangeReview(project);
-    const root = $("ide-change-review");
-    if (!root) return;
-    root.scrollIntoView({ block: "nearest" });
-    const first = root.querySelector(".ide-change-file");
-    if (first) first.focus({ preventScroll: true });
+    if (!openReviewDialog(project)) {
+      renderChangeReview(project);
+      const root = $("ide-change-review");
+      if (!root) return;
+      root.scrollIntoView({ block: "nearest" });
+      const first = root.querySelector(".ide-change-file");
+      if (first) first.focus({ preventScroll: true });
+      return;
+    }
+    const body = project.reviewDialog && project.reviewDialog.body;
+    const first = body && typeof body.querySelector === "function"
+      ? body.querySelector(".ide-change-file") : null;
+    if (first && typeof first.focus === "function") first.focus({ preventScroll: true });
+  }
+
+  function inReviewSurface(project, element) {
+    if (!element) return false;
+    const bar = $("ide-change-review");
+    if (bar && typeof bar.contains === "function" && bar.contains(element)) return true;
+    const dialog = project && project.reviewDialog;
+    return Boolean(dialog && dialog.body && typeof dialog.body.contains === "function"
+      && dialog.body.contains(element));
   }
 
   function pendingChangeTarget(project) {
     const active = document.activeElement;
+    const roots = [];
+    if (project && project.reviewDialog && project.reviewDialog.body) {
+      roots.push(project.reviewDialog.body);
+    }
     const review = $("ide-change-review");
-    if (active && review && review.contains(active)) {
+    if (review) roots.push(review);
+    for (const root of roots) {
+      if (!active || !root || typeof root.contains !== "function" || !root.contains(active)) continue;
       const hunk = active.closest(".ide-change-hunk");
       if (hunk && hunk.dataset.path) {
         const index = Number(hunk.dataset.hunk);
@@ -7606,7 +8200,10 @@
       if (!result) break;
       kept += 1;
     }
-    if (isActive(project)) renderChangeReview(project);
+    if (isActive(project)) {
+      renderChangeReview(project);
+      refreshReviewDialog(project);
+    }
     if (kept) Studio.toast(`Kept ${kept} file${kept === 1 ? "" : "s"}.`, "success");
     return kept > 0;
   }
@@ -7647,11 +8244,12 @@
         if (tab && !tab.dirty) await reloadOpenFile(project, path);
         else if (tab) tab.stale = true;
       }
-      const review = result.review || null;
-      await refreshSessionChanges(project);
-      project.reviewData = review;
+      const review = result.review
+        || (Array.isArray(result.files) ? result : null);
+      await refreshSessionChanges(project, { review });
       if (isActive(project)) {
         renderChangeReview(project);
+        refreshReviewDialog(project);
         renderPlan(project);
         void refreshTree(project, { deep: true });
       }
@@ -7699,11 +8297,6 @@
     if (!isActive(project)) return;
     paintTreeWindow(project, true);
     if (options.editor !== false) void refreshEditorReview(project);
-    const expanded = project.reviewExpanded;
-    if (options.review !== false && expanded && expanded.size
-        && project.session && project.session.id && !project.reviewData) {
-      scheduleChangeReview(project);
-    }
   }
 
   function cancelScheduledChangeViews(project) {
@@ -9984,25 +10577,29 @@
     if (truncation) body.append(h("p", { class: "ide-tool-note warning", text: truncation }));
     if (previewNode) body.append(previewNode);
     if (pending) {
-      body.append(streaming
-        ? h("div", { class: "ide-tool-live" },
-          h("div", { class: "ide-tool-live-head" }, h("span", { class: "spinner" }),
-            h("span", { class: "grow", text: "Live output" }),
-            entry.stopping ? h("span", { class: "muted tiny", text: "Stopping…" })
-              : h("button", {
-                class: "button small ghost ide-tool-stop", type: "button",
-                title: "Stop this command and keep its output",
-                "aria-label": "Stop this command",
-                onclick: event => {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  void stopTool(activeProject(), entry);
-                },
-              }, icon("stop", "small"), h("span", { text: "Stop" }))),
-          h("pre", { class: `ide-tool-live-pre${entry.liveOutput ? "" : " empty"}`,
-            text: entry.liveOutput || "Waiting for output…" }))
-        : h("div", { class: "ide-tool-pending" }, h("span", { class: "spinner" }),
-          h("span", { text: pendingLabel })));
+      if (EDIT_TOOLS.has(entry.tool)) {
+        if (!hasDiff && !streaming) body.append(diffLoadingBars("Preparing changes"));
+      } else {
+        body.append(streaming
+          ? h("div", { class: "ide-tool-live" },
+            h("div", { class: "ide-tool-live-head" }, h("span", { class: "spinner" }),
+              h("span", { class: "grow", text: "Live output" }),
+              entry.stopping ? h("span", { class: "muted tiny", text: "Stopping…" })
+                : h("button", {
+                  class: "button small ghost ide-tool-stop", type: "button",
+                  title: "Stop this command and keep its output",
+                  "aria-label": "Stop this command",
+                  onclick: event => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    void stopTool(activeProject(), entry);
+                  },
+                }, icon("stop", "small"), h("span", { text: "Stop" }))),
+            h("pre", { class: `ide-tool-live-pre${entry.liveOutput ? "" : " empty"}`,
+              text: entry.liveOutput || "Waiting for output…" }))
+          : h("div", { class: "ide-tool-pending" }, h("span", { class: "spinner" }),
+            h("span", { text: pendingLabel })));
+      }
     }
     if (diffCard) {
       body.append(diffNode);
@@ -10021,7 +10618,8 @@
       if (!card && diffNode) body.append(diffNode);
       if (actions.length) body.append(h("div", { class: "row wrap ide-tool-actions" }, ...actions));
     }
-    const openByDefault = Boolean(pending || ok === false);
+    const openByDefault = options.open !== undefined ? Boolean(options.open)
+      : Boolean(pending || ok === false);
     return rememberDetails(entry, h("details", {
       class: `ide-entry tool${card ? " card" : ""}${terminalCard ? " terminal" : ""}${commandPill ? " command-pill" : ""}${diffCard ? " diff-card" : ""}${pending ? " pending" : ""}${ok === false && !stopped ? " failed" : ""}${hasDiff ? " has-change" : ""}${interrupted ? " interrupted" : ""}${stopped ? " stopped" : ""}`,
       open: expandedEntries.has(entry) ? expandedEntries.get(entry)
@@ -10454,6 +11052,30 @@
     Studio.store.set("ide-3d-agents", Array.from(ids).slice(-32));
   }
 
+  function graphFilterButtons() {
+    const root = $("ide-3d-filters");
+    return root && typeof root.querySelectorAll === "function"
+      ? Array.from(root.querySelectorAll("[data-filter]")) : [];
+  }
+
+  function updateGraphControls(stats) {
+    if (!stats) return;
+    const counts = stats.counts || {};
+    const edgeCounts = stats.edgeCounts || {};
+    const filters = stats.filters || {};
+    for (const button of graphFilterButtons()) {
+      const group = button.dataset.filter || "";
+      const pressed = filters[group] !== false;
+      button.setAttribute("aria-pressed", String(pressed));
+      const count = typeof button.querySelector === "function"
+        ? button.querySelector(".ide-3d-filter-count") : null;
+      if (count) {
+        const value = group === "synergy" ? (edgeCounts.synergy || 0) : (counts[group] || 0);
+        count.textContent = value ? String(value) : "";
+      }
+    }
+  }
+
   function ensureGraph() {
     if (graphView) return graphView;
     if (!Studio.agentGraph) return null;
@@ -10464,8 +11086,18 @@
       status: $("ide-3d-status"),
       count: $("ide-3d-count"),
       phase: $("ide-3d-phase"),
+      activity: $("ide-3d-activity"),
+      zoomLevel: $("ide-3d-zoom-level"),
+      searchInput: $("ide-3d-search"),
+      searchCount: $("ide-3d-search-count"),
       resetButton: $("ide-3d-reset"),
       pauseButton: $("ide-3d-pause"),
+      orbitButton: $("ide-3d-orbit"),
+      followButton: $("ide-3d-follow"),
+      viewButton: $("ide-3d-view"),
+      zoomInButton: $("ide-3d-zoom-in"),
+      zoomOutButton: $("ide-3d-zoom-out"),
+      onStats: updateGraphControls,
       onOpen: node => {
         if (!node || !node.path) return;
         const project = activeProject();
@@ -10892,7 +11524,8 @@
         const target = entry || { role: "tool", tool: event.tool, input: {} };
         target.output = event.output;
         target.ok = event.ok;
-        target.change = event.change;
+        if (event.change) target.change = event.change;
+        else if (!target.change || !target.change.diff) target.change = event.change;
         if (event.preview) target.preview = event.preview;
         target.pending = false;
         target.stopped = Boolean(event.stopped
@@ -10946,6 +11579,9 @@
           };
           if (Array.isArray(event.output.reviews)) target.swarmReviews = event.output.reviews;
           target.swarmChanged = event.output.changed_files || [];
+          if (Array.isArray(event.output.verification)) {
+            target.swarmVerification = event.output.verification;
+          }
           target.swarmEditPlan = event.output.edit_plan || target.swarmEditPlan || [];
           applySwarmMission(target, event.output);
         }
@@ -10954,7 +11590,10 @@
         if (pending) {
           project.pendingTools.delete(event.call);
           if (isActive(project) && pending.card) {
-            pending.card.replaceWith(renderToolEntry(target, false));
+            const wasOpen = typeof pending.card.open === "boolean" ? pending.card.open : undefined;
+            const next = renderToolEntry(target, false,
+              wasOpen === undefined ? {} : { open: wasOpen });
+            pending.card.replaceWith(next);
             scrollTranscript(project);
           }
         } else if (!entry && isActive(project)) {
@@ -11626,7 +12265,7 @@
         project.session = data.session;
         project.sessionId = sessionId;
         rememberAgentTabs();
-        project.reviewData = null;
+        resetReviewState(project, { keepExpanded: true });
         project.plan = data.session.plan || [];
         if (data.session.usage && typeof data.session.usage === "object") {
           project.usage = data.session.usage;
@@ -14175,8 +14814,9 @@
     const skipped = result.skipped
       ? ` ${result.skipped} file(s) changed after the agent and were left untouched.` : "";
     if (isActive(project)) {
-      Studio.toast(`Restored ${result.restored} file(s) and removed ${result.deleted} created file(s).${skipped}`,
+      const item = Studio.toast(`Restored ${result.restored} file(s) and removed ${result.deleted} created file(s).${skipped}`,
         result.skipped ? "info" : "success");
+      if (result.restored || result.deleted) attachUndoAction(item, project);
     }
     for (const tab of [...project.open]) {
       if (tab.dirty) {
@@ -15398,6 +16038,33 @@
       if (graphToggle) graphToggle.addEventListener("click", () => toggleGraphMode());
       const graphClose = $("ide-3d-close");
       if (graphClose) graphClose.addEventListener("click", () => toggleGraphMode());
+      const graphSearch = $("ide-3d-search");
+      if (graphSearch) {
+        graphSearch.addEventListener("input", () => {
+          const view = ensureGraph();
+          if (view) view.setQuery(graphSearch.value);
+        });
+        graphSearch.addEventListener("keydown", event => {
+          const view = ensureGraph();
+          if (!view) return;
+          if (event.key === "Enter") {
+            event.preventDefault();
+            view.searchNext(event.shiftKey ? -1 : 1);
+          } else if (event.key === "Escape") {
+            event.preventDefault();
+            graphSearch.value = "";
+            view.setQuery("");
+            const canvas = $("ide-3d-canvas");
+            if (canvas) canvas.focus({ preventScroll: true });
+          }
+        });
+      }
+      for (const button of graphFilterButtons()) {
+        button.addEventListener("click", () => {
+          const view = ensureGraph();
+          if (view) view.toggleFilter(button.dataset.filter || "");
+        });
+      }
 
       sidebarTabs = Studio.ui.tabs($("ide-files-panel").parentElement.querySelector(".ide-sidebar-tabs"), name => {
         if (name === "outline") renderOutline(activeProject());
@@ -15927,16 +16594,14 @@
       });
       Studio.shortcut("mod+alt+z", () => {
         if (Studio.views.current !== "ide") return false;
-        if (!dialogOpen()) {
-          const active = document.activeElement;
-          const review = $("ide-change-review");
-          if (active && review && review.contains(active)
-              && pendingChanges(activeProject()).length) {
-            void rejectFocusedChange(activeProject());
-            return;
-          }
+        const project = activeProject();
+        const active = document.activeElement;
+        if (project && inReviewSurface(project, active)
+            && pendingChanges(activeProject()).length) {
+          void rejectFocusedChange(project);
+          return;
         }
-        toggleFocusMode();
+        if (!dialogOpen()) toggleFocusMode();
       });
       Studio.shortcut("alt+up", event => {
         if (Studio.views.current !== "ide") return false;
@@ -15978,12 +16643,15 @@
         return true;
       });
       const reviewShortcut = event => {
-        if (Studio.views.current !== "ide" || dialogOpen()) return false;
+        if (Studio.views.current !== "ide") return false;
         const project = activeProject();
         if (!project) return false;
         const active = document.activeElement;
-        const review = $("ide-change-review");
-        const inReview = Boolean(active && review && review.contains(active));
+        const inReview = inReviewSurface(project, active);
+        const dialog = project.reviewDialog;
+        const dialogOpenHere = Boolean(dialog && dialog.dialog && dialog.dialog.open);
+        if (dialogOpen() && !dialogOpenHere) return false;
+        if (dialogOpenHere && !inReview) return false;
         if (!inReview && Studio.isTyping(event.target)) return false;
         return true;
       };
@@ -16191,11 +16859,11 @@
       transcriptRoot.addEventListener("touchmove", () => {
         noteTranscriptScrollInput(activeProject());
       }, { passive: true });
-      transcriptRoot.addEventListener("pointerdown", event => {
-        if (event.target === transcriptRoot) noteTranscriptScrollInput(activeProject());
+      transcriptRoot.addEventListener("pointerdown", () => {
+        noteTranscriptScrollInput(activeProject());
       });
       transcriptRoot.addEventListener("pointermove", event => {
-        if (event.buttons && event.target === transcriptRoot) noteTranscriptScrollInput(activeProject());
+        if (event.buttons) noteTranscriptScrollInput(activeProject());
       });
       watchTranscriptLayout();
       $("ide-scroll-latest").addEventListener("click", () => {

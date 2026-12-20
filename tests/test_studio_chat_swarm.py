@@ -826,3 +826,34 @@ def test_skill_tools_respect_the_chat_tool_policy(tmp_path):
     assert ok is True and observation["skills"][0]["id"] == "release"
     observation, ok = allowed({"id": "a1"}, "skill.read", {"name": "release"})
     assert ok is True and observation["content"] == "Body."
+
+
+def test_workspace_file_versions_are_javascript_safe_and_round_trip(tmp_path):
+    service = ChatSwarm(tmp_path, ChatGateway())
+    workspace = chat_files_path(tmp_path, "chat-abcdef", create=True)
+    path = workspace / "notes.md"
+    path.write_text("hello", encoding="utf-8")
+
+    page = service.read_file("chat-abcdef", "notes.md")
+    source = service.document_source("chat-abcdef", "notes.md")
+    assert isinstance(page["version"], int) and page["version"] > 0
+    assert page["version"] <= (2 ** 53) - 1
+    assert source["version"] == page["version"]
+    # A browser JSON round-trip must keep the exact version for optimistic saves.
+    browser_version = json.loads(json.dumps(page["version"]))
+    assert browser_version == page["version"]
+
+    import time as _time
+    _time.sleep(0.005)
+    saved = service.save_file("chat-abcdef", {
+        "path": "notes.md", "content": "changed",
+        "expected_version": browser_version,
+    })
+    assert saved["file"]["content"] == "changed"
+    assert saved["file"]["version"] != page["version"]
+    with pytest.raises(ConflictError, match="changed in the workspace"):
+        service.save_file("chat-abcdef", {
+            "path": "notes.md", "content": "stale",
+            "expected_version": browser_version,
+        })
+    assert path.read_text(encoding="utf-8") == "changed"
