@@ -618,14 +618,11 @@
         status: document.getElementById(ids.status), title: document.getElementById(ids.title),
         stage: document.getElementById(ids.stage), stats: document.getElementById(ids.stats),
         logs: document.getElementById(ids.logs), pause: document.getElementById(ids.pause),
-        cancel: document.getElementById(ids.cancel), chat: document.getElementById(ids.chat),
+        cancel: document.getElementById(ids.cancel),
       };
       document.getElementById(ids.progress).append(this.progress);
       this.dom.pause.addEventListener("click", () => this.control("pause"));
       this.dom.cancel.addEventListener("click", () => this.control("cancel"));
-      this.dom.chat.addEventListener("click", () => {
-        if (this.job && this.job.checkpoint_ready) Studio.views.go("chat", { model: (this.job.result || {}).model_id || this.job.checkpoint, new: "1" });
-      });
       runPanels.add(this);
       if (!runFeed) runFeed = Studio.subscribe("/api/events", data => {
         for (const panel of runPanels) panel.update(data.job);
@@ -701,7 +698,6 @@
       const active = job.status === "preparing" || job.status === "running";
       dom.pause.disabled = !active || job.pause_requested;
       dom.cancel.disabled = !active || job.cancel_requested;
-      dom.chat.disabled = !job.checkpoint_ready;
       Studio.emit("training", job);
     }
   }

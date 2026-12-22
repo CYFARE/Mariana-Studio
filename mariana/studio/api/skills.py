@@ -3,21 +3,21 @@
 from __future__ import annotations
 
 from ..errors import BadRequestError
-from ..http import Router, created
+from ..http import HARD_BODY_LIMIT, Router, created
 
 router = Router()
 
 
 @router.get("/api/skills")
 def list_skills(app, request):
-    """Installed skills and the open-source marketplace catalog."""
+    """Installed skills, the marketplace catalog and discovered system skills."""
     return app.skills.list()
 
 
 @router.post("/api/skills/{id}/review")
 def review_skill(app, request):
     """Ask the model for a security review of this skill's exact text."""
-    body = request.json
+    body = request.large_json(HARD_BODY_LIMIT)
     content = body.get("content")
     return {"review": app.skills.review(
         request.params["id"], content if isinstance(content, str) else None)}
@@ -26,7 +26,7 @@ def review_skill(app, request):
 @router.post("/api/skills/{id}/install")
 def install_skill(app, request):
     """Load a skill after a matching review has approved its text."""
-    body = request.json
+    body = request.large_json(HARD_BODY_LIMIT)
     content = body.get("content")
     return created({"skill": app.skills.install(
         request.params["id"], content if isinstance(content, str) else None,
@@ -58,23 +58,40 @@ def evaluate_skill(app, request):
 
 @router.post("/api/skills/{id}/improve")
 def improve_skill(app, request):
-    """Return a model-written improvement for review before installing."""
-    return {"proposal": app.skills.improve(request.params["id"])}
+    """Return a model-written improvement, optionally guided by instructions."""
+    body = request.json
+    instructions = body.get("instructions", "")
+    if instructions is None:
+        instructions = ""
+    if not isinstance(instructions, str):
+        raise BadRequestError("instructions must be text")
+    return {"proposal": app.skills.improve(request.params["id"], instructions)}
 
 
 @router.post("/api/skills/draft")
 def draft_skill(app, request):
-    """Draft a new skill from the shared browser page, for review before install."""
-    body = request.json
-    if body.get("capture"):
-        page = app.workbench.capture()
-        title, url, content = page["title"], page["url"], page["text"]
-    else:
-        title = str(body.get("title") or "")
-        url = str(body.get("url") or "")
-        content = str(body.get("text") or "")
-    return {"proposal": app.skills.draft_from_page(
-        title, url, content, str(body.get("instructions") or ""))}
+    """Draft a new skill from a browser page or prompt text, for review before install."""
+    body = request.large_json(HARD_BODY_LIMIT)
+    instructions = body.get("instructions", "")
+    if instructions is None:
+        instructions = ""
+    if not isinstance(instructions, str):
+        raise BadRequestError("instructions must be text")
+    page_fields = any(body.get(key) for key in ("title", "url", "text"))
+    if body.get("capture") or page_fields:
+        if body.get("capture"):
+            page = app.workbench.capture()
+            title, url, content = page["title"], page["url"], page["text"]
+        else:
+            title = str(body.get("title") or "")
+            url = str(body.get("url") or "")
+            content = str(body.get("text") or "")
+        return {"proposal": app.skills.draft_from_page(title, url, content, instructions)}
+    return {"proposal": app.skills.draft_from_prompt(
+        instructions,
+        str(body.get("name") or ""),
+        str(body.get("description") or ""),
+    )}
 
 
 @router.post("/api/skills/merge")

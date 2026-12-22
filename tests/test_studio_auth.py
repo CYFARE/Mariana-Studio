@@ -112,7 +112,7 @@ def test_roles_do_not_restrict_workspaces_but_admin_manages_accounts(tmp_path):
     assert viewer["role"] == "viewer"
     # Viewer is a label, not a read-only policy: only admins manage accounts.
     assert auth.inspect(viewer_token, "/api/models", "POST")[1] == ""
-    assert auth.inspect(viewer_token, "/api/chats", "POST")[1] == ""
+    assert auth.inspect(viewer_token, "/api/ide/workspaces", "POST")[1] == ""
     assert auth.inspect(viewer_token, "/api/auth/users", "GET")[1] == "admin"
 
     admin_token, admin = auth.authenticate("admin", "admin")

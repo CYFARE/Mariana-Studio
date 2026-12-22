@@ -23,11 +23,13 @@ ENDPOINT_KINDS = ("openai", "ollama", "anthropic", "gemini")
 ENDPOINT_AUTH = ("api_key", "oauth")
 OUTPUT_TOKEN_FIELDS = ("max_tokens", "max_output_tokens", "max_completion_tokens")
 CAPABILITY_KEYS = ("tools", "images", "parallel_tool_calls", "prompt_cache_key",
-                   "chat_completions", "interleaved_reasoning", "max_tokens_parameter")
+                   "chat_completions", "interleaved_reasoning", "max_tokens_parameter",
+                   "transcription", "audio_input")
 CAPABILITY_DEFAULTS = {
     "tools": True, "images": True, "parallel_tool_calls": False,
     "prompt_cache_key": True, "chat_completions": True,
     "interleaved_reasoning": False, "max_tokens_parameter": True,
+    "transcription": False, "audio_input": False,
 }
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 REASONING_OUTPUT_TOKENS = 65_536
@@ -268,12 +270,37 @@ def _metadata_capabilities(metadata: dict) -> dict[str, bool]:
                 names = {str(item).strip().lower() for item in values}
                 if names:
                     found.setdefault("images", bool(names & {"image", "images", "vision"}))
+                    if names & {"audio", "speech"}:
+                        found.setdefault("audio_input", True)
+    for key in ("supported_endpoints", "endpoints"):
+        values = metadata.get(key)
+        if isinstance(values, list):
+            names = {str(item).strip().lower() for item in values}
+            if names & {"audio/transcriptions", "/audio/transcriptions"}:
+                found.setdefault("transcription", True)
+    return found
+
+
+def _audio_capabilities(model: str) -> dict[str, bool]:
+    lower = str(model or "").strip().lower()
+    if not lower:
+        return {}
+    found: dict[str, bool] = {}
+    if any(marker in lower for marker in (
+            "whisper", "transcribe", "speech-to-text", "speech_to_text",
+            "voxtral-mini", "stt-")):
+        found["transcription"] = True
+    elif any(marker in lower for marker in (
+            "gpt-4o-audio", "gpt-4o-mini-audio", "audio-preview", "qwen2-audio",
+            "qwen2.5-audio", "qwen3-audio", "qwen-omni", "qwen2.5-omni",
+            "qwen3-omni", "phi-4-multimodal", "voxtral-small")):
+        found["audio_input"] = True
     return found
 
 
 def _capability_defaults(model: str, kind: str, provider: str) -> dict[str, bool]:
     _, _, family = _family_profile(model, kind, provider)
-    defaults = {**CAPABILITY_DEFAULTS, **family}
+    defaults = {**CAPABILITY_DEFAULTS, **_audio_capabilities(model), **family}
     if "prompt_cache_key" not in family and str(provider or "").strip().lower() != "openai":
         # Other compatible providers cache prefixes automatically; keep the
         # OpenAI-only routing field off unless the profile or user enables it.
@@ -324,7 +351,7 @@ def suggest_model_settings(model_id: str, *, kind: str = "openai", provider: str
     if effort:
         suggestion["reasoning_effort"] = effort
     explicit_caps = _metadata_capabilities(meta)
-    if family_caps or explicit_caps:
+    if family_caps or explicit_caps or _audio_capabilities(lower):
         suggestion["capabilities"] = {
             **_capability_defaults(lower, kind, provider_lower), **explicit_caps}
     return suggestion

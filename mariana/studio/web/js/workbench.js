@@ -180,7 +180,34 @@
     state.terminalAbort = new AbortController();
     paintTerminal();
     const output = $("studio-terminal-output");
-    output.textContent += `$ ${command}\n`;
+    let outputNode = typeof document.createTextNode === "function" && typeof output.append === "function"
+      ? document.createTextNode(`${output.textContent || ""}$ ${command}\n`) : null;
+    if (outputNode) {
+      output.textContent = "";
+      output.append(outputNode);
+    } else output.textContent += `$ ${command}\n`;
+    let scrollFrame = 0;
+    const scrollToBottom = () => {
+      scrollFrame = 0;
+      output.scrollTop = output.scrollHeight;
+    };
+    const scheduleScroll = () => {
+      if (scrollFrame) return;
+      scrollFrame = true;
+      const frame = typeof requestAnimationFrame === "function"
+        ? requestAnimationFrame(scrollToBottom) : setTimeout(scrollToBottom, 16);
+      if (scrollFrame === true) scrollFrame = frame;
+    };
+    const appendOutput = chunk => {
+      if (!chunk) return;
+      if (outputNode && outputNode.parentNode === output && typeof outputNode.appendData === "function") {
+        outputNode.appendData(chunk);
+      } else {
+        output.textContent += chunk;
+        outputNode = null;
+      }
+      scheduleScroll();
+    };
     output.scrollTop = output.scrollHeight;
     try {
       await api.stream(`/api/terminal/sessions/${sessionId}/run`, { command }, {
@@ -188,21 +215,20 @@
         onEvent(event) {
           if (!event) return;
           if (event.type === "output") {
-            output.textContent += event.text;
-            output.scrollTop = output.scrollHeight;
+            appendOutput(event.text);
           } else if (event.type === "start" && event.cwd) {
             $("studio-terminal-cwd").textContent = event.cwd;
           } else if (event.type === "done") {
             if (event.cwd) $("studio-terminal-cwd").textContent = event.cwd;
             setStatus(event.ok ? "Command finished" : `Exit code ${event.returncode}`);
           } else if (event.type === "error") {
-            output.textContent += `\n${event.error}\n`;
+            appendOutput(`\n${event.error}\n`);
           }
         },
       });
     } catch (error) {
       if (error.name !== "AbortError") {
-        output.textContent += `\n${error.message}\n`;
+        appendOutput(`\n${error.message}\n`);
         setStatus("Command failed");
       }
     } finally {
@@ -476,14 +502,31 @@
     status.textContent = "Thinking…";
     state.assistantAbort = new AbortController();
     let text = "";
+    let paintedText = "";
     let paintFrame = 0;
     let settled = false;
     let completed = false;
+    /* Stream deltas append to one text node instead of replacing the whole
+       body string and scrolling the turn through every ancestor each frame. */
+    let replyText = typeof document.createTextNode === "function" ? document.createTextNode("") : null;
+    if (replyText && typeof reply.body.append === "function") reply.body.append(replyText);
+    else replyText = null;
     const paint = () => {
       paintFrame = 0;
       if (settled) return;
-      reply.body.textContent = text;
-      reply.turn.scrollIntoView({ block: "nearest" });
+      if (replyText && text.startsWith(paintedText)) {
+        const tail = text.slice(paintedText.length);
+        if (tail) {
+          if (typeof replyText.appendData === "function") replyText.appendData(tail);
+          else replyText.nodeValue = text;
+        }
+      } else {
+        reply.body.textContent = text;
+        replyText = null;
+      }
+      paintedText = text;
+      const transcript = $("studio-assistant-transcript");
+      if (transcript) transcript.scrollTop = transcript.scrollHeight;
     };
     const schedulePaint = () => {
       if (paintFrame || settled) return;

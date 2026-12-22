@@ -1,6 +1,6 @@
 """Shared local workspace paths and small JSON persistence helpers.
 
-Everything user-created (agents, runs, chats, endpoints, settings, agent files)
+Everything user-created (agents, runs, endpoints, settings, agent files)
 lives in one visible directory so it is easy to inspect, back up, or delete.
 The directory is inside the project root and ignored by git.
 """
@@ -51,24 +51,10 @@ def skills_path(root: Path | str, create: bool = True) -> Path:
     return path
 
 
-def chats_path(root: Path | str) -> Path:
-    path = ensure_workspace(root) / "chats"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
-
-
 def files_path(root: Path | str) -> Path:
-    """The agent file sandbox shared by AML flows and Chat workspaces."""
+    """The agent file sandbox shared by AML flows and visual agents."""
     path = ensure_workspace(root) / "files"
     path.mkdir(parents=True, exist_ok=True)
-    return path
-
-
-def chat_files_path(root: Path | str, chat_id: str, create: bool = True) -> Path:
-    """One conversation's tool workspace, inside the agent file sandbox."""
-    path = files_path(root) / "chats" / str(chat_id)
-    if create:
-        path.mkdir(parents=True, exist_ok=True)
     return path
 
 

@@ -278,6 +278,32 @@ def test_inspect_file_accepts_a_relative_sqlite_path(tmp_path, monkeypatch):
     assert result["format"] == "sqlite" and result["tables"][0]["name"] == "item"
 
 
+def test_scan_project_skips_runtime_dirs_without_reading_file_contents(tmp_path, monkeypatch):
+    root = tmp_path / "project"
+    (root / "src" / "models").mkdir(parents=True)
+    (root / "src" / "app.py").write_text("print(1)\n", encoding="utf-8")
+    (root / "src" / "models" / "model.py").write_text("value = 1\n", encoding="utf-8")
+    for name, filename in (("agent-workspace", "runs/run.json"),
+                           ("trained-model", "weights.bin"),
+                           ("models", "downloaded.bin"),
+                           ("datasets", "rows.csv"),
+                           ("exports", "model.gguf"),
+                           ("backups", "old.txt")):
+        folder = root / name / Path(filename).parent
+        folder.mkdir(parents=True, exist_ok=True)
+        (root / name / filename).write_text("runtime data\n", encoding="utf-8")
+
+    def fail(*_args, **_kwargs):
+        raise AssertionError("a project survey must classify names, not open every file")
+
+    monkeypatch.setattr(coding, "classify_file", fail)
+    scan = scan_project(root)
+    assert scan["file_count"] == 2
+    assert sorted(scan["files"]) == ["src/app.py", "src/models/model.py"]
+    assert scan["languages"] == [{"name": "Python", "files": 2, "bytes": 19}]
+    assert scan["kinds"] == {"source": 2}
+
+
 def test_scan_project_finds_languages_manifests_venv_and_commands(tmp_path):
     root = project(tmp_path)
     scan = scan_project(root)

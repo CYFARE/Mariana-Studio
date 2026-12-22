@@ -31,7 +31,6 @@
   function modelActions(entry, options = {}) {
     const navigate = action => () => { if (options.before) options.before(); action(); };
     const actions = [];
-    if (entry.capabilities.chat) actions.push(Studio.ui.button("Chat", { small: true, kind: "primary", disabled: !entry.available, onclick: navigate(() => Studio.views.go("chat", { model: entry.id, new: "1" })) }));
     if (entry.capabilities.finetune) actions.push(Studio.ui.button("Fine-tune", { small: true, onclick: navigate(() => Studio.views.go("finetune", { base: entry.id })) }));
     if (entry.kind === "mariana-drv") actions.push(Studio.ui.button("Export", { small: true, onclick: navigate(() => Studio.views.go("deploy", { model: entry.id })) }));
     if (options.details !== false) actions.push(Studio.ui.button("Details", { small: true, kind: "ghost", onclick: () => describe(entry) }));
@@ -271,7 +270,6 @@
         description: `${endpoint.model} · ${endpoint.base_url || "Provider default"}`,
         meta,
         actions: [
-          Studio.ui.button("Chat", { small: true, kind: "primary", onclick: () => Studio.views.go("chat", { model: endpoint.id, new: "1" }) }),
           Studio.ui.button("Test", { small: true, onclick: async event => {
             const result = await Studio.run(() => api("/api/models/test", { body: { id: endpoint.id } }), event.currentTarget);
             if (result) Studio.toast(`Endpoint replied in ${format.seconds(result.elapsed)}: ${result.reply}`, "success");

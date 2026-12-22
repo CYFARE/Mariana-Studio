@@ -3157,3 +3157,41 @@ body.pane-resizing-y, body.pane-resizing-y * { cursor: row-resize !important; us
   .ide-diff-loading-bar { animation: none; opacity: .55; }
   .ide-agent .ide-edited-actions { transition: none; }
 }
+
+/* -- IDE tab reordering ---------------------------------------------------- */
+/* js/sortable.js drives the drag transform and FLIP settle (components.css);
+   these rules give the three IDE strips their own lifted tab surface and a
+   calm hover/drop transition without touching the shared primitive. */
+.ide-project-tabs > .ide-project-tab,
+.ide-file-tabs > .ide-file-tab,
+.ide-agent-tabs > .ide-agent-tab {
+  transition: color .12s ease, background-color .12s ease, border-color .12s ease,
+    opacity .12s ease;
+}
+.ide-project-tabs > .ide-project-tab { touch-action: none; }
+.ide-project-tab.tab-dragging,
+.ide-file-tab.tab-dragging,
+.ide-agent .ide-agent-tab.tab-dragging {
+  color: var(--text);
+  background: var(--panel-raised);
+  border-color: var(--accent-border);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-sm);
+  outline: 1px solid var(--accent-border);
+  outline-offset: -1px;
+}
+.ide-project-tabs > .ide-project-tab.tab-dragging { opacity: .78; }
+.ide-file-tabs > .ide-file-tab.tab-dragging {
+  border-right-color: transparent;
+  box-shadow: inset 0 1px 0 var(--accent), var(--shadow-sm);
+}
+.ide-agent .ide-agent-tab.drop-target {
+  color: var(--accent-strong);
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+@media (prefers-reduced-motion: reduce) {
+  .ide-project-tabs > .ide-project-tab,
+  .ide-file-tabs > .ide-file-tab,
+  .ide-agent-tabs > .ide-agent-tab { transition: none; }
+}

@@ -13,6 +13,9 @@
      index follows the document/array identity, so nodes added, removed or
      replaced in place invalidate it without a manual rebuild call. */
   const nodesById = { doc: null, list: null, length: 0, map: new Map() };
+  const nodeSearchCache = new WeakMap();
+  let statusKey = "";
+  let selectionToolbarKey = "";
   const ACTIVE_RUNS = new Set(["queued", "running", "paused"]);
   const DELTA_EVENTS = new Set(["assistant_delta", "reasoning_delta", "swarm_agent_delta"]);
   const TOKEN_EVENTS = new Set(["assistant_end", "swarm_agent_end", "node_finished"]);
@@ -121,14 +124,18 @@
     for (const pending of frameTasks.values()) caf(pending.handle);
     frameTasks.clear();
   }
-  function nodeById(id) {
-    if (!state.doc) return undefined;
-    const list = state.doc.nodes;
-    if (nodesById.doc !== state.doc || nodesById.list !== list || nodesById.length !== list.length) {
-      nodesById.doc = state.doc; nodesById.list = list; nodesById.length = list.length;
+  function nodeIndexOf(doc) {
+    if (!doc) return new Map();
+    const list = doc.nodes || [];
+    if (nodesById.doc !== doc || nodesById.list !== list || nodesById.length !== list.length) {
+      nodesById.doc = doc; nodesById.list = list; nodesById.length = list.length;
       nodesById.map = new Map(list.map(node => [node.id, node]));
     }
-    return nodesById.map.get(id);
+    return nodesById.map;
+  }
+  function nodeById(id) {
+    if (!state.doc) return undefined;
+    return nodeIndexOf(state.doc).get(id);
   }
   function activeRun() { return state.run && ACTIVE_RUNS.has(state.run.status); }
   function svg(tag, attributes) {
@@ -413,11 +420,24 @@
 
   /* -- pure helpers (exported for tests) ----------------------------------- */
 
+  function nodeSearchText(node) {
+    const data = node.data || {};
+    const cached = nodeSearchCache.get(node);
+    if (cached && cached.label === node.label && cached.type === node.type
+        && cached.id === node.id && cached.data === data && cached.version === state.docVersion) {
+      return cached.text;
+    }
+    const text = `${node.label || ""} ${node.type || ""} ${node.id || ""} ${JSON.stringify(data)}`.toLowerCase();
+    nodeSearchCache.set(node, { label: node.label, type: node.type, id: node.id,
+      data, version: state.docVersion, text });
+    return text;
+  }
+
   function findNodes(nodes, query) {
     const words = String(query || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
     if (!words.length) return [];
     return nodes.filter(node => {
-      const text = `${node.label || ""} ${node.type || ""} ${node.id || ""} ${JSON.stringify(node.data || {})}`.toLowerCase();
+      const text = nodeSearchText(node);
       return words.every(word => text.includes(word));
     }).map(node => node.id);
   }
@@ -482,7 +502,7 @@
 
   function nearestEdge(doc, point, threshold = 24) {
     if (!doc) return -1;
-    const nodes = new Map((doc.nodes || []).map(node => [node.id, node]));
+    const nodes = nodeIndexOf(doc);
     let best = -1;
     let bestDistance = threshold * threshold;
     (doc.edges || []).forEach((edge, index) => {
@@ -512,8 +532,9 @@
   function edgeMidpoint(doc, index) {
     const edge = (doc.edges || [])[index];
     if (!edge) return null;
-    const from = (doc.nodes || []).find(node => node.id === edge.from);
-    const to = (doc.nodes || []).find(node => node.id === edge.to);
+    const nodes = nodeIndexOf(doc);
+    const from = nodes.get(edge.from);
+    const to = nodes.get(edge.to);
     if (!from || !to) return null;
     return cubicPoint(outputPosition(from, edge.when), inputPosition(to), 0.5);
   }
@@ -1710,16 +1731,23 @@
     if (!state.doc) return;
     const nodeCount = state.doc.nodes.length;
     const edgeCount = state.doc.edges.length;
-    const errors = state.issues.filter(issue => issue.level === "error").length;
+    let errors = 0;
+    for (const issue of state.issues) if (issue.level === "error") errors += 1;
     const warnings = state.issues.length - errors;
     const persisted = state.agents.some(agent => agent.id === state.doc.id);
+    const zoomPercent = Math.round(state.zoom * 100);
+    const signature = [state.doc.id || "", nodeCount, edgeCount, state.selected.size, errors, warnings,
+      zoomPercent, state.dirty ? 1 : 0, persisted ? 1 : 0,
+      state.run ? `${state.run.status}|${state.run.current_node || ""}|${state.run.steps || 0}|${state.run.error ? 1 : 0}` : ""].join("\u0000");
+    if (signature === statusKey) return;
+    statusKey = signature;
     const root = Studio.ui.render($("agents-status"));
     root.append(
       h("span", { text: `${nodeCount} node${nodeCount === 1 ? "" : "s"}` }),
       h("span", { text: `${edgeCount} connection${edgeCount === 1 ? "" : "s"}` }),
       state.selected.size ? h("span", { text: `${state.selected.size} selected` }) : null,
       state.run ? h("span", { class: state.run.error ? "agent-status-problems" : "", text: `Run ${state.run.status}${state.run.current_node ? ` · ${state.run.current_node}` : ""}${state.run.steps ? ` · ${state.run.steps} steps` : ""}` }) : null,
-      h("span", { text: `${Math.round(state.zoom * 100)}% zoom` }),
+      h("span", { text: `${zoomPercent}% zoom` }),
       h("span", { class: state.dirty ? "agent-status-dirty" : "", text: state.dirty ? "Unsaved changes" : persisted ? "Saved" : "Draft (not saved)" }),
       state.issues.length ? Studio.ui.button(`${errors ? `${errors} error${errors === 1 ? "" : "s"}` : ""}${errors && warnings ? ", " : ""}${warnings ? `${warnings} warning${warnings === 1 ? "" : "s"}` : ""}`, {
         small: true, kind: "ghost", title: "Show validation problems", onclick: () => showDetails("problems"),
@@ -1729,8 +1757,11 @@
   }
 
   function renderSelectionToolbar() {
-    const root = Studio.ui.render($("agents-selection-toolbar"));
     const nodes = state.doc ? selectedNodes() : [];
+    const key = nodes.length < 2 ? "none" : `${nodes.length}\u0000${nodes.map(node => node.id).join("\u0000")}`;
+    if (key === selectionToolbarKey) return;
+    selectionToolbarKey = key;
+    const root = Studio.ui.render($("agents-selection-toolbar"));
     root.classList.toggle("hidden", nodes.length < 2);
     if (nodes.length < 2) return;
     root.append(
@@ -1855,9 +1886,16 @@
     const width = canvas.clientWidth; const height = canvas.clientHeight;
     if (!width || !height) return;
     const context = canvas.getContext("2d");
-    const ratio = window.devicePixelRatio || 1;
-    if (canvas.width !== width * ratio || canvas.height !== height * ratio) { canvas.width = width * ratio; canvas.height = height * ratio; }
-    context.setTransform(ratio, 0, 0, ratio, 0, 0); context.clearRect(0, 0, width, height);
+    const wanted = Math.min(2, window.devicePixelRatio || 1);
+    const scaled = typeof Studio.canvasScale === "function"
+      ? Studio.canvasScale(width, height, wanted)
+      : { width: Math.max(1, Math.round(width * wanted)), height: Math.max(1, Math.round(height * wanted)), ratio: wanted };
+    if (canvas.width !== scaled.width || canvas.height !== scaled.height) {
+      canvas.width = scaled.width;
+      canvas.height = scaled.height;
+    }
+    context.setTransform(scaled.ratio, 0, 0, scaled.ratio, 0, 0);
+    context.clearRect(0, 0, width, height);
     let maxX = 1000; let maxY = 700;
     for (const node of state.doc.nodes) { maxX = Math.max(maxX, node.x + NODE_WIDTH + 80); maxY = Math.max(maxY, node.y + NODE_HEIGHT + 80); }
     const scale = Math.min(width / maxX, height / maxY);

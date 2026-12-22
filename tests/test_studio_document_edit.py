@@ -179,6 +179,9 @@ def test_workspace_source_propagation_and_errors():
         document_edit.prepare_request(app, {**body, "selection": None})
     with pytest.raises(BadRequestError, match="source"):
         document_edit.prepare_request(app, {**body, "source": {}})
+    with pytest.raises(BadRequestError, match="source"):
+        document_edit.prepare_request(
+            app, {**body, "source": {"chat_id": "chat-removed", "path": "docs/report.docx"}})
     with pytest.raises(BadRequestError, match="no longer exists"):
         document_edit.prepare_request(
             app, {**body, "selection": {"kind": "block", "block_id": "b99"}})

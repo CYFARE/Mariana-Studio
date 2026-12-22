@@ -1,0 +1,3 @@
+# Local speech-to-text for Studio dictation (IDE, Chat, Skills, Workbench).
+# Used by: mariana/studio/voice.py.  Models are downloaded on first use.
+faster-whisper>=1.1

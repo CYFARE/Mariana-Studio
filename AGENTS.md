@@ -57,7 +57,7 @@ upgrade or pin dependencies to make a test pass.
 Runtime data is git-ignored: `trained-model/` (checkpoints, prepared corpora),
 `models/` (downloaded and fine-tuned third-party models), `datasets/` (fine-tuning
 datasets downloaded from hubs), `exports/`, `backups/`,
-`agent-workspace/` (agents, runs, chats, endpoints, settings). The repository
+`agent-workspace/` (agents, runs, endpoints, settings). The repository
 ships without checkpoints, corpora, or model weights; these directories are
 created on demand and their generated contents can be deleted at any time.
 
@@ -70,7 +70,7 @@ created on demand and their generated contents can be deleted at any time.
 | NCM or export | `mariana/ncm/`, `mariana/export/` | `test_ncm`, `test_export` |
 | CLI, bootstrap, setup | `mariana.py`, `mariana/cli.py`, `mariana/bootstrap.py`, `mariana/setup.py` | `test_bootstrap`, `test_setup`; add `test_cli.py` for testable CLI logic |
 | Studio transport and API | `mariana/studio/http.py`, `server.py`, `api/<resource>.py`, `api/__init__.py` | `test_studio_http`, `test_studio_server`, `test_studio_api_*` |
-| Studio services | `mariana/studio/training.py`, `jobs.py`, `corpus.py`, `chats.py`, `ide.py`, `deploy.py`, `updates.py`, `telemetry.py`, `skills.py`, `auth.py`, `terminal.py`, `browser.py`, `team.py`, `mcp.py`, `acp.py`, `workbench.py` | the same-named `test_studio_*` |
+| Studio services | `mariana/studio/training.py`, `jobs.py`, `corpus.py`, `ide.py`, `deploy.py`, `updates.py`, `telemetry.py`, `skills.py`, `auth.py`, `terminal.py`, `browser.py`, `team.py`, `mcp.py`, `acp.py`, `workbench.py` | the same-named `test_studio_*` |
 | Workbench, terminal, browser or assistant | `mariana/studio/terminal.py`, `browser.py`, `workbench.py`, `api/terminal.py`, `api/workbench.py`, `web/js/workbench.js` | `test_studio_terminal`, `test_studio_browser`, `test_studio_workbench`, `test_studio_api_terminal`, `test_studio_api_workbench`, `test_studio_assets` |
 | MCP or ACP | `mariana/studio/mcp.py`, `acp.py`, `api/mcp.py`, `api/acp.py`, `scripts/acp_server.py` | `test_studio_mcp`, `test_studio_acp`, `test_studio_api_mcp`, `test_studio_api_acp` |
 | Team rooms and calls | `mariana/studio/team.py`, `api/team.py`, `web/js/team-panel.js` | `test_studio_team`, `test_studio_api_team`, `test_studio_assets` |
@@ -78,7 +78,7 @@ created on demand and their generated contents can be deleted at any time.
 | Models and fine-tuning | `mariana/studio/models/`, `mariana/studio/finetune/` | `test_studio_models_*`, `test_studio_finetune_*` |
 | Agents, AML/AMP, abilities | `mariana/agents/aml.py`, `runtime.py`, `tools.py`, `schema.py`, `store.py`, `specs/` | `test_agents`, `test_agents_schema`, `test_agents_tools`, `test_agents_toolcalls` |
 | Swarm and mission ledger | `mariana/agents/swarm.py`, `mariana/agents/mission.py` | `test_agents_swarm`, `test_agents_mission` (including the long-run scenario) |
-| Chat, Solo and swarm UI | `mariana/studio/chats.py`, `chat_solo.py`, `chat_swarm.py`, `api/chat.py`, `web/js/views/chat.js`, `web/js/swarm.js` | `test_studio_chats`, `test_studio_chat_solo`, `test_studio_chat_swarm`, `test_studio_api_chat` |
+
 | Skills marketplace | `mariana/studio/skills.py`, `api/skills.py`, `web/js/views/skills.js` | `test_studio_skills`, `test_studio_api_skills` |
 | IDE | `mariana/studio/ide.py`, `web/js/views/ide.js`, `web/js/editor.js`, `web/js/highlight.js`, `web/js/agent-output.js` | `test_studio_ide`, `test_studio_api_ide`, `test_studio_assets` |
 | Frontend shell and shared modules | `web/index.html`, `web/views/*.html`, `web/js/*.js`, `web/css/*.css` | `test_studio_assets` plus the view/API test |
@@ -102,9 +102,9 @@ starting point, not a substitute for reading the code.
 | HTTP route | `/api/<resource>[/{id}[/<action>]]`, plural nouns | `/api/agents/{id}/runs` |
 | JSON key (requests, responses, files) | `snake_case` | `"max_tokens"` |
 | Web asset | `kebab-case` | `training-viz.js` |
-| JavaScript | `camelCase` functions, `PascalCase` classes, one `Studio.<name>` namespace per file | `Studio.chat` |
+| JavaScript | `camelCase` functions, `PascalCase` classes, one `Studio.<name>` namespace per file | `Studio.swarm` |
 | CSS class / custom property | `kebab-case`; state as a second class | `.model-item.active`, `--accent-soft` |
-| DOM id | `<view>-<thing>` | `chat-send` |
+| DOM id | `<view>-<thing>` | `ide-send` |
 | Docs | `kebab-case.md` | `docs/fast-training.md` |
 | Whitepaper | `kebab-case.md` in `docs/whitepapers/` | `docs/whitepapers/sprint-drv.md` |
 
@@ -119,7 +119,7 @@ the UI, or `agent-workspace/` on disk).
 
 1. `server.py`, `http.py` — transport: sockets, static files, security headers, routing.
 2. `api/<resource>.py` — handlers: read the request, call one service, return a dict.
-2. Services — `training.py`, `jobs.py`, `corpus.py`, `models/`, `finetune/`, `chats.py`,
+2. Services — `training.py`, `jobs.py`, `corpus.py`, `models/`, `finetune/`,
    `ide.py`, `deploy.py`, `dependencies.py`, `updates.py`, `telemetry.py`, `auth.py`,
    `terminal.py`, `browser.py`, `team.py`, `mcp.py`, `acp.py`, `workbench.py`, and
    `mariana.agents`. Plain Python, no HTTP types, unit-testable.
@@ -276,7 +276,7 @@ test enforces it.
    evidence, one live result node per member and explicit blockers.
 3. A failed member or phase must close its intent and owned steps.
 4. Update `docs/whitepapers/swarm-mission.md` and `docs/agentic.md`; run
-   `test_agents_swarm.py`, `test_agents_mission.py` and the Chat swarm tests.
+   `test_agents_swarm.py`, `test_agents_mission.py` and the IDE swarm tests.
 
 **Frontend view or component**
 
@@ -343,7 +343,7 @@ browser" when that is true. If the full suite was not run, say so and why.
 ## 8. Release checklist
 
 1. `CHANGELOG.md`: replace `## Unreleased` with `## vX.Y.Z — YYYY-MM-DD`; keep
-   every entry, grouped by Fixes, Security, Studio, Agents, Chat and IDE.
+   every entry, grouped by Fixes, Security, Studio, Agents and IDE.
 2. Set the same version in `VERSION.txt` and `mariana/__init__.py`; `test_update`
    requires them to match.
 3. Update `CITATION.cff` version, `date-released`, abstract and keywords.

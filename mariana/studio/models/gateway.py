@@ -21,7 +21,7 @@ from ...device import empty_cache, pick_device
 from ...memory import is_oom_error, oom_hint
 from ...workspace import ensure_workspace
 from ..errors import ConflictError, UnavailableError, UpstreamError
-from ..validation import number
+from ..validation import flag, number
 from . import catalog as catalog_module
 from .auth import ProviderAuth
 from .backends import EMPTY_REPLY, ChatRequest
@@ -40,6 +40,7 @@ from .runtimes import LlamaServer, OllamaServer
 
 MAX_CONTEXT_MESSAGES = 40
 MAX_MESSAGE_CHARS = 24000
+MAX_AUDIO_CHARS = 12_000_000
 # Code-generated system prompts (IDE, swarm) carry their own ceilings; this sits
 # above the IDE's 40,000-character ceiling so deliberate clipping, which keeps
 # the untrusted-data boundary, is the only cut.
@@ -600,6 +601,13 @@ class ModelGateway:
     def _messages(self, config: dict) -> list[dict]:
         raw = config.get("messages")
         messages: list[dict] = []
+        # Internal callers (for example the exact-text skill review) may raise
+        # or remove the default per-message ceiling so the model's own context
+        # window decides whether a long text fits.
+        message_limit = MAX_MESSAGE_CHARS
+        override = config.get("max_message_chars")
+        if isinstance(override, int) and not isinstance(override, bool) and override > 0:
+            message_limit = override
 
         def add_reasoning(message: dict, item: dict) -> None:
             reasoning_text = item.get("reasoning_content")
@@ -628,7 +636,7 @@ class ModelGateway:
                         messages.append(message)
                     continue
                 if role in {"user", "assistant", "system"}:
-                    limit = MAX_SYSTEM_CHARS if role == "system" else MAX_MESSAGE_CHARS
+                    limit = MAX_SYSTEM_CHARS if role == "system" else message_limit
                     content = _bounded_content(item.get("content"), limit)
                     if content:
                         message = {"role": role, "content": content}
@@ -646,7 +654,7 @@ class ModelGateway:
                         messages.append(message)
             message = str(config.get("message", "")).strip()
             if message:
-                messages.append({"role": "user", "content": message[:MAX_MESSAGE_CHARS]})
+                messages.append({"role": "user", "content": message[:message_limit]})
         if not messages or messages[-1]["role"] not in {"user", "tool"}:
             raise ModelError("Enter a message first")
         system = str(config.get("system_prompt", "") or "").strip()
@@ -662,13 +670,25 @@ class ModelGateway:
         detail = entry.get("detail") or {}
         endpoint_caps = detail.get("capabilities") if isinstance(
             detail.get("capabilities"), dict) else {}
-        if runtime in {"mariana", "transformers"} or endpoint_caps.get("images") is False:
-            # In-process tokenizers (and text-only endpoints) take text only; keep the
-            # user's task and note an attachment rather than sending image parts they
-            # cannot view.
+        local_runtime = runtime in {"mariana", "transformers"}
+        allow_images = endpoint_caps.get("images") is not False
+        allow_audio = bool(endpoint_caps.get("audio_input", False))
+        if local_runtime:
+            # In-process tokenizers take text only; keep the user's task and note
+            # attachments instead of sending media parts they cannot read.
             messages = [{"role": item["role"],
                          "content": _flatten_content(item.get("content"))}
                         for item in messages]
+        else:
+            prepared = []
+            for item in messages:
+                content = item.get("content")
+                drop_images = not allow_images and _content_has_image(content)
+                drop_audio = not allow_audio and _content_has_audio(content)
+                if drop_images or drop_audio:
+                    item = {"role": item["role"], "content": _flatten_content(content)}
+                prepared.append(item)
+            messages = prepared
         if not entry["available"]:
             raise ModelError(entry.get("reason") or "This model backend is unavailable")
         if not entry["capabilities"].get("chat"):
@@ -695,6 +715,11 @@ class ModelGateway:
             # reasoning_effort while the Anthropic backend reads effort.
             options["reasoning_effort"] = effort
             options["effort"] = effort
+        if flag(config, "fast", False) or str(
+                config.get("speed") or "").strip().lower() == "fast":
+            # The IDE sends both keys; keep them in sync for Chat and agents too.
+            options["speed"] = "fast"
+            options["fast"] = True
         request = ChatRequest(
             messages=messages,
             temperature=number(config, "temperature", 0.8, 0.0, 5.0, float, ModelError),
@@ -897,6 +922,13 @@ def _content_has_image(content) -> bool:
     )
 
 
+def _content_has_audio(content) -> bool:
+    return isinstance(content, list) and any(
+        isinstance(part, dict) and part.get("type") in {"input_audio", "audio_url"}
+        for part in content
+    )
+
+
 def _bounded_tool_calls(value) -> list[dict]:
     """Provider-native tool calls, bounded but with their IDs and arguments intact."""
     calls: list[dict] = []
@@ -920,22 +952,32 @@ def _bounded_tool_calls(value) -> list[dict]:
 
 
 def _bounded_content(content, limit: int = MAX_MESSAGE_CHARS):
-    """Keep image parts and bound the text of one chat message."""
-    if not _content_has_image(content):
+    """Keep image and audio parts and bound the text of one chat message."""
+    if not _content_has_image(content) and not _content_has_audio(content):
         return _content_text(content)[:limit]
     parts = []
     for part in content:
         if not isinstance(part, dict):
             continue
-        if part.get("type") == "image_url" and isinstance(part.get("image_url"), dict):
+        kind = part.get("type")
+        if kind == "image_url" and isinstance(part.get("image_url"), dict):
             parts.append(part)
-        elif part.get("type", "text") == "text":
+        elif kind == "input_audio" and isinstance(part.get("input_audio"), dict):
+            audio = part["input_audio"]
+            data = audio.get("data")
+            if isinstance(data, str) and len(data) <= MAX_AUDIO_CHARS:
+                fmt = str(audio.get("format") or "wav")[:16]
+                parts.append({"type": "input_audio",
+                              "input_audio": {"data": data, "format": fmt}})
+        elif kind == "audio_url" and isinstance(part.get("audio_url"), dict):
+            parts.append(part)
+        elif kind in {None, "text"}:
             parts.append({"type": "text", "text": str(part.get("text") or "")[:limit]})
     return parts or ""
 
 
 def _flatten_content(content) -> str:
-    """Text for a backend that cannot receive image parts."""
+    """Text for a backend that cannot receive image or audio parts."""
     if not isinstance(content, list):
         return _content_text(content)
     text = "".join(
@@ -944,8 +986,13 @@ def _flatten_content(content) -> str:
     )
     images = sum(1 for part in content
                  if isinstance(part, dict) and part.get("type") == "image_url")
+    audio = sum(1 for part in content
+                if isinstance(part, dict) and part.get("type") in {"input_audio", "audio_url"})
     if images:
         text += f"\n[{images} attached image{'s' if images != 1 else ''}; this model cannot view them]"
+    if audio:
+        text += (f"\n[{audio} attached audio clip{'s' if audio != 1 else ''}; "
+                 "this model cannot transcribe them]")
     return text.strip()
 
 

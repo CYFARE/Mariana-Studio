@@ -7,7 +7,7 @@
    re-scans it from the top.  Everything is local: no build step, no CDN. */
 (function () {
   const Studio = window.Studio;
-  const CHECKPOINT_LINES = 64;
+  const CHECKPOINT_LINES = 16;
   const MAX_FIND_MATCHES = 5000;
   const PAIRS = { "(": ")", "[": "]", "{": "}", '"': '"', "'": "'", "`": "`" };
   const CLOSERS = new Set([")", "]", "}"]);
@@ -36,6 +36,8 @@
     let spaces = 0;
     const widths = new Set();
     for (const line of lines) {
+      const first = line.charCodeAt(0);
+      if (first !== 32 && first !== 9) continue;
       const match = /^([ \t]+)\S/.exec(line);
       if (!match) continue;
       if (match[1].includes("\t")) tabs += 1;
@@ -60,6 +62,23 @@
     const needle = String(query === undefined || query === null ? "" : query);
     const limit = Math.max(1, Number(options.limit) || MAX_FIND_MATCHES);
     if (!needle) return { matches: [], invalid: false, truncated: false };
+    if (!options.regex && options.caseSensitive) {
+      const matches = [];
+      let truncated = false;
+      let from = 0;
+      while (from <= value.length) {
+        const start = value.indexOf(needle, from);
+        if (start < 0) break;
+        if (matches.length >= limit) {
+          truncated = true;
+          break;
+        }
+        const end = start + needle.length;
+        matches.push({ start, end, text: needle });
+        from = end;
+      }
+      return { matches, invalid: false, truncated };
+    }
     let pattern;
     try {
       pattern = new RegExp(options.regex ? needle : escapeRegExp(needle), options.caseSensitive ? "g" : "gi");
@@ -81,6 +100,72 @@
       matches.push({ start: match.index, end: match.index + match[0].length, text: match[0] });
     }
     return { matches, invalid: false, truncated };
+  }
+
+  /* Matching bracket search: the native search jumps over long code gaps, so
+     a bracket pair spanning thousands of characters is found in a few string
+     calls. When the next bracket is nearby the search switches to the direct
+     character scan, because a native call per bracket is slower than walking
+     a dense region of code. */
+  const BRACKET_JUMP_GAP = 128;
+  function matchBracket(value, index, limit, forward, openChar, targetChar) {
+    const openCode = openChar.charCodeAt(0);
+    const targetCode = targetChar.charCodeAt(0);
+    let depth = 1;
+    if (forward) {
+      let cursor = index + 1;
+      while (cursor <= limit) {
+        const openAt = value.indexOf(openChar, cursor);
+        const closeAt = value.indexOf(targetChar, cursor);
+        const nextOpen = openAt >= 0 && openAt <= limit ? openAt : -1;
+        const nextClose = closeAt >= 0 && closeAt <= limit ? closeAt : -1;
+        if (nextOpen < 0 && nextClose < 0) return -1;
+        const isOpen = nextClose < 0 || (nextOpen >= 0 && nextOpen < nextClose);
+        const next = isOpen ? nextOpen : nextClose;
+        if (next - cursor <= BRACKET_JUMP_GAP) break;
+        if (isOpen) depth += 1;
+        else {
+          depth -= 1;
+          if (depth === 0) return next;
+        }
+        cursor = next + 1;
+      }
+      for (; cursor <= limit; cursor += 1) {
+        const code = value.charCodeAt(cursor);
+        if (code === openCode) depth += 1;
+        else if (code === targetCode) {
+          depth -= 1;
+          if (depth === 0) return cursor;
+        }
+      }
+      return -1;
+    }
+    let cursor = index - 1;
+    while (cursor >= limit) {
+      const openAt = value.lastIndexOf(openChar, cursor);
+      const closeAt = value.lastIndexOf(targetChar, cursor);
+      const nextOpen = openAt >= limit ? openAt : -1;
+      const nextClose = closeAt >= limit ? closeAt : -1;
+      if (nextOpen < 0 && nextClose < 0) return -1;
+      const isOpen = nextClose < 0 || (nextOpen >= 0 && nextOpen > nextClose);
+      const next = isOpen ? nextOpen : nextClose;
+      if (cursor - next <= BRACKET_JUMP_GAP) break;
+      if (isOpen) depth += 1;
+      else {
+        depth -= 1;
+        if (depth === 0) return next;
+      }
+      cursor = next - 1;
+    }
+    for (; cursor >= limit; cursor -= 1) {
+      const code = value.charCodeAt(cursor);
+      if (code === openCode) depth += 1;
+      else if (code === targetCode) {
+        depth -= 1;
+        if (depth === 0) return cursor;
+      }
+    }
+    return -1;
   }
 
   function create(host, options = {}) {
@@ -157,6 +242,14 @@
     let stateCache = { line: 0, state: null, content: -1, grammar: "" };
     let rendered = { first: -1, last: -1, content: -1, decor: -1, language: "", scrollLeft: -1, scrollTop: -1 };
     let reviewKey = "";
+    let pendingEdit = null;
+    let lastGutterTransform = "";
+    let lastReviewTransform = "";
+    let lastHighlightTransform = "";
+    let lastBandTransform = "";
+    let lastBandHeight = "";
+    let lastSelectionText = "";
+    let lastPositionText = "";
     let currentLine = 0;
     let brackets = [];
     const review = { added: new Set(), removed: new Set(), addedSpans: new Map() };
@@ -211,7 +304,7 @@
 
     /* -- line index and lexer checkpoints ------------------------------------ */
 
-    function rebuildIndex(previous = null) {
+    function rebuildIndex(previous = null, change = null) {
       const value = input.value;
       if (previous === null) {
         const result = [0];
@@ -221,35 +314,84 @@
         starts = result;
         return 0;
       }
-      const maximum = Math.min(previous.length, value.length);
-      let first = 0;
-      while (first < maximum
-             && value.charCodeAt(first) === previous.charCodeAt(first)) first += 1;
-      if (first === maximum && previous.length === value.length) return -1;
-      let tail = 0;
-      const maximumTail = Math.min(previous.length - first, value.length - first);
-      while (tail < maximumTail
-             && value.charCodeAt(value.length - 1 - tail)
-                === previous.charCodeAt(previous.length - 1 - tail)) tail += 1;
-      const removed = previous.slice(first, previous.length - tail);
-      const inserted = value.slice(first, value.length - tail);
-      if (!removed.includes("\n") && !inserted.includes("\n")) {
+      let first;
+      let oldEnd;
+      let inserted;
+      if (change && Number.isFinite(change.start) && Number.isFinite(change.end)
+          && change.start >= 0 && change.end >= change.start && change.end <= previous.length
+          && typeof change.inserted === "string"
+          && previous.length - (change.end - change.start) + change.inserted.length === value.length
+          && value.startsWith(change.inserted, change.start)
+          && (change.start === 0
+            || previous.charCodeAt(change.start - 1) === value.charCodeAt(change.start - 1))
+          && (change.end === previous.length
+            || (change.start + change.inserted.length < value.length
+              && value.charCodeAt(change.start + change.inserted.length)
+                === previous.charCodeAt(change.end)))) {
+        first = change.start;
+        oldEnd = change.end;
+        inserted = change.inserted;
+      } else {
+        const maximum = Math.min(previous.length, value.length);
+        first = 0;
+        while (first < maximum
+               && value.charCodeAt(first) === previous.charCodeAt(first)) first += 1;
+        if (first === maximum && previous.length === value.length) return -1;
+        let tail = 0;
+        const maximumTail = Math.min(previous.length - first, value.length - first);
+        while (tail < maximumTail
+               && value.charCodeAt(value.length - 1 - tail)
+                  === previous.charCodeAt(previous.length - 1 - tail)) tail += 1;
+        oldEnd = previous.length - tail;
+        inserted = value.slice(first, value.length - tail);
+      }
+      if (oldEnd === first && !inserted.length) return -1;
+      const removedNewline = oldEnd > first
+        && previous.slice(first, oldEnd).includes("\n");
+      const delta = value.length - previous.length;
+      if (!removedNewline && !inserted.includes("\n")) {
         // Ordinary typing keeps every line boundary; only offsets after the
-        // edit shift. This is O(lines), not O(characters), for large files.
-        const delta = value.length - previous.length;
+        // edit shift.  The binary search finds the first shifted line start.
         if (delta) {
-          for (let index = starts.length - 1; index >= 0; index -= 1) {
-            if (starts[index] <= first) break;
-            starts[index] += delta;
+          let low = 0;
+          let high = starts.length;
+          while (low < high) {
+            const middle = (low + high) >> 1;
+            if (starts[middle] <= first) low = middle + 1;
+            else high = middle;
           }
+          for (let index = low; index < starts.length; index += 1) starts[index] += delta;
         }
         return first;
       }
-      const result = [0];
-      for (let index = 0; index < value.length; index += 1) {
-        if (value.charCodeAt(index) === 10) result.push(index + 1);
+      // A newline was added or removed: splice the affected line starts instead
+      // of rescanning the whole buffer from the top.
+      let low = 0;
+      let high = starts.length;
+      while (low < high) {
+        const middle = (low + high) >> 1;
+        if (starts[middle] <= first) low = middle + 1;
+        else high = middle;
       }
-      starts = result;
+      const keepEnd = low;
+      let tailLow = low;
+      let tailHigh = starts.length;
+      while (tailLow < tailHigh) {
+        const middle = (tailLow + tailHigh) >> 1;
+        if (starts[middle] <= oldEnd) tailLow = middle + 1;
+        else tailHigh = middle;
+      }
+      const tailStart = tailLow;
+      const next = starts.slice(0, keepEnd);
+      let cursor = -1;
+      while ((cursor = inserted.indexOf("\n", cursor + 1)) !== -1) {
+        next.push(first + cursor + 1);
+      }
+      for (let index = tailStart; index < starts.length; index += 1) {
+        const shifted = starts[index] + delta;
+        if (shifted > next[next.length - 1]) next.push(shifted);
+      }
+      starts = next;
       return first;
     }
 
@@ -350,14 +492,63 @@
       return state;
     }
 
-    function applyEdit(previous) {
-      const firstDiff = rebuildIndex(previous);
+    function applyEdit(previous, change = null) {
+      const firstDiff = rebuildIndex(previous, change);
       if (firstDiff >= 0) {
         invalidateFrom(lineOf(firstDiff).index);
         contentVersion += 1;
         gutterDirty = true;
       }
       lastValue = input.value;
+    }
+
+    /* A beforeinput selection describes the edit before the browser applies it.
+       The input event afterwards only needs a length delta and the caret to
+       confirm the same range, which keeps ordinary typing O(lines) instead of
+       diffing the whole buffer on every keystroke. Undo, redo and composition
+       can replace an arbitrary range and always fall back to the diff. */
+    const LOCAL_EDITS = new Set([
+      "insertText", "insertLineBreak", "insertParagraph", "insertFromPaste",
+      "insertFromDrop", "insertFromYank",
+      "deleteContentBackward", "deleteContentForward",
+      "deleteWordBackward", "deleteWordForward",
+      "deleteSoftLineBackward", "deleteSoftLineForward",
+      "deleteHardLineBackward", "deleteHardLineForward", "deleteByCut",
+    ]);
+    function changeFromEvent(event) {
+      const pending = pendingEdit;
+      pendingEdit = null;
+      if (event && (event.isComposing
+        || event.inputType === "insertCompositionText")) return null;
+      if (!pending) return null;
+      const type = (event && typeof event.inputType === "string" && event.inputType)
+        || pending.inputType || "";
+      if (type && !LOCAL_EDITS.has(type)) return null;
+      const previous = lastValue;
+      const value = input.value;
+      const delta = value.length - previous.length;
+      const start = pending.start;
+      const end = pending.end;
+      if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return null;
+      if (start > previous.length || end > previous.length) return null;
+      const caret = Number(input.selectionStart);
+      if (!Number.isFinite(caret)) return null;
+      if (end > start) {
+        const insertedLength = delta + (end - start);
+        if (insertedLength < 0 || caret !== start + insertedLength) return null;
+        return { start, end, inserted: value.slice(start, start + insertedLength) };
+      }
+      if (delta > 0) {
+        if (caret !== start + delta) return null;
+        return { start, end: start, inserted: value.slice(start, start + delta) };
+      }
+      if (delta < 0) {
+        const removed = -delta;
+        if (caret === start - removed) return { start: start - removed, end: start, inserted: "" };
+        if (caret === start) return { start, end: start + removed, inserted: "" };
+        return null;
+      }
+      return null;
     }
 
     /* -- measurement, gutter and highlighting -------------------------------- */
@@ -402,7 +593,11 @@
         for (let index = first; index < last; index += 1) numbers[index - first] = String(index + 1);
         gutterInner.textContent = numbers.join("\n");
       }
-      gutterInner.style.transform = `translateY(${Math.round(paddingTop + first * lineHeight - scrollTop)}px)`;
+      const transform = `translateY(${Math.round(paddingTop + first * lineHeight - scrollTop)}px)`;
+      if (gutterInner.style && transform !== lastGutterTransform) {
+        gutterInner.style.transform = transform;
+        lastGutterTransform = transform;
+      }
     }
 
     const EMPTY_DECORATIONS = [];
@@ -474,6 +669,7 @@
       }
       boundaries.sort((left, right) => left - right);
       let tokenIndex = 0;
+      let decorationIndex = 0;
       let start = boundaries[0];
       for (let index = 1; index < boundaries.length; index += 1) {
         const end = boundaries[index];
@@ -481,10 +677,15 @@
         while (tokenIndex < tokens.length && tokens[tokenIndex].end <= start) tokenIndex += 1;
         const token = tokenIndex < tokens.length && tokens[tokenIndex].start <= start && tokens[tokenIndex].end >= end
           ? tokens[tokenIndex] : null;
+        while (decorationIndex < decorations.length && decorations[decorationIndex].end <= start) {
+          decorationIndex += 1;
+        }
         const classes = [];
         if (token && token.type) classes.push(`tok-${token.type}`);
-        for (const range of decorations) {
-          if (range.start <= start && range.end >= end && range.type) classes.push(range.type);
+        for (let cursor = decorationIndex;
+          cursor < decorations.length && decorations[cursor].start <= start; cursor += 1) {
+          const range = decorations[cursor];
+          if (range.end >= end && range.type) classes.push(range.type);
         }
         const chunk = text.slice(start, end);
         if (!chunk) {
@@ -512,7 +713,11 @@
       const syntax = Boolean(highlighter && highlighter.hasGrammar(grammarId));
       const { first, last, scrollTop } = visibleRange();
       const scrollLeft = Number(input.scrollLeft) || 0;
-      highlightInner.style.transform = `translate(${Math.round(paddingLeft - scrollLeft)}px, ${Math.round(paddingTop + first * lineHeight - scrollTop)}px)`;
+      const transform = `translate(${Math.round(paddingLeft - scrollLeft)}px, ${Math.round(paddingTop + first * lineHeight - scrollTop)}px)`;
+      if (highlightInner.style && transform !== lastHighlightTransform) {
+        highlightInner.style.transform = transform;
+        lastHighlightTransform = transform;
+      }
       if (!force && rendered.first === first && rendered.last === last
         && rendered.content === contentVersion && rendered.decor === decorVersion
         && rendered.language === grammarId) {
@@ -573,8 +778,12 @@
       }
       const { first, last, scrollTop } = visibleRange();
       const offset = Math.round(paddingTop + first * lineHeight - scrollTop);
-      if (reviewInner.style) reviewInner.style.transform = `translateY(${offset}px)`;
-      if (gutterReviewInner.style) gutterReviewInner.style.transform = `translateY(${offset}px)`;
+      const transform = `translateY(${offset}px)`;
+      if (transform !== lastReviewTransform) {
+        if (reviewInner.style) reviewInner.style.transform = transform;
+        if (gutterReviewInner.style) gutterReviewInner.style.transform = transform;
+        lastReviewTransform = transform;
+      }
       const key = `${first}:${last}:${contentVersion}:${decorVersion}:${lineHeight}`;
       if (!force && key === reviewKey) return;
       reviewKey = key;
@@ -600,10 +809,15 @@
     function updateBands() {
       measure();
       const top = paddingTop + currentLine * lineHeight - (Number(input.scrollTop) || 0);
+      const transform = `translateY(${Math.round(top)}px)`;
+      const height = `${lineHeight}px`;
+      if (transform === lastBandTransform && height === lastBandHeight) return;
+      lastBandTransform = transform;
+      lastBandHeight = height;
       for (const element of bandElements) {
         if (element.style) {
-          element.style.transform = `translateY(${Math.round(top)}px)`;
-          element.style.height = `${lineHeight}px`;
+          element.style.transform = transform;
+          element.style.height = height;
         }
       }
     }
@@ -643,31 +857,10 @@
             const target = BRACKETS[char];
             const openCode = char.charCodeAt(0);
             const targetCode = target.charCodeAt(0);
-            const forward = openCode === 40 || openCode === 91 || openCode === 123;
-            const step = forward ? 1 : -1;
+              const forward = openCode === 40 || openCode === 91 || openCode === 123;
             const limit = forward ? Math.min(value.length - 1, index + 200000)
               : Math.max(0, index - 200000);
-            let depth = 0;
-            let found = -1;
-            if (forward) {
-              for (let cursor = index; cursor <= limit; cursor += 1) {
-                const code = value.charCodeAt(cursor);
-                if (code === openCode) depth += 1;
-                else if (code === targetCode) {
-                  depth -= 1;
-                  if (depth === 0) { found = cursor; break; }
-                }
-              }
-            } else {
-              for (let cursor = index; cursor >= limit; cursor -= 1) {
-                const code = value.charCodeAt(cursor);
-                if (code === openCode) depth += 1;
-                else if (code === targetCode) {
-                  depth -= 1;
-                  if (depth === 0) { found = cursor; break; }
-                }
-              }
-            }
+            const found = matchBracket(value, index, limit, forward, char, target);
             next.push({ start: index, end: index + 1, type: found >= 0 ? "bracket-match" : "bracket-unmatched" });
             if (found >= 0) next.push({ start: found, end: found + 1, type: "bracket-match" });
           }
@@ -693,20 +886,31 @@
       const start = input.selectionStart;
       const end = input.selectionEnd;
       if (start === end) {
-        selectionInfo.textContent = "";
+        if (lastSelectionText !== "") {
+          selectionInfo.textContent = "";
+          lastSelectionText = "";
+        }
         return;
       }
       const first = lineOf(start).index;
       const last = lineOf(end).index;
       const lines = last - first + 1;
-      selectionInfo.textContent = `${end - start} chars${lines > 1 ? `, ${lines} lines` : ""}`;
+      const next = `${end - start} chars${lines > 1 ? `, ${lines} lines` : ""}`;
+      if (next !== lastSelectionText) {
+        selectionInfo.textContent = next;
+        lastSelectionText = next;
+      }
     }
 
     function cursor() {
       const offset = Number(input.selectionStart) || 0;
       const line = lineOf(offset);
       currentLine = line.index;
-      position.textContent = `Ln ${line.index + 1}, Col ${line.column}`;
+      const positionText = `Ln ${line.index + 1}, Col ${line.column}`;
+      if (positionText !== lastPositionText) {
+        position.textContent = positionText;
+        lastPositionText = positionText;
+      }
       updateSelectionInfo();
       updateBands();
       updateBrackets();
@@ -718,7 +922,6 @@
       renderReview(Boolean(force));
       cursor();
       renderHighlight(Boolean(force));
-      updateBands();
     }
 
     function schedulePaint(force) {
@@ -748,8 +951,8 @@
       paint(true);
     }
 
-    function emitInput() {
-      applyEdit(lastValue);
+    function emitInput(change = null) {
+      applyEdit(lastValue, change);
       if (find.open) scheduleFindRefresh();
       schedulePaint(false);
       if (!silent && options.onChange) options.onChange(input.value);
@@ -767,19 +970,21 @@
     function insert(text) {
       const start = input.selectionStart;
       const end = input.selectionEnd;
-      input.setRangeText(text, start, end, "end");
-      emitInput();
+      const value = String(text);
+      input.setRangeText(value, start, end, "end");
+      emitInput({ start, end, inserted: value });
     }
 
     function editRange(start, end, text, selectStart, selectEnd) {
-      input.setRangeText(text, start, end, "end");
+      const value = String(text);
+      input.setRangeText(value, start, end, "end");
       if (selectStart !== undefined) {
         const from = clamp(selectStart, 0, input.value.length);
         const to = clamp(selectEnd === undefined ? selectStart : selectEnd, from, input.value.length);
         input.selectionStart = from;
         input.selectionEnd = to;
       }
-      emitInput();
+      emitInput({ start, end, inserted: value });
     }
 
     function selectedLineRange() {
@@ -811,7 +1016,7 @@
         return indentUnit + line;
       }).join("\n");
       input.setRangeText(changed, lineStart, finish, "select");
-      emitInput();
+      emitInput({ start: lineStart, end: finish, inserted: changed });
     }
 
     /* -- editing commands ---------------------------------------------------- */
@@ -943,7 +1148,7 @@
       input.setRangeText(`${open}${close}`, start, start, "end");
       input.selectionStart = start + 1;
       input.selectionEnd = start + 1;
-      emitInput();
+      emitInput({ start, end: start, inserted: `${open}${close}` });
     }
 
     function insertLine(before) {
@@ -960,18 +1165,26 @@
     function buildFindRanges() {
       find.byLine = new Map();
       if (!find.open || !find.matches.length) return;
+      const textLength = input.value.length;
+      let lineCursor = 0;
       for (let index = 0; index < find.matches.length; index += 1) {
         const match = find.matches[index];
-        const first = lineOf(match.start).index;
-        const last = lineOf(Math.max(match.start, match.end - 1)).index;
-        for (let line = first; line <= last; line += 1) {
-          const start = clamp(match.start - starts[line], 0, lineEnd(line) - starts[line]);
-          const end = clamp(match.end - starts[line], 0, lineEnd(line) - starts[line]);
+        while (lineCursor + 1 < starts.length && starts[lineCursor + 1] <= match.start) lineCursor += 1;
+        const first = lineCursor;
+        const lastOffset = Math.max(match.start, match.end - 1);
+        let lastLine = first;
+        while (lastLine + 1 < starts.length && starts[lastLine + 1] <= lastOffset) lastLine += 1;
+        for (let line = first; line <= lastLine; line += 1) {
+          const lineStart = starts[line];
+          const lineEndOffset = line + 1 < starts.length ? starts[line + 1] - 1 : textLength;
+          const start = clamp(match.start - lineStart, 0, lineEndOffset - lineStart);
+          const end = clamp(match.end - lineStart, 0, lineEndOffset - lineStart);
           if (end <= start) continue;
           const ranges = find.byLine.get(line) || [];
           ranges.push({ start, end, type: index === find.index ? "find-current" : "find-match" });
           find.byLine.set(line, ranges);
         }
+        lineCursor = lastLine;
       }
     }
 
@@ -1135,7 +1348,7 @@
       }
       input.selectionStart = 0;
       input.selectionEnd = 0;
-      emitInput();
+      emitInput({ start: 0, end: value.length, inserted: next });
       refreshFind({ select: true });
     }
 
@@ -1434,7 +1647,14 @@
 
     /* -- events -------------------------------------------------------------- */
 
-    input.addEventListener("input", emitInput);
+    input.addEventListener("beforeinput", event => {
+      pendingEdit = {
+        start: Number(input.selectionStart) || 0,
+        end: Number(input.selectionEnd) || 0,
+        inputType: event && typeof event.inputType === "string" ? event.inputType : "",
+      };
+    });
+    input.addEventListener("input", event => emitInput(changeFromEvent(event)));
     input.addEventListener("scroll", () => schedulePaint(false));
     input.addEventListener("click", cursor);
     input.addEventListener("keyup", cursor);
@@ -1571,7 +1791,7 @@
             input.setRangeText("", lineStart, lineStart + indentUnit.length, "end");
             input.selectionStart = Math.max(lineStart, start - indentUnit.length);
             input.selectionEnd = input.selectionStart;
-            emitInput();
+            emitInput({ start: lineStart, end: lineStart + indentUnit.length, inserted: "" });
           }
         } else {
           insert(indentUnit);
@@ -1595,14 +1815,16 @@
           input.setRangeText(text, start, start, "end");
           input.selectionStart = start + 1 + inner.length;
           input.selectionEnd = input.selectionStart;
-          emitInput();
+          emitInput({ start, end: start, inserted: text });
           return;
         }
         const opensBlock = /[:{[<(]\s*$/.test(lineTextValue)
           || (grammarId === "markup" && /<[^/!][^>]*>\s*$/.test(lineTextValue) && !/\/>\s*$/.test(lineTextValue));
+        const selectionEnd = input.selectionEnd;
+        const inserted = `\n${indent}${opensBlock ? indentUnit : ""}`;
         event.preventDefault();
-        input.setRangeText(`\n${indent}${opensBlock ? indentUnit : ""}`, start, input.selectionEnd, "end");
-        emitInput();
+        input.setRangeText(inserted, start, selectionEnd, "end");
+        emitInput({ start, end: selectionEnd, inserted });
         return;
       }
 
@@ -1627,7 +1849,7 @@
           event.preventDefault();
           const at = start - indentUnit.length;
           input.setRangeText(key, at, start, "end");
-          emitInput();
+          emitInput({ start: at, end: start, inserted: key });
         }
       }
     });

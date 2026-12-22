@@ -913,6 +913,12 @@ class SwarmGraph:
             f"linked {linked} edge(s).")
         existing = next((key for key, node in self._nodes.items()
                          if node["kind"] == "hint" and node["label"] == "Graph refined"), None)
+        if existing is not None:
+            # The hint is replaced, so anchors attached to its previous copy
+            # must leave the anchor index with it instead of lingering as
+            # phantom anchors pointing at an empty node.
+            for ref in self._nodes[existing].get("anchors") or []:
+                self._drop_anchor_ref_locked(ref, existing)
         self._counter += 1
         identifier = existing or f"g{self._counter}"
         self._nodes[identifier] = {

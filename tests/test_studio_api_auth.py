@@ -114,9 +114,9 @@ def test_admin_cruds_users_and_roles_without_other_restrictions(tmp_path):
         assert status == 200
 
         # Every signed-in account may use the workspaces.
-        for cookie in (operator, viewer):
-            status, body, _ = call(base, "/api/chats", {
-                "model": "m", "messages": [{"role": "user", "content": "Hello"}],
+        for index, cookie in enumerate((operator, viewer)):
+            status, body, _ = call(base, "/api/ide/workspaces", {
+                "name": f"shared-{index}", "template": "empty",
             }, cookie=cookie)
             assert status == 201, body
 

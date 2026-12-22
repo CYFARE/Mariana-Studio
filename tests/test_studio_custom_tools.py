@@ -138,20 +138,12 @@ def test_script_tool_writes_and_executes(tmp_path):
     assert preview["script"] == "custom-script-one.py"
 
 
-def test_catalog_and_chat_prepare_include_custom_tools(tmp_path):
+def test_catalog_includes_custom_tools(tmp_path):
     store = CustomToolStore(tmp_path)
     store.create({"id": "hello", "name": "Hello", "description": "Say hello",
                   "kind": "command", "config": {"command": ["true"]}})
     catalog = store.catalog()
     assert catalog[0]["id"] == "custom:hello" and catalog[0]["label"] == "Hello"
-
-    from mariana.studio.chat_solo import ChatSolo
-    from tests.test_studio_chat_solo import SoloGateway, chat_config
-
-    service = ChatSolo(tmp_path, SoloGateway(), custom_tools=store)
-    prepared = service.prepare(chat_config(chat_id="chat-custom1", tools={"files": True}))
-    assert "custom:hello" in [tool["id"] for tool in prepared.tools]
-    assert "custom:hello" in prepared.system
 
 
 def test_private_host_fails_closed_when_dns_cannot_resolve(monkeypatch):

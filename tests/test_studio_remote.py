@@ -548,49 +548,6 @@ def test_ide_agent_remote_tools_are_gated_and_dispatch(tmp_path, monkeypatch):
         service.close()
 
 
-def test_chat_tools_expose_remote_only_with_os_access(tmp_path, monkeypatch):
-    from mariana.studio.chat_tools import tool_definitions, tool_executor
-
-    remote_root = tmp_path / "remote"
-    (remote_root / "project").mkdir(parents=True)
-    (remote_root / "project" / "a.txt").write_text("alpha\n", encoding="utf-8")
-    fake_openssh(monkeypatch, tmp_path, remote_root)
-    _ide, service = make_remote(
-        tmp_path / "studio", settings=lambda: {"allow_os_access": True})
-    try:
-        connection = _connection(service, remote_root, protocol="ssh")
-        connection_id = connection["id"]
-        no_os = {tool["id"] for tool in tool_definitions(True, False, True, False)}
-        assert not any(item.startswith("remote.") for item in no_os)
-        tools = {tool["id"]: tool for tool in tool_definitions(True, False, True, True)}
-        assert {"remote.list", "remote.read", "remote.search", "remote.write",
-                "remote.exec"} <= set(tools)
-        execute = tool_executor(
-            tmp_path / "studio", tmp_path / "chat-workspace", list(tools.values()),
-            threading.Event(), True, run_id="chat-test", remote=service)
-        observation, ok = execute({"id": "a1"}, "remote.list", {})
-        assert ok is True
-        assert any(item["id"] == connection_id for item in observation["connections"])
-        observation, ok = execute(
-            {"id": "a2"}, "remote.read",
-            {"connection_id": connection_id, "path": "project/a.txt"})
-        assert ok is True and observation["content"] == "alpha\n"
-        observation, ok = execute(
-            {"id": "a3"}, "remote.write",
-            {"connection_id": connection_id, "path": "project/b.txt",
-             "content": "chat write\n"})
-        assert ok is True
-        assert (remote_root / "project" / "b.txt").read_text() == "chat write\n"
-        observation, ok = execute(
-            {"id": "a4"}, "remote.exec",
-            {"connection_id": connection_id, "command": "printf chat-exec"})
-        assert ok is True and observation["stdout"] == "chat-exec"
-        observation, ok = execute(
-            {"id": "a5"}, "remote.read", {"connection_id": connection_id})
-        assert ok is False and "connection_id and a path" in observation["error"]
-    finally:
-        service.close()
-
 
 def test_sync_job_reports_progress_and_completion(tmp_path, monkeypatch):
     remote_root = tmp_path / "remote"

@@ -52,8 +52,8 @@
     if (!Array.isArray(swarm.messages)) swarm.messages = [];
     if (!Array.isArray(swarm.memory)) swarm.memory = [];
     if (!Array.isArray(swarm.todos)) {
-      /* ChatStore persists a bounded mission object ({steps, total, done,
-         counts}); an older live card may still hold the step array. */
+      /* A saved swarm card persists a bounded mission object ({steps, total,
+         done, counts}); an older live card may still hold the step array. */
       const stored = swarm.todos;
       if (stored && typeof stored === "object" && Array.isArray(stored.steps)) {
         swarm.todos = stored.steps;

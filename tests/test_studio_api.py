@@ -1,4 +1,4 @@
-"""The HTTP API end to end: agents (AMP), chat, conversations, models, fine-tuning, deploy."""
+"""The HTTP API end to end: agents (AMP), models, fine-tuning, deploy."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import json
 
 import pytest
 
-from mariana.workspace import chat_files_path
 from tests.helpers import (
     mock_provider,
     read_events,
@@ -213,23 +212,6 @@ def test_human_input_breakpoints_and_drafting_over_http(api):
     assert status == 400 and "Describe what the agent should do" in error["error"]
 
 
-def test_chat_completes_streams_and_validates_before_streaming(api):
-    _, base, root = api
-    tiny_drv_checkpoint(root / "trained-model" / "tiny.pt")
-    config = {"model": "trained-model/tiny.pt", "message": "Hello", "max_tokens": 2,
-              "temperature": 0, "device": "cpu"}
-    result = request(base + "/api/chat", config)
-    assert result["kind"] == "DRV-LM" and result["reply"] and result["model_id"] == "trained-model/tiny.pt"
-    events = read_events(base + "/api/chat/stream", config)
-    assert events[0]["type"] == "start" and events[0]["name"] == "tiny.pt"
-    assert events[-1]["type"] == "done" and events[-1]["usage"]["completion_tokens"] == 2
-    assert events[-1]["reply"] == "".join(e["text"] for e in events if e["type"] == "delta") or events[-1]["empty"]
-    status, error = request_error(base + "/api/chat/stream", {**config, "message": ""})
-    assert status == 400 and error == {"error": "Enter a message first", "code": "bad_request"}
-    status, error = request_error(base + "/api/chat/stream", {**config, "model": "missing"})
-    assert status == 400 and "Model not found" in error["error"]
-
-
 def test_a_failure_after_the_stream_opened_arrives_as_an_error_event(api):
     server, base, _ = api
     provider = mock_provider({
@@ -238,31 +220,16 @@ def test_a_failure_after_the_stream_opened_arrives_as_an_error_event(api):
     with serving(provider) as upstream:
         request(base + "/api/models/endpoints", {
             "name": "Flaky", "kind": "openai", "base_url": f"{upstream}/v1", "model": "m"})
-        events = read_events(base + "/api/chat/stream", {"model": "endpoint:flaky", "message": "hi"})
-    assert [event["type"] for event in events] == ["start", "error"]
-    assert events[1]["code"] == "upstream_error" and "HTTP 500: boom" in events[1]["error"]
+        events = read_events(base + "/v1/chat/completions", {
+            "model": "endpoint:flaky", "messages": [{"role": "user", "content": "hi"}],
+            "stream": True})
+    assert events[-1] == "[DONE]"
+    error = next(event for event in events if isinstance(event, dict) and "error" in event)
+    assert error["error"]["code"] == "upstream_error" and "HTTP 500: boom" in error["error"]["message"]
 
 
-def test_conversations_settings_and_browsing(api):
+def test_settings_and_browsing(api):
     _, base, root = api
-    created = request(base + "/api/chats", {
-        "model": "m", "messages": [{"role": "user", "content": "First question"}]})["chat"]
-    assert created["title"] == "First question"
-    big = {"messages": [{"role": "user", "content": "x" * 300_000}] * 5}  # above the 1 MB default
-    assert len(request(base + f"/api/chats/{created['id']}", big, method="PUT")["chat"]["messages"]) == 5
-    assert request(base + "/api/chats")["chats"][0]["messages"] == 5
-    assert request(base + f"/api/chats/{created['id']}")["chat"]["id"] == created["id"]
-    workspace = chat_files_path(root, created["id"], create=True)
-    (workspace / "index.html").write_text("<!DOCTYPE html><title>Hi</title>", encoding="utf-8")
-    preview = request(base + f"/api/chats/{created['id']}/file?path=index.html")["file"]
-    assert preview["kind"] == "text" and preview["content"].startswith("<!DOCTYPE html>")
-    status, error = request_error(base + f"/api/chats/{created['id']}/file?path=../settings.json")
-    assert status == 400 and "outside the conversation workspace" in error["error"]
-    assert request(base + f"/api/chats/{created['id']}", method="DELETE")["deleted"] is True
-    assert request_error(base + f"/api/chats/{created['id']}")[0] == 404
-    assert request_error(base + "/api/chats/..%2F..%2Fsettings")[0] == 404
-    assert request(base + "/api/chats", method="DELETE") == {"deleted": 0}
-
     assert request(base + "/api/settings")["settings"]["discover_local"] is False
     assert request(base + "/api/settings")["settings"]["allow_os_access"] is False
     updated = request(base + "/api/settings", {"idle_unload_minutes": 3, "model_dirs": [str(root)],
@@ -414,7 +381,7 @@ def test_system_overview_and_route_index(api):
     system = request(base + "/api/system")
     assert system["name"] == "Mariana Studio" and system["root"] == str(root)
     assert system["counts"] == {"models": 0, "chat_ready": 0, "tunable": 0, "agents": 0,
-                                "chats": 0, "active_jobs": 0}
+                                "active_jobs": 0}
     assert system["disk"]["free"] > 0 and system["software"]["torch"] and system["device"]["type"]
     assert system["device"]["lane"]
     assert "gpu_available" in system["device"]
@@ -426,9 +393,10 @@ def test_system_overview_and_route_index(api):
     assert "memory" in events[0] and events[0]["disk"]["free"] > 0
     routes = request(base + "/api/routes")["routes"]
     index = {(route["method"], route["path"]) for route in routes}
-    assert {("POST", "/api/chat/stream"), ("GET", "/api/models"), ("POST", "/api/finetune/start"),
+    assert {("POST", "/api/ide/workspaces"), ("GET", "/api/models"),
+            ("POST", "/api/finetune/start"),
             ("POST", "/api/agents/{id}/runs"), ("POST", "/v1/chat/completions"),
-            ("GET", "/api/chats/{id}/file"),
+            ("GET", "/api/ide/workspaces"),
             ("PUT", "/api/settings"), ("GET", "/api/jobs/events"),
             ("GET", "/api/system/events")} <= index
     assert all(route["summary"] for route in routes), [r for r in routes if not r["summary"]]

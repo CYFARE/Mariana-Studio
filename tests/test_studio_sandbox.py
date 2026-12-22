@@ -1,15 +1,13 @@
-"""Shared sandbox policy normalization and Chat executor wiring."""
+"""Shared sandbox policy normalization and executor limits."""
 
 from __future__ import annotations
 
 import os
 import sys
-import threading
 import time
 
 import pytest
 
-from mariana.studio.chat_tools import tool_definitions, tool_executor
 from mariana.studio.sandbox import permission_policy, sandbox_policy
 
 
@@ -29,28 +27,6 @@ def test_sandbox_policy_normalises_settings():
     }
     assert permission_policy(lambda: {"tool_permissions": {"default": "deny"}}) == {
         "default": "deny", "tools": {}}
-
-
-def test_chat_executor_passes_the_sandbox_policy_to_abilities(tmp_path, monkeypatch):
-    captured = {}
-
-    def fake_execute(ability, values, context, root, **kwargs):
-        captured.update(kwargs)
-        captured["ability"] = ability
-        return {"ok": True, "status": 200, "url": values["url"]}
-
-    monkeypatch.setattr("mariana.studio.chat_tools.execute_ability", fake_execute)
-    tools = tool_definitions(True, False, True)
-    execute = tool_executor(
-        tmp_path, None, tools, threading.Event(),
-        sandbox={"env_allow": ["KEEP"], "network_allow": ["*.example.com"],
-                 "network_deny": ["blocked.example.com"]})
-    observation, ok = execute({"id": "a1"}, "http.fetch",
-                              {"url": "https://example.com/data"})
-    assert ok is True and observation["status"] == 200
-    assert captured["env_allow"] == ["KEEP"]
-    assert captured["network_allow"] == ["*.example.com"]
-    assert captured["network_deny"] == ["blocked.example.com"]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX resource limits")

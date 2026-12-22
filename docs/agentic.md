@@ -25,7 +25,7 @@ directly), and forbids an extra `input`/`arguments` wrapper. The runtime still
 unwraps one when a model or provider adds it, so a valid nested call runs rather
 than failing as a missing argument.
 
-Public web retrieval is available to Chat and the IDE: `web.search` merges 52
+Public web retrieval is available to AML flows and the IDE: `web.search` merges 52
 built-in providers across general web search (Bing, DuckDuckGo, Mojeek,
 Wikipedia, Hacker News), developer/reference sources (GitHub, Stack Overflow,
 Reddit), academic indexes (arXiv, Crossref, OpenAlex, PubMed, Semantic Scholar)
@@ -62,44 +62,23 @@ delete of `/`, `~`, `$HOME`, `.` or `..`, including through `sh -c`, `sudo`,
 unresolved variable or substitution is denied because it could expand to `/`.
 Server settings can then allow, confirm or deny a tool, with regular-expression
 rules per tool; a `confirm` call waits for a person and a non-interactive run
-treats it as denied. The same policy covers the IDE, Solo chat, AML flows and
+treats it as denied. The same policy covers the IDE, AML flows and
 swarm members. See [IDE: tool permissions](ide.md#tool-permissions).
-
-Chat's **Solo** mode uses the same conversation workspace and tool catalogue as
-Swarm. With tools enabled, a solo turn is a short agent loop: the model either
-answers directly or asks for a tool, Chat runs it in
-`agent-workspace/files/chats/<chat-id>` and returns the observation, and the
-next call writes the answer. The final answer streams as the model writes it;
-the protocol JSON never reaches the chat bubble. Independent read-only calls run
-together, repeated reads reuse a run-scoped cache that a successful write
-clears, and a transient read failure is retried once. The reply card lists
-every call with its elapsed time and any changed files, and those files join the
-preview panel. Each turn is bounded to eight rounds and 180 seconds by default;
-both can be raised per request (`max_steps` up to 24, `max_seconds` up to 1800).
-File writes remain opt-in, public web retrieval is on by default, and OS access
-remains the server-wide setting described above. Attachments also accept common
-documents (PDF, DOCX, XLSX, PPTX, ODT, ODS, ODP, RTF, EPUB): the preview panel
-renders them as structured pages, slides and sheets, their extracted text joins
-the model prompt, and marking text, a block or cell range lets the model rewrite
-that area with a live preview accepted or discarded before the conversation is
-saved. Mermaid diagrams in replies or `.mmd` attachments render the same common
-diagram types as the IDE and can be edited by clicking a diagram element and
-describing the change.
 
 ## Unattended long runs
 
-The IDE, Chat Solo, Chat Swarm and AML flows share an explicit `autonomous` mode
+The IDE and AML flows share an explicit `autonomous` mode
 for work that should continue without a person in the loop. The IDE toggles it
-in the composer or through a profile's `autonomous` flag; Chat exposes it in
-conversation settings for both Solo and Swarm; an AML agent sets
-`settings.autonomous: true` (AML/AMP 1.23 and later). In autonomous mode:
+in the composer or through a profile's `autonomous` flag; an
+AML agent sets `settings.autonomous: true` (AML/AMP 1.23 and later). In
+autonomous mode:
 
 - Confirm-gated tools are auto-approved and recorded with
   `decided_by="autonomous"` (hard `deny` rules and the workspace sandbox still
   apply), and questions do not block: `ask_user` returns an instruction to make
   and document a safe assumption, while AML `human` nodes resolve from their
   default.
-- Solo, Swarm and AML agent loops roll their step/time or iteration budgets
+- Swarm and AML agent loops roll their step/time or iteration budgets
   forward while they keep producing distinct successful work, up to multi-day
   backstops (100,000 iterations/steps, 7 days). A repeated identical call is not
   progress, so stalled loops still stop at their segment boundary.
@@ -223,23 +202,20 @@ and editing text:
   header stays on the built-in path so the value never appears in a process
   list. The result reports the chosen transport, platform, parallel and native
   flags, connection count, resumed state and command.
-  Chat offers it when writes are enabled and the IDE in Auto mode.
+  The IDE offers it in Auto mode.
 - `vision.analyze` asks an author-configured OpenAI-compatible multimodal
   endpoint about an image. The endpoint, model and API-key environment variable
   live in the ability config, so a model cannot redirect the image; the key is
   read from the environment and never returned. Use `image.inspect` when the
   task can be answered offline.
 
-Chat grants `file.inspect`, `image.inspect`, `env.inspect`, `code.outline`,
-`code.symbols`, `json.query`, `json.validate`, `text.diff`, `archive.list` and
-`time.calc` whenever files are enabled; `file.patch`, `file.move`, `file.copy`,
-`csv.write`, `archive.create` and `archive.extract` join with writes, and the
-browser, vision, environment and `code.verify` tools join the catalogue when OS
-access is enabled. The IDE exposes the same abilities in Ask, Edit and Auto
-where they make sense: the data, archive-list, symbol and time tools in every
-mode; `file.patch`, `file.move`, `file.copy`, `csv.write` and `archive.create`
-in Edit/Auto; `archive.extract`, creation, verification, automation, screenshots
-and vision in Auto. Every touched file is snapshotted for review and revert.
+The IDE exposes these abilities in Ask, Edit and Auto
+where they make sense: `file.inspect`, `image.inspect`, `env.inspect`,
+`code.outline`, `code.symbols`, `json.query`, `json.validate`, `text.diff`,
+`archive.list` and `time.calc` in every mode; `file.patch`, `file.move`,
+`file.copy`, `csv.write` and `archive.create` in Edit/Auto; `archive.extract`,
+creation, verification, automation, screenshots and vision in Auto. Every
+touched file is snapshotted for review and revert.
 
 Both are also served live by the Studio server and are readable in the designer's
 **Spec** panel:
@@ -323,18 +299,14 @@ leader reports open gaps, which feed the next revision and the synthesis. The
 leader's `unmet_criteria` list is an explicit verdict: every entry must match a
 criterion before the remaining open criteria are marked done. An unmatched entry
 leaves them open rather than reporting a failed criterion as complete. The swarm
-card shows each plan, the criteria and any gap that remained. When a run
-ends without a leader synthesis (the time budget or a leader failure), Chat
-replies with a compact report instead of the raw member hand-offs: the outcome,
-one headline per agent that delivered, the agents that did not finish, and a
-pointer to the card. The card keeps every full hand-off behind its agent row and
-lists run notes in a collapsible section. Files a swarm writes are added to
-Chat's preview panel; when automatic previews are on, the last previewable file
-opens as soon as the run finishes, so a built page, design, document or image is
-visible without selecting it by hand. Workspace documents and Mermaid files
-get the same mark-and-describe editing flow as attachments, with accepted edits
-saved through `PUT /api/chats/{id}/file` using the file's version to detect
-conflicts.
+card shows each plan, the criteria and any gap that remained. The leader's
+synthesis starts with a larger output budget, doubles it on retry up to 65,536
+tokens, and retries once with low reasoning effort when a reasoning model spends
+the whole budget without writing visible text, so a high-effort leader no longer
+falls back to raw hand-offs after two truncated attempts. When a run
+ends without a leader synthesis (the time budget or a leader failure), the
+swarm card keeps every full hand-off behind its agent row and lists run notes in
+a collapsible section.
 
 The run also carries a bounded mission ledger. An exploration graph records
 `goal`, `criterion`, `intent`, `fact`, `finding` and `hint` nodes with
@@ -350,9 +322,8 @@ timeline records every mission change with its actor. A member result is one
 fact node updated in place after each revision, repeating an identical claim is
 idempotent, an explicit blocker survives the member's later successful phase,
 and reviewer verification findings name their round. Malformed round or step
-values from untrusted input are coerced instead of crashing the ledger. Chat
-cards and the IDE
-swarm card show mission progress, criterion coverage, blocked steps, activity,
+values from untrusted input are coerced instead of crashing the ledger. The IDE
+swarm card shows mission progress, criterion coverage, blocked steps, activity,
 graph anchors and trace counts, while the result and snapshot expose the full
 bounded state under `todos`, `graph`, `trace`, `traces`, `trace_agents`,
 `timeline`, `criteria`, `progress` and a Markdown `mission.report`.
@@ -370,9 +341,8 @@ write, edit, delete or shell call clears the cache and invalidates in-flight
 read results, so a later read never sees a stale file. Failures are not cached;
 network entries expire after 30 seconds and local entries after two minutes.
 The run result and snapshot report hits, saved time, stored bytes and the
-prompt-cache hit rate; Chat swarm cards and the IDE's bounded swarm observation
-surface the hits and hit rate while the run is live. The cache is never written
-to disk.
+prompt-cache hit rate; the IDE's bounded swarm observation surfaces the hits and
+hit rate while the run is live. The cache is never written to disk.
 
 Leader-prefetched files seed the same run cache the members use, so a member
 that still requests one of those files (even with a model spelling such as
@@ -380,6 +350,26 @@ that still requests one of those files (even with a model spelling such as
 prefetch also fills the cross-run file hot cache when the file signature is
 unchanged. While a member surveys those files, its blackboard recall skips the
 matching `read.` notes so the same text is not repeated in its prompt.
+
+Startup no longer waits for the whole leader response before work can begin.
+The runtime follows the streamed plan's top-level JSON fields as they close:
+when `reads` is complete it starts the parallel prefetch, and once the team
+fields (`strategy`, `rounds`, `reads`, `edits` for a write run and `agents`)
+are complete it builds the members, emits `swarm_plan` and launches the first
+wave while the leader is still writing its criteria, todolist and notes. The
+tail is applied to the mission ledger as it arrives; non-streaming gateways
+and single-chunk replies keep the original path, and the final reply is still
+parsed normally. Read-only IDE calls whose caller already supplied every task
+receive an explicit read-only tool grant and skip the leader call entirely.
+Planning also defaults to low adaptive effort on short runs even when the
+caller configured no effort, so a reasoning model does not spend its startup
+budget before the first wave. Project surveys classify entries from their
+names without opening files, reuse a bounded name/suffix cache and skip root
+runtime directories (`agent-workspace`, `trained-model`, `models`, `datasets`,
+`exports`, `backups`); the IDE project map and workspace watcher skip the same
+root runtime directories. On the development machine, `scan_project` over this
+repository's tree dropped from about 113 ms to about 8 ms and a synthetic
+20,000-file tree from about 524 ms to about 115 ms with a warm filesystem.
 
 Concurrent members also see each other's results between phases. Each member
 tracks the peer result versions already shown in its phase prompt; when a peer
@@ -397,7 +387,7 @@ missing support author on a colliding edge from the duplicate, so independent
 corroboration is not lost.
 
 The leader has a free hand to plan a large team. The safety ceiling is 64
-agents (default 16 in AML, 16 in Chat and 32 in the IDE); the leader is told to
+agents (default 16 in AML and 32 in the IDE); the leader is told to
 size the team to the work, give every independent workstream its own member in
 one wave, and never add filler. When a plan has eight or more members the leader
 is told to appoint 2-5 **team leads** and put subagents under them with a `lead`
@@ -406,11 +396,11 @@ team start in the same first wave unless a task truly consumes another member's
 output, and each lead reviews its own team first, with up to half of the review
 slots reserved for team leads. The mission
 graph draws the `spawns` edge from the lead's intent to each subagent, and the
-IDE and Chat cards group the team under its lead. Model calls
+IDE card groups the team under its lead. Model calls
 and tool executions are metered by separate semaphores (defaults 32 and 64
 concurrent, overridable with `MARIANA_SWARM_MODEL_CONCURRENCY` and
 `MARIANA_SWARM_TOOL_CONCURRENCY`) so a large plan queues safely instead of
-firing every provider and disk call at once. The IDE and Chat size the model
+firing every provider and disk call at once. The IDE sizes the model
 semaphore to the agent ceiling, so a full 64-agent first wave can call the
 provider together. A single read pool serves every
 member, so a large team cannot create hundreds of per-turn threads. The leader
@@ -735,8 +725,7 @@ Streaming `llm` and `agent` nodes publish coalesced `assistant_delta` and
 for its **Live output** pane, hides token deltas from the event log by default,
 and keeps the full JSON behind each row's **Details** disclosure. The same
 deltas feed a one-line live preview on the flow canvas node and the swarm card,
-with character count, streaming rate and first-delta latency. Chat uses the same
-affordances for its live turn row and reasoning panel. Reasoning is display
+with character count, streaming rate and first-delta latency. Reasoning is display
 only: native tool-call markup is stripped from the accumulated text, including
 inside fenced code samples, before it is shown, so a thought panel never turns
 into a copy of the DSML envelope.

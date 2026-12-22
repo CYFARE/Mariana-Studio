@@ -99,36 +99,6 @@ def test_environment_is_sanitized(tmp_path, monkeypatch):
         service.close()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX shell")
-def test_chat_can_open_and_list_a_persistent_shell(tmp_path):
-    import json
-
-    from mariana.studio.chat_solo import ChatSolo
-    from tests.test_studio_chat_solo import SoloGateway, chat_config, read_events
-
-    service = ShellSessionService(tmp_path)
-    try:
-        gateway = SoloGateway([
-            json.dumps({"tool": "shell.open", "input": {
-                "command": "printf 'from-chat\\n'", "label": "chat"}}),
-            json.dumps({"tool": "shell.list", "input": {}}),
-            json.dumps({"final": "Shell opened."}),
-        ])
-        chat = ChatSolo(tmp_path, gateway, shells=service,
-                        settings=lambda: {"allow_os_access": True})
-        events = read_events(chat, chat_config(
-            chat_id="chat-shell01", tools={"files": True}))
-        assert events[-1]["type"] == "done"
-        ends = [event for event in events if event["type"] == "tool_end"]
-        assert [event["tool"] for event in ends] == ["shell.open", "shell.list"]
-        assert all(event["ok"] for event in ends)
-        sessions = service.list("chat-shell01")
-        assert sessions["count"] == 1
-        session_id = sessions["sessions"][0]["session_id"]
-        service.close_session("chat-shell01", session_id)
-    finally:
-        service.close()
-
 
 def test_close_reaps_sessions_and_rejects_new_work(tmp_path):
     workspace = _workspace(tmp_path)

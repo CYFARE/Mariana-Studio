@@ -9,12 +9,31 @@
   const NON_ASCII_RUN = /[^\x00-\x7F]+/g;
   const ASCII_ONLY = /^[\x00-\x7F]*$/;
 
+  /* UTF-8 byte count without TextEncoder.  Lone surrogates encode as U+FFFD,
+     matching TextEncoder instead of making encodeURIComponent throw. */
+  function utf8Bytes(value) {
+    let total = 0;
+    for (let index = 0; index < value.length; index += 1) {
+      const code = value.charCodeAt(index);
+      if (code < 0x80) total += 1;
+      else if (code < 0x800) total += 2;
+      else if (code >= 0xD800 && code <= 0xDBFF) {
+        const next = index + 1 < value.length ? value.charCodeAt(index + 1) : 0;
+        if (next >= 0xDC00 && next <= 0xDFFF) {
+          total += 4;
+          index += 1;
+        } else total += 3;
+      } else total += 3;
+    }
+    return total;
+  }
+
   function bytes(text) {
     const value = String(text === undefined || text === null ? "" : text);
     /* ASCII is one byte per code unit; skip the encoder's buffer and scan. */
     if (ASCII_ONLY.test(value)) return value.length;
     if (encoder) return encoder.encode(value).length;
-    return unescape(encodeURIComponent(value)).length;
+    return utf8Bytes(value);
   }
 
   /* Count ASCII code units and wide characters (a surrogate pair is one wide
@@ -61,5 +80,65 @@
     return combine(parts.ascii, parts.wide);
   }
 
-  Studio.tokens = { estimate, bytes, measure, combine };
+  /* A surrogate pair split across an edit boundary cannot be counted from the
+     two halves independently, so that single case falls back to a full scan. */
+  function splitsPair(left, right) {
+    if (!left || !right) return false;
+    const before = left.charCodeAt(left.length - 1);
+    const after = right.charCodeAt(0);
+    return before >= 0xD800 && before <= 0xDBFF && after >= 0xDC00 && after <= 0xDFFF;
+  }
+
+  /* Update a previous measurement for append/backspace typing without scanning
+     the whole draft.  A mid-string edit or unit change falls back to measure(). */
+  function advance(cached, text, unit = "tokens") {
+    const value = String(text === undefined || text === null ? "" : text);
+    const kind = unit === "bytes" ? "bytes" : "tokens";
+    if (cached && cached.unit === kind && typeof cached.value === "string") {
+      if (cached.value === value && Number.isFinite(cached.count)) return cached;
+      const previous = cached.value;
+      if (value.startsWith(previous)) {
+        const tail = value.slice(previous.length);
+        if (!splitsPair(previous, tail)) {
+          if (kind === "bytes" && Number.isFinite(cached.bytes)) {
+            const count = cached.bytes + bytes(tail);
+            return { value, unit: kind, bytes: count, count };
+          }
+          if (kind === "tokens" && Number.isFinite(cached.ascii) && Number.isFinite(cached.wide)) {
+            const added = measure(tail);
+            const ascii = cached.ascii + added.ascii;
+            const wide = cached.wide + added.wide;
+            return { value, unit: kind, ascii, wide,
+              count: value ? combine(ascii, wide) : 0 };
+          }
+        }
+      } else if (previous.startsWith(value)) {
+        const removed = previous.slice(value.length);
+        if (!splitsPair(value, removed)) {
+          if (kind === "bytes" && Number.isFinite(cached.bytes)) {
+            const count = Math.max(0, cached.bytes - bytes(removed));
+            return { value, unit: kind, bytes: count, count };
+          }
+          if (kind === "tokens" && Number.isFinite(cached.ascii) && Number.isFinite(cached.wide)) {
+            const gone = measure(removed);
+            const ascii = Math.max(0, cached.ascii - gone.ascii);
+            const wide = Math.max(0, cached.wide - gone.wide);
+            return { value, unit: kind, ascii, wide,
+              count: value ? combine(ascii, wide) : 0 };
+          }
+        }
+      }
+    }
+    if (kind === "bytes") {
+      const count = bytes(value);
+      return { value, unit: kind, bytes: count, count };
+    }
+    const parts = measure(value);
+    return {
+      value, unit: kind, ascii: parts.ascii, wide: parts.wide,
+      count: value ? combine(parts.ascii, parts.wide) : 0,
+    };
+  }
+
+  Studio.tokens = { estimate, bytes, measure, combine, advance };
 })();

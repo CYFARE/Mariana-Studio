@@ -138,12 +138,8 @@ def test_clear_removes_history_but_keeps_the_snapshot(tmp_path):
         service.close()
 
 
-def test_ide_and_chat_runs_capture_their_context_snapshot(tmp_path):
-    import json
-
-    from mariana.studio.chat_solo import ChatSolo
+def test_ide_runs_capture_their_context_snapshot(tmp_path):
     from mariana.studio.ide import IdeService
-    from tests.test_studio_chat_solo import SoloGateway, chat_config, read_events
     from tests.test_studio_ide import ScriptedGateway, make_workspace, run_until_finished
 
     side = SideQuestionService(tmp_path / "side", FakeGateway())
@@ -160,14 +156,7 @@ def test_ide_and_chat_runs_capture_their_context_snapshot(tmp_path):
         assert info["messages"] >= 1
     finally:
         ide.close()
-
-    gateway = SoloGateway([json.dumps({"final": "Answered."})])
-    chat = ChatSolo(tmp_path / "chat", gateway, side_questions=side)
-    read_events(chat, chat_config(chat_id="chat-sideq1", tools={"files": True}))
-    info = side.snapshot_info("chat-sideq1")
-    assert info["available"] is True
-    assert info["model"] == "fake"
-    side.close()
+        side.close()
 
 
 def test_clean_snapshot_bounds_messages_and_options():

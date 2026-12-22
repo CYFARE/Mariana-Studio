@@ -355,10 +355,14 @@
       document.body.classList.add(vertical ? "pane-resizing-y" : "pane-resizing-x");
       resizing = { name, splitter };
 
+      let paintedSize = null;
       function paint(size) {
-        splitter.setAttribute("aria-valuenow", String(Math.round(size)));
-        splitter.setAttribute("aria-valuetext", `${label} ${Math.round(size)} pixels`);
-        root.style.setProperty(variable, `${Math.round(size)}px`);
+        const rounded = Math.round(size);
+        if (rounded === paintedSize) return;
+        paintedSize = rounded;
+        splitter.setAttribute("aria-valuenow", String(rounded));
+        splitter.setAttribute("aria-valuetext", `${label} ${rounded} pixels`);
+        root.style.setProperty(variable, `${rounded}px`);
       }
 
       function onMove(moveEvent) {

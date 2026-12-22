@@ -170,6 +170,23 @@ details.disclosure > .disclosure-body { padding-top: var(--space-3); }
 .tabs [role="tab"][aria-selected="true"] { color: var(--accent); border-bottom-color: var(--accent); }
 .tabs [role="tab"] .count { margin-left: 5px; padding: 0 5px; font-size: 11px; color: var(--muted); background: var(--panel-soft); border-radius: var(--radius-sm); }
 
+/* Tab reordering (js/sortable.js): siblings slide to open the drop slot while
+   the dragged tab follows the pointer on its own compositor layer. */
+.tab-sortable-active { user-select: none; -webkit-user-select: none; }
+.tab-sortable-active > [role="tab"]:not(.tab-dragging) {
+  transition: transform .18s cubic-bezier(.2, .8, .2, 1);
+  will-change: transform;
+}
+[role="tab"].tab-dragging {
+  position: relative; z-index: 30; cursor: grabbing;
+  will-change: transform; transition: none;
+  color: var(--text); background: var(--panel-raised);
+  box-shadow: var(--shadow-sm); outline: 1px solid var(--accent-border);
+  border-radius: var(--radius-sm);
+}
+.tabs [role="tab"].tab-dragging { border-bottom-color: transparent; }
+[role="tab"] { touch-action: pan-y; }
+
 /* -- selectable option cards ---------------------------------------------- */
 .option-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: var(--space-2); }
 .option-card { display: flex; flex-direction: column; gap: 4px; padding: var(--space-3); text-align: left; cursor: pointer;

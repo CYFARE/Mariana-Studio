@@ -5,7 +5,7 @@ FTPS.  Remote files are opened as normal IDE workspaces backed by a local mirror
 so reading, searching, snapshots, agent edits, terminals and Git stay at local
 speed; saving pushes back to the server in the background and pulls remote
 changes with conflict detection.  Direct file, search and command tools are also
-available to the API, the IDE agent and Chat.
+available to the API and the IDE agent.
 
 ## Connections
 
@@ -154,8 +154,8 @@ The same service exposes direct operations without creating a mirror:
 
 ## Agent tools
 
-The IDE and Chat offer these service tools when OS access is enabled and a
-remote connection exists (Chat also needs OS access tools):
+The IDE offers these service tools when OS access is enabled and a remote
+connection exists:
 
 | Tool | Inputs | Use |
 | --- | --- | --- |

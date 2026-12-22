@@ -69,7 +69,7 @@
 
   /* Home is a summary, not a live progress view.  Ignore job percentages and
      scroll-stable details so a busy training log does not re-render the page. */
-  function snapshot(system, chats, jobs) {
+  function snapshot(system, jobs) {
     return JSON.stringify({
       version: system.version,
       counts: system.counts,
@@ -78,7 +78,6 @@
         system.device.gpu_reason],
       software: system.software,
       runtimes: Object.entries(system.runtimes).map(([id, runtime]) => [id, runtimeReady(runtime)]),
-      chats: chats.chats.slice(0, 5).map(chat => [chat.id, chat.updated, chat.title]),
       jobs: jobs.slice(0, 5).map(job => [job.id, job.status, Boolean(job.active)]),
     });
   }
@@ -91,11 +90,11 @@
     if (!background) Studio.ui.render(root, Studio.ui.loading("Loading system overview…"));
     else root.setAttribute("aria-busy", "true");
     try {
-      const [system, chats] = await Promise.all([api("/api/system"), api("/api/chats")]);
+      const system = await api("/api/system");
       const jobs = Studio.jobs.list();
       if (!active) return;
       gpuAvailable = Boolean(system.device.gpu_available);
-      const next = snapshot(system, chats, jobs);
+      const next = snapshot(system, jobs);
       jobsDigest = jobDigest(jobs);
       if (background && next === signature) return;
       signature = next;
@@ -122,13 +121,12 @@
       live = { gpu: gpuMeter, memory: memoryMeter, disk: diskMeter, uptime };
       const setup = counts.chat_ready ? null : Studio.ui.callout("warning",
         h("div", { class: "stack tight" },
-          h("span", { text: "No chat-ready model yet. Download open weights or connect a provider before starting a conversation." }),
+          h("span", { text: "No chat-ready model yet. Download open weights or connect a provider before running a model in the IDE." }),
           h("div", { class: "row wrap" },
             h("a", { class: "button small", href: "#/models?tab=discover", text: "Find a model" }))));
-      const recent = chats.chats[0] || null;
       const quick = [
-        ["#/chat", "chat", "Chat", "Ask a model or a swarm"],
         ["#/ide", "ide", "IDE", "Agentic coding"],
+        ["#/agents", "agents", "Agents", "Automate workflows"],
         ["#/train", "train", "Train", "Build from a corpus"],
         ["#/finetune", "tune", "Fine-tune", "Adapt existing weights"],
       ];
@@ -136,22 +134,16 @@
         h("section", { class: "home-welcome" },
           h("div", { class: "home-welcome-copy" },
             h("p", { class: "eyebrow", text: `Version ${system.version}` }),
-            h("h2", { text: recent ? "Pick up where you left off." : "Your local model workspace." }),
-            h("p", { class: "muted", text: recent
-              ? `Last conversation: ${recent.title}`
-              : "Train, adapt, chat with and ship language models without leaving this machine." }),
+            h("h2", { text: "Your local model workspace." }),
+            h("p", { class: "muted", text: "Train, adapt, run and ship language models without leaving this machine." }),
             h("div", { class: "row wrap" },
-              h("a", {
-                class: "button primary large",
-                href: recent ? `#/chat?id=${encodeURIComponent(recent.id)}` : "#/chat?new=1",
-                text: recent ? "Continue chatting" : "Start a chat",
-              }),
+              h("a", { class: "button primary large", href: "#/ide", text: "Open IDE" }),
               h("a", { class: "button large", href: "#/models", text: "Browse models" }))),
           h("nav", { class: "home-stats", "aria-label": "Workspace summary" },
             [
               ["models", counts.models, "#/models"],
               ["chat ready", counts.chat_ready, "#/models"],
-              ["conversations", counts.chats, "#/chat"],
+              ["tunable", counts.tunable, "#/finetune"],
               ["agents", counts.agents, "#/agents"],
             ].map(([label, value, href]) => h("a", { class: "home-stat", href },
               h("strong", { text: format.number(value) }), h("span", { text: label }))))),
@@ -162,16 +154,6 @@
             h("span", { class: "home-action-copy" }, h("strong", { text: title }))))),
         h("div", { class: "home-grid" },
           h("div", { class: "home-stack" },
-            card({
-              title: "Recent conversations",
-              actions: h("a", { class: "small", href: "#/chat", text: "Open Chat" }),
-              children: chats.chats.length ? chats.chats.slice(0, 4).map(chat => listRow({
-                href: `#/chat?id=${encodeURIComponent(chat.id)}`,
-                title: chat.title,
-                subtitle: chat.preview || "No messages",
-                meta: format.ago(chat.updated),
-              })) : [Studio.ui.empty({ compact: true, text: "Your saved conversations will appear here." })],
-            }),
             card({
               title: "Recent jobs",
               actions: h("button", { class: "link-button small", type: "button", onclick: () => $("jobs-button").click(), text: "Job centre" }),

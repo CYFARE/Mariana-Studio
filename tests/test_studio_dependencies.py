@@ -41,12 +41,12 @@ def test_status_lists_groups_and_missing_packages(registry, monkeypatch):
     )
     status = instance.status()
     assert [group["id"] for group in status["groups"]] == [
-        "core", "finetune", "export", "data", "browser"]
-    assert status["missing"] == ["finetune", "export", "data", "browser"]
+        "core", "finetune", "export", "data", "voice", "browser"]
+    assert status["missing"] == ["finetune", "export", "data", "voice", "browser"]
     assert status["missing_packages"] == [
         "transformers", "safetensors", "bitsandbytes", "accelerate",
         "gguf", "onnx", "onnxruntime", "datasets", "huggingface-hub", "pyarrow",
-        "playwright",
+        "faster-whisper", "playwright",
     ]
     browser = next(group for group in status["groups"] if group["id"] == "browser")
     assert browser["runtime_missing"] is True and browser["runtime"]["ready"] is False
@@ -196,10 +196,10 @@ def test_startup_check_installs_missing_groups_in_the_background(tmp_path, regis
     monkeypatch.setattr(registry, "run_process", ok)
     result = instance.startup_check()
     assert result["checked"] is True and result["started"] is True
-    assert result["missing"] == ["core", "finetune", "export", "data", "browser"]
+    assert result["missing"] == ["core", "finetune", "export", "data", "voice", "browser"]
     job = settled(registry, result["job"]["id"])
     assert job["status"] == "completed"
-    assert len(calls) == 5  # one pip command per group; browser runtime is ready
+    assert len(calls) == 6  # one pip command per group; browser runtime is ready
 
 
 def test_startup_check_respects_the_auto_install_setting(tmp_path, registry, monkeypatch):
@@ -389,7 +389,7 @@ def test_missing_requirement_file_is_reported(registry, tmp_path):
     )
     status = instance.status()
     assert all(group["error"].endswith("is missing from the Mariana repository") for group in status["groups"])
-    assert status["errors"] == ["core", "finetune", "export", "data", "browser"]
+    assert status["errors"] == ["core", "finetune", "export", "data", "voice", "browser"]
     assert status["missing"] == [] and status["installed"] is False
     with pytest.raises(BadRequestError, match="is missing"):
         instance.install(["finetune"])

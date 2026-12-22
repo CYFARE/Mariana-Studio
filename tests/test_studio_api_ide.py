@@ -612,3 +612,30 @@ def test_memory_routes_read_forget_and_clear(tmp_path):
         assert cleared["cleared"] is True
         assert request(
             base + f"/api/ide/workspaces/{workspace['id']}/memory")["count"] == 0
+
+
+def test_voice_install_route_starts_the_local_transcription_group(tmp_path, monkeypatch):
+    (tmp_path / "agent-workspace").mkdir()
+    (tmp_path / "agent-workspace" / "settings.json").write_text(
+        json.dumps({"auto_install_dependencies": False, "discover_local": False}),
+        encoding="utf-8",
+    )
+    with studio(tmp_path) as (server, base):
+        app = server.app
+        monkeypatch.setattr(app.dependencies, "_installed", lambda name: None)
+        calls = []
+
+        def fake_run(job, command, **kwargs):
+            calls.append(command)
+            return 0
+
+        monkeypatch.setattr(app.dependencies.registry, "run_process", fake_run)
+        result = request(base + "/api/ide/voice/install", {})
+        assert result["started"] is True
+        assert result["job"]["meta"]["groups"] == ["voice"]
+        job = wait_for(lambda: (lambda snapshot: snapshot if not snapshot["active"] else None)(
+            request(base + f"/api/jobs/{result['job']['id']}")["job"]))
+        assert job["status"] == "completed"
+        assert calls and calls[0][-1].endswith("requirements-voice.txt")
+        voice = request(base + "/api/ide/voice")
+        assert voice["requirement_group"] == "voice"

@@ -189,8 +189,9 @@ def test_every_view_and_asset_is_assembled_without_inline_content():
     assert not any(tag == "script" and content.strip() for tag, content in re.findall(r"<(script)[^>]*>(.*?)</script>", page, re.S))
     assert not [item for item in parser.forbidden if item[1] is not None]
     assert not parser.stray_text, f"Visible text outside the page shell: {parser.stray_text}"
-    for name in ("home", "models", "train", "finetune", "chat", "agents", "skills", "ide", "deploy"):
+    for name in ("home", "models", "train", "finetune", "agents", "skills", "ide", "deploy"):
         assert f"{name}-view" in parser.ids
+    assert "chat-view" not in parser.ids
     for asset in parser.assets:
         assert asset.startswith("/") and not asset.startswith("//")
         assert read_asset(asset) is not None, asset
@@ -212,6 +213,7 @@ def test_frontend_modules_load_in_dependency_order():
     assert order["/js/tokens.js"] < order["/js/views/ide.js"]
     assert order["/js/accelerate.js"] < order["/js/training-viz.js"]
     assert order["/js/voice.js"] < order["/js/views/ide.js"]
+    assert "/js/artifacts.js" not in order and "/js/views/chat.js" not in order
 
 
 def test_ide_3d_agents_toggle_and_graph_panel_are_wired():
@@ -397,6 +399,80 @@ def test_ide_agent_panel_has_clean_composer_and_empty_state_affordances():
                   "send.disabled = !project || !project.id || sending || !draft",
                   "role: \"listitem\"", "project.sending", "updateSendButton(null);"):
         assert token in source, token
+
+
+def test_ide_agent_defaults_are_auto_max_fast_and_autonomous():
+    page = render_index()
+    assert re.search(r'<button type="button" data-value="auto" aria-pressed="true"', page)
+    assert re.search(r'<button type="button" data-value="edit" aria-pressed="false"', page)
+    assert '<option value="max" selected>Max</option>' in page
+    assert re.search(r'<button id="ide-fast"[^>]*aria-pressed="true"', page)
+    assert re.search(r'<button id="ide-autonomous"[^>]*aria-pressed="true"', page)
+    assert '<span id="ide-status-mode" class="badge running">Auto</span>' in page
+
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const source = fs.readFileSync(process.argv[1], "utf8");
+const stored = {};
+function fakeElement() {
+  return { classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+    dataset: {}, style: {}, children: [], childElementCount: 0,
+    append() {}, replaceChildren() {}, prepend() {}, remove() {},
+    querySelector() { return null; }, querySelectorAll() { return []; },
+    addEventListener() {}, removeEventListener() {}, setAttribute() {}, hasAttribute() { return false; },
+    focus() {}, blur() {}, click() {}, contains() { return false; }, closest() { return null; },
+    getAttribute() { return ""; }, scrollIntoView() {}, value: "", textContent: "", title: "",
+    hidden: false, disabled: false, scrollTop: 0, scrollHeight: 0, clientHeight: 0 };
+}
+const Studio = {
+  store: { get(key, fallback) { return key in stored ? stored[key] : fallback; },
+    set(key, value) { stored[key] = value; }, remove(key) { delete stored[key]; }, removePrefix() {} },
+  ui: { render() {}, selectOptions() {}, fillModels() {}, empty() { return fakeElement(); },
+    loading() { return fakeElement(); }, button() { return fakeElement(); }, badge() { return fakeElement(); } },
+  views: { register(name, object) { Studio.__view = object; } },
+  h() { return fakeElement(); }, $(id) { return fakeElement(); },
+  api() { return Promise.resolve({}); }, format: {}, icon() { return fakeElement(); }, toast() {},
+  confirm() { return Promise.resolve(true); }, subscribe() { return { close() {} }; },
+  markdown: {}, models: { ensure() { return Promise.resolve(); } },
+};
+const window = { Studio, addEventListener() {}, innerWidth: 1200, innerHeight: 800,
+  requestAnimationFrame(fn) { fn(); return 1; } };
+const document = { body: { classList: { add() {}, remove() {}, toggle() {} }, append() {} },
+  querySelectorAll() { return []; }, querySelector() { return null; },
+  getElementById() { return null; }, addEventListener() {}, hidden: true,
+  contains() { return false; }, activeElement: null };
+const sandbox = { window, document, console, Studio, performance: { now: () => 0 }, Map, Set, Proxy,
+  Promise, setTimeout, clearTimeout, clearInterval, requestAnimationFrame: window.requestAnimationFrame,
+  cancelAnimationFrame() {}, navigator: {} };
+vm.createContext(sandbox);
+const injected = source.replace(/\}\)\(\);\s*$/, `
+  window.__ide = { agentTabDefaults, modeFor };
+})();`);
+vm.runInContext(injected, sandbox);
+const ide = window.__ide;
+const base = { id: "ws", loaded: true, settings: {} };
+const descriptor = { id: "ws", sessionId: "" };
+const defaults = ide.agentTabDefaults(base, descriptor);
+const fallback = ide.modeFor({ mode: "" });
+stored["ide-mode-ws"] = "edit";
+stored["ide-effort-ws"] = "";
+stored["ide-fast-ws"] = false;
+stored["ide-autonomous-ws"] = false;
+const saved = ide.agentTabDefaults(base, descriptor);
+console.log(JSON.stringify({
+  defaults: { mode: ide.modeFor(defaults), effort: defaults.effort,
+    fast: defaults.fast, autonomous: defaults.autonomous },
+  fallback,
+  saved: { mode: ide.modeFor(saved), effort: saved.effort,
+    fast: saved.fast, autonomous: saved.autonomous },
+}));
+"""
+    result = node_script(script, WEB / "js/views/ide.js")
+    assert result == {
+        "defaults": {"mode": "auto", "effort": "max", "fast": True, "autonomous": True},
+        "fallback": "auto",
+        "saved": {"mode": "edit", "effort": "", "fast": False, "autonomous": False},
+    }
 
 
 def test_ide_every_panel_has_movable_animated_layout_controls():
@@ -1748,13 +1824,16 @@ function runFrames(total) {
 }
 runFrames(120);
 const initial = view.stats();
+const statsCached = view.stats() === initial;
 const statsSeen = statsEvents.length > 0
   && statsEvents[statsEvents.length - 1].nodes === initial.nodes;
 const minimap = view.layout().minimap;
 const toolHidden = view.toggleFilter("tool");
 const afterHide = view.stats();
+const filterInvalidated = afterHide !== initial && view.stats() === afterHide;
 view.toggleFilter("tool");
 const afterShow = view.stats();
+const restoreInvalidated = afterShow !== afterHide && view.stats() === afterShow;
 const matches = view.setQuery("worker");
 const searchStart = searchCount.textContent;
 view.searchNext(1);
@@ -1822,9 +1901,17 @@ view.selectEdge(edge.id);
 const edgeInspector = inspector.children.length;
 view.resetCamera();
 const pinsCleared = view.layout().pinned.length === 0;
+const beforeEvent = view.stats();
+view.push({ type: "user_message", message: "Another turn" });
+const afterEvent = view.stats();
+const eventInvalidated = afterEvent !== beforeEvent;
 console.log(JSON.stringify({
   nodes: initial.nodes,
+  statsCached,
   statsSeen,
+  filterInvalidated,
+  restoreInvalidated,
+  eventInvalidated,
   minimapVisible: minimap.visible,
   toolHidden,
   toolFilterOff: afterHide.filters.tool === false,
@@ -1856,7 +1943,11 @@ console.log(JSON.stringify({
     result = node_script(script, WEB / "js/agent-graph.js")
     assert result == {
         "nodes": 6,
+        "statsCached": True,
         "statsSeen": True,
+        "filterInvalidated": True,
+        "restoreInvalidated": True,
+        "eventInvalidated": True,
         "minimapVisible": True,
         "toolHidden": False,
         "toolFilterOff": True,
@@ -1927,9 +2018,10 @@ console.log(JSON.stringify({
 def test_home_leads_with_one_primary_action_and_recent_work():
     source = (WEB / "js/views/home.js").read_text(encoding="utf-8")
     for marker in ("home-welcome", "home-stats", "home-actions", "home-grid",
-                   "Continue chatting", "Recent conversations", "Recent jobs",
+                   "Open IDE", "Recent jobs",
                    "No chat-ready model yet", "gpu_available", "gpu_reason"):
         assert marker in source, marker
+    assert "/api/chats" not in source and "#/chat" not in source
     assert "hero(" not in source and "actionCard(" not in source
     css = (WEB / "css/views.css").read_text(encoding="utf-8")
     for marker in (".home-welcome", ".home-stat", ".home-action", ".home-grid"):
@@ -1948,8 +2040,6 @@ def test_studio_kiss_layout_uses_compact_surfaces_and_icon_controls():
     assert ".skills-grid > .empty { grid-column: 1 / -1; }" in (WEB / "css/views.css").read_text(encoding="utf-8")
     page = render_index()
     controls = {
-        "chat-send": "Send message", "chat-stop": "Stop generating",
-        "chat-scroll": "Jump to latest", "chat-prompts": "Prompt presets",
         "models-refresh": "Refresh models", "settings-refresh": "Refresh settings",
         "skills-refresh": "Refresh skills", "deploy-refresh": "Refresh exported artifacts",
     }
@@ -1959,9 +2049,6 @@ def test_studio_kiss_layout_uses_compact_surfaces_and_icon_controls():
         tag = match.group(0)
         assert f'aria-label="{label}"' in tag, dom_id
         assert f'title="{label}' in tag, dom_id
-    chat = (WEB / "views/chat.html").read_text(encoding="utf-8")
-    for label in (">Prompts<", ">Jump to latest<", ">Stop<", ">Send<"):
-        assert label not in chat, label
     skills = (WEB / "views/skills.html").read_text(encoding="utf-8")
     for dom_id in ("skills-browser", "skills-download-page", "skills-from-browser", "skills-refresh"):
         assert f'<button id="{dom_id}" class="icon-button"' in skills, dom_id
@@ -1976,20 +2063,6 @@ def test_mobile_navigation_is_a_disclosure_with_escape_and_focus_return():
                    "Open navigation", "Close navigation"):
         assert marker in boot, marker
 
-
-def test_chat_empty_state_offers_starters_and_model_recovery():
-    source = (WEB / "js/views/chat.js").read_text(encoding="utf-8")
-    for marker in ("function applyPrompt", "applyPrompt(PROMPTS[index][1])",
-                   "Find a model", "Choose another model", "Model settings",
-                   "setConversationList"):
-        assert marker in source, marker
-    page = (WEB / "views/chat.html").read_text(encoding="utf-8")
-    assert 'id="chat-conversations"' in page
-    assert 'id="chat-list-close"' in page
-    assert 'aria-expanded="false"' in page
-    css = (WEB / "css/views.css").read_text(encoding="utf-8")
-    assert "#chat-conversations { display: none; }" in css
-    assert "#chat-conversations { display: inline-grid; }" in css
 
 
 def test_workspace_tabs_remember_the_last_section():
@@ -2011,7 +2084,7 @@ def test_training_actions_stay_reachable_while_scrolling():
 
 
 def test_every_model_picker_uses_the_shared_provider_flow():
-    for name in ("chat", "agents", "ide", "models"):
+    for name in ("agents", "ide", "models"):
         source = (WEB / "js" / "views" / f"{name}.js").read_text(encoding="utf-8")
         assert "Studio.providers" in source, name
     providers = (WEB / "js" / "providers.js").read_text(encoding="utf-8")
@@ -2023,7 +2096,8 @@ def test_endpoint_dialog_exposes_model_settings_and_capabilities():
     for field in ("max_tokens", "max_output_tokens", "max_completion_tokens",
                   "reasoning_effort", "parallel_tool_calls", "prompt_cache_key",
                   "chat_completions", "interleaved_reasoning",
-                  "max_tokens_parameter", "applyModelProfile"):
+                  "max_tokens_parameter", "transcription", "audio_input",
+                  "applyModelProfile"):
         assert field in source, field
     assert '"ultra"' in source  # matches REASONING_EFFORTS in endpoints.py
     assert "fillFromModel({ overwrite: true })" in source
@@ -2494,6 +2568,167 @@ console.log(JSON.stringify({
     }
 
 
+def test_tokens_byte_fallback_counts_utf8_without_encoder():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const tokens = sandbox.window.Studio.tokens;
+console.log(JSON.stringify({
+  ascii: tokens.bytes("hello"),
+  accented: tokens.bytes("h\u00e9"),
+  wide: tokens.bytes("\u4f60\u597d"),
+  pair: tokens.bytes("a\ud83d\ude00b"),
+  loneHigh: tokens.bytes("\ud83d"),
+  loneLow: tokens.bytes("\ude00"),
+  mixedLone: tokens.bytes("\ud83da\ude00"),
+}));
+"""
+    result = node_script(script, WEB / "js/tokens.js")
+    assert result == {
+        "ascii": 5,
+        "accented": 3,
+        "wide": 6,
+        "pair": 6,
+        "loneHigh": 3,
+        "loneLow": 3,
+        "mixedLone": 7,
+    }
+
+
+def test_tokens_advance_matches_estimate_across_edits():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console, TextEncoder };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const tokens = sandbox.window.Studio.tokens;
+const first = tokens.advance(null, "hello", "tokens");
+const appended = tokens.advance(first, "hello world", "tokens");
+const removed = tokens.advance(appended, "hello", "tokens");
+const mid = tokens.advance(removed, "hallo", "tokens");
+const bytes = tokens.advance(null, "h\u00e9", "bytes");
+const bytesAppended = tokens.advance(bytes, "h\u00e9llo", "bytes");
+const bytesRemoved = tokens.advance(bytesAppended, "h\u00e9", "bytes");
+const emoji = tokens.advance(null, "a\ud83d\ude00", "tokens");
+const emojiAppended = tokens.advance(emoji, "a\ud83d\ude00b", "tokens");
+const emojiRemoved = tokens.advance(emojiAppended, "a", "tokens");
+const cleared = tokens.advance(first, "", "tokens");
+const same = tokens.advance(first, "hello", "tokens");
+const unitSwitch = tokens.advance(first, "hello", "bytes");
+console.log(JSON.stringify({
+  appendOk: appended.count === tokens.estimate("hello world", "tokens"),
+  removeOk: removed.count === tokens.estimate("hello", "tokens"),
+  midOk: mid.count === tokens.estimate("hallo", "tokens"),
+  bytesAppendOk: bytesAppended.count === tokens.estimate("h\u00e9llo", "bytes"),
+  bytesRemoveOk: bytesRemoved.count === tokens.estimate("h\u00e9", "bytes"),
+  emojiAppendOk: emojiAppended.count === tokens.estimate("a\ud83d\ude00b", "tokens"),
+  emojiRemoveOk: emojiRemoved.count === tokens.estimate("a", "tokens"),
+  cleared: cleared.count,
+  same: same === first,
+  unitSwitch: unitSwitch.count === 5 && unitSwitch.unit === "bytes",
+  fields: [appended.ascii, appended.wide, bytesAppended.bytes],
+}));
+"""
+    result = node_script(script, WEB / "js/tokens.js")
+    assert result == {
+        "appendOk": True, "removeOk": True, "midOk": True,
+        "bytesAppendOk": True, "bytesRemoveOk": True,
+        "emojiAppendOk": True, "emojiRemoveOk": True,
+        "cleared": 0, "same": True, "unitSwitch": True,
+        "fields": [11, 0, 6],
+    }
+
+
+def test_document_selection_repaints_in_place_and_batches_rows():
+    source = (WEB / "js/documents.js").read_text(encoding="utf-8")
+    for name in ("selectBlock", "selectCells", "clearSelectionState"):
+        body = re.search(rf"function {name}\(.*?\n    \}}\n", source, re.S)
+        assert body, f"{name} not found"
+        assert "applySelectionHighlight();" in body.group(0), name
+        assert "paintStage();" not in body.group(0), name
+    highlight = re.search(r"function applySelectionHighlight\(\) \{(.*?)\n    \}\n", source, re.S)
+    assert highlight, "applySelectionHighlight not found"
+    assert "selected-whole" in highlight.group(1)
+    for marker in ("function appendRows(parent, rows)", "function tableWidth(rows",
+                   "appendRows(body, bodyRows);"):
+        assert marker in source, marker
+    plain = re.search(r"function plainText\(model, limit = 60_000\) \{(.*?)\n  \}\n", source, re.S)
+    assert plain, "plainText not found"
+    assert "pieces.reduce" not in plain.group(1)
+    assert "total += piece.length" in plain.group(1)
+
+
+def test_agents_designer_caches_find_status_and_scales_the_minimap():
+    source = (WEB / "js/views/agents.js").read_text(encoding="utf-8")
+    for marker in ("const nodeSearchCache = new WeakMap();", "function nodeIndexOf(doc)",
+                   "statusKey = signature;", "selectionToolbarKey = key;",
+                   "Studio.canvasScale(width, height, wanted)"):
+        assert marker in source, marker
+    assert "canvas.width = width * ratio" not in source
+    assert "nodesById.map = new Map(list.map(node => [node.id, node]))" in source
+    assert "cached.version === state.docVersion" in source
+
+
+def test_agent_graph_paused_idle_frames_skip_layout_and_camera_work():
+    source = (WEB / "js/agent-graph.js").read_text(encoding="utf-8")
+    tick = re.search(r"function tick\(now\) \{(.*?)\n    \}\n", source, re.S)
+    assert tick, "tick not found"
+    body = tick.group(1)
+    for marker in (
+        "if (state.paused && !state.dirty && !state.dragging && !state.cameraTween",
+        "&& state.zoom === state.zoomGoal",
+        "&& state.panX === state.panGoalX && state.panY === state.panGoalY) {",
+    ):
+        assert marker in body, marker
+    paused_at = body.index("if (state.paused")
+    assert body.index("state.last = now;", paused_at) < body.index("return;", paused_at)
+
+
+def test_ide_transcript_search_and_terminal_batch_layout_work():
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in (
+        "let threadSearchFrame = 0;", "function lowerNodeText(node)",
+        "searchLowerCache.get(node)", "function setClassFlag(element, className, on)",
+        "updateJumpButton(project, metrics);", "const hits = new Set();",
+        "function scheduleTerminalLayout(project, view, output)",
+        "view.terminalLayoutFrame === true", "last.appendData(text)",
+    ):
+        assert marker in source, marker
+    handle = re.search(r"function handleTranscriptScroll\(project\) \{(.*?)\n  \}\n", source, re.S)
+    assert handle, "handleTranscriptScroll not found"
+    assert "root.scrollHeight" in handle.group(1) and "updateJumpButton(project, metrics);" in handle.group(1)
+
+
+def test_workbench_streams_output_without_replacing_the_whole_body():
+    source = (WEB / "js/workbench.js").read_text(encoding="utf-8")
+    for marker in (
+        "let replyText = typeof document.createTextNode", "replyText.appendData(tail)",
+        "const appendOutput = chunk =>", "outputNode.appendData(chunk)",
+        "requestAnimationFrame(scrollToBottom)",
+    ):
+        assert marker in source, marker
+    assert "reply.turn.scrollIntoView" not in source
+
+
+def test_markdown_escapes_lines_without_join_split_copies():
+    source = (WEB / "js/markdown.js").read_text(encoding="utf-8")
+    assert "function escapeLines(lines)" in source
+    assert "renderBlocks(escapeLines(body)" in source
+    assert 'escapeHtml(body.join("\\n")).split("\\n")' not in source
+
+
+def test_shared_primitives_skip_identical_paints_and_precompute_drag_centres():
+    ui = (WEB / "js/ui.js").read_text(encoding="utf-8")
+    assert "if (element.textContent !== value) element.textContent = value;" in ui
+    split = (WEB / "js/split.js").read_text(encoding="utf-8")
+    assert "let paintedSize = null;" in split
+    sortable = (WEB / "js/sortable.js").read_text(encoding="utf-8")
+    assert "const position = nearest.index > state.index ? nearest.index - 1 : nearest.index;" in sortable
+    assert "const others = [];" in sortable
+
+
 def test_voice_module_strips_markdown_for_narration():
     script = r"""
 const fs = require("fs"), vm = require("vm");
@@ -2907,13 +3142,6 @@ console.log(JSON.stringify({ steps: steps.length + 1, mismatches, blocks: elemen
     assert result == {"steps": 8, "mismatches": 0, "blocks": 1}
 
 
-def test_chat_reuses_message_dom_and_streams_blocks():
-    source = (WEB / "js/views/chat.js").read_text(encoding="utf-8")
-    assert "Studio.markdown.stream" in source
-    assert "function messageCacheMatches" in source and "messageCacheDoc" in source
-    assert "__actionsKey" in source
-    assert "function renderChatList" in source and "chatListState" in source
-
 
 def test_meter_updates_in_place_for_live_statistics():
     script = r"""
@@ -2972,8 +3200,6 @@ def test_long_panels_reuse_rows_and_defer_expensive_paint():
     assert "function summariesForNodes" in agents
     markdown = (WEB / "js/markdown.js").read_text(encoding="utf-8")
     assert "function queueHighlight" in markdown and "requestIdleCallback" in markdown
-    artifacts = (WEB / "js/artifacts.js").read_text(encoding="utf-8")
-    assert "const messageCache = new WeakMap()" in artifacts
 
 
 def test_agent_inspector_exposes_the_run_input_contract():
@@ -3031,15 +3257,6 @@ def test_agent_run_snapshots_update_the_panel_in_place():
         "event details should be serialized only when opened"
     assert "ontoggle: () =>" in source
 
-
-def test_chat_streaming_renders_are_coalesced():
-    source = (WEB / "js/views/chat.js").read_text(encoding="utf-8")
-    assert "function scheduleLiveReply" in source
-    assert "function cancelLiveReply" in source
-    assert "cancelLiveReply();" in source
-    assert "if (scrollFrame) return;" in source
-    assert "function scheduleChatList" in source
-    assert 'scheduleSwarmCard(assistant, event.type === "done" || event.type === "error")' in source
 
 
 def test_run_live_blocks_follow_model_and_swarm_deltas():
@@ -3111,16 +3328,6 @@ console.log(JSON.stringify({
     assert result == {"chars": 6500, "preview": 6000,
                       "reasoning": 4500, "reasoningPreview": 4000}
 
-
-def test_chat_streaming_exposes_live_status_and_reasoning():
-    source = (WEB / "js/views/chat.js").read_text(encoding="utf-8")
-    for marker in ("function streamLive", "function beginLive", "function scheduleReasoning",
-                   "stream-phase", "stream-metrics", "New output ↓", "aria-live",
-                   "cleanReasoning"):
-        assert marker in source, marker
-    style = (WEB / "css/views.css").read_text(encoding="utf-8")
-    for marker in (".stream-live {", ".stream-reasoning", "stream-blink", "#chat-scroll.streaming"):
-        assert marker in style, marker
 
 
 def test_agent_run_panel_streams_live_output_and_filters_deltas():
@@ -3478,6 +3685,229 @@ console.log(JSON.stringify(results));
         "inline": [15, 4],
         "newline": [19, 5],
         "removeLine": [15, 4],
+    }
+
+
+def test_editor_incremental_index_uses_beforeinput_and_falls_back_safely():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+class TextNode { constructor(value) { this.textContent = value; this.isText = true; } }
+class Element {
+  constructor(tag) {
+    this.tag = tag; this.children = []; this.listeners = {};
+    this.classList = { toggle() {} }; this.style = {}; this.textContent = "";
+    this.value = ""; this.selectionStart = 0; this.selectionEnd = 0;
+    this.scrollTop = 0; this.scrollLeft = 0; this.clientHeight = 0; this.readOnly = false;
+  }
+  append(...nodes) { for (const node of nodes) { if (!node) continue; if (node.isFragment) this.append(...node.children); else this.children.push(node); } }
+  replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
+  addEventListener(type, handler) { (this.listeners[type] = this.listeners[type] || []).push(handler); }
+  setRangeText(text, start, end, mode) {
+    this.value = this.value.slice(0, start) + text + this.value.slice(end);
+    const caret = start + text.length;
+    this.selectionStart = mode === "select" ? start : caret;
+    this.selectionEnd = caret;
+  }
+  setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
+  setAttribute() {}
+  focus() {}
+}
+const document = { createElement: tag => new Element(tag), createTextNode: value => new TextNode(value),
+  createDocumentFragment: () => { const fragment = new Element("#fragment"); fragment.isFragment = true; return fragment; } };
+function h(tag, attributes, ...children) {
+  const element = new Element(tag);
+  Object.assign(element, attributes || {});
+  element.append(...children);
+  return element;
+}
+const Studio = { h };
+const sandbox = { window: { Studio }, document, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const editor = Studio.editor.create(new Element("div"), {
+  value: "alpha\nbeta\ngamma\ndelta", language: "Python",
+});
+const input = editor.input;
+const fire = (name, event) => { for (const fn of input.listeners[name] || []) fn(event || {}); };
+function verify() {
+  const lines = editor.value.split("\n");
+  const problems = [];
+  let expected = 0;
+  for (let line = 1; line <= lines.length; line += 1) {
+    editor.gotoLine(line);
+    if (input.selectionStart !== expected || editor.cursorLine() !== line) {
+      problems.push([line, expected, input.selectionStart, editor.cursorLine()]);
+    }
+    expected += lines[line - 1].length + 1;
+  }
+  return problems;
+}
+function insertAt(index, text, type) {
+  input.selectionStart = index;
+  input.selectionEnd = index;
+  fire("beforeinput", { inputType: type || "insertText" });
+  input.setRangeText(text, index, index, "end");
+  fire("input", { inputType: type || "insertText", data: text });
+}
+function replaceRange(start, end, text) {
+  input.selectionStart = start;
+  input.selectionEnd = end;
+  fire("beforeinput", { inputType: "insertText" });
+  input.setRangeText(text, start, end, "end");
+  fire("input", { inputType: "insertText", data: text });
+}
+function backspace(caret) {
+  input.selectionStart = caret;
+  input.selectionEnd = caret;
+  fire("beforeinput", { inputType: "deleteContentBackward" });
+  input.setRangeText("", caret - 1, caret, "end");
+  fire("input", { inputType: "deleteContentBackward" });
+}
+function forwardDelete(caret) {
+  input.selectionStart = caret;
+  input.selectionEnd = caret;
+  fire("beforeinput", { inputType: "deleteContentForward" });
+  input.setRangeText("", caret, caret + 1, "end");
+  input.selectionStart = caret;
+  input.selectionEnd = caret;
+  fire("input", { inputType: "deleteContentForward" });
+}
+const results = {};
+let text = editor.value;
+insertAt(text.length, "!");
+results.append = verify();
+results.appendText = editor.value;
+text = editor.value;
+insertAt(text.indexOf("\n") + 1, "\n", "insertLineBreak");
+results.newline = verify();
+text = editor.value;
+insertAt(text.indexOf("gamma") + 2, "X");
+results.middle = verify();
+const betaStart = editor.value.indexOf("beta");
+replaceRange(betaStart, betaStart + 4, "BETA\nB");
+results.replace = verify();
+text = editor.value;
+backspace(text.indexOf("gamma"));
+results.backspace = verify();
+text = editor.value;
+forwardDelete(text.indexOf("delta"));
+results.forward = verify();
+// A stale beforeinput hint after a programmatic replacement must fall back.
+const staleInput = editor.value;
+input.selectionStart = 2;
+input.selectionEnd = 2;
+fire("beforeinput", { inputType: "insertText" });
+input.value = "z".repeat(staleInput.length);
+fire("input", { inputType: "insertText", data: "z" });
+results.stale = verify();
+// A plain input event with no hint (tests and scripts) uses the diff fallback.
+editor.setValue("one\ntwo\nthree");
+input.value = "one\ntwo!\nthr\nthree";
+fire("input", {});
+results.fallback = verify();
+results.finalValue = editor.value;
+console.log(JSON.stringify(results));
+"""
+    result = node_script(script, WEB / "js/editor.js")
+    assert result == {
+        "append": [],
+        "appendText": "alpha\nbeta\ngamma\ndelta!",
+        "newline": [],
+        "middle": [],
+        "replace": [],
+        "backspace": [],
+        "forward": [],
+        "stale": [],
+        "fallback": [],
+        "finalValue": "one\ntwo!\nthr\nthree",
+    }
+
+
+def test_editor_bracket_matching_matches_reference_for_sparse_and_dense_text():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+const code = fs.readFileSync(process.argv[1], "utf8")
+  .replace(/\}\)\(\);\s*$/, "  window.__matchBracket = matchBracket;\n})();");
+vm.runInContext(code, sandbox);
+const match = sandbox.window.__matchBracket;
+const OPEN = { "(": ")", "[": "]", "{": "}" };
+const CLOSE = { ")": "(", "]": "[", "}": "{" };
+function reference(value, index, limit, forward, openChar, targetChar) {
+  const openCode = openChar.charCodeAt(0);
+  const targetCode = targetChar.charCodeAt(0);
+  if (forward) {
+    let depth = 0;
+    for (let cursor = index; cursor <= limit; cursor += 1) {
+      const code = value.charCodeAt(cursor);
+      if (code === openCode) depth += 1;
+      else if (code === targetCode) { depth -= 1; if (depth === 0) return cursor; }
+    }
+    return -1;
+  }
+  let depth = 0;
+  for (let cursor = index; cursor >= limit; cursor -= 1) {
+    const code = value.charCodeAt(cursor);
+    if (code === openCode) depth += 1;
+    else if (code === targetCode) { depth -= 1; if (depth === 0) return cursor; }
+  }
+  return -1;
+}
+function check(value) {
+  for (let index = 0; index < value.length; index += 1) {
+    const char = value[index];
+    const limit = value.length - 1;
+    if (OPEN[char]) {
+      const got = match(value, index, limit, true, char, OPEN[char]);
+      if (got !== reference(value, index, limit, true, char, OPEN[char])) return false;
+    }
+    if (CLOSE[char]) {
+      const got = match(value, index, 0, false, char, CLOSE[char]);
+      if (got !== reference(value, index, 0, false, char, CLOSE[char])) return false;
+    }
+  }
+  return true;
+}
+let seed = 7;
+function random() { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x80000000; }
+let randomOk = true;
+const alphabet = "()[]{}x ";
+for (let round = 0; round < 300; round += 1) {
+  let value = "";
+  const length = 20 + Math.floor(random() * 60);
+  for (let index = 0; index < length; index += 1) {
+    if (random() < 0.12) value += "x".repeat(100 + Math.floor(random() * 250));
+    value += alphabet[Math.floor(random() * alphabet.length)];
+  }
+  if (!check(value)) { randomOk = false; break; }
+}
+const sparse = "(" + "x".repeat(5000) + ")";
+const nestedSparse = "(" + "x".repeat(300) + "(" + "x".repeat(300) + ")" + "x".repeat(300) + ")";
+const dense = "(".repeat(300) + ")".repeat(300);
+console.log(JSON.stringify({
+  randomOk,
+  nested: check("((a)(b))[{(x)}]" ),
+  nestedSparse: check(nestedSparse),
+  sparseForward: match(sparse, 0, sparse.length - 1, true, "(", ")"),
+  sparseBackward: match(sparse, sparse.length - 1, 0, false, ")", "("),
+  sparseLimit: match(sparse, 0, 100, true, "(", ")"),
+  denseForward: match(dense, 0, dense.length - 1, true, "(", ")"),
+  denseBackward: match(dense, dense.length - 1, 0, false, ")", "("),
+  unmatched: match("(x", 0, 1, true, "(", ")"),
+}));
+"""
+    result = node_script(script, WEB / "js/editor.js")
+    assert result == {
+        "randomOk": True,
+        "nested": True,
+        "nestedSparse": True,
+        "sparseForward": 5001,
+        "sparseBackward": 0,
+        "sparseLimit": -1,
+        "denseForward": 599,
+        "denseBackward": 0,
+        "unmatched": -1,
     }
 
 
@@ -3870,11 +4300,10 @@ console.log(JSON.stringify({
     assert result["format"] == "PDF" and result["column"] == "AB"
 
 
-def test_document_and_mermaid_viewers_are_wired_into_ide_and_chat():
+def test_document_and_mermaid_viewers_are_wired_into_ide():
     page = render_index()
     scripts = re.findall(r'<script src="([^"]+)"', page)
     assert scripts.index("/js/diagrams.js") < scripts.index("/js/documents.js")
-    assert scripts.index("/js/documents.js") < scripts.index("/js/views/chat.js")
     assert scripts.index("/js/documents.js") < scripts.index("/js/views/ide.js")
     assert '<link rel="stylesheet" href="/css/documents.css">' in page
     ide = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
@@ -3884,18 +4313,6 @@ def test_document_and_mermaid_viewers_are_wired_into_ide_and_chat():
         "Mark an area to edit with AI", "defaultView", 'tab.render === "document"',
     ):
         assert marker in ide, marker
-    chat = (WEB / "js/views/chat.js").read_text(encoding="utf-8")
-    for marker in (
-        "inspectDocumentAttachment", "hydrateDocumentAttachments", "ensureDocumentViewer",
-        "ensureMermaidViewer", "applyDocumentDraft", "applyMermaidDraft",
-        "/api/documents/inspect", "/api/documents/edit", "replaceCodeFenceSource",
-        "Attached document", "Document preview", "MAX_DOCUMENT_BYTES",
-    ):
-        assert marker in chat, marker
-    artifacts = (WEB / "js/artifacts.js").read_text(encoding="utf-8")
-    for marker in ("DOCUMENT_EXTENSIONS", "documentNode", "invalidateMessage", 'kind === "document"',
-                   "classDiagram|stateDiagram"):
-        assert marker in artifacts, marker
     css = (WEB / "css/documents.css").read_text(encoding="utf-8")
     for marker in (".doc-viewer", ".doc-page", ".doc-slide", ".doc-sheet", ".doc-edit-bar",
                    ".doc-mermaid-diagram", ".diagram-selected", ".doc-cell.selected-cell"):
@@ -4795,12 +5212,6 @@ def test_running_tool_calls_show_a_live_elapsed_clock():
         "entry.elapsed", "event.elapsed !== undefined", "delete target.started",
     ):
         assert marker in source, marker
-    chat = (WEB / "js/views/chat.js").read_text(encoding="utf-8")
-    for marker in (
-        "call.started = Date.now()", "Studio.ui.liveClock(Number(call.started)",
-        "event.elapsed !== undefined", "delete call.started",
-    ):
-        assert marker in chat, marker
     ui = (WEB / "js/ui.js").read_text(encoding="utf-8")
     for marker in ("function liveClock", "data-live-clock", "setInterval(paintClocks",
                    "format.duration", "liveClock,"):
@@ -5000,8 +5411,6 @@ def test_stylesheets_avoid_paint_heavy_effects_and_contain_scroll_surfaces():
         return match.group(1)
 
     for name, selector in (
-        ("views.css", ".chat-messages"),
-        ("views.css", ".chat-preview-body"),
         ("ide.css", ".ide-transcript"),
         ("ide.css", ".ide-change-review"),
         ("ide.css", ".code-scroll"),
@@ -5040,195 +5449,14 @@ def test_ide_context_ring_sits_in_the_composer_header_and_session_can_be_cleaned
     assert ".ide-model-picker" in css and ".ide-budget-percent" in css
 
 
-def test_chat_exposes_attachments_voice_meter_and_artifact_panel():
-    page = render_index()
-    for dom_id in (
-        "chat-attach", "chat-file-input", "chat-attachments", "chat-voice", "chat-voice-auto",
-        "chat-prompts", "chat-budget-track", "chat-budget-fill", "chat-budget-open", "chat-budget-text",
-        "chat-preview-toggle", "chat-preview", "chat-preview-list", "chat-preview-body",
-        "chat-preview-copy", "chat-preview-download", "chat-preview-close",
-        "chat-mode", "chat-mode-solo", "chat-mode-swarm",
-    ):
-        assert f'id="{dom_id}"' in page, dom_id
-    match = re.search(r'<div id="chat-split-preview"[^>]*>', page)
-    assert match
-    tag = match.group(0)
-    assert 'role="separator"' in tag and 'tabindex="0"' in tag
-    assert 'aria-orientation="vertical"' in tag and 'aria-controls="chat-preview"' in tag
-    assert 'id="chat-budget-track" class="chat-budget-track" role="meter"' in page
-    scripts = re.findall(r'<script src="([^"]+)"', page)
-    assert scripts.index("/js/artifacts.js") < scripts.index("/js/views/chat.js")
-    assert scripts.index("/js/swarm.js") < scripts.index("/js/views/chat.js")
-    assert scripts.index("/js/markdown.js") < scripts.index("/js/swarm.js")
 
-
-def test_chat_starts_in_swarm_mode_and_offers_a_solo_retry():
-    page = render_index()
-    assert re.search(r'<button id="chat-mode-solo"[^>]*aria-pressed="false"', page)
-    assert re.search(r'<button id="chat-mode-swarm"[^>]*aria-pressed="true"', page)
-    source = (WEB / "js/views/chat.js").read_text(encoding="utf-8")
-    assert 'Studio.store.get("chat-mode", "swarm")' in source
-    assert "Retry in Solo" in source
-    assert "agent-workspace/chats/" in source
-
-
-def test_workspace_files_become_preview_artifacts():
-    script = r"""
-const fs = require("fs"), vm = require("vm");
-const sandbox = { window: { Studio: {} }, console };
-vm.createContext(sandbox);
-vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
-const artifacts = sandbox.window.Studio.artifacts;
-const page = artifacts.workspaceArtifact({
-  path: "index.html", name: "index.html", kind: "text", language: "html",
-  mime: "text/html", bytes: 42, version: 123, content: "<!DOCTYPE html><title>Home</title>",
-});
-const image = artifacts.workspaceArtifact({
-  path: "photo.png", name: "photo.png", kind: "image", language: "png",
-  mime: "image/png", bytes: 8, data_url: "data:image/png;base64,AAAA",
-});
-const code = artifacts.workspaceArtifact({
-  path: "app.js", name: "app.js", kind: "text", language: "js",
-  mime: "text/javascript", bytes: 12, content: "const x = 1;",
-});
-console.log(JSON.stringify({
-  page: { kind: page.kind, title: page.title, previewable: page.previewable, size: page.size, version: page.version },
-  image: { kind: image.kind, title: image.title, previewable: image.previewable },
-  code: { kind: code.kind, title: code.title, previewable: code.previewable, language: code.language },
-}));
-"""
-    result = node_script(script, WEB / "js/artifacts.js")
-    assert result == {
-        "page": {"kind": "html", "title": "index.html", "previewable": True, "size": 42,
-                 "version": 123},
-        "image": {"kind": "image", "title": "photo.png", "previewable": True},
-        "code": {"kind": "code", "title": "app.js", "previewable": False,
-                 "language": "js"},
-    }
-
-
-def test_chat_swarm_tools_are_scoped_and_opt_in():
-    source = (WEB / "js/views/chat.js").read_text(encoding="utf-8")
-    assert 'Studio.store.get("chat-tools"' in source
-    assert "agent-workspace/files/chats/" in source
-    assert "Read files" in source and "Edit files" in source
-    assert "Fetch public web pages" in source
-    assert "tools: { ...state.tools }" in source
-    page = render_index()
-    assert 'id="chat-mode-swarm"' in page
-
-
-def test_web_search_ui_renders_merged_results_in_ide_and_chat():
+def test_web_search_ui_renders_merged_results_in_ide():
     ide = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
     for marker in ('"web.search": "search"', 'case "web.search"',
                    "ide-search-link", "ide-search-snippet", "providers_used"):
         assert marker in ide, marker
-    chat = (WEB / "js/views/chat.js").read_text(encoding="utf-8")
-    assert "Fetch public web pages" in chat and "search the web and news" in chat
     css = (WEB / "css/ide.css").read_text(encoding="utf-8")
     assert ".ide-search-link" in css and ".ide-search-snippet" in css
-
-
-def test_chat_solo_uses_the_same_conversation_tools():
-    source = (WEB / "js/views/chat.js").read_text(encoding="utf-8")
-    assert "function toolPayload" in source and "toolPayload(target)" in source
-    assert "function toolsEnabled" in source and "toolsEnabled()" in source
-    assert "function applyToolEvent" in source
-    assert '"tool_start"' in source and '"tool_end"' in source
-    assert "function toolCard" in source and "Tool activity" in source
-    assert "call.cached" in source and "call.attempts" in source
-    assert "format.duration(Number(call.elapsed))" in source
-    assert "Chat tools" in source and "Tools work in both Solo and Swarm" in source
-    assert "assistant.tools = normaliseToolActivity" in source
-    css = (WEB / "css/components.css").read_text(encoding="utf-8")
-    assert ".tool-card" in css and ".tool-call" in css and ".tool-output-text" in css
-
-
-def test_chat_previews_files_a_swarm_writes():
-    chat = (WEB / "js/views/chat.js").read_text(encoding="utf-8")
-    artifacts = (WEB / "js/artifacts.js").read_text(encoding="utf-8")
-    swarm = (WEB / "js/swarm.js").read_text(encoding="utf-8")
-    assert "async function loadWorkspaceFiles" in chat
-    assert "/api/chats/${encodeURIComponent(chatId)}/file" in chat
-    assert ".meta.changedFiles" in chat
-    assert "workspaceArtifact" in chat and "function workspaceArtifact" in artifacts
-    assert "summary.changed_files" in swarm
-
-
-def test_artifact_module_finds_previewable_chat_blocks():
-    script = r"""
-const fs = require("fs"), vm = require("vm");
-const sandbox = { window: { Studio: {} }, console };
-vm.createContext(sandbox);
-vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
-const artifacts = sandbox.window.Studio.artifacts;
-const message = {
-  role: "assistant",
-  content: "Here:\n```html\n<title>Card</title><style>body{color:red}</style><div>x</div>\n```\n"
-    + "```python\nprint(1)\n```\n```mermaid\ngraph TD;\nA-->B;\n```\n",
-};
-const items = artifacts.messageArtifacts(message, 3).map(item => ({
-  id: item.id, kind: item.kind, title: item.title, previewable: item.previewable, language: item.language,
-}));
-const attachments = artifacts.fromAttachments([
-  { id: "a1", name: "notes.md", kind: "text", text: "# Hi", language: "markdown", size: 4 },
-  { id: "a2", name: "photo.png", kind: "image", data_url: "data:image/png;base64,AAAA", size: 3 },
-], "draft", -1).map(item => ({ kind: item.kind, title: item.title, previewable: item.previewable }));
-const filename = artifacts.filename({
-  title: "Card", filename: "../../etc/passwd.html", kind: "html", language: "html",
-});
-const crlf = artifacts.messageArtifacts({ role: "assistant", content: "```python\r\nprint(1)\r\n```\r\n" }, 4)
-  .map(item => ({ kind: item.kind, language: item.language }));
-const duplicates = artifacts.fromAttachments([
-  { id: "same", name: "a.txt", kind: "text", text: "a" },
-  { id: "same", name: "b.txt", kind: "text", text: "b" },
-], "m0", 0).map(item => item.id);
-console.log(JSON.stringify({ items, attachments, filename, crlf, duplicates }));
-"""
-    result = node_script(script, WEB / "js/artifacts.js")
-    assert result["items"] == [
-        {"id": "code:3:0", "kind": "html", "title": "Card", "previewable": True, "language": "html"},
-        {"id": "code:3:1", "kind": "code", "title": "python snippet 2", "previewable": False, "language": "python"},
-        {"id": "code:3:2", "kind": "mermaid", "title": "Mermaid diagram", "previewable": True, "language": "mermaid"},
-    ]
-    assert result["attachments"] == [
-        {"kind": "markdown", "title": "notes.md", "previewable": True},
-        {"kind": "image", "title": "photo.png", "previewable": True},
-    ]
-    assert result["filename"] == "-.-etc-passwd.html"
-    assert result["crlf"] == [{"kind": "code", "language": "python"}]
-    assert result["duplicates"] == ["attach:m0:0:same", "attach:m0:1:same"]
-
-
-def test_chat_registers_with_artifacts_and_shared_namespace():
-    if not shutil.which("node"):
-        pytest.skip("Node.js is not installed")
-    script = r"""
-const fs = require("fs"), vm = require("vm");
-const Studio = {
-  store: { get(key, fallback) { return fallback; }, set() {} },
-  views: { register(name, definition) { this.name = name; this.definition = definition; } },
-};
-const sandbox = { window: { Studio }, console, setTimeout, clearTimeout };
-vm.createContext(sandbox);
-vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
-vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
-vm.runInContext(fs.readFileSync(process.argv[3], "utf8"), sandbox);
-console.log(JSON.stringify({
-  view: Studio.views.name,
-  title: Studio.views.definition && Studio.views.definition.title,
-  artifacts: typeof Studio.artifacts.collect,
-  swarm: typeof Studio.swarm.render,
-}));
-"""
-    result = subprocess.run(
-        ["node", "-e", script, str(WEB / "js/artifacts.js"), str(WEB / "js/swarm.js"),
-         str(WEB / "js/views/chat.js")],
-        capture_output=True, text=True, timeout=20, check=True,
-    )
-    assert json.loads(result.stdout) == {
-        "view": "chat", "title": "Chat", "artifacts": "function", "swarm": "function",
-    }
 
 
 def test_canvas_scale_caps_the_backing_store_pixel_budget():
@@ -5574,16 +5802,19 @@ def test_studio_ships_an_installable_app_shell(tmp_path):
 
 
 def test_static_assets_are_served_with_csp_and_cannot_escape(tmp_path):
-    assert read_asset("/views/chat.html") is None
+    assert read_asset("/views/home.html") is None
     assert read_asset("/../pyproject.toml") is None
-    assert read_asset("/js/../views/chat.html") is None
+    assert read_asset("/js/../views/home.html") is None
+    assert not (WEB / "views/chat.html").exists()
+    assert not (WEB / "js/views/chat.js").exists()
+    assert not (WEB / "js/artifacts.js").exists()
     assert read_asset("/js/dom.js")[1].startswith("text/javascript")
     with studio(tmp_path) as (_, base):
         with urllib.request.urlopen(base + "/", timeout=15) as response:
             page = response.read().decode()
             assert response.headers["Content-Security-Policy"] == CONTENT_SECURITY_POLICY
             assert response.headers["X-Content-Type-Options"] == "nosniff"
-        assert "Mariana Studio" in page and 'id="chat-view"' in page
+        assert "Mariana Studio" in page and 'id="ide-view"' in page
         for asset in ("/js/views/agents.js", "/js/views/ide.js", "/js/editor.js", "/js/highlight.js",
                       "/css/views.css", "/css/ide.css", "/img/favicon.svg"):
             with urllib.request.urlopen(base + asset, timeout=15) as response:
@@ -5654,7 +5885,7 @@ function response(chunks) {
 async function run(chunks) {
   sandbox.fetch = async () => response(chunks);
   const seen = [];
-  const outcome = await Studio.stream("/api/chat/stream", {}, {
+  const outcome = await Studio.stream("/api/ide/workspaces/ws/runs/run/events", {}, {
     onEvent: event => seen.push(event.type),
   });
   return { terminal: outcome.terminal, seen };
@@ -5670,21 +5901,6 @@ async function run(chunks) {
     assert result["truncated"] == {"terminal": False, "seen": ["delta"]}
     assert result["complete"] == {"terminal": True, "seen": ["done"]}
     assert result["trailing"] == {"terminal": True, "seen": ["done"]}
-
-
-def test_chat_run_actions_are_safe_around_streaming_and_navigation():
-    chat = (WEB / "js/views/chat.js").read_text(encoding="utf-8")
-    assert re.search(r"target\.messages\.push\(assistant\);\s*setStreaming\(true\);\s*renderMessages\(\);",
-                     chat)
-    assert len(re.findall(r"const cancelAssistant = \(\) => \{", chat)) == 2
-    assert chat.count("outcome.terminal") == 2
-    assert "requestSettings(target.settings)" in chat and "...target.settings," not in chat
-    assert "state.composerEpoch !== epoch" in chat
-    assert "const pendingSave = savesById.get(id);" in chat
-    assert "state.doc !== target" in chat
-    assert "function requestSettings(settings)" in chat
-    assert "const target = state.doc;" in chat
-
 
 def test_skills_marketplace_is_assembled_with_a_review_gate():
     page = render_index()
@@ -7353,6 +7569,203 @@ console.log(JSON.stringify({
     }
 
 
+def test_ide_streaming_scroll_and_tree_paths_avoid_redundant_work():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const source = fs.readFileSync(process.argv[1], "utf8");
+const stored = {};
+function fakeElement() {
+  const classes = new Set();
+  return {
+    classList: { add(name) { classes.add(name); }, remove(name) { classes.delete(name); },
+      toggle(name, on) { if (on === undefined ? !classes.has(name) : on) classes.add(name); else classes.delete(name); },
+      contains(name) { return classes.has(name); } },
+    dataset: {}, style: {}, children: [], childElementCount: 0,
+    append(...items) { this.children.push(...items); }, appendChild(item) { this.children.push(item); },
+    replaceChildren(...items) { this.children = [...items]; }, prepend() {}, remove() {},
+    querySelector() { return null; }, querySelectorAll() { return []; },
+    addEventListener() {}, removeEventListener() {}, setAttribute() {}, removeAttribute() {},
+    hasAttribute() { return false; }, focus() {}, select() {}, blur() {}, click() {},
+    contains() { return false; }, closest() { return null; }, getAttribute() { return ""; },
+    scrollIntoView() {}, scrollTo() {}, value: "", textContent: "", title: "",
+    hidden: false, disabled: false, scrollTop: 0, scrollHeight: 0, clientHeight: 0,
+    offsetWidth: 0, offsetHeight: 0, open: false, draggable: false,
+  };
+}
+const elements = {};
+const Studio = {
+  store: { get(key, fallback) { return key in stored ? stored[key] : fallback; },
+    set(key, value) { stored[key] = value; }, remove(key) { delete stored[key]; }, removePrefix() {} },
+  ui: { render() {}, selectOptions() {}, fillModels() {},
+    empty() { return fakeElement(); }, loading() { return fakeElement(); },
+    button() { return fakeElement(); }, badge() { return fakeElement(); } },
+  views: { register(name, object) { Studio.__view = object; } },
+  h() { return fakeElement(); },
+  $(id) { return elements[id] || (elements[id] = fakeElement()); },
+  api() { return Promise.resolve({}); },
+  format: { bytes() { return "12 B"; } }, icon() { return fakeElement(); }, toast() {}, setStyle() {},
+  confirm() { return Promise.resolve(true); }, subscribe() { return { close() {} }; },
+  markdown: { into() {}, stream() {}, reset() {}, enhance() {} },
+  models: { ensure() { return Promise.resolve(); } },
+};
+const frames = [];
+const window = { Studio, addEventListener() {}, innerWidth: 1200, innerHeight: 800,
+  requestAnimationFrame(fn) { frames.push(fn); return frames.length; } };
+const document = { body: { classList: { add() {}, remove() {}, toggle() {} }, append() {} },
+  querySelectorAll() { return []; }, querySelector() { return null; },
+  getElementById() { return null; }, addEventListener() {}, hidden: true,
+  contains() { return false; }, activeElement: null };
+const sandbox = { window, document, console, Studio, Map, Set, Proxy, Promise,
+  setTimeout, clearTimeout, clearInterval, performance,
+  requestAnimationFrame: window.requestAnimationFrame, cancelAnimationFrame() {}, navigator: {} };
+vm.createContext(sandbox);
+const injected = source.replace(/\}\)\(\);\s*$/, `
+  window.__ide = { state, ensureWorkspace, addAgentTab, scheduleLivePreview, scrollTranscript,
+    updateJumpButton, treeWindowRow, mentionAt, appendTail };
+})();`);
+vm.runInContext(injected, sandbox);
+const api = window.__ide;
+function flush() { while (frames.length) { const list = frames.splice(0); for (const fn of list) fn(); } }
+const oldMention = (value, caret) => {
+  const match = /(^|\s)@([^\s@]*)$/.exec(value.slice(0, caret));
+  return match ? { start: caret - match[2].length - 1, query: match[2] } : null;
+};
+let mentionMismatch = 0;
+const samples = ["hello @fo", "a @b c", "@", "x@y", "line\n@file.py", "a @b@c", " ", "", "unicode\u00a0@x", "a\u0001@x", "\u0000@file", "@\u0000a", "\t@\u0001"];
+for (const value of samples) {
+  for (let caret = 0; caret <= value.length; caret += 1) {
+    const ours = api.mentionAt(value, caret);
+    const legacy = oldMention(value, caret);
+    if (JSON.stringify(ours) !== JSON.stringify(legacy)) mentionMismatch += 1;
+  }
+}
+api.state.info = { workspaces: [{ id: "ws-a", name: "A" }] };
+const base = api.ensureWorkspace("ws-a");
+base.loaded = true;
+base.treeLoaded = true;
+const view = api.addAgentTab("ws-a");
+api.state.projects = ["ws-a"];
+api.state.active = view.viewId;
+view.session = { id: "s", transcript: [], changes: {} };
+flush();
+let finishCalls = 0;
+const preview = fakeElement();
+let previewText = "";
+let previewWrites = 0;
+Object.defineProperty(preview, "textContent", {
+  get() { return previewText; },
+  set(value) { previewWrites += 1; previewText = String(value); },
+});
+const output = fakeElement();
+const thinking = { element: fakeElement(), summary: fakeElement(), finish() { finishCalls += 1; } };
+view.live = { kind: "thinking", node: fakeElement(), preview, output, thinking,
+  status: thinking.summary, timer: null, thinkingTimer: null, thinkingStarted: 0,
+  hasText: false, thinkingFinished: false, mode: "", jsonFinal: false, jsonPlan: false,
+  jsonScanned: 0, previewText: "" };
+const chunks = ['{', '"tool"', ':', ' "file.read"', ',', ' "input"', ': {', '"path"', ':', '"/x"', '}', ',',
+  ' "plan"', ':', ' []', ',', ' "final"', ':', ' "done"', '}'];
+const kinds = [];
+view.liveText = "";
+for (const chunk of chunks) {
+  view.liveText = api.appendTail(view.liveText, chunk, 40000);
+  if (!view.live.hasText && /\S/.test(chunk)) view.live.hasText = true;
+  api.scheduleLivePreview(view);
+  if (!kinds.length || kinds[kinds.length - 1] !== previewText) kinds.push(previewText);
+}
+const splitPreview = fakeElement();
+const splitLive = { kind: "thinking", node: fakeElement(), preview: splitPreview, output: fakeElement(),
+  thinking: { element: fakeElement(), summary: fakeElement(), finish() {} }, status: fakeElement(),
+  timer: null, thinkingTimer: null, thinkingStarted: 0,
+  hasText: true, thinkingFinished: true, mode: "", jsonFinal: false, jsonPlan: false,
+  jsonScanned: 0, previewText: "" };
+view.live = splitLive;
+view.liveText = "";
+for (const chunk of ['{', '"tool":', ' "file.read",', ' "final"', '                ', ':', ' "done"}']) {
+  view.liveText = api.appendTail(view.liveText, chunk, 40000);
+  api.scheduleLivePreview(view);
+}
+const splitPreviewText = splitPreview.textContent;
+const fencePreview = fakeElement();
+const fenceLive = { ...splitLive, preview: fencePreview, previewText: "", mode: "",
+  jsonFinal: false, jsonPlan: false, jsonScanned: 0, timer: null };
+view.live = fenceLive;
+view.liveText = "";
+for (const chunk of ['`', '``', 'json', '{"tool": "x"}']) {
+  view.liveText = api.appendTail(view.liveText, chunk, 40000);
+  api.scheduleLivePreview(view);
+}
+const fencePreviewText = fencePreview.textContent;
+const root = Studio.$("ide-transcript");
+let layoutReads = 0;
+let rootHeight = 1000;
+Object.defineProperty(root, "scrollHeight", {
+  get() { layoutReads += 1; return rootHeight; },
+  set(value) { rootHeight = value; },
+});
+root.clientHeight = 400;
+root.scrollTop = 0;
+const user = Studio.$("ide-scroll-user");
+flush();
+layoutReads = 0;
+view.followOutput = true;
+view.scrollFrame = 0;
+for (let index = 0; index < 50; index += 1) api.scrollTranscript(view);
+const pendingFrames = frames.length;
+const readsBeforeFlush = layoutReads;
+const topBeforeFlush = root.scrollTop;
+flush();
+const framesAfter = frames.length;
+const topAfterFlush = root.scrollTop;
+root.__hasUser = true;
+let userQueries = 0;
+root.querySelector = function (selector) {
+  if (selector === ".ide-entry.user") userQueries += 1;
+  return null;
+};
+view.followOutput = false;
+root.scrollTop = 300;
+api.updateJumpButton(view);
+const userShown = !user.classList.contains("hidden");
+view.followOutput = true;
+api.updateJumpButton(view);
+const userHiddenWhenFollowing = user.classList.contains("hidden");
+const cache = new Map();
+const project = { open: [], activePath: "", selection: new Set(), expanded: new Set(),
+  loadingDirs: new Set(), changedDirs: new Set(), changePaths: new Map() };
+const row = { node: { path: "src/a.py", name: "a.py", type: "file", bytes: 12 }, depth: 0, flat: false };
+const firstNode = api.treeWindowRow(project, row, cache);
+const secondNode = api.treeWindowRow(project, row, cache);
+project.selection.add("src/a.py");
+const selectedNode = api.treeWindowRow(project, row, cache);
+console.log(JSON.stringify({
+  mentionMismatch, kinds, previewWrites, finishCalls, splitPreviewText, fencePreviewText,
+  pendingFrames, readsBeforeFlush, topBeforeFlush, framesAfter, topAfterFlush,
+  userQueries, userShown, userHiddenWhenFollowing,
+  reuse: firstNode === secondNode, selectionRebuild: selectedNode !== firstNode, cacheSize: cache.size,
+}));
+"""
+    result = node_script(script, WEB / "js/views/ide.js")
+    assert result == {
+        "mentionMismatch": 0,
+        "kinds": ["Preparing a tool call…", "Updating the plan…", "Writing the answer…"],
+        "previewWrites": 3,
+        "splitPreviewText": "Writing the answer…",
+        "fencePreviewText": "Preparing a tool call…",
+        "finishCalls": 1,
+        "pendingFrames": 1,
+        "readsBeforeFlush": 1,
+        "topBeforeFlush": 1000,
+        "framesAfter": 0,
+        "topAfterFlush": 1000,
+        "userQueries": 0,
+        "userShown": True,
+        "userHiddenWhenFollowing": True,
+        "reuse": True,
+        "selectionRebuild": True,
+        "cacheSize": 1,
+    }
+
+
 def test_ide_remote_panel_is_wired_to_remote_routes():
     source = (WEB / "js" / "views" / "ide.js").read_text(encoding="utf-8")
     for marker in (
@@ -7821,14 +8234,8 @@ console.log(JSON.stringify({
     }
 
 
-def test_chat_ui_attachment_caches_and_design_sanitizer_fixes_are_present():
-    chat = (WEB / "js/views/chat.js").read_text(encoding="utf-8")
-    artifacts = (WEB / "js/artifacts.js").read_text(encoding="utf-8")
+def test_ide_records_swarm_verification():
     ide = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
-    for marker in ("attachmentCacheSignature", "cache.attachmentState === attachmentState",
-                   "state.doc.id !== chatId", "Studio.swarm.markStopped"):
-        assert marker in chat, marker
-    assert "for (const attribute of Array.from(element.attributes))" in artifacts
     assert "target.swarmVerification = event.output.verification" in ide
 
 
@@ -7930,3 +8337,1105 @@ console.log(JSON.stringify({
         "inspectorChildren": 0,
         "taskLabel": "Next task",
     }
+
+
+TAB_DOM_STUB = r'''
+const fs = require("fs"), vm = require("vm");
+class ClassList {
+  constructor() { this.values = new Set(); }
+  add(...names) { for (const name of names) this.values.add(name); }
+  remove(...names) { for (const name of names) this.values.delete(name); }
+  toggle(name, force) {
+    const on = force === undefined ? !this.values.has(name) : Boolean(force);
+    if (on) this.values.add(name); else this.values.delete(name);
+    return on;
+  }
+  contains(name) { return this.values.has(name); }
+}
+function matchesPart(element, part) {
+  const attribute = /\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]/.exec(part);
+  const rest = part.replace(/\[[^\]]*\]/g, "");
+  const classes = [...rest.matchAll(/\.([a-zA-Z0-9_-]+)/g)].map(match => match[1]);
+  const tag = rest.replace(/\.[^.\s]*/g, "").trim().toLowerCase();
+  if (tag && tag !== "*" && element.tagName !== tag) return false;
+  for (const name of classes) if (!element.classList.contains(name)) return false;
+  if (attribute) {
+    const value = element.getAttribute(attribute[1]);
+    if (attribute[2] === undefined) { if (value === null) return false; }
+    else if (value !== attribute[2]) return false;
+  }
+  return true;
+}
+function matches(element, selector) {
+  return String(selector).split(",").some(part => matchesPart(element, part.trim()));
+}
+class Element {
+  constructor(tag) {
+    this.tagName = String(tag || "div").toLowerCase();
+    this.children = [];
+    this.parentNode = null;
+    this.dataset = {};
+    this.attrs = {};
+    this.style = { values: {}, setProperty(name, value) { this.values[name] = value; } };
+    this.classList = new ClassList();
+    this.listeners = {};
+    this.textContent = "";
+    this.scrollLeft = 0;
+    this.id = "";
+  }
+  setAttribute(name, value) {
+    this.attrs[name] = String(value);
+    if (name === "id") { this.id = String(value); if (typeof document !== "undefined") document._ids[this.id] = this; }
+    if (name.startsWith("data-")) {
+      const key = name.slice(5).replace(/-([a-z])/g, (_, letter) => letter.toUpperCase());
+      this.dataset[key] = String(value);
+    }
+  }
+  getAttribute(name) { return name in this.attrs ? this.attrs[name] : null; }
+  append(...items) {
+    for (const item of items) {
+      if (item && item.__fragment) { this.append(...item.children); continue; }
+      if (item === null || item === undefined) continue;
+      const node = typeof item === "string" ? Object.assign(new Element("#text"), { textContent: item }) : item;
+      if (node.parentNode) node.parentNode.removeChild(node);
+      node.parentNode = this;
+      this.children.push(node);
+    }
+  }
+  appendChild(item) { this.append(item); return item; }
+  removeChild(node) {
+    const index = this.children.indexOf(node);
+    if (index >= 0) this.children.splice(index, 1);
+    node.parentNode = null;
+    return node;
+  }
+  insertBefore(node, reference) {
+    if (node.__fragment) { for (const child of node.children.slice()) this.insertBefore(child, reference); return node; }
+    if (node.parentNode) node.parentNode.removeChild(node);
+    const index = reference ? this.children.indexOf(reference) : -1;
+    node.parentNode = this;
+    if (index < 0) this.children.push(node);
+    else this.children.splice(index, 0, node);
+    return node;
+  }
+  contains(node) {
+    for (let current = node; current; current = current.parentNode) if (current === this) return true;
+    return false;
+  }
+  closest(selector) {
+    for (let current = this; current; current = current.parentNode) {
+      if (matches(current, selector)) return current;
+    }
+    return null;
+  }
+  querySelectorAll(selector) {
+    const found = [];
+    const visit = node => {
+      for (const child of node.children) {
+        if (matches(child, selector)) found.push(child);
+        visit(child);
+      }
+    };
+    visit(this);
+    return found;
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  addEventListener(type, handler, options) {
+    const capture = options === true || Boolean(options && options.capture);
+    (this.listeners[type] = this.listeners[type] || []).push({ handler, capture });
+  }
+  removeEventListener(type, handler, options) {
+    const capture = options === true || Boolean(options && options.capture);
+    this.listeners[type] = (this.listeners[type] || []).filter(item => !(item.handler === handler && item.capture === capture));
+  }
+  dispatch(type, event) {
+    const detail = event || {};
+    if (!detail.target) detail.target = this;
+    if (!detail.preventDefault) detail.preventDefault = () => { detail.defaultPrevented = true; };
+    if (!detail.stopPropagation) detail.stopPropagation = () => {};
+    const handlers = (this.listeners[type] || []).slice();
+    for (const item of handlers.filter(entry => entry.capture)) item.handler(detail);
+    if (!detail.__stopped) for (const item of handlers.filter(entry => !entry.capture)) item.handler(detail);
+    return detail;
+  }
+  getBoundingClientRect() {
+    const siblings = this.parentNode ? this.parentNode.children : [];
+    const index = Math.max(0, siblings.indexOf(this));
+    const width = this._width || 100;
+    const gap = this.parentNode && this.parentNode._gap !== undefined ? this.parentNode._gap : 2;
+    const left = index * (width + gap);
+    return { left, top: 0, width, height: 30, right: left + width, bottom: 30 };
+  }
+  setPointerCapture() {}
+  releasePointerCapture() {}
+  focus() { if (typeof document !== "undefined") document.activeElement = this; }
+}
+const document = {
+  _ids: {},
+  activeElement: null,
+  createElement(tag) { return new Element(tag); },
+  createComment(text) { return Object.assign(new Element("#comment"), { textContent: text }); },
+  getElementById(id) { return this._ids[id] || null; },
+};
+document.body = new Element("body");
+const windowListeners = {};
+const frames = [];
+const window = {
+  Studio: { store: { values: {}, get(key, fallback) { return key in this.values ? this.values[key] : fallback; }, set(key, value) { this.values[key] = value; } } },
+  addEventListener(type, handler, options) {
+    const capture = options === true || Boolean(options && options.capture);
+    (windowListeners[type] = windowListeners[type] || []).push({ handler, capture });
+  },
+  removeEventListener(type, handler, options) {
+    const capture = options === true || Boolean(options && options.capture);
+    windowListeners[type] = (windowListeners[type] || []).filter(item => !(item.handler === handler && item.capture === capture));
+  },
+  requestAnimationFrame(callback) { frames.push(callback); return frames.length; },
+  cancelAnimationFrame() {},
+};
+function fireWindow(type, event) {
+  const detail = event || {};
+  if (!detail.preventDefault) detail.preventDefault = () => { detail.defaultPrevented = true; };
+  if (!detail.stopPropagation) detail.stopPropagation = () => {};
+  for (const item of (windowListeners[type] || []).slice()) item.handler(detail);
+}
+function flushFrames() {
+  let guard = 0;
+  while (frames.length && guard < 20) {
+    const callback = frames.shift();
+    guard += 1;
+    callback(16);
+  }
+}
+const sandbox = {
+  window, document, console,
+  setTimeout: callback => { callback(); return 1; }, clearTimeout() {},
+  requestAnimationFrame: window.requestAnimationFrame,
+};
+vm.createContext(sandbox);
+'''
+
+
+def test_sortable_tabs_restore_reorder_cancel_and_external_drop():
+    script = TAB_DOM_STUB + r'''
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const Studio = window.Studio;
+const store = Studio.store;
+function makeTabs(keys) {
+  const container = new Element("div");
+  container.setAttribute("role", "tablist");
+  const tabs = {};
+  for (const key of keys) {
+    const tab = new Element("button");
+    tab.setAttribute("role", "tab");
+    tab.setAttribute("data-tab", key);
+    tab.textContent = key;
+    container.append(tab);
+    tabs[key] = tab;
+  }
+  return { container, tabs };
+}
+const keysOf = container => container.children.map(child => child.dataset.tab || child.textContent);
+store.values["tab-order:demo"] = ["c", "a", "b"];
+const demo = makeTabs(["a", "b", "c"]);
+const moves = [];
+const control = Studio.sortable.attach(demo.container, {
+  persist: "tab-order:demo",
+  onReorder: items => moves.push(items.map(item => item.dataset.tab)),
+});
+const restored = keysOf(demo.container);
+control.move(0, 2, { announce: true });
+const afterMove = keysOf(demo.container);
+const storedAfterMove = store.values["tab-order:demo"];
+const live = document.body.children.filter(node => node.className === "sr-only").map(node => node.textContent);
+demo.container.dispatch("keydown", { key: "ArrowLeft", altKey: true, target: demo.tabs.b, preventDefault() {}, stopPropagation() {} });
+const afterKeyboard = keysOf(demo.container);
+const movesAfterKeyboard = moves.map(entry => entry.join(""));
+
+const drag = makeTabs(["one", "two", "three"]);
+const reorders = [];
+Studio.sortable.attach(drag.container, {
+  persist: "tab-order:drag",
+  onReorder: items => reorders.push(items.map(item => item.dataset.tab).join("-")),
+});
+drag.container.dispatch("pointerdown", { pointerId: 1, pointerType: "mouse", button: 0, clientX: 10, clientY: 10, target: drag.tabs.one });
+const pendingActive = drag.container.classList.contains("tab-sortable-active");
+fireWindow("pointermove", { pointerId: 1, pointerType: "mouse", clientX: 260, clientY: 10, cancelable: true });
+flushFrames();
+const activeDuring = drag.container.classList.contains("tab-sortable-active");
+const draggingClass = drag.tabs.one.classList.contains("tab-dragging");
+const draggedTransform = drag.tabs.one.style.transform;
+const siblingShift = drag.tabs.three.style.transform;
+fireWindow("pointerup", { pointerId: 1, pointerType: "mouse", clientX: 260, clientY: 10 });
+flushFrames();
+const afterDrop = keysOf(drag.container);
+const storedAfterDrop = store.values["tab-order:drag"];
+const activeAfter = drag.container.classList.contains("tab-sortable-active");
+const dragClassAfter = drag.tabs.one.classList.contains("tab-dragging");
+const transformAfter = drag.tabs.one.style.transform;
+
+const beforeCancel = keysOf(drag.container);
+reorders.length = 0;
+drag.container.dispatch("pointerdown", { pointerId: 2, pointerType: "mouse", button: 0, clientX: 10, clientY: 10, target: drag.tabs.two });
+fireWindow("pointermove", { pointerId: 2, pointerType: "mouse", clientX: 270, clientY: 10, cancelable: true });
+flushFrames();
+const activeBeforeEscape = drag.container.classList.contains("tab-sortable-active");
+fireWindow("keydown", { key: "Escape", preventDefault() {}, stopPropagation() {} });
+const afterEscape = keysOf(drag.container);
+const activeAfterEscape = drag.container.classList.contains("tab-sortable-active");
+const reordersAfterEscape = reorders.length;
+
+const beforeThreshold = keysOf(drag.container);
+drag.container.dispatch("pointerdown", { pointerId: 3, pointerType: "mouse", button: 0, clientX: 10, clientY: 10, target: drag.tabs.two });
+fireWindow("pointermove", { pointerId: 3, pointerType: "mouse", clientX: 13, clientY: 10 });
+flushFrames();
+const activeThreshold = drag.container.classList.contains("tab-sortable-active");
+fireWindow("pointerup", { pointerId: 3, pointerType: "mouse", clientX: 13, clientY: 10 });
+const afterThreshold = keysOf(drag.container);
+
+const external = makeTabs(["x", "y"]);
+let externalDropCalled = 0;
+const endEvents = [];
+Studio.sortable.attach(external.container, {
+  externalDrop(state) { externalDropCalled += 1; return state.lastX > 500; },
+  onDragEnd(state, cancelled, wasExternal) { endEvents.push(wasExternal); },
+});
+external.container.dispatch("pointerdown", { pointerId: 4, pointerType: "mouse", button: 0, clientX: 10, clientY: 10, target: external.tabs.x });
+fireWindow("pointermove", { pointerId: 4, pointerType: "mouse", clientX: 620, clientY: 10, cancelable: true });
+flushFrames();
+fireWindow("pointerup", { pointerId: 4, pointerType: "mouse", clientX: 620, clientY: 10 });
+flushFrames();
+console.log(JSON.stringify({
+  restored, afterMove, storedAfterMove, live, afterKeyboard, movesAfterKeyboard,
+  pendingActive, activeDuring, draggingClass, draggedTransform, siblingShift,
+  afterDrop, storedAfterDrop, activeAfter, dragClassAfter, transformAfter,
+  beforeCancel, activeBeforeEscape, afterEscape, activeAfterEscape, reordersAfterEscape,
+  beforeThreshold, activeThreshold, afterThreshold,
+  externalOrder: keysOf(external.container), externalDropCalled, endEvents,
+}));
+'''
+    result = node_script(script, WEB / "js/sortable.js")
+    assert result["restored"] == ["c", "a", "b"]
+    assert result["afterMove"] == ["a", "b", "c"]
+    assert result["storedAfterMove"] == ["a", "b", "c"]
+    assert any("Moved c to position 3 of 3." in entry for entry in result["live"])
+    assert result["afterKeyboard"] == ["b", "a", "c"]
+    assert result["movesAfterKeyboard"][0] == "abc"
+    assert result["movesAfterKeyboard"][1] == "bac"
+    assert result["pendingActive"] is False
+    assert result["activeDuring"] is True
+    assert result["draggingClass"] is True
+    assert "translate3d(250px" in result["draggedTransform"]
+    assert "-102px" in result["siblingShift"]
+    assert result["afterDrop"] == ["two", "three", "one"]
+    assert result["storedAfterDrop"] == ["two", "three", "one"]
+    assert result["activeAfter"] is False
+    assert result["dragClassAfter"] is False
+    assert result["transformAfter"] == ""
+    assert result["beforeCancel"] == result["afterEscape"] == ["two", "three", "one"]
+    assert result["activeBeforeEscape"] is True
+    assert result["activeAfterEscape"] is False
+    assert result["reordersAfterEscape"] == 0
+    assert result["activeThreshold"] is False
+    assert result["afterThreshold"] == result["beforeThreshold"]
+    assert result["externalOrder"] == ["x", "y"]
+    assert result["externalDropCalled"] == 1
+    assert result["endEvents"] == [True]
+
+
+def test_ui_tabs_keep_panels_and_keyboard_order_after_reordering():
+    script = TAB_DOM_STUB + r'''
+const Studio = window.Studio;
+Studio.$$ = (selector, root) => (root || document).querySelectorAll(selector);
+Studio.h = tag => document.createElement(tag);
+Studio.icon = () => document.createElement("svg");
+Studio.format = { title: value => String(value) };
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
+function buildTabs(prefix, id) {
+  const list = new Element("div");
+  list.id = id;
+  list.setAttribute("aria-label", "Demo tabs");
+  const buttons = {};
+  for (const key of ["a", "b", "c"]) {
+    const button = new Element("button");
+    button.setAttribute("role", "tab");
+    button.setAttribute("data-tab", key);
+    button.setAttribute("aria-controls", `${prefix}-${key}`);
+    button.setAttribute("aria-selected", key === "a" ? "true" : "false");
+    button.textContent = key;
+    list.append(button);
+    buttons[key] = button;
+  }
+  const panels = {};
+  for (const key of ["a", "b", "c"]) {
+    const panel = new Element("div");
+    panel.setAttribute("id", `${prefix}-${key}`);
+    if (key !== "a") panel.classList.add("hidden");
+    panels[key] = panel;
+  }
+  return { list, buttons, panels };
+}
+const first = buildTabs("p", "demo-tabs");
+const selected = [];
+Studio.ui.tabs(first.list, value => selected.push(value));
+first.list.dispatch("click", { target: first.buttons.b });
+const afterClick = { selected: selected.slice(), bShown: !first.panels.b.classList.contains("hidden"), aHidden: first.panels.a.classList.contains("hidden") };
+document.activeElement = first.buttons.b;
+first.list.dispatch("keydown", { key: "ArrowRight", altKey: false, ctrlKey: false, metaKey: false, target: first.buttons.b });
+const afterArrow = { selected: selected.slice(), focused: document.activeElement.dataset.tab, cShown: !first.panels.c.classList.contains("hidden") };
+document.activeElement = first.buttons.c;
+first.list.dispatch("keydown", { key: "ArrowLeft", altKey: true, ctrlKey: false, metaKey: false, target: first.buttons.c });
+const afterAltMove = {
+  order: first.list.children.map(node => node.dataset.tab),
+  stored: Studio.store.values["tab-order:demo-tabs"],
+  selected: selected.slice(),
+  cShown: !first.panels.c.classList.contains("hidden"),
+};
+document.activeElement = first.buttons.c;
+first.list.dispatch("keydown", { key: "ArrowRight", altKey: false, ctrlKey: false, metaKey: false, target: first.buttons.c });
+const afterReorderArrow = { selected: selected.slice(), focused: document.activeElement.dataset.tab };
+const second = buildTabs("q", "demo-tabs");
+const selectedSecond = [];
+const restoredControl = Studio.ui.tabs(second.list, value => selectedSecond.push(value));
+const restoredOrder = second.list.children.map(node => node.dataset.tab);
+restoredControl.select("b");
+const restoredPanels = {
+  bShown: !second.panels.b.classList.contains("hidden"),
+  aHidden: second.panels.a.classList.contains("hidden"),
+};
+console.log(JSON.stringify({ afterClick, afterArrow, afterAltMove, afterReorderArrow,
+  restoredOrder, restoredPanels }));
+'''
+    result = node_script(script, WEB / "js/sortable.js", WEB / "js/ui.js")
+    assert result["afterClick"] == {
+        "selected": ["b"], "bShown": True, "aHidden": True,
+    }
+    assert result["afterArrow"] == {
+        "selected": ["b", "c"], "focused": "c", "cShown": True,
+    }
+    assert result["afterAltMove"]["order"] == ["a", "c", "b"]
+    assert result["afterAltMove"]["stored"] == ["a", "c", "b"]
+    assert result["afterAltMove"]["selected"] == ["b", "c"]
+    assert result["afterAltMove"]["cShown"] is True
+    assert result["afterReorderArrow"] == {"selected": ["b", "c", "b"], "focused": "b"}
+    assert result["restoredOrder"] == ["a", "c", "b"]
+    assert result["restoredPanels"] == {"bShown": True, "aHidden": True}
+
+
+def test_ide_tab_reorders_mutate_shared_arrays_without_rebuilding_views():
+    script = r'''
+const fs = require("fs"), vm = require("vm");
+const source = fs.readFileSync(process.argv[1], "utf8");
+const stored = {};
+const Studio = {
+  store: {
+    get(key, fallback) { return key in stored ? stored[key] : fallback; },
+    set(key, value) { stored[key] = value; },
+    remove(key) { delete stored[key]; },
+    removePrefix() {},
+  },
+  ui: { render() {} },
+  views: { register(name, object) { Studio.__view = object; } },
+  h() { return {}; }, $() { return null; }, api() { return Promise.resolve({}); },
+  format: {}, icon() { return {}; },
+};
+const window = { Studio, addEventListener() {}, requestAnimationFrame(fn) { fn(); return 1; } };
+const document = {
+  body: { classList: { add() {}, remove() {}, toggle() {} } },
+  querySelectorAll() { return []; }, querySelector() { return null; },
+  getElementById() { return null; }, addEventListener() {},
+};
+const sandbox = { window, document, console, Studio, Map, Set, Proxy, Promise,
+  setTimeout, clearTimeout, requestAnimationFrame: window.requestAnimationFrame };
+vm.createContext(sandbox);
+const injected = source.replace(/\}\)\(\);\s*$/, `
+  window.__ide = { state, ensureWorkspace, addAgentTab, reorderOpenTabs, reorderAgentTabList };
+})();`);
+vm.runInContext(injected, sandbox);
+const api = window.__ide;
+api.state.info = { workspaces: [{ id: "ws-a", name: "A" }, { id: "ws-b", name: "B" }] };
+const baseA = api.ensureWorkspace("ws-a");
+baseA.loaded = true;
+const baseB = api.ensureWorkspace("ws-b");
+baseB.loaded = true;
+const first = api.addAgentTab("ws-a");
+const second = api.addAgentTab("ws-a");
+const hidden = api.addAgentTab("ws-b");
+api.state.projects = ["ws-a"];
+const beforeIds = api.state.agentTabs.map(tab => tab.id);
+const reordered = api.reorderAgentTabList([second.viewId, first.viewId]);
+const afterIds = api.state.agentTabs.map(tab => tab.id);
+const storedTabs = (stored["ide-agent-tabs"] || []).map(tab => tab.id);
+const unchanged = api.reorderAgentTabList([second.viewId, first.viewId]);
+const project = { open: [{ path: "a.py" }, { path: "b.py" }, { path: "c.py" }] };
+const openRef = project.open;
+const openChanged = api.reorderOpenTabs(project, ["c.py", "a.py"]);
+const openPaths = project.open.map(tab => tab.path);
+const sameOpen = project.open === openRef;
+const openAgain = api.reorderOpenTabs(project, ["c.py", "a.py"]);
+console.log(JSON.stringify({
+  beforeIds, afterIds, storedTabs, reordered, unchanged, hiddenId: hidden.viewId,
+  firstId: first.viewId, secondId: second.viewId,
+  openChanged, openAgain, openPaths, sameOpen,
+}));
+'''
+    result = node_script(script, WEB / "js/views/ide.js")
+    assert result["reordered"] is True
+    assert result["unchanged"] is False
+    assert result["afterIds"][0] == result["secondId"]
+    assert result["afterIds"][1] == result["firstId"]
+    assert result["afterIds"][2] == result["hiddenId"]
+    assert result["beforeIds"][:2] == [result["firstId"], result["secondId"]]
+    assert result["storedTabs"] == [result["secondId"], result["firstId"]]
+    assert result["openChanged"] is True and result["openAgain"] is False
+    assert result["openPaths"] == ["c.py", "a.py", "b.py"]
+    assert result["sameOpen"] is True
+
+
+def test_tab_reordering_is_wired_across_every_tab_system():
+    page = render_index()
+    scripts = re.findall(r'<script src="([^"]+)"', page)
+    assert "/js/sortable.js" in scripts
+    assert scripts.index("/js/sortable.js") < scripts.index("/js/ui.js")
+    assert scripts.index("/js/ui.js") < scripts.index("/js/views/ide.js")
+    sortable = (WEB / "js/sortable.js").read_text(encoding="utf-8")
+    for marker in ("THRESHOLD", "requestFrame", "tab-sortable-active", "tab-dragging",
+                   "externalDrop", "onDragStart", "onDragMove", "onDragEnd", "announce",
+                   "persistOrder", "reordered", "getBoundingClientRect"):
+        assert marker in sortable, marker
+    ui = (WEB / "js/ui.js").read_text(encoding="utf-8")
+    for marker in ("Studio.sortable.attach(list", "tab-order:", "event.altKey", "ordered()"):
+        assert marker in ui, marker
+    ide = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in (
+        "function wireTabSorting()", "Studio.sortable.attach(fileRoot",
+        "Studio.sortable.attach(projectRoot", "Studio.sortable.attach(agentRoot",
+        "dataset: { path: tab.path }", "open.splice(0, open.length, ...next)",
+        "state.projects.splice(0, state.projects.length, ...next)",
+        "persistAgentTabs()", "externalDrop(state)", "agentTabAtPoint",
+        "clearProjectDragState", "projectDragWorkspace", "application/x-ide-workspace",
+        "if (event.altKey) return;", "wireTabSorting();",
+    ):
+        assert marker in ide, marker
+    source = (WEB / "js/documents.js").read_text(encoding="utf-8")
+    for marker in (
+        "options.sheetOrder", "orderedSheets", "Studio.sortable.attach(tablist",
+        "state.sheetOrder = newItems", "state.sheetOrder = []",
+    ):
+        assert marker in source, marker
+    components = (WEB / "css/components.css").read_text(encoding="utf-8")
+    for marker in (".tab-sortable-active", "[role=\"tab\"].tab-dragging", "touch-action: pan-y"):
+        assert marker in components, marker
+    ide_css = (WEB / "css/ide.css").read_text(encoding="utf-8")
+    for marker in (".ide-project-tab.tab-dragging", ".ide-file-tab.tab-dragging",
+                   ".ide-agent-tab.tab-dragging", ".ide-project-tab.dragging"):
+        assert marker in ide_css, marker
+
+
+def test_skills_ui_creates_improves_with_voice_and_lists_discovered():
+    page = render_index()
+    for dom_id in ("skills-new", "skills-discovered"):
+        assert f'id="{dom_id}"' in page, dom_id
+    source = (WEB / "js/views/skills.js").read_text(encoding="utf-8")
+    for marker in (
+        "Studio.voice.dictate", "onInterim", "onProgress", "/api/skills/draft",
+        "instructions", "Draft skill", "Propose improvements", "What should change?",
+        "createDictation", "skills-dictate", "discovered", "origin", "readonly",
+        "Discovered on this system", "Review & load", "/improve", "/api/skills",
+        "/merge", "evaluate", "Security:", "verdict", "skills-flag",
+    ):
+        assert marker in source, marker
+    css = (WEB / "css/views.css").read_text(encoding="utf-8")
+    for marker in (".skills-section", ".skills-dictate", ".skills-origin",
+                   ".skills-card.system", ".skills-grid > .empty { grid-column: 1 / -1; }"):
+        assert marker in css, marker
+    skills_css = css[css.index("/* -- skills"):]
+    assert not re.search(r"#[0-9a-fA-F]{3,8}\b", skills_css.split("@media (hover: none)")[0]), (
+        "skills CSS must use colour tokens")
+    assert "@media (prefers-reduced-motion: reduce)" in skills_css.split("@media (hover: none)")[0]
+
+
+def test_document_render_sheet_order_keeps_active_sheet():
+    script = r'''
+const fs = require("fs"), vm = require("vm");
+function node(tag, attrs, children) {
+  return {
+    tag, attrs: attrs || {}, children: [],
+    append(...items) { this.children.push(...items.filter(item => item !== null && item !== undefined)); },
+  };
+}
+const Studio = {
+  h(tag, attrs, ...children) {
+    const element = node(tag, attrs);
+    element.append(...children);
+    return element;
+  },
+  icon() { return null; },
+};
+const sandbox = { window: { Studio }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const docs = Studio.documents;
+const model = {
+  kind: "spreadsheet", format: "xlsx", blocks: [
+    { id: "s1", type: "sheet", name: "One", rows: [["a"]] },
+    { id: "s2", type: "sheet", name: "Two", rows: [["b"]] },
+    { id: "s3", type: "sheet", name: "Three", rows: [["c"]] },
+  ],
+};
+const tabIds = root => root.children[0].children.map(tab => tab.attrs["data-sheet-id"]);
+const selected = root => root.children[0].children.filter(tab => tab.attrs["aria-selected"] === "true")
+  .map(tab => tab.attrs["data-sheet-id"]);
+const plain = docs.render(model, { editable: false, activeSheet: "s2" });
+const ordered = docs.render(model, { editable: false, activeSheet: "s2", sheetOrder: ["s3", "s1"] });
+const empty = docs.render({ kind: "spreadsheet", blocks: [
+  { id: "p1", type: "paragraph", text: "Nothing here" },
+] }, { editable: false });
+console.log(JSON.stringify({
+  plain: tabIds(plain), plainSelected: selected(plain),
+  ordered: tabIds(ordered), orderedSelected: selected(ordered),
+  empty: empty.children[0].children[0].attrs.text,
+}));
+'''
+    result = node_script(script, WEB / "js/documents.js")
+    assert result == {
+        "plain": ["s1", "s2", "s3"], "plainSelected": ["s2"],
+        "ordered": ["s3", "s1", "s2"], "orderedSelected": ["s2"],
+        "empty": "This spreadsheet has no sheets.",
+    }
+
+
+def test_voice_module_records_without_media_recorder_and_encodes_wav():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const source = fs.readFileSync(process.argv[1], "utf8");
+const states = [], texts = [], errors = [], calls = [];
+let idleResolve = null;
+let capturedContext = null;
+let stoppedTracks = 0;
+function FakeContext() {
+  capturedContext = this;
+  this.sampleRate = 48000;
+  this.state = "running";
+  this.destination = {};
+  this.source = { connect() {}, disconnect() {} };
+  this.processor = { onaudioprocess: null, connect() {}, disconnect() {} };
+}
+FakeContext.prototype.createMediaStreamSource = function () { return this.source; };
+FakeContext.prototype.createScriptProcessor = function () { return this.processor; };
+FakeContext.prototype.createGain = function () {
+  return { gain: { value: 1 }, connect() {}, disconnect() {} };
+};
+FakeContext.prototype.close = function () { return Promise.resolve(); };
+FakeContext.prototype.resume = function () { return Promise.resolve(); };
+const Studio = {
+  api: async (url, options) => {
+    calls.push({ url, body: options && options.body });
+    if (url === "/api/ide/voice") {
+      return { available: true, backend: "faster-whisper", label: "faster-whisper (CPU)",
+        machine_local: true, remote: false, prefer_wav: true, default_model: "base" };
+    }
+    if (url === "/api/ide/voice/transcribe") return { job: { id: "job1" } };
+    if (url.startsWith("/api/jobs/job1")) {
+      return { job: { status: "completed", result: { text: "hello wav" } } };
+    }
+    throw new Error("unexpected " + url);
+  },
+  emit() {},
+};
+const sandbox = {
+  window: { Studio, AudioContext: FakeContext },
+  navigator: { language: "en-US", mediaDevices: {
+    getUserMedia: async () => ({ getTracks() { return [{ stop() { stoppedTracks += 1; } }]; } }),
+  } },
+  document: { documentElement: { lang: "en-US" } },
+  console, setTimeout, clearTimeout, Blob, Buffer,
+  btoa: value => Buffer.from(value, "binary").toString("base64"),
+};
+sandbox.window.btoa = sandbox.btoa;
+vm.createContext(sandbox);
+vm.runInContext(source, sandbox);
+(async () => {
+  const voice = sandbox.window.Studio.voice;
+  const idle = new Promise(resolve => { idleResolve = resolve; });
+  const handle = await voice.dictate({
+    language: "en-US",
+    onState(state) { states.push(state); if (state === "idle") idleResolve(); },
+    onText(text) { texts.push(text); },
+    onError(error) { errors.push(error.message); },
+  });
+  const samples = new Float32Array(4800);
+  samples.fill(0.25);
+  capturedContext.processor.onaudioprocess({
+    inputBuffer: { getChannelData: () => samples },
+  });
+  handle.stop();
+  await Promise.race([idle, new Promise(resolve => setTimeout(resolve, 2000))]);
+  const transcribe = calls.find(call => call.url === "/api/ide/voice/transcribe");
+  const audio = transcribe ? Buffer.from(transcribe.body.audio, "base64") : Buffer.alloc(0);
+  const wav = voice.encodeWav(new Float32Array(4800).fill(0.5), 48000, 16000);
+  const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
+  console.log(JSON.stringify({
+    mode: handle.mode,
+    states, texts, errors,
+    format: transcribe && transcribe.body.format,
+    language: transcribe && transcribe.body.language,
+    header: audio.toString("ascii", 0, 4),
+    wave: audio.toString("ascii", 8, 12),
+    audioBytes: audio.length,
+    encoded: {
+      riff: String.fromCharCode(...wav.slice(0, 4)),
+      wave: String.fromCharCode(...wav.slice(8, 12)),
+      channels: view.getUint16(22, true),
+      rate: view.getUint32(24, true),
+      bits: view.getUint16(34, true),
+      length: wav.length,
+      data: view.getUint32(40, true),
+    },
+    stoppedTracks,
+  }));
+})();
+"""
+    result = node_script(script, WEB / "js/voice.js")
+    assert result["mode"] == "local"
+    assert result["texts"] == ["hello wav"] and result["errors"] == []
+    assert result["format"] == "wav" and result["language"] == "en-US"
+    assert result["header"] == "RIFF" and result["wave"] == "WAVE"
+    assert result["audioBytes"] > 44
+    assert result["encoded"] == {
+        "riff": "RIFF", "wave": "WAVE", "channels": 1, "rate": 16000,
+        "bits": 16, "length": 44 + 3200, "data": 3200,
+    }
+    assert "recording" in result["states"] and "transcribing" in result["states"]
+
+
+def test_voice_module_chooses_server_then_browser_and_installs_backend():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const source = fs.readFileSync(process.argv[1], "utf8");
+function load(statusValue, options = {}) {
+  const Studio = {
+    api: async url => {
+      if (url === "/api/ide/voice") return statusValue;
+      throw new Error("unexpected " + url);
+    },
+    emit() {},
+  };
+  const sandbox = {
+    window: { Studio, ...(options.window || {}) },
+    navigator: options.navigator || { language: "en-US" },
+    document: { documentElement: { lang: "en-US" } },
+    console, setTimeout, clearTimeout,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(source, sandbox);
+  return sandbox.window.Studio.voice;
+}
+async function modeOf(voice) {
+  try { return await voice.chooseMode(); }
+  catch (error) { return "error: " + error.message; }
+}
+(async () => {
+  const recorder = { AudioContext: function AudioContext() {} };
+  const mic = { mediaDevices: { getUserMedia: async () => ({}) } };
+  const serverVoice = load({
+    available: true, backend: "endpoint", label: "Remote transcription",
+    machine_local: false, remote: true, prefer_wav: false,
+  }, { window: recorder, navigator: mic, });
+  const browserVoice = load({
+    available: false, reason: "No backend.", install: "pip install faster-whisper",
+  }, { window: { SpeechRecognition: function SpeechRecognition() {} } });
+  const unreachable = load({
+    available: false, reason: "No backend.", install: "pip install faster-whisper",
+  }, { window: recorder, navigator: mic });
+  let installed = false;
+  const installCalls = [];
+  const installStudio = {
+    api: async (url, options) => {
+      installCalls.push({ url, body: options && options.body });
+      if (url === "/api/ide/voice/install") {
+        return { started: true, job: { id: "install1", active: true } };
+      }
+      if (url.startsWith("/api/jobs/install1")) {
+        installed = true;
+        return { job: { status: "completed", result: {} } };
+      }
+      if (url === "/api/ide/voice") {
+        return installed
+          ? { available: true, backend: "faster-whisper", label: "faster-whisper (CPU)" }
+          : { available: false, backend: "", install: "pip install faster-whisper" };
+      }
+      throw new Error("unexpected " + url);
+    },
+    emit() {},
+  };
+  const installSandbox = { window: { Studio: installStudio }, navigator: { language: "en-US" },
+    document: { documentElement: { lang: "en-US" } }, console, setTimeout, clearTimeout };
+  vm.createContext(installSandbox);
+  vm.runInContext(source, installSandbox);
+  const installedStatus = await installSandbox.window.Studio.voice.install();
+  console.log(JSON.stringify({
+    server: await modeOf(serverVoice),
+    browser: await modeOf(browserVoice),
+    unreachable: await modeOf(unreachable),
+    installedAvailable: installedStatus.available,
+    installCalls,
+  }));
+})();
+"""
+    result = node_script(script, WEB / "js/voice.js")
+    assert result["server"] == "local"
+    assert result["browser"] == "browser"
+    assert result["unreachable"].startswith("error: No backend.")
+    assert "pip install faster-whisper" in result["unreachable"]
+    assert result["installedAvailable"] is True
+    assert result["installCalls"][0] == {"url": "/api/ide/voice/install", "body": {}}
+    assert result["installCalls"][1]["url"].startswith("/api/jobs/install1")
+    assert result["installCalls"][-1]["url"] == "/api/ide/voice"
+
+
+def test_agent_output_diff_fast_paths_preserve_rows_stats_and_limits():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const out = sandbox.window.Studio.agentOutput;
+const diff = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n@@ -10,2 +10,3 @@\n keep\n+one\n+two\n";
+const crlf = "--- a/x\r\n+++ b/x\r\n@@ -1 +1 @@\r\n-old\r\n+new\r\n";
+console.log(JSON.stringify({
+  isHunk: out.isDiff("@@ -1 +1 @@\n-old\n+new"),
+  isFiles: out.isDiff("--- a/x\n+++ b/x\n"),
+  isPlain: out.isDiff("just text\nmore text"),
+  stats: out.diffStats(diff),
+  crlf: out.diffStats(crlf),
+  rows: out.diffRows(diff),
+  limited: out.diffRows(diff, 4),
+  trailing: out.diffRows("one\n"),
+  empty: out.diffRows(""),
+  zero: out.diffRows(diff, 0),
+}));
+"""
+    result = node_script(script, WEB / "js/agent-output.js")
+    assert result["isHunk"] is True
+    assert result["isFiles"] is True
+    assert result["isPlain"] is False
+    assert result["stats"] == {"added": 3, "removed": 1}
+    assert result["crlf"] == {"added": 1, "removed": 1}
+    assert result["rows"] == [
+        {"kind": "meta", "text": "--- a/x"},
+        {"kind": "meta", "text": "+++ b/x"},
+        {"kind": "hunk", "text": "@@ -1 +1 @@"},
+        {"kind": "del", "old": 1, "text": "old"},
+        {"kind": "add", "new": 1, "text": "new"},
+        {"kind": "hunk", "text": "@@ -10,2 +10,3 @@"},
+        {"kind": "context", "old": 10, "new": 10, "text": "keep"},
+        {"kind": "add", "new": 11, "text": "one"},
+        {"kind": "add", "new": 12, "text": "two"},
+    ]
+    assert result["limited"] == result["rows"][:4]
+    assert result["trailing"] == [{"kind": "", "text": "one"}]
+    assert result["empty"] == [{"kind": "", "text": ""}]
+    assert result["zero"] == []
+
+
+def test_ide_word_diff_marks_only_changed_tokens_on_long_lines():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const source = fs.readFileSync(process.argv[1], "utf8");
+const stored = {};
+function fakeElement() {
+  return { classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+    dataset: {}, style: {}, children: [], childElementCount: 0,
+    append() {}, replaceChildren() {}, prepend() {}, remove() {},
+    querySelector() { return null; }, querySelectorAll() { return []; },
+    addEventListener() {}, removeEventListener() {}, setAttribute() {}, hasAttribute() { return false; },
+    focus() {}, blur() {}, click() {}, contains() { return false; }, closest() { return null; },
+    getAttribute() { return ""; }, scrollIntoView() {}, value: "", textContent: "", title: "",
+    hidden: false, disabled: false, scrollTop: 0, scrollHeight: 0, clientHeight: 0 };
+}
+const Studio = {
+  store: { get(key, fallback) { return key in stored ? stored[key] : fallback; },
+    set(key, value) { stored[key] = value; }, remove(key) { delete stored[key]; }, removePrefix() {} },
+  ui: { render() {}, selectOptions() {}, fillModels() {}, empty() { return fakeElement(); },
+    loading() { return fakeElement(); }, button() { return fakeElement(); }, badge() { return fakeElement(); } },
+  views: { register(name, object) { Studio.__view = object; } },
+  h() { return fakeElement(); }, $(id) { return fakeElement(); },
+  api() { return Promise.resolve({}); }, format: {}, icon() { return fakeElement(); }, toast() {},
+  confirm() { return Promise.resolve(true); }, subscribe() { return { close() {} }; },
+  markdown: {}, models: { ensure() { return Promise.resolve(); } },
+};
+const window = { Studio, addEventListener() {}, innerWidth: 1200, innerHeight: 800,
+  requestAnimationFrame(fn) { fn(); return 1; } };
+const document = { body: { classList: { add() {}, remove() {}, toggle() {} }, append() {} },
+  querySelectorAll() { return []; }, querySelector() { return null; },
+  getElementById() { return null; }, addEventListener() {}, hidden: true,
+  contains() { return false; }, activeElement: null };
+const sandbox = { window, document, console, Studio, performance: { now: () => 0 }, Map, Set, Proxy,
+  Promise, setTimeout, clearTimeout, clearInterval, requestAnimationFrame: window.requestAnimationFrame,
+  cancelAnimationFrame() {}, navigator: {} };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
+const injected = source.replace(/\}\)\(\);\s*$/, `
+  window.__ide = { diffRows, diffWordMarks };
+})();`);
+vm.runInContext(injected, sandbox);
+const api = window.__ide;
+const words = (prefix, count) => Array.from({ length: count }, (_, index) => prefix + index).join(" ");
+const before = words("p", 220);
+const after = words("s", 220);
+const rows = api.diffWordMarks(api.diffRows(`@@ -1 +1 @@\n-${before} old ${after}\n+${before} new ${after}\n`));
+const del = rows.find(row => row.kind === "del");
+const add = rows.find(row => row.kind === "add");
+const slices = row => (row.wordRanges || []).map(([start, end]) => row.text.slice(start, end));
+const identical = api.diffWordMarks(api.diffRows("@@ -1 +1 @@\n-same line here\n+same line here\n"));
+console.log(JSON.stringify({
+  del: slices(del), add: slices(add),
+  delCount: (del.wordRanges || []).length, addCount: (add.wordRanges || []).length,
+  sameDel: identical.find(row => row.kind === "del").wordRanges,
+  sameAdd: identical.find(row => row.kind === "add").wordRanges,
+}));
+"""
+    result = node_script(script, WEB / "js/views/ide.js", WEB / "js/agent-output.js")
+    assert result == {
+        "del": ["old"],
+        "add": ["new"],
+        "delCount": 1,
+        "addCount": 1,
+        "sameDel": [],
+        "sameAdd": [],
+    }
+
+
+def test_ide_tree_index_unindexes_nested_subtrees_and_prunes_selection():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const source = fs.readFileSync(process.argv[1], "utf8");
+const Studio = {
+  store: {
+    get(key, fallback) { return fallback; }, set() {}, remove() {}, removePrefix() {},
+  },
+  ui: { render() {} },
+  views: { register(name, object) { Studio.__view = object; } },
+  h() { return {}; }, $() { return null; }, api() { return Promise.resolve({}); },
+  format: {}, icon() { return {}; },
+  highlight: { scanLine(line) { return { state: null, tokens: [] }; } },
+  markdown: { into() {}, stream() {}, reset() {}, enhance() {} },
+};
+const window = {
+  Studio, addEventListener() {}, requestAnimationFrame(fn) { fn(); return 1; },
+};
+const document = {
+  body: { classList: { add() {}, remove() {}, toggle() {} } },
+  querySelectorAll() { return []; }, querySelector() { return null; },
+  getElementById() { return null; }, addEventListener() {},
+};
+const sandbox = {
+  window, document, console, Studio, Map, Set, Proxy, Promise, WeakMap,
+  setTimeout, clearTimeout, requestAnimationFrame: window.requestAnimationFrame,
+  performance: { now() { return 0; } },
+};
+vm.createContext(sandbox);
+const injected = source.replace(/\}\)\(\);\s*$/, `
+  window.__ide = { ensureWorkspace, findNode, replaceChildren, reindexTree,
+    selectionNodes, pruneTreeSelection };
+})();`);
+vm.runInContext(injected, sandbox);
+const api = window.__ide;
+const base = api.ensureWorkspace("ws");
+base.loaded = true;
+base.treeRoot = [
+  { path: "src", name: "src", type: "dir", loaded: false, children: [
+    { path: "src/sub", name: "sub", type: "dir", loaded: false, children: [
+      { path: "src/sub/deep.py", name: "deep.py", type: "file" },
+    ] },
+    { path: "src/keep.py", name: "keep.py", type: "file" },
+  ] },
+  { path: "main.py", name: "main.py", type: "file" },
+];
+base.treeIndex = null;
+api.reindexTree(base);
+const indexed = ["src/sub/deep.py", "src/keep.py", "main.py"]
+  .every(path => Boolean(api.findNode(base, path)));
+const src = api.findNode(base, "src");
+api.replaceChildren(base, src, [
+  { path: "src/sub", name: "sub", type: "dir", loaded: false, children: [
+    { path: "src/sub/new.py", name: "new.py", type: "file" },
+  ] },
+  { path: "src/keep.py", name: "keep.py", type: "file" },
+]);
+const refreshed = api.findNode(base, "src/sub/deep.py") === null
+  && Boolean(api.findNode(base, "src/sub/new.py"))
+  && Boolean(api.findNode(base, "src/keep.py") && api.findNode(base, "main.py"));
+api.replaceChildren(base, src, [{ path: "src/only.py", name: "only.py", type: "file" }]);
+const removed = api.findNode(base, "src/sub") === null
+  && api.findNode(base, "src/sub/new.py") === null
+  && Boolean(api.findNode(base, "src/only.py"));
+base.selection = new Set(["main.py", "src/sub/new.py", "src/only.py"]);
+base.selectionAnchor = "src/sub/new.py";
+api.pruneTreeSelection(base);
+const pruned = [...base.selection].sort().join(",") === "main.py,src/only.py"
+  && base.selectionAnchor === "";
+base.filterRows = [{ path: "ghost.py", name: "ghost.py", type: "file" }];
+base.selection = new Set(["ghost.py"]);
+const selected = api.selectionNodes(base);
+const filtered = selected.length === 1 && selected[0].path === "ghost.py";
+console.log(JSON.stringify({ indexed, refreshed, removed, pruned, filtered }));
+"""
+    result = node_script(script, WEB / "js/views/ide.js")
+    assert result == {
+        "indexed": True,
+        "refreshed": True,
+        "removed": True,
+        "pruned": True,
+        "filtered": True,
+    }
+
+
+def test_editor_find_literal_and_indent_fast_paths():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: {} }, document: {}, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const editor = sandbox.window.Studio.editor;
+const literal = editor.findMatches("aaaa", "aa", { caseSensitive: true });
+const limited = editor.findMatches("a a a", "a", { caseSensitive: true, limit: 2 });
+const exact = editor.findMatches("a a", "a", { caseSensitive: true, limit: 2 });
+const meta = editor.findMatches("a.b [x] $1", "a.b", { caseSensitive: true });
+const insensitive = editor.findMatches("Alpha alpha", "ALPHA", {});
+const regex = editor.findMatches("a1 b2", "a\\d", { regex: true, caseSensitive: true });
+console.log(JSON.stringify({
+  literal: literal.matches.map(match => [match.start, match.end, match.text]),
+  limited: limited.matches.map(match => match.start), limitedTruncated: limited.truncated,
+  exact: exact.matches.map(match => match.start), exactTruncated: exact.truncated,
+  meta: meta.matches.map(match => [match.start, match.end, match.text]),
+  insensitive: insensitive.matches.map(match => [match.start, match.end]),
+  regex: regex.matches.map(match => match.text),
+  indentSpaces: editor.detectIndent("  a\n\n    b\n  c"),
+  indentTab: editor.detectIndent("\ta\n\tb"),
+  indentNone: editor.detectIndent("a\nb"),
+  empty: editor.findMatches("abc", "", { caseSensitive: true }),
+}));
+"""
+    result = node_script(script, WEB / "js/editor.js")
+    assert result == {
+        "literal": [[0, 2, "aa"], [2, 4, "aa"]],
+        "limited": [0, 2],
+        "limitedTruncated": True,
+        "exact": [0, 2],
+        "exactTruncated": False,
+        "meta": [[0, 3, "a.b"]],
+        "insensitive": [[0, 5], [6, 11]],
+        "regex": ["a1"],
+        "indentSpaces": {"mode": "spaces", "size": 2},
+        "indentTab": {"mode": "tab", "size": 4},
+        "indentNone": None,
+        "empty": {"matches": [], "invalid": False, "truncated": False},
+    }
+
+
+def test_markdown_fast_block_classification_keeps_edge_cases():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const sandbox = { window: { Studio: { copy() {} } }, document: { addEventListener() {} }, console };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const render = sandbox.window.Studio.markdown.render;
+console.log(JSON.stringify({
+  setextSpace: render("Title\n  ==="),
+  setextDash: render("a\n---"),
+  listSpace: render("  - one\n  - two"),
+  nbsp: render("\u00a0- item"),
+  plus: render("+ one\n+ two"),
+  ordered: render("123456789. item"),
+  starEm: render("*em*"),
+  rule: render("---") + render("* * *"),
+  tableish: render("| A | B |\n| x | y |"),
+  quote: render("> hi"),
+}));
+"""
+    result = node_script(script, WEB / "js/markdown.js")
+    assert result == {
+        "setextSpace": "<h1>Title</h1>",
+        "setextDash": "<h2>a</h2>",
+        "listSpace": "<ul><li>one</li><li>two</li></ul>",
+        "nbsp": "<ul><li>item</li></ul>",
+        "plus": "<ul><li>one</li><li>two</li></ul>",
+        "ordered": '<ol start="123456789"><li>item</li></ol>',
+        "starEm": "<p><em>em</em></p>",
+        "rule": "<hr><hr>",
+        "tableish": "<p>| A | B |<br>| x | y |</p>",
+        "quote": "<blockquote><p>hi</p></blockquote>",
+    }
+
+
+def test_flowchart_subgraphs_keep_deduped_members_and_rendered_bounds():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+class Element {
+  constructor(tag) { this.tagName = tag; this.attrs = {}; this.children = []; this.textContent = ""; }
+  setAttribute(key, value) { this.attrs[key] = String(value); }
+  append(...children) { this.children.push(...children); }
+}
+const sandbox = {
+  window: { Studio: {} },
+  document: { createElementNS(namespace, tag) { return new Element(tag); } },
+  console,
+};
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const diagrams = sandbox.window.Studio.diagrams;
+const source = [
+  "flowchart TD",
+  "  subgraph outer[Outer]",
+  "    A --> B",
+  "    A --> B",
+  "    subgraph inner[Inner]",
+  "      C --> D",
+  "    end",
+  "  end",
+  "  E --> A",
+].join("\n");
+const model = diagrams.parse(source);
+const layout = diagrams.layoutFlowchart(model);
+const rendered = diagrams.render(source);
+const boxes = [];
+function visit(element) {
+  if (element && element.attrs && element.attrs["data-diagram-kind"] === "subgraph") boxes.push(element);
+  for (const child of (element && element.children) || []) visit(child);
+}
+visit(rendered);
+const members = Object.fromEntries(model.subgraphs.map(group => [group.id, group.nodeIds]));
+const bounds = Object.fromEntries(boxes.map(box => {
+  const rect = box.children[0].attrs;
+  const x = Number(rect.x), y = Number(rect.y);
+  return [box.attrs["data-diagram-id"],
+    [x, y, x + Number(rect.width), y + Number(rect.height)]];
+}));
+function expected(group) {
+  const nodes = group.nodeIds.map(id => layout.byId.get(id));
+  return [Math.min(...nodes.map(node => node.x)) - 16,
+    Math.min(...nodes.map(node => node.y)) - 24,
+    Math.max(...nodes.map(node => node.x + node.width)) + 16,
+    Math.max(...nodes.map(node => node.y + node.height)) + 16];
+}
+console.log(JSON.stringify({
+  subgraphs: model.subgraphs.map(group => [group.id, group.label, group.nodeIds]),
+  nodeGroups: [...model.nodes.values()].map(node => [node.id, node.subgraph]),
+  boxes: boxes.map(box => box.attrs["data-diagram-id"]),
+  boundsMatch: model.subgraphs.every(group =>
+    JSON.stringify(bounds[group.id]) === JSON.stringify(expected(group))),
+}));
+"""
+    result = node_script(script, WEB / "js/diagrams.js")
+    assert result["subgraphs"] == [
+        ["outer", "Outer", ["A", "B"]],
+        ["inner", "Inner", ["C", "D"]],
+    ]
+    assert result["nodeGroups"] == [
+        ["A", "outer"], ["B", "outer"], ["C", "inner"], ["D", "inner"], ["E", ""],
+    ]
+    assert result["boxes"] == ["outer", "inner"]
+    assert result["boundsMatch"] is True

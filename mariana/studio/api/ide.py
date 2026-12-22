@@ -14,7 +14,8 @@ from urllib.parse import quote
 from ..browser import MAX_URL_CHARS
 from ..documents import MAX_DOCUMENT_BYTES
 from ..errors import BadRequestError
-from ..http import EventStream, Response, Router, accepted, created, guarded_stream
+from ..http import (HARD_BODY_LIMIT, EventStream, Response, Router, accepted, created,
+                    guarded_stream)
 from ..ide import MAX_FILE_BYTES, MAX_READ_LINES
 from ..validation import choice, flag, number, text
 
@@ -163,14 +164,16 @@ def read_skill(app, request):
 @router.post("/api/ide/workspaces/{id}/skills")
 def create_skill(app, request):
     """Create a workspace or user skill from the skills editor."""
-    return created({"skill": app.ide.create_skill(request.params["id"], request.json)})
+    return created({"skill": app.ide.create_skill(
+        request.params["id"], request.large_json(HARD_BODY_LIMIT))})
 
 
 @router.put("/api/ide/workspaces/{id}/skills/{name}")
 def update_skill(app, request):
     """Replace a skill's display fields and instructions."""
     return {"skill": app.ide.update_skill(
-        request.params["id"], request.params["name"], request.json)}
+        request.params["id"], request.params["name"],
+        request.large_json(HARD_BODY_LIMIT))}
 
 
 @router.delete("/api/ide/workspaces/{id}/skills/{name}")
@@ -267,6 +270,12 @@ def read_voice(app, request):
 def transcribe_voice(app, request):
     """Start a background transcription of one short microphone recording."""
     return accepted(app.voice.transcribe(request.large_json(12_000_000)))
+
+
+@router.post("/api/ide/voice/install")
+def install_voice(app, request):
+    """Start the background install job for the local speech-to-text group."""
+    return accepted(app.dependencies.install(["voice"]))
 
 
 @router.post("/api/ide/workspaces/{id}/terminal")

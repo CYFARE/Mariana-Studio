@@ -211,9 +211,10 @@ Both options work with resume and do not change the checkpoint format.
 
 Mariana Studio exposes the same controls under **Advanced settings** when NCM is
 selected. Smart options recommend compile and FlexAttention on compatible CUDA
-systems, while tokenizer-only modes suppress generator-only flags. The chat view's
-**NCM inference options** exposes guidance scheduling, top-k, early exit, byte
-refinement, and MBR candidates; ordinary DRV chat is unaffected.
+systems, while tokenizer-only modes suppress generator-only flags. The model
+gateway and OpenAI-compatible API accept the NCM inference options (guidance
+scheduling, top-k, early exit, byte refinement, and MBR candidates); ordinary
+DRV generation is unaffected.
 
 ### Few-run training
 

@@ -18,6 +18,9 @@
   const MAX_SEED_ENTRIES = 180;
   const MAX_FLOW_EDGES = 28;
   const MAX_LABEL_CACHE = 320;
+  const LABEL_GRID_CELL = 128;
+  const ALWAYS_LABEL_KINDS = new Set(["root", "task", "leader", "agent", "result", "conflict"]);
+  const ZOOM_LABEL_KINDS = new Set(["tool", "verify", "thought", "step", "plan", "memory"]);
   const DELTA_EVENTS = new Set(["assistant_delta", "reasoning_delta", "swarm_agent_delta"]);
   const VISUAL_EVENTS = new Set([
     "run_started", "user_message", "assistant_start", "reasoning_delta",
@@ -1428,6 +1431,8 @@
       edgePoint: { x: 0, y: 0, scale: 0, depth: 0 },
       labelBoxes: [], labelBoxPool: [], labelBoxUsed: 0,
       labelBuckets: [[], [], [], []], activeFlows: [],
+      labelGrid: new Map(), labelGridBuckets: [], labelQuerySeq: 0,
+      filterVersion: 0, statsCache: null, statsData: null,
       bgGlow: null, bgGlowKey: "", countNodes: -1, countEdges: -1, ariaKey: "",
       deltaQueue: new Map(), deltaTimer: 0, dust: [],
     };
@@ -1534,6 +1539,14 @@
       const source = model.nodes.get(edge.source);
       const target = model.nodes.get(edge.target);
       return Boolean(source && target && nodeVisible(source) && nodeVisible(target));
+    }
+
+    function geometryVisible(geometry) {
+      if (!geometry) return false;
+      const edge = geometry.edge;
+      if (edge.kind === "synergy" && state.disabledFilters.has("synergy")) return false;
+      return Boolean(geometry.source && geometry.target
+        && geometry.source.visible && geometry.target.visible);
     }
 
     /* Rounded rectangles are drawn with quadratic curves only, so every test
@@ -1703,6 +1716,13 @@
     }
 
     function stats() {
+      const cached = state.statsCache;
+      if (cached && cached.updated === model.updated
+          && cached.filterVersion === state.filterVersion
+          && cached.queryMatches === state.queryMatches
+          && cached.query === state.query) {
+        return cached.data;
+      }
       const counts = { run: 0, agent: 0, thought: 0, tool: 0, file: 0, verify: 0, other: 0 };
       let running = 0;
       let visible = 0;
@@ -1719,11 +1739,14 @@
       for (const edge of model.edges.values()) {
         edgeCounts[edge.kind] = (edgeCounts[edge.kind] || 0) + 1;
       }
-      return {
+      const data = {
         nodes: model.nodes.size, edges: model.edges.size, visible, running,
         counts, edgeCounts, filters, disabled: [...state.disabledFilters],
         query: state.query, matches: state.queryMatches.length,
       };
+      state.statsCache = { updated: model.updated, filterVersion: state.filterVersion,
+        queryMatches: state.queryMatches, query: state.query, data };
+      return data;
     }
 
     function resize() {
@@ -1991,7 +2014,7 @@
         node.vx *= damping;
         node.vy *= damping;
         node.vz *= damping;
-        const speed = Math.hypot(node.vx, node.vy, node.vz);
+        const speed = Math.sqrt(node.vx * node.vx + node.vy * node.vy + node.vz * node.vz);
         if (speed > 170) {
           const scale = 170 / speed;
           node.vx *= scale; node.vy *= scale; node.vz *= scale;
@@ -2000,7 +2023,7 @@
         node.x += node.vx * step;
         node.y += node.vy * step;
         node.z += node.vz * step;
-        const radius = Math.hypot(node.x, node.y, node.z);
+        const radius = Math.sqrt(node.x * node.x + node.y * node.y + node.z * node.z);
         if (radius > maxRadius) {
           const scale = maxRadius / radius;
           node.x *= scale; node.y *= scale; node.z *= scale;
@@ -2034,6 +2057,8 @@
         }
         projectInto(node.x, node.y, node.z, point);
         point.node = node;
+        point.visible = !state.disabledFilters.has(filterGroup(node));
+        point.pinned = state.pinned.has(node.id);
         point.radius = nodeRadius(node, point);
         points.push(point);
       }
@@ -2094,8 +2119,8 @@
                 const nx = distance > 0.01 ? dx / distance : 1;
                 const ny = distance > 0.01 ? dy / distance : 0;
                 const gap = minimum - distance;
-                const aPinned = state.pinned.has(a.node.id);
-                const bPinned = state.pinned.has(b.node.id);
+                const aPinned = a.pinned;
+                const bPinned = b.pinned;
                 if (aPinned && bPinned) continue;
                 if (aPinned) {
                   pushByScreen(b.node, nx * gap, ny * gap, b.scale);
@@ -2290,11 +2315,9 @@
     function shouldLabel(node, point, selected) {
       if (selected) return true;
       if (state.queryIds.has(node.id)) return true;
-      if (["root", "task", "leader", "agent", "result", "conflict"].includes(node.kind)) return true;
+      if (ALWAYS_LABEL_KINDS.has(node.kind)) return true;
       if (node.kind === "file" && node.weight >= 3) return true;
-      if (["tool", "verify", "thought", "step", "plan", "memory"].includes(node.kind)) {
-        return state.zoom > 1.15;
-      }
+      if (ZOOM_LABEL_KINDS.has(node.kind)) return state.zoom > 1.15;
       return state.zoom > 1.3;
     }
 
@@ -2332,18 +2355,42 @@
         y = above;
       }
       let box = state.labelBoxPool[state.labelBoxUsed];
-      if (!box) box = state.labelBoxPool[state.labelBoxUsed] = { left: 0, right: 0, top: 0, bottom: 0 };
+      if (!box) {
+        box = state.labelBoxPool[state.labelBoxUsed] = {
+          left: 0, right: 0, top: 0, bottom: 0, seen: 0,
+        };
+      }
       box.left = x - half - 6; box.right = x + half + 6;
       box.top = (below ? y : y - size) - 4; box.bottom = (below ? y + size : y) + 5;
+      const leftCell = Math.floor(box.left / LABEL_GRID_CELL);
+      const rightCell = Math.floor(box.right / LABEL_GRID_CELL);
+      const topCell = Math.floor(box.top / LABEL_GRID_CELL);
+      const bottomCell = Math.floor(box.bottom / LABEL_GRID_CELL);
+      const grid = state.labelGrid;
       if (!chosen) {
-        for (let index = 0; index < boxes.length; index += 1) {
-          const other = boxes[index];
-          if (!(box.right < other.left || box.left > other.right
-              || box.bottom < other.top || box.top > other.bottom)) return;
+        const query = ++state.labelQuerySeq;
+        for (let gy = topCell; gy <= bottomCell; gy += 1) {
+          for (let gx = leftCell; gx <= rightCell; gx += 1) {
+            const bucket = grid.get((gx + 32768) * 65536 + (gy + 32768));
+            if (!bucket) continue;
+            for (let index = 0; index < bucket.length; index += 1) {
+              const other = bucket[index];
+              if (other.seen === query) continue;
+              other.seen = query;
+              if (!(box.right < other.left || box.left > other.right
+                  || box.bottom < other.top || box.top > other.bottom)) return;
+            }
+          }
         }
       }
       state.labelBoxUsed += 1;
       boxes.push(box);
+      const pool = state.labelGridBuckets;
+      for (let gy = topCell; gy <= bottomCell; gy += 1) {
+        for (let gx = leftCell; gx <= rightCell; gx += 1) {
+          spatialBucket(grid, pool, (gx + 32768) * 65536 + (gy + 32768)).push(box);
+        }
+      }
       const alpha = selected || matched ? 1 : Math.min(1, 0.55 + point.scale * 0.55) * appear;
       const widthPx = box.right - box.left;
       const heightPx = box.bottom - box.top;
@@ -2410,7 +2457,7 @@
       const lateral = bend * (edge.kind === "synergy" ? 0.7 : 0.45);
       let px = -dz;
       let pz = dx;
-      const planar = Math.hypot(px, pz);
+      const planar = Math.sqrt(px * px + pz * pz);
       if (planar < 0.001) {
         px = 1;
         pz = 0;
@@ -2428,6 +2475,10 @@
       let samples = existing && existing.samples && existing.samples.length === steps + 1
         ? existing.samples : new Array(steps + 1);
       let depth = 0;
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minY = Infinity;
+      let maxY = -Infinity;
       for (let index = 0; index <= steps; index += 1) {
         const t = index / steps;
         const inverse = 1 - t;
@@ -2437,6 +2488,10 @@
         let point = samples[index];
         if (!point) { point = samples[index] = { x: 0, y: 0, scale: 0, depth: 0 }; }
         projectInto(x, y, z, point);
+        if (point.x < minX) minX = point.x;
+        if (point.x > maxX) maxX = point.x;
+        if (point.y < minY) minY = point.y;
+        if (point.y > maxY) maxY = point.y;
         depth += point.depth;
       }
       const geometry = existing || {};
@@ -2448,6 +2503,11 @@
       geometry.mid = samples[Math.floor(samples.length / 2)];
       geometry.depth = depth / samples.length;
       geometry.fade = Math.min(1, (source.scale + target.scale) * 0.55);
+      const bounds = geometry.bounds || (geometry.bounds = { left: 0, top: 0, right: 0, bottom: 0 });
+      bounds.left = minX;
+      bounds.right = maxX;
+      bounds.top = minY;
+      bounds.bottom = maxY;
       return geometry;
     }
 
@@ -2495,7 +2555,7 @@
     function flowActive(geometry, now) {
       if (state.paused || reduceMotion) return false;
       const edge = geometry.edge;
-      if (!edgeVisible(edge)) return false;
+      if (!geometryVisible(geometry)) return false;
       if (geometry.source.node.status === "running"
           || geometry.target.node.status === "running") return true;
       if (now - edge.pulseAt < 2400) return true;
@@ -2596,11 +2656,11 @@
       const near = sampleInto(geometry, 0.9, state.arrowPoint);
       let dx = target.x - near.x;
       let dy = target.y - near.y;
-      let length = Math.hypot(dx, dy);
+      let length = Math.sqrt(dx * dx + dy * dy);
       if (length < 0.01) {
         dx = target.x - geometry.source.x;
         dy = target.y - geometry.source.y;
-        length = Math.hypot(dx, dy) || 1;
+        length = Math.sqrt(dx * dx + dy * dy) || 1;
       }
       const ux = dx / length;
       const uy = dy / length;
@@ -2750,26 +2810,24 @@
     function drawClusters(now, colors, focusActive) {
       const groups = new Map();
       for (const edge of state.edgesCache) {
-        if (edge.kind !== "member" || !edgeVisible(edge)) continue;
-        let group = groups.get(edge.source);
+        if (edge.kind !== "member") continue;
+        const sourcePoint = state.pointsById.get(edge.source);
+        const targetPoint = state.pointsById.get(edge.target);
+        if (!sourcePoint || !targetPoint || !sourcePoint.visible || !targetPoint.visible) continue;
+        let group = groups.get(sourcePoint);
         if (!group) {
           group = [];
-          groups.set(edge.source, group);
+          groups.set(sourcePoint, group);
         }
-        group.push(edge.target);
+        group.push(targetPoint);
       }
       if (!groups.size) return;
       context.strokeStyle = colors.leader || colors.accent;
       context.lineWidth = 1;
       context.setLineDash(DASH_PATTERN);
-      for (const [leaderId, members] of groups) {
-        const points = [];
-        const leaderPoint = state.pointsById.get(leaderId);
-        if (leaderPoint && nodeVisible(leaderPoint.node)) points.push(leaderPoint);
-        for (const id of members) {
-          const point = state.pointsById.get(id);
-          if (point && nodeVisible(point.node)) points.push(point);
-        }
+      for (const [leaderPoint, members] of groups) {
+        const points = [leaderPoint];
+        for (const point of members) points.push(point);
         if (points.length < 2) continue;
         let cx = 0;
         let cy = 0;
@@ -2781,7 +2839,9 @@
         cy /= points.length;
         let radius = 0;
         for (const point of points) {
-          radius = Math.max(radius, Math.hypot(point.x - cx, point.y - cy) + point.radius + 10);
+          const dx = point.x - cx;
+          const dy = point.y - cy;
+          radius = Math.max(radius, Math.sqrt(dx * dx + dy * dy) + point.radius + 10);
         }
         if (radius < 34 || radius > 620) continue;
         let focused = !focusActive;
@@ -2815,7 +2875,7 @@
       const edgeWidth = Math.max(0.8, Math.min(1.8, state.metrics.spacing * 1.6));
       for (const geometry of state.edgePaths) {
         const edge = geometry.edge;
-        if (!edgeVisible(edge)) continue;
+        if (!geometryVisible(geometry)) continue;
         const { source, samples } = geometry;
         const edgeSelected = edge.id === state.selectedEdge;
         const edgeHovered = edge.id === state.hoverEdge;
@@ -2894,7 +2954,7 @@
       }
       if (state.selectedEdge && !state.paused && !reduceMotion) {
         const selectedPath = state.geometryById.get(state.selectedEdge);
-        if (selectedPath && edgeVisible(selectedPath.edge) && !activeFlows.includes(selectedPath)) {
+        if (selectedPath && geometryVisible(selectedPath) && !activeFlows.includes(selectedPath)) {
           drawFlow(selectedPath, now);
         }
       }
@@ -2906,7 +2966,7 @@
       const searching = Boolean(state.query);
       for (const point of state.projected) {
         const node = point.node;
-        if (!nodeVisible(node)) continue;
+        if (!point.visible) continue;
         const selected = node.id === state.selected;
         const hovered = node.id === state.hover;
         const matched = searching && state.queryIds.has(node.id);
@@ -3074,11 +3134,12 @@
       const labelBoxes = state.labelBoxes;
       labelBoxes.length = 0;
       state.labelBoxUsed = 0;
+      state.labelGrid.clear();
       const buckets = state.labelBuckets;
       for (const bucket of buckets) bucket.length = 0;
       for (const point of state.projected) {
         const node = point.node;
-        if (!nodeVisible(node)) continue;
+        if (!point.visible) continue;
         const id = node.id;
         if (id === state.selected || id === state.hover || state.queryIds.has(id)) {
           buckets[0].push(point);
@@ -3141,7 +3202,7 @@
       for (const geometry of state.edgePaths) {
         const id = geometry.edge.id;
         if (id !== state.selectedEdge && id !== state.hoverEdge) continue;
-        if (!edgeVisible(geometry.edge)) continue;
+        if (!geometryVisible(geometry)) continue;
         drawEdgeLabel(geometry, colors);
       }
     }
@@ -3177,13 +3238,13 @@
       context.lineWidth = 0.8;
       context.beginPath();
       for (const geometry of state.edgePaths) {
-        if (!edgeVisible(geometry.edge)) continue;
+        if (!geometryVisible(geometry)) continue;
         context.moveTo(mapX(geometry.source.x), mapY(geometry.source.y));
         context.lineTo(mapX(geometry.target.x), mapY(geometry.target.y));
       }
       context.stroke();
       for (const point of state.projected) {
-        if (!nodeVisible(point.node)) continue;
+        if (!point.visible) continue;
         const px = mapX(point.x);
         const py = mapY(point.y);
         const active = point.node.id === state.selected || point.node.id === state.hover
@@ -3285,20 +3346,28 @@
     function hitTest(x, y) {
       for (let index = state.projected.length - 1; index >= 0; index -= 1) {
         const point = state.projected[index];
-        if (!nodeVisible(point.node)) continue;
+        if (!point.visible) continue;
         const reach = Math.max(11, point.radius + 7);
-        if (Math.hypot(point.x - x, point.y - y) <= reach) return point.node;
+        const dx = point.x - x;
+        const dy = point.y - y;
+        if (dx * dx + dy * dy <= reach * reach) return point.node;
       }
       return null;
     }
 
-    function distanceToSegment(px, py, ax, ay, bx, by) {
+    function distanceToSegmentSquared(px, py, ax, ay, bx, by) {
       const dx = bx - ax;
       const dy = by - ay;
+      const offsetX = px - ax;
+      const offsetY = py - ay;
       const length2 = dx * dx + dy * dy;
-      if (!length2) return Math.hypot(px - ax, py - ay);
-      const t = clamp(((px - ax) * dx + (py - ay) * dy) / length2, 0, 1);
-      return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+      if (!length2) return offsetX * offsetX + offsetY * offsetY;
+      let t = (offsetX * dx + offsetY * dy) / length2;
+      if (t < 0) t = 0;
+      else if (t > 1) t = 1;
+      const cx = offsetX - t * dx;
+      const cy = offsetY - t * dy;
+      return cx * cx + cy * cy;
     }
 
     /* Links are cached 3D arcs; walking their projected samples keeps picking
@@ -3307,15 +3376,19 @@
     function hitTestEdge(x, y) {
       const reach = Math.max(7, Math.min(13, 8 * state.metrics.spacing));
       let best = null;
-      let bestDistance = reach;
+      let bestDistance = reach * reach;
       for (let index = state.edgePaths.length - 1; index >= 0; index -= 1) {
         const geometry = state.edgePaths[index];
-        if (!edgeVisible(geometry.edge)) continue;
+        if (!geometryVisible(geometry)) continue;
+        const bounds = geometry.bounds;
+        if (bounds && (x < bounds.left - reach || x > bounds.right + reach
+            || y < bounds.top - reach || y > bounds.bottom + reach)) continue;
         const samples = geometry.samples;
         for (let step = 1; step < samples.length; step += 1) {
           const previous = samples[step - 1];
           const point = samples[step];
-          const distance = distanceToSegment(x, y, previous.x, previous.y, point.x, point.y);
+          const distance = distanceToSegmentSquared(x, y, previous.x, previous.y,
+            point.x, point.y);
           if (distance < bestDistance) {
             best = geometry.edge;
             bestDistance = distance;
@@ -3501,11 +3574,8 @@
       }
       const data = stats();
       const filterKey = data.disabled.slice().sort().join(",");
-      const statsKey = `${data.nodes}:${data.edges}:${data.running}:${filterKey}:`
-        + `${data.counts.run},${data.counts.agent},${data.counts.thought},${data.counts.tool},`
-        + `${data.counts.file},${data.counts.verify},${data.counts.other}:${data.query}:${data.matches}`;
-      if (statsKey !== state.statsKey) {
-        state.statsKey = statsKey;
+      if (data !== state.statsData) {
+        state.statsData = data;
         if (typeof options.onStats === "function") {
           try {
             options.onStats(data);
@@ -3716,6 +3786,7 @@
       if (!group) return;
       if (visible) state.disabledFilters.delete(group);
       else state.disabledFilters.add(group);
+      state.filterVersion += 1;
       if (state.query) refreshQuery(true);
       state.statsKey = "";
       updateChrome();
@@ -3779,6 +3850,16 @@
       state.frame = window.requestAnimationFrame(tick);
       if (state.width < 8 || state.height < 8) return;
       if (reduceMotion && state.settled && !state.dirty && !state.dragging) return;
+      /* A paused, motionless graph draws nothing until interaction or a camera
+         tween requests a frame; skip the metrics/camera work entirely. */
+      if (state.paused && !state.dirty && !state.dragging && !state.cameraTween
+          && !state.spinYaw && !state.spinPitch
+          && state.zoom === state.zoomGoal
+          && state.panX === state.panGoalX && state.panY === state.panGoalY) {
+        /* Keep the clock current so unpausing does not take one huge step. */
+        state.last = now;
+        return;
+      }
       const seconds = Math.min(0.09, Math.max(0, (now - state.last) / 1000));
       state.last = now;
       refreshMetrics();

@@ -121,6 +121,7 @@
       subgraphs: [],
     };
     const stack = [];
+    const groupMembers = new Map();
     for (let index = headerIndex + 1; index < rawLines.length; index += 1) {
       const lineNo = index + 1;
       const line = rawLines[index].trim();
@@ -133,6 +134,7 @@
         const label = cleanLabel((labelMatch && (labelMatch[1] || labelMatch[2] || labelMatch[3])) || id);
         const group = { id, label, line: lineNo, line_end: lineNo, nodeIds: [] };
         model.subgraphs.push(group);
+        groupMembers.set(group, new Set());
         stack.push(group);
         continue;
       }
@@ -144,12 +146,19 @@
       if (/^(?:classDef|class\b|style\b|linkStyle\b|click\b|direction\b)/i.test(line)) continue;
       const pieces = splitEdges(line);
       const current = stack.length ? stack[stack.length - 1] : null;
+      const members = current ? groupMembers.get(current) : null;
       let previous = parseNodeToken(pieces[0].text, model, lineNo, current && current.id);
-      if (previous && current && !current.nodeIds.includes(previous)) current.nodeIds.push(previous);
+      if (previous && members && !members.has(previous)) {
+        members.add(previous);
+        current.nodeIds.push(previous);
+      }
       for (let index2 = 1; index2 < pieces.length; index2 += 1) {
         const piece = pieces[index2];
         const next = parseNodeToken(piece.text, model, lineNo, current && current.id);
-        if (next && current && !current.nodeIds.includes(next)) current.nodeIds.push(next);
+        if (next && members && !members.has(next)) {
+          members.add(next);
+          current.nodeIds.push(next);
+        }
         if (previous && next) {
           model.edges.push({
             from: previous, to: next, label: cleanLabel(piece.label),
@@ -537,9 +546,33 @@
   function renderFlowchart(layout) {
     const label = layout.nodes.map(node => node.label).join(", ").slice(0, 160);
     const { element, marker } = baseSvg(layout, `Flowchart: ${label}`);
+    const byId = layout.byId || new Map(layout.nodes.map(node => [node.id, node]));
+    const bySubgraph = new Map();
+    for (const node of layout.nodes) {
+      if (!node.subgraph) continue;
+      let list = bySubgraph.get(node.subgraph);
+      if (!list) {
+        list = [];
+        bySubgraph.set(node.subgraph, list);
+      }
+      list.push(node);
+    }
     for (const group of layout.subgraphs || []) {
-      const members = layout.nodes.filter(node =>
-        (group.nodeIds || []).includes(node.id) || node.subgraph === group.id);
+      const seen = new Set();
+      const members = [];
+      for (const id of group.nodeIds || []) {
+        if (seen.has(id)) continue;
+        const node = byId.get(id);
+        if (node) {
+          seen.add(id);
+          members.push(node);
+        }
+      }
+      for (const node of bySubgraph.get(group.id) || []) {
+        if (seen.has(node.id)) continue;
+        seen.add(node.id);
+        members.push(node);
+      }
       if (!members.length) continue;
       const x0 = Math.min(...members.map(node => node.x)) - 16;
       const y0 = Math.min(...members.map(node => node.y)) - 24;

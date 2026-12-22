@@ -235,6 +235,16 @@ def test_language_detection_covers_popular_extensions_and_filenames():
     assert ide_module._language(Path("notes.unknown")) == "UNKNOWN"
 
 
+def test_language_names_cover_dotfiles_paths_and_unknown_suffixes():
+    assert ide_module._language_name(".env") == "Config"
+    assert ide_module._language_name(".env.local") == "LOCAL"
+    assert ide_module._language_name("..hidden") == "Text"
+    assert ide_module._language_name("trailing.") == "Text"
+    assert ide_module._language_name("") == "Text"
+    assert ide_module._language_name("src/component.TSX") == "TypeScript"
+    assert ide_module._language_name("archive.tar.gz") == "GZ"
+
+
 def test_first_hunk_line_points_at_the_first_added_line():
     diff = "@@ -1,3 +1,4 @@\n a\n b\n+new\n c\n"
     assert ide_module._first_hunk_line(diff) == 3
@@ -528,6 +538,50 @@ def test_a_long_skill_is_read_in_pages(service):
     assert result["ok"] is True
     assert result["output"]["start"] == first["next_start"]
     assert result["output"]["content"] == second["content"]
+
+
+def test_skill_companion_read_falls_back_for_invalid_max_chars(service):
+    workspace = make_workspace(service)
+    created = service.create_skill(workspace["id"], {
+        "name": "Guide skill", "description": "Has a reference",
+        "instructions": "Follow the guide.",
+    })
+    references = (service.workspace_path(workspace["id"]) / ".agents" / "skills"
+                  / created["id"] / "references")
+    references.mkdir(parents=True)
+    (references / "guide.md").write_text("Step one.\n", encoding="utf-8")
+
+    for value in (float("inf"), {"bad": 1}, "not-a-number"):
+        page = service.read_skill(
+            workspace["id"], created["id"], file="references/guide.md",
+            max_chars=value)
+        assert "Step one." in page["content"]
+
+
+def test_a_large_skill_is_listed_created_edited_and_paged(service):
+    workspace = make_workspace(service)
+    body = "\n".join(f"Step {index}: keep this line." for index in range(2500))
+    assert len(body.encode("utf-8")) > ide_module.MAX_SKILL_PAGE_CHARS
+    created = service.create_skill(workspace["id"], {
+        "name": "Large skill", "description": "A skill over the old byte cap",
+        "instructions": body,
+    })
+    assert created["id"] == "large-skill"
+    assert any(item["id"] == "large-skill" for item in service.list_skills(workspace["id"]))
+    fetched = service.read_skill(workspace["id"], "large-skill", include_instructions=True)
+    assert fetched["instructions"] == body
+    first = service.read_skill(workspace["id"], "large-skill")
+    assert first["truncated"] is True and first["total_chars"] > len(body)
+    last = service.read_skill(workspace["id"], "large-skill",
+                              start=first["total_chars"] - 500, max_chars=1000)
+    assert last["truncated"] is False and last["end"] == last["total_chars"]
+    updated = body + "\nFinal added step."
+    service.update_skill(workspace["id"], "large-skill", {
+        "name": fetched["name"], "description": fetched["description"],
+        "instructions": updated,
+    })
+    assert service.read_skill(
+        workspace["id"], "large-skill", include_instructions=True)["instructions"] == updated
 
 
 def test_successful_edits_report_diagnostics_without_a_separate_tool_call(service):
@@ -829,6 +883,29 @@ def test_lazy_tree_range_reads_and_name_lookup(service):
     assert [item["path"] for item in found["files"]] == ["src/components/button.py"]
     assert "src" in {item["path"] for item in service.find_files(workspace["id"], "", 50)["folders"]}
     assert "src" in {item["path"] for item in service.find_files(workspace["id"], "src", 50)["folders"]}
+
+
+def test_lazy_tree_visibility_probe_skips_ignored_and_excluded_entries(service):
+    workspace = make_workspace(service)
+    root = service.workspace_path(workspace["id"])
+    (root / "only_ignored").mkdir()
+    (root / "only_ignored" / ".draft.tmp").write_text("draft\n", encoding="utf-8")
+    (root / "only_ignored" / "node_modules").mkdir()
+    (root / "only_ignored" / "node_modules" / "package.js").write_text(
+        "export {};\n", encoding="utf-8")
+    (root / "hidden").mkdir()
+    (root / "hidden" / "secret.py").write_text("x = 1\n", encoding="utf-8")
+    (root / "visible").mkdir()
+    (root / "visible" / "app.py").write_text("x = 1\n", encoding="utf-8")
+    service.update_settings(workspace["id"], {"excluded": ["hidden"]})
+
+    tree = service.tree(workspace["id"], depth=1)
+    nodes = {node["path"]: node for node in tree["children"]}
+    assert nodes["only_ignored"]["has_children"] is False
+    assert nodes["only_ignored"]["loaded"] is True
+    assert "hidden" not in nodes
+    assert nodes["visible"]["has_children"] is True
+    assert nodes["visible"]["loaded"] is False
 
 
 def test_file_index_expires_so_external_changes_appear(service, monkeypatch):
@@ -5170,6 +5247,40 @@ def test_older_image_turns_become_text_in_the_model_history(service):
     assert history[2]["content"][1] == image
 
 
+def test_agent_swarm_skips_the_leader_for_explicit_read_only_tasks(service):
+    class ReadOnlyTeamGateway(ScriptedGateway):
+        def stream(self, config, cancelled=None):
+            self.calls.append(copy.deepcopy(config))
+            system = config["messages"][0]["content"]
+            assert "Plan a focused team" not in system, (
+                "explicit read-only tasks must not wait for a leader round-trip")
+            if "You are one member of the swarm" in system:
+                reply = '{"final": "member finding"}'
+            elif "You are reviewing" in system:
+                reply = json.dumps({"review": {"target": "code", "score": 4,
+                                                "issues": [], "suggestions": [],
+                                                "summary": "ok"}})
+            elif "Decide whether another revision" in system:
+                reply = json.dumps({"continue": False, "reason": "good"})
+            elif "Synthesise the members' work" in system:
+                reply = json.dumps({"final": "merged finding", "summary": "done"})
+            else:
+                reply = '{"final": "done"}'
+            yield {"type": "delta", "text": reply}
+            yield {"type": "done", "reply": reply, "usage": {}}
+
+    workspace = make_workspace(service, "read-team")
+    service.gateway = ReadOnlyTeamGateway([])
+    run = IdeRun("ide-run-read-team", "session-read-team", workspace["id"], "read")
+    result = service._run_swarm(
+        run, workspace["id"], {"mode": "ask"},
+        {"tasks": [{"task": "Read main.py", "label": "Code"},
+                   {"task": "Check the docs", "label": "Docs"}],
+         "strategy": "map_reduce", "rounds": 0}, "call-read-team")
+    assert result["ok"] is True and len(result["agents"]) == 2
+    assert result["output"] == "merged finding"
+
+
 def test_agent_swarm_delegates_to_one_worker(service):
     class DelegateGateway(ScriptedGateway):
         def stream(self, config, cancelled=None):
@@ -6313,6 +6424,32 @@ def test_instruction_files_are_cached_until_their_stat_changes(service, monkeypa
     assert len(opened) == before + 1
 
 
+def test_map_and_watch_skip_root_runtime_directories(service):
+    workspace = make_workspace(service)
+    root = service.workspace_path(workspace["id"])
+    (root / "src" / "models").mkdir(parents=True)
+    (root / "src" / "app.py").write_text("print(1)\n", encoding="utf-8")
+    (root / "src" / "models" / "model.py").write_text(
+        "value = 1\n", encoding="utf-8")
+    runtime = ("agent-workspace", "trained-model", "models", "datasets",
+               "exports", "backups")
+    for name in runtime:
+        (root / name).mkdir()
+        (root / name / "private.txt").write_text("runtime\n", encoding="utf-8")
+
+    service._drop_workspace_caches(workspace["id"])
+    listing = service._map(root, workspace_id=workspace["id"])
+    assert "src/app.py" in listing and "src/models/model.py" in listing
+    for name in runtime:
+        assert f"{name}/private.txt" not in listing
+
+    snapshot, truncated = service._watch_scan(root)
+    assert truncated is False
+    assert "src/app.py" in snapshot and "src/models/model.py" in snapshot
+    for name in runtime:
+        assert f"{name}/private.txt" not in snapshot
+
+
 def test_watch_scan_tracks_folders_and_skips_symlinks(tmp_path):
     if os.name == "nt":
         pytest.skip("creating symlinks needs extra privileges on Windows")
@@ -6542,7 +6679,7 @@ def test_ide_agent_mode_is_per_tab_and_sent_with_each_run():
 def test_mode_for_ignores_global_state_and_activate_view_updates_it():
     mode_body = ide_js_block("function modeFor(project)", "function rememberTabMode")
     assert "state.mode" not in mode_body
-    assert 'return MODES.includes(value) ? value : "edit";' in mode_body
+    assert 'return MODES.includes(value) ? value : DEFAULT_MODE;' in mode_body
     activate = ide_js_block("async function activateView(viewId)", "function renderProjects")
     assert "state.mode = modeFor(view)" in activate
 

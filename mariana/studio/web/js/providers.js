@@ -75,11 +75,14 @@
       ["chat_completions", "Chat completions"],
       ["interleaved_reasoning", "Interleaved reasoning"],
       ["max_tokens_parameter", "max_tokens parameter"],
+      ["transcription", "Audio transcription (/audio/transcriptions)"],
+      ["audio_input", "Audio input in chat"],
     ];
     const CAPABILITY_DEFAULTS = {
       tools: true, images: true, parallel_tool_calls: false,
       prompt_cache_key: true, chat_completions: true,
       interleaved_reasoning: false, max_tokens_parameter: true,
+      transcription: false, audio_input: false,
     };
 
     const provider = h("select", { "aria-label": "Provider" },

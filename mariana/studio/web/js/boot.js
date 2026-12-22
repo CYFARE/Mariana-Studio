@@ -59,9 +59,6 @@
 
   async function start() {
     for (const [id, name] of Object.entries({
-      "chat-more": "more", "chat-settings": "settings", "chat-settings-close": "x",
-      "chat-provider": "globe", "chat-conversations": "sidebar",
-      "chat-list-close": "x",
       "agents-undo": "undo", "agents-redo": "redo", "agents-more": "more", "agents-add-ability": "plus",
       "agents-provider": "globe", "agents-pane-menu": "layout", "agents-toggle-details": "table",
       "agents-add-node": "plus", "agents-find-toggle": "search", "agents-pan-mode": "hand", "agents-run-menu": "chevron-down",

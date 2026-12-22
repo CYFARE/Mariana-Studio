@@ -30,6 +30,14 @@
     return ESCAPE_TEST.test(text) ? text.replace(ESCAPE_ALL, character => ESCAPES[character]) : text;
   }
 
+  function escapeLines(lines) {
+    const escaped = new Array(lines.length);
+    for (let index = 0; index < lines.length; index += 1) {
+      escaped[index] = escapeHtml(lines[index]);
+    }
+    return escaped;
+  }
+
   function normalise(text) {
     let source = String(text === null || text === undefined ? "" : text);
     if (source.indexOf("\r") >= 0) source = source.replace(/\r\n?/g, "\n");
@@ -209,11 +217,28 @@
     return count;
   }
 
+  function firstNonSpaceCode(line) {
+    for (let index = 0; index < line.length; index += 1) {
+      const code = line.charCodeAt(index);
+      if (code === 32 || (code >= 9 && code <= 13)) continue;
+      if (code > 127 && /\s/.test(line[index])) continue;
+      return code;
+    }
+    return 0;
+  }
+
+  function itemMatch(line) {
+    const first = firstNonSpaceCode(line);
+    if (first !== 45 && first !== 43 && first !== 42
+        && !(first >= 48 && first <= 57)) return null;
+    return ITEM.exec(line);
+  }
+
   function tableAt(lines, index) {
     const line = lines[index];
     if (line.indexOf("|") < 0 || index + 1 >= lines.length) return false;
     const divider = lines[index + 1];
-    if (!TABLE_DIVIDER.test(divider)) return false;
+    if (divider.indexOf("-") < 0 || !TABLE_DIVIDER.test(divider)) return false;
     return cellCount(line) === cellCount(divider);
   }
 
@@ -233,13 +258,19 @@
       const placeholder = placeholderAt(line);
       const heading = line.charCodeAt(0) === 35 ? HEADING.exec(line) : null;
       const quote = line.startsWith("&gt;");
-      const item = ITEM.exec(line);
-      const rule = RULE.test(line);
+      const firstCode = firstNonSpaceCode(line);
+      const item = (firstCode === 45 || firstCode === 43 || firstCode === 42
+          || (firstCode >= 48 && firstCode <= 57)) ? ITEM.exec(line) : null;
+      const rule = (firstCode === 45 || firstCode === 42 || firstCode === 95) ? RULE.test(line) : false;
       const table = tableAt(lines, index);
       let setext = 0;
-      if (index + 1 < lines.length && SETEXT.test(lines[index + 1])) {
-        if (line.trim() && !placeholder && !heading && !rule && !quote && !item && !table) {
-          setext = lines[index + 1].trim().charCodeAt(0) === 61 ? 1 : 2;
+      if (index + 1 < lines.length) {
+        const next = lines[index + 1];
+        const nextCode = firstNonSpaceCode(next);
+        if ((nextCode === 61 || nextCode === 45) && SETEXT.test(next)) {
+          if (line.trim() && !placeholder && !heading && !rule && !quote && !item && !table) {
+            setext = next.trim().charCodeAt(0) === 61 ? 1 : 2;
+          }
         }
       }
       info = {
@@ -253,7 +284,7 @@
 
 
   function renderList(lines, start, render = true) {
-    const first = ITEM.exec(lines[start]);
+    const first = itemMatch(lines[start]);
     const base = indentOf(lines[start]);
     const ordered = isOrdered(first[2]);
     const items = [];
@@ -264,13 +295,13 @@
         // A blank line stays inside the list when another item of it follows.
         let next = index + 1;
         while (next < lines.length && !lines[next].trim()) next += 1;
-        if (next < lines.length && ITEM.test(lines[next]) && indentOf(lines[next]) >= base) {
+        if (next < lines.length && itemMatch(lines[next]) && indentOf(lines[next]) >= base) {
           index = next;
           continue;
         }
         break;
       }
-      const match = ITEM.exec(line);
+      const match = itemMatch(line);
       const indent = indentOf(line);
       if (!match) {
         if (indent > base && items.length) {
@@ -428,7 +459,7 @@
     const blocks = [];
     const sources = options.sources || null;
     const body = extractFences(lines, blocks, options.fenceCache, sources);
-    return renderBlocks(escapeHtml(body.join("\n")).split("\n"), blocks, options);
+    return renderBlocks(escapeLines(body), blocks, options);
   }
 
   /* Render a source-line slice and report where its last top-level block
@@ -439,7 +470,7 @@
     const sources = [];
     const body = extractFences(lines, blocks, fenceCache, sources);
     const starts = [];
-    const pieces = renderBlocks(escapeHtml(body.join("\n")).split("\n"), blocks, {
+    const pieces = renderBlocks(escapeLines(body), blocks, {
       output: [], starts,
     });
     let start = 0;

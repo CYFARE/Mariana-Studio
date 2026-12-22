@@ -21,7 +21,6 @@
         glyph: view.glyph || name, keywords: name, action: () => Studio.views.go(name),
       });
     }
-    add({ label: "New chat", hint: "Action", glyph: "plus", action: () => Studio.views.go("chat", { new: "1" }) });
     add({ label: "Download a model", hint: "Action", glyph: "download", action: () => Studio.views.go("models", { tab: "discover" }) });
     add({ label: "Add a remote endpoint", hint: "Action", glyph: "globe", action: () => Studio.views.go("models", { tab: "endpoints", add: "1" }) });
     add({ label: "Create an agent", hint: "Action", glyph: "agents", action: () => Studio.views.go("agents", { new: "1" }) });
@@ -41,22 +40,8 @@
   function render() {
     const query = $("palette-input").value.trim().toLowerCase();
     const words = query ? query.split(/\s+/) : [];
-    /* Keep the resting state short: workspaces and actions.  Models join only
-       once the person types, so opening the palette never scrolls a catalogue. */
-    const extra = query
-      ? Studio.models.chat().slice(0, 8).map(model => {
-        const command = {
-          label: model.name, hint: `Chat · ${model.source_label}`, glyph: "chat",
-          keywords: `${model.id} ${model.kind}`,
-          action: () => Studio.views.go("chat", { model: model.id, new: "1" }),
-        };
-        command._label = String(command.label || "").toLowerCase();
-        command._search = `${command.label || ""} ${command.keywords || ""} ${command.hint || ""}`.toLowerCase();
-        return command;
-      })
-      : [];
     const scored = [];
-    for (const command of commands.concat(extra)) {
+    for (const command of commands) {
       if (command.when && !command.when()) continue;
       const value = score(command, query, words);
       if (value > 0) scored.push({ command, value });
@@ -69,7 +54,7 @@
       : "No results";
     if (!filtered.length) {
       $("palette-input").removeAttribute("aria-activedescendant");
-      list.append(h("div", { class: "palette-empty", text: "No matching workspaces, models or actions." }));
+      list.append(h("div", { class: "palette-empty", text: "No matching workspaces or actions." }));
       return;
     }
     filtered.forEach((command, index) => {
@@ -91,7 +76,6 @@
 
   function open() {
     if ($("palette").open) return;
-    Studio.models.ensure().then(() => { if ($("palette").open) render(); }).catch(() => {});
     $("palette-input").value = "";
     selected = 0;
     render();

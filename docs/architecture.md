@@ -42,7 +42,6 @@ flowchart TB
     Jobs["JobRegistry"]
     Ide["IdeService"]
     Agents["AgentManager"]
-    Chat["Chat stores"]
     Fine["Fine-tune and deploy"]
     Ops["Settings and operations"]
   end
@@ -89,7 +88,7 @@ is inspectable, starts without a toolchain and cannot silently pull remote code.
 | --- | --- | --- |
 | `server.py`, `http.py`, `assets.py` | Sockets, routing, static files, headers, SSE framing | contain domain behaviour |
 | `api/*.py` | Boundary validation and one service call per handler | hold locks, spawn threads or do long work |
-| Services (`training`, `jobs`, `corpus`, `models/`, `ide`, `chats`, `deploy`, `dependencies`, `updates`, `voice`, `monitor`, `telemetry`) | Domain state and work | import `http` request/response types |
+| Services (`training`, `jobs`, `corpus`, `models/`, `ide`, `deploy`, `dependencies`, `updates`, `voice`, `monitor`, `telemetry`) | Domain state and work | import `http` request/response types |
 | `mariana/agents/` | AML/AMP, runtime, swarm, abilities, coding intelligence, store | speak HTTP |
 | `mariana/studio/web/` | Presentation and browser state | load off-origin code or bypass the API |
 | `mariana/*.py` | Model, training, generation and export | import `studio` or `agents` |
@@ -125,7 +124,7 @@ is inspectable, starts without a toolchain and cannot silently pull remote code.
 
 ## Persistence
 
-Runtime state is JSON on disk under `agent-workspace/` (chats, agents, runs,
+Runtime state is JSON on disk under `agent-workspace/` (agents, runs,
 IDE sessions/snapshots, endpoints, settings) and model artifacts under
 `trained-model/`, `models/`, `datasets/`, `exports/` and `backups/`. None of
 these are committed. Writes go through a temporary file plus `replace`; reads

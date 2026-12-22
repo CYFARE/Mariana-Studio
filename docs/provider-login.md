@@ -18,7 +18,7 @@ Every other preset keeps working exactly as before with an API key.
 ## Use it
 
 1. Open **Models** and choose **Add endpoint** (the same dialog is available
-   from the globe menu in Chat, Agents and the IDE).
+   from the globe menu in Agents and the IDE).
 2. Pick the provider. When it supports sign-in, the dialog shows **Use … plan
    instead of an API key**.
 3. Select it and press **Sign in**. Claude and Gemini open a browser page; paste

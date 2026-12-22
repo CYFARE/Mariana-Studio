@@ -496,8 +496,9 @@ def adapt_payload(payload: dict, error: UpstreamError) -> dict | None:
         # prompted path is the safe fallback when that history is not available.
         adapted.pop("tools", None)
         adapted.pop("tool_choice", None)
-    elif "image" in text and any(isinstance(item.get("content"), list)
-                                 for item in adapted.get("messages") or []):
+    elif ("image" in text or "audio" in text) and any(
+            isinstance(item.get("content"), list)
+            for item in adapted.get("messages") or []):
         adapted["messages"] = [
             {**item, "content": content_text(item.get("content"))}
             for item in adapted["messages"]

@@ -68,7 +68,6 @@
         title: artifact.name,
         subtitle: `${artifact.format.toUpperCase()} · ${format.bytes(artifact.bytes)} · ${format.ago(artifact.modified)}`,
         trailing: h("div", { class: "row wrap" },
-          Studio.ui.button("Chat", { small: true, onclick: () => Studio.views.go("chat", { model: artifact.path, new: "1" }) }),
           Studio.ui.button("Copy path", { small: true, onclick: () => Studio.copy(artifact.path, "Artifact path copied") }),
           artifact.format === "gguf" ? Studio.ui.button("Create Ollama model", { small: true, kind: "primary", onclick: () => createOllama(artifact) }) : null),
       }));

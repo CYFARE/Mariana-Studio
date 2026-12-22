@@ -7,17 +7,26 @@
   const { $$, h, icon, format } = Studio;
 
   /* -- tabs and segmented controls ------------------------------------------ */
-  /* Wire a [role=tablist] whose tabs carry data-tab and aria-controls. */
+  /* Wire a [role=tablist] whose tabs carry data-tab and aria-controls.  The
+     shared sortable primitive adds drag/Alt+Arrow reordering and remembers
+     the order per tablist in browser storage. */
   function tabs(list, onSelect) {
-    const buttons = $$('[role="tab"]', list);
+    const ordered = () => {
+      const direct = Array.from(list.children || []).filter(child => child.getAttribute
+        && child.getAttribute("role") === "tab");
+      return direct.length ? direct : $$('[role="tab"]', list);
+    };
+    if (Studio.sortable) {
+      const key = list.id || list.getAttribute("aria-label") || "tabs";
+      Studio.sortable.attach(list, { persist: `tab-order:${key}` });
+    }
+    const buttons = ordered();
     const byName = new Map();
     const panels = new Map();
-    const indexes = new Map();
     for (let index = 0; index < buttons.length; index += 1) {
       const button = buttons[index];
       const name = button.dataset.tab;
       if (!byName.has(name)) byName.set(name, button);
-      indexes.set(button, index);
       panels.set(button, document.getElementById(button.getAttribute("aria-controls")));
     }
     const keys = new Set(["ArrowLeft", "ArrowRight", "Home", "End"]);
@@ -43,14 +52,15 @@
       if (button && list.contains(button)) control.select(button.dataset.tab);
     });
     list.addEventListener("keydown", event => {
-      if (!keys.has(event.key)) return;
-      const index = indexes.get(document.activeElement);
-      if (index === undefined) return;
+      if (!keys.has(event.key) || event.altKey || event.ctrlKey || event.metaKey) return;
+      const current = ordered();
+      const index = current.indexOf(document.activeElement);
+      if (index < 0) return;
       event.preventDefault();
-      const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1
-        : (index + (event.key === "ArrowRight" ? 1 : -1) + buttons.length) % buttons.length;
-      buttons[next].focus();
-      control.select(buttons[next].dataset.tab);
+      const next = event.key === "Home" ? 0 : event.key === "End" ? current.length - 1
+        : (index + (event.key === "ArrowRight" ? 1 : -1) + current.length) % current.length;
+      current[next].focus();
+      control.select(current[next].dataset.tab);
     });
     return control;
   }
@@ -298,7 +308,8 @@
     for (const element of clocks) {
       const started = Number(element.dataset.liveClock);
       if (!Number.isFinite(started) || started <= 0) continue;
-      element.textContent = format.duration((now - started) / 1000);
+      const value = format.duration((now - started) / 1000);
+      if (element.textContent !== value) element.textContent = value;
     }
   }
 

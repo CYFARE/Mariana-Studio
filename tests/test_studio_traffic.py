@@ -167,38 +167,29 @@ def test_har_export_and_import_round_trip(tmp_path):
         target.close()
 
 
-def test_chat_http_fetch_is_captured_as_traffic(tmp_path):
-    import json
+def test_redaction_helpers_cover_listings_and_har_cookies():
+    from mariana.studio.traffic import redact_har, redact_traffic_listing
 
-    from mariana.studio.chat_solo import ChatSolo
-    from tests.test_studio_chat_solo import SoloGateway, chat_config, read_events
-
-    server = mock_provider({
-        ("GET", "/page"): lambda handler, payload: (200, {"message": "captured"}),
-    })
-    traffic = _service(tmp_path)
-    try:
-        with serving(server) as base:
-            gateway = SoloGateway([
-                json.dumps({"tool": "http.fetch", "input": {"url": base + "/page"}}),
-                json.dumps({"final": "Fetched."}),
-            ])
-            chat = ChatSolo(
-                tmp_path, gateway, traffic=traffic,
-                settings=lambda: {"allow_os_access": True})
-            events = read_events(chat, chat_config(
-                chat_id="chat-traffic1", tools={"files": False, "web": True}))
-            assert events[-1]["type"] == "done"
-            assert traffic.flush(timeout=3.0) is True
-            listed = traffic.list()
-            assert listed["total"] == 1
-            exchange = listed["exchanges"][0]
-            assert exchange["source"] == "http"
-            assert exchange["session_id"] == "chat-traffic1"
-            assert exchange["status"] == 200
-            assert exchange["url"] == base + "/page"
-    finally:
-        traffic.close()
+    listing = redact_traffic_listing({"exchanges": [{
+        "url": "https://u:p@example.test/", "request_headers": {"Cookie": "a=b"}}]})
+    assert "u:p" not in str(listing) and "a=b" not in str(listing)
+    har = redact_har({"log": {"entries": [{"request": {
+        "cookies": [{"name": "sid", "value": "secret"}],
+        "headers": [{"name": "X-Api-Key", "value": "k"}],
+        "url": "https://x.test/?api_key=abc",
+        "queryString": [
+            {"name": "api_key", "value": "abc"},
+            {"name": "page", "value": "2"},
+            {"name": "q", "value": "token=sk-abcdefghijklmno"},
+        ],
+    }, "response": {"cookies": [{"name": "r", "value": "v"}], "content": {"text": "x"}}}]}})
+    assert "secret" not in str(har) and "api_key=abc" not in str(har)
+    assert "k" not in str(har["log"]["entries"][0]["request"]["headers"])
+    assert har["log"]["entries"][0]["response"]["cookies"][0]["value"] == "[redacted]"
+    query = har["log"]["entries"][0]["request"]["queryString"]
+    assert query[0]["value"] == "[redacted]"
+    assert query[1]["value"] == "2"
+    assert "sk-abcdefghijklmno" not in query[2]["value"]
 
 
 def test_gzip_and_deflate_decoding_is_bounded_and_redaction_covers_views(tmp_path, monkeypatch):

@@ -31,7 +31,7 @@ See [`whitepapers/`](whitepapers/) for the index and citation details.
 | [axiom.md](axiom.md) | AXIOM commands, profiles, corpus cache, generation decoding, metrics, and limits. |
 | [ncm.md](ncm.md) | NCM training/inference recipes, controls, and evaluation requirements. |
 | [provider-login.md](provider-login.md) | Direct sign-in for subscription plans (Claude, Kimi, Gemini): flows, credential storage, Gemini Code Assist project setup and how to add a provider. |
-| [skills-marketplace.md](skills-marketplace.md) | The open-source skills marketplace, the model-backed security review gate, installed-skill storage, the cached metadata skill graph and `skill.search`/`skill.read`, evaluate/improve/merge and the HTTP routes. |
+| [skills-marketplace.md](skills-marketplace.md) | The open-source skills marketplace, the model-backed security review gate, installed-skill storage, system skill discovery, create/improve from typed or dictated instructions, the cached metadata skill graph and `skill.search`/`skill.read`, evaluate/improve/merge and the HTTP routes. |
 | [themes.md](themes.md) | The Light, Dark, Paper, Forest, Rose and Midnight palettes, how themes are stored and how to add one. |
 | [distillation.md](distillation.md) | Sequence-level distillation from a local or cloud teacher. |
 | [export.md](export.md) | GGUF, ONNX and safetensors export, plus llama.cpp, Ollama and ONNX Runtime runners. |

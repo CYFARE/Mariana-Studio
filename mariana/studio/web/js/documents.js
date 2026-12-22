@@ -51,30 +51,35 @@
   function plainText(model, limit = 60_000) {
     if (!model || !Array.isArray(model.blocks)) return "";
     const pieces = [];
+    let total = 0;
+    const add = piece => {
+      pieces.push(piece);
+      total += piece.length;
+    };
     for (const block of model.blocks) {
       const value = text(block.text);
       if (block.type === "heading") {
-        pieces.push(`${"#".repeat(Math.max(1, Math.min(6, Number(block.level) || 1)))} ${value}`);
+        add(`${"#".repeat(Math.max(1, Math.min(6, Number(block.level) || 1)))} ${value}`);
       } else if (block.type === "list_item") {
         const indent = "  ".repeat(Math.max(1, Number(block.level) || 1) - 1);
-        pieces.push(`${indent}${block.ordered ? "1." : "-"} ${value}`);
+        add(`${indent}${block.ordered ? "1." : "-"} ${value}`);
       } else if (block.type === "quote") {
-        pieces.push(value.split("\n").map(line => `> ${line}`).join("\n"));
+        add(value.split("\n").map(line => `> ${line}`).join("\n"));
       } else if (block.type === "code") {
-        pieces.push(`\`\`\`\n${value}\n\`\`\``);
+        add(`\`\`\`\n${value}\n\`\`\``);
       } else if (block.type === "table" || block.type === "sheet") {
         const rows = Array.isArray(block.rows) ? block.rows : [];
         const table = rows.map(row => row.map(cell => text(cell)).join("\t")).join("\n");
-        if (block.type === "sheet") pieces.push(`Sheet: ${text(block.name)}\n${table}`);
-        else if (table) pieces.push(table);
+        if (block.type === "sheet") add(`Sheet: ${text(block.name)}\n${table}`);
+        else if (table) add(table);
       } else if (block.type === "note") {
-        pieces.push(`Notes: ${value}`);
+        add(`Notes: ${value}`);
       } else if (block.type === "image") {
-        pieces.push(`[Image: ${text(block.alt) || "embedded image"}]`);
+        add(`[Image: ${text(block.alt) || "embedded image"}]`);
       } else if (value) {
-        pieces.push(value);
+        add(value);
       }
-      if (pieces.reduce((sum, piece) => sum + piece.length, 0) > limit * 2) break;
+      if (total > limit * 2) break;
     }
     return pieces.join("\n\n").slice(0, limit);
   }
@@ -234,6 +239,23 @@
     return attrs;
   }
 
+  /* Append row elements in bounded batches so a long table does not call
+     append() hundreds of times while keeping the argument count safe. */
+  function appendRows(parent, rows) {
+    for (let index = 0; index < rows.length; index += 128) {
+      parent.append(...rows.slice(index, index + 128));
+    }
+  }
+
+  function tableWidth(rows, minimum = 0) {
+    let widest = minimum;
+    for (const row of rows) {
+      const size = Array.isArray(row) ? row.length : (row && row.length) || 0;
+      if (size > widest) widest = size;
+    }
+    return widest;
+  }
+
   function renderTable(block, options) {
     const wrap = h("div", {
       class: "doc-table-wrap doc-selectable-table",
@@ -248,31 +270,37 @@
       wrap.append(h("p", { class: "help", text: "This table is empty." }));
       return wrap;
     }
-    const width = Math.min(50, Math.max(...rows.map(row => row.length)));
+    const width = Math.min(50, tableWidth(rows));
     if (block.header_row) {
       const head = h("thead");
       const tr = h("tr");
+      const cells = [];
       for (let col = 0; col < width; col += 1) {
-        tr.append(h("th", {
+        cells.push(h("th", {
           "data-row": "0", "data-col": String(col), class: options.editable ? "doc-cell" : null,
           text: text(rows[0][col]),
         }));
       }
+      tr.append(...cells);
       head.append(tr);
       table.append(head);
     }
     const body = h("tbody");
     const start = block.header_row ? 1 : 0;
+    const bodyRows = [];
     for (let row = start; row < rows.length; row += 1) {
       const tr = h("tr");
+      const cells = [];
       for (let col = 0; col < width; col += 1) {
-        tr.append(h("td", {
+        cells.push(h("td", {
           "data-row": String(row), "data-col": String(col), class: options.editable ? "doc-cell" : null,
           text: text(rows[row][col]),
         }));
       }
-      body.append(tr);
+      tr.append(...cells);
+      bodyRows.push(tr);
     }
+    appendRows(body, bodyRows);
     table.append(body);
     wrap.append(table);
     if (rows.length > 300) wrap.append(h("p", { class: "help", text: "Showing the first 300 rows." }));
@@ -281,7 +309,7 @@
 
   function renderSheet(block, options) {
     const rows = Array.isArray(block.rows) ? block.rows : [];
-    const width = Math.min(50, Math.max(block.col_count || 0, ...rows.map(row => row.length), 1));
+    const width = Math.min(50, tableWidth(rows, Math.max(Number(block.col_count) || 0, 1)));
     const wrap = h("div", {
       class: "doc-sheet-wrap",
       "data-block-id": block.id,
@@ -292,27 +320,31 @@
     const table = h("table", { class: "doc-sheet" });
     const head = h("thead");
     const header = h("tr");
-    header.append(h("th", { class: "doc-sheet-corner", text: "" }));
+    const columnHeaders = [h("th", { class: "doc-sheet-corner", text: "" })];
     for (let col = 0; col < width; col += 1) {
-      header.append(h("th", { class: "doc-sheet-col", text: columnName(col) }));
+      columnHeaders.push(h("th", { class: "doc-sheet-col", text: columnName(col) }));
     }
+    header.append(...columnHeaders);
     head.append(header);
     table.append(head);
     const body = h("tbody");
     const height = Math.max(rows.length, 1);
+    const bodyRows = [];
     for (let row = 0; row < Math.min(height, 500); row += 1) {
       const tr = h("tr");
-      tr.append(h("th", { class: "doc-sheet-row", text: String(row + 1) }));
+      const cells = [h("th", { class: "doc-sheet-row", text: String(row + 1) })];
       for (let col = 0; col < width; col += 1) {
         const value = rows[row] ? text(rows[row][col]) : "";
-        tr.append(h("td", {
+        cells.push(h("td", {
           "data-row": String(row), "data-col": String(col),
           class: options.editable ? "doc-cell doc-sheet-cell" : "doc-sheet-cell",
           text: value,
         }));
       }
-      body.append(tr);
+      tr.append(...cells);
+      bodyRows.push(tr);
     }
+    appendRows(body, bodyRows);
     table.append(body);
     wrap.append(table);
     return wrap;
@@ -372,6 +404,24 @@
     return paragraph;
   }
 
+  function orderedSheets(sheets, sheetOrder) {
+    if (!Array.isArray(sheetOrder) || !sheetOrder.length) return sheets;
+    const byId = new Map(sheets.map(sheet => [sheet.id, sheet]));
+    const seen = new Set();
+    const ordered = [];
+    for (const id of sheetOrder) {
+      const sheet = byId.get(id);
+      if (sheet && !seen.has(sheet)) {
+        seen.add(sheet);
+        ordered.push(sheet);
+      }
+    }
+    for (const sheet of sheets) {
+      if (!seen.has(sheet)) ordered.push(sheet);
+    }
+    return ordered;
+  }
+
   function renderDocument(model, options = {}) {
     const editable = options.editable !== undefined ? Boolean(options.editable) : Boolean(model && model.editable);
     const ctx = { editable };
@@ -385,9 +435,15 @@
     }
     if (kind === "spreadsheet" || blocks.some(block => block.type === "sheet")) {
       const sheets = blocks.filter(block => block.type === "sheet");
+      if (!sheets.length) {
+        root.append(h("div", { class: "empty compact" },
+          h("p", { class: "muted small", text: "This spreadsheet has no sheets." })));
+        return root;
+      }
+      const displaySheets = orderedSheets(sheets, options.sheetOrder);
       const active = sheets.find(block => block.id === options.activeSheet) || sheets[0];
       const tabs = h("div", { class: "doc-sheet-tabs", role: "tablist", "aria-label": "Sheets" });
-      for (const sheet of sheets) {
+      for (const sheet of displaySheets) {
         tabs.append(h("button", {
           class: `doc-sheet-tab${sheet.id === active.id ? " active" : ""}`,
           type: "button", role: "tab", "aria-selected": String(sheet.id === active.id),
@@ -512,6 +568,7 @@
       error: "",
       status: "",
       activeSheet: "",
+      sheetOrder: [],
       zoom: 1,
       outlineOpen: false,
       controller: null,
@@ -581,7 +638,7 @@
       if (state.kind !== "mermaid") return;
       state.selection = { kind: "mermaid", whole: true };
       state.error = "";
-      paintStage();
+      applySelectionHighlight();
       updateControls();
       instructionInput.focus();
     });
@@ -685,11 +742,11 @@
     }
 
     function applySelectionHighlight() {
+      for (const element of stage.querySelectorAll(".doc-block.selected, .doc-cell.selected-cell, .diagram-selected, .doc-mermaid-diagram.selected-whole")) {
+        element.classList.remove("selected", "selected-cell", "diagram-selected", "selected-whole");
+      }
       const selection = state.selection;
       if (!selection || state.phase === "draft") return;
-      for (const element of stage.querySelectorAll(".doc-block.selected, .doc-cell.selected-cell, .diagram-selected")) {
-        element.classList.remove("selected", "selected-cell", "diagram-selected");
-      }
       if (state.kind === "mermaid") {
         const diagram = stage.querySelector(".doc-mermaid-diagram");
         if (!diagram) return;
@@ -749,11 +806,24 @@
         return;
       }
       const model = displayDocument();
+      state.sheetOrder ||= [];
       const rendered = renderDocument(model, {
         editable: state.editable && state.phase === "idle",
         activeSheet: state.activeSheet,
+        sheetOrder: state.sheetOrder,
       });
       stage.append(rendered);
+      const tablist = stage.querySelector(".doc-sheet-tabs");
+      if (tablist && Studio.sortable) {
+        Studio.sortable.attach(tablist, {
+          key: item => item.getAttribute("data-sheet-id") || "",
+          onReorder(newItems) {
+            state.sheetOrder = newItems
+              .map(item => item.getAttribute("data-sheet-id") || "")
+              .filter(Boolean);
+          },
+        });
+      }
       applySelectionHighlight();
       stage.scrollTop = scroll;
       const tabs = stage.querySelectorAll(".doc-sheet-tab");
@@ -819,7 +889,7 @@
       if (!block || !EDITABLE_BLOCKS.has(block.type)) return;
       state.selection = { kind: "block", block_id: blockId, block };
       state.error = "";
-      paintStage();
+      applySelectionHighlight();
       updateControls();
     }
 
@@ -832,7 +902,7 @@
       };
       state.selection = { kind: "cells", block_id: blockId, range, block };
       state.error = "";
-      paintStage();
+      applySelectionHighlight();
       updateControls();
     }
 
@@ -840,7 +910,7 @@
       state.selection = null;
       state.error = "";
       state.status = "";
-      paintStage();
+      applySelectionHighlight();
       updateControls();
     }
 
@@ -890,7 +960,7 @@
             text: selected, start: startOffset, end: startOffset + selected.length,
           };
           state.error = "";
-          paintStage();
+          applySelectionHighlight();
           updateControls();
           return;
         }
@@ -914,7 +984,7 @@
             text: lines.slice(lineStart - 1, Math.max(lineStart, lineEnd)).join("\n").slice(0, 6000),
           };
           state.error = "";
-          paintStage();
+          applySelectionHighlight();
           updateControls();
           return true;
         }
@@ -931,7 +1001,7 @@
         if (selectMermaidElement(element)) return;
         state.selection = { kind: "mermaid", whole: true };
         state.error = "";
-        paintStage();
+        applySelectionHighlight();
         updateControls();
       }
     }
@@ -949,7 +1019,7 @@
         range.col_start = range.col_end = col;
       }
       state.selection = { ...state.selection, range };
-      paintStage();
+      applySelectionHighlight();
       updateControls();
       return true;
     }
@@ -1162,7 +1232,13 @@
       if (state.controller) state.controller.abort();
       state.controller = null;
       if (next.kind) state.kind = next.kind;
-      if (next.model !== undefined) state.model = next.model;
+      if (next.model !== undefined) {
+        if (next.model !== state.model) {
+          state.activeSheet = "";
+          state.sheetOrder = [];
+        }
+        state.model = next.model;
+      }
       if (next.source !== undefined) { state.source = text(next.source); state.liveText = ""; }
       if (next.name !== undefined) state.name = text(next.name);
       if (next.editable !== undefined) state.editable = Boolean(next.editable);

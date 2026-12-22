@@ -105,9 +105,9 @@ def test_errors_share_one_shape_and_never_leak_tracebacks(server, monkeypatch, c
     assert request_error(base + "/api/unknown") == (404, {"error": "Not found", "code": "not_found"})
     status, body = request_error(base + "/api/train")
     assert status == 405 and body["code"] == "method_not_allowed" and "use POST" in body["error"]
-    status, _, payload = raw(base, "POST", "/api/chat", b"{broken", {"Content-Type": "application/json"})
+    status, _, payload = raw(base, "POST", "/api/models/endpoints", b"{broken", {"Content-Type": "application/json"})
     assert status == 400 and json.loads(payload) == {"error": "Invalid JSON", "code": "bad_request"}
-    status, _, payload = raw(base, "POST", "/api/chat", None,
+    status, _, payload = raw(base, "POST", "/api/models/endpoints", None,
                              {"Content-Type": "application/json", "Content-Length": "99999999"})
     assert status == 413 and json.loads(payload)["code"] == "too_large"
     status, body = request_error(base + "/api/corpus/inspect", {"path": "/definitely/not/here"})

@@ -197,7 +197,7 @@
           <span class="spacer"></span>
           <button id="ide-status-problems" class="button small ghost hidden" type="button"
             aria-label="Problems in the active file" title="Problems in the active file"></button>
-          <span id="ide-status-mode" class="badge">Edit</span>
+          <span id="ide-status-mode" class="badge running">Auto</span>
           <span id="ide-status-shell" class="badge">Shell off</span>
           <span id="ide-status-tokens" class="badge hidden" title="Tokens used by the last run">0 tokens</span>
         </footer>
@@ -354,8 +354,8 @@
                 </span>
                 <div id="ide-mode" class="segmented ide-mode-switch" role="group" aria-label="Agent mode">
                   <button type="button" data-value="ask" aria-pressed="false" aria-label="Ask" title="Ask: read and diagnose only"><svg class="icon small" aria-hidden="true" focusable="false"><use href="#i-chat"></use></svg></button>
-                  <button type="button" data-value="edit" aria-pressed="true" aria-label="Edit" title="Edit: edit files with snapshots"><svg class="icon small" aria-hidden="true" focusable="false"><use href="#i-edit"></use></svg></button>
-                  <button type="button" data-value="auto" aria-pressed="false" aria-label="Auto" title="Auto: edit, delete and run commands when enabled"><svg class="icon small" aria-hidden="true" focusable="false"><use href="#i-bolt"></use></svg></button>
+                  <button type="button" data-value="edit" aria-pressed="false" aria-label="Edit" title="Edit: edit files with snapshots"><svg class="icon small" aria-hidden="true" focusable="false"><use href="#i-edit"></use></svg></button>
+                  <button type="button" data-value="auto" aria-pressed="true" aria-label="Auto" title="Auto: edit, delete and run commands when enabled"><svg class="icon small" aria-hidden="true" focusable="false"><use href="#i-bolt"></use></svg></button>
                 </div>
               </div>
               <span class="spacer"></span>
@@ -376,13 +376,13 @@
                       <option value="medium">Medium</option>
                       <option value="high">High</option>
                       <option value="xhigh">Extra high</option>
-                      <option value="max">Max</option>
+                      <option value="max" selected>Max</option>
                     </select>
                   </label>
                   <button id="ide-fast" class="ide-agent-option-toggle" type="button" aria-label="Fast mode"
-                    aria-pressed="false" title="Fast mode when the provider supports it"><svg class="icon small" aria-hidden="true" focusable="false"><use href="#i-bolt"></use></svg><span>Fast mode</span></button>
+                    aria-pressed="true" title="Fast mode when the provider supports it"><svg class="icon small" aria-hidden="true" focusable="false"><use href="#i-bolt"></use></svg><span>Fast mode</span></button>
                   <button id="ide-autonomous" class="ide-agent-option-toggle" type="button"
-                    aria-label="Autonomous mode" aria-pressed="false"
+                    aria-label="Autonomous mode" aria-pressed="true"
                     title="Autonomous mode: keep working without asking, auto-approve confirm-gated tools, roll step/time budgets and resume after a restart"><svg class="icon small" aria-hidden="true" focusable="false"><use href="#i-shield"></use></svg><span>Autonomous mode</span></button>
                 </div>
                 <div class="ide-budget">

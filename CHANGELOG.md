@@ -2,10 +2,128 @@
 
 All notable changes to Mariana Studio are recorded here, newest first.
 
+## v2.4.3 — 2026-12-22
+
+### Studio
+
+- IDE defaults: new agent tabs start in Auto mode with reasoning effort Max,
+  Fast mode on and Autonomous mode on; saved per-tab and per-workspace choices
+  still take precedence.
+- Swarm startup is dramatically shorter: a streaming leader plan is followed
+  top-level field by top-level field so reads prefetch and the first wave starts
+  while the leader is still writing criteria, todos and notes; read-only IDE
+  swarms with explicit tasks skip leader planning; short-run planning defaults
+  to low adaptive effort when no effort is configured; project surveys classify
+  names without opening every file and skip root runtime data directories
+  (`agent-workspace`, `trained-model`, `models`, `datasets`, `exports`,
+  `backups`); and the IDE map and workspace watcher skip those runtime folders.
+  On the development machine the repository survey dropped from about 113 ms
+  to about 8 ms, and a synthetic 20,000-file tree from about 524 ms to about
+  115 ms (warm filesystem).
+- Skills no longer have a 30,000-character review gate or a 60,000-character
+  content cap: the full skill text is reviewed, installed and returned in pages
+  through `skill.read`, and the model's context window decides how much it can
+  load. IDE skill listing and editing accept large `SKILL.md` files
+  instead of skipping or rejecting them. Skill review, evaluate, improve, merge
+  and draft use the assistant model selected in Settings (falling back to the
+  first available chat model) instead of failing with "Select a model first",
+  and internal exact-text skill calls can bypass the gateway's default
+  24,000-character per-message clamp.
+- Removed the Chat workspace and its backend: `chat_solo.py`, `chat_swarm.py`,
+  `chat_tools.py`, `chats.py`, the `/api/chat`, `/api/chat/stream`,
+  `/api/chat/swarm/stream` and `/api/chats*` routes, and the Chat and artifacts
+  frontend views. The IDE agent panel is the single model workspace. Existing
+  conversation data under `agent-workspace/chats` is left untouched.
+- Swarm leader synthesis starts with a larger output budget, doubles it on retry
+  up to 65,536 tokens, and retries once with low reasoning effort when a
+  reasoning model spends its whole budget without visible text; a JSON answer
+  under `answer`, `report`, `content` or `output` is also accepted. This stops
+  swarms from repeatedly ending with "The leader could not synthesise this run"
+  on high-effort reasoning models.
+- Tabs can be dragged and arranged wherever a tab bar exists: shared workspace
+  tabs (Skills, Models, Settings, Fine-tune, Agents details, IDE explorer, API
+  examples and the Workbench dock), IDE file/project/agent tabs and document
+  sheet tabs. The shared `js/sortable.js` primitive uses
+  pointer drag with a small threshold, transform-only animation coalesced to one
+  frame, FLIP settle, keyboard `Alt+Arrow` reordering with live announcements,
+  Escape cancel and persisted order. Project tabs can still be dragged onto an
+  agent tab to assign the workspace, and file/project/agent reorders mutate the
+  shared state in place without rebuilding the tab bar mid-drag.
+- IDE performance: typing uses `beforeinput` edit ranges to splice the editor
+  line index instead of diffing the whole buffer per keystroke; bracket matching
+  jumps over long gaps with native search; lexer checkpoints and editor paint
+  writes are reduced; the explorer reuses window rows; streaming previews, scroll
+  follow and live tool output coalesce to one animation frame; composer mention
+  scanning and height measurement are bounded; and the IDE service's lazy tree
+  probe, language detection, directory index and watcher do less work per entry.
+- Deep frontend algorithm pass: diff parsing streams lines and word diff trims
+  shared token prefix/suffix before a bounded LCS; explorer tree replacements
+  unindex only the replaced subtree and selection pruning uses the path index;
+  editor find uses a native literal scan and monotonic line ranges; Markdown
+  block classification skips impossible regexes and table dividers without a
+  dash; flowchart subgraphs use Set membership and one node-id map; and the 3D
+  graph spatial-hashes label collisions, caches projected visibility and edge
+  bounds for squared-distance picking and memoizes stats until the model or a
+  filter changes. On the reference machine a 4 MB diff reports stats in
+  1.66 ms instead of 22.8 ms, 120 word-diff pairs take 0.32 ms instead of
+  7.68 ms, a 31 KB flowchart parses in 1.83 ms instead of 17.25 ms, and hover
+  hit-testing on a 180-node graph takes 0.035 ms instead of 0.438 ms.
+- Frontend bug sweep: `@`-mention detection now matches the legacy regex for
+  control characters and Unicode whitespace; streamed tool-call JSON previews
+  catch `"final"`/`"plan"` keys split across chunks even with long whitespace
+  and wait for a partial ` ```json ` fence instead of sticking in Markdown mode;
+  paused 3D graphs keep their frame clock current so resuming does not take a
+  stale large simulation step; the token byte fallback encodes malformed
+  surrogates like `TextEncoder` instead of throwing; and a spreadsheet-typed
+  document without sheet blocks renders an empty state instead of crashing.
+- Frontend hot paths: the composer's token meter updates incrementally from only
+  the typed suffix; the document viewer toggles selection highlights in place,
+  tracks plain-text length once per block and batches table/sheet rows; the
+  agents designer caches node search text, reuses a node index for edges and
+  nearest-edge drops, skips unchanged status/selection-toolbar rebuilds and
+  allocates the minimap through `Studio.canvasScale`; paused settled 3D graph
+  frames short-circuit; in-thread search coalesces input to one frame, caches
+  lowercased text nodes and dedupes article highlights while transcript scroll
+  reuses one layout read and only changes classes that differ; terminal and
+  assistant streams append to text nodes and coalesce scrolling; markdown
+  escapes lines without join/split copies; live clocks, split drags and sortable
+  drags skip duplicate writes and per-frame geometry allocation.
+- Backend bug sweep: skill companion reads fall back to the default page size for
+  malformed `max_chars` instead of raising a type or overflow error; voice
+  transcription URLs replace a full `/chat/completions` base before applying
+  `api_path`, tolerate malformed saved headers and skip audio-model endpoints
+  whose `audio_input` capability is explicitly off; leader synthesis respects a
+  declared output limit below 4,000 tokens; early streamed-plan launch survives
+  a failed plan event instead of skipping its work wave; and replacing the
+  graph-refinement hint drops stale anchor index entries.
+- Skills can be created from a typed or dictated description and improved with
+  optional typed or dictated instructions, using the existing review gate
+  before load. Studio discovers system skills installed in `~/.agents/skills`,
+  `~/.claude/skills`, `~/.codex/skills` and `MARIANA_SKILL_DIRS`, lists them in
+  the Skills workspace as read-only system skills, and makes them available to
+  the IDE agent; loading one copies the reviewed text into managed storage.
+- Voice input works even when the browser has no speech recognition and no
+  local Whisper is installed: recordings are transcribed through a local
+  backend (faster-whisper, whisper.cpp or Whisper CLI), a saved
+  OpenAI-compatible `/audio/transcriptions` endpoint, or an audio-capable chat
+  model using `input_audio`; local failures fall through to the next configured
+  backend. The frontend records with `MediaRecorder` or a Web Audio PCM/WAV
+  fallback when `MediaRecorder` is missing, and browser dictation remains the
+  last resort. Added the installable `voice` requirement group
+  (`requirements-voice.txt`, `POST /api/ide/voice/install`), endpoint
+  `transcription`/`audio_input` capabilities, `MARIANA_TRANSCRIBE_ENDPOINT` and
+  `MARIANA_TRANSCRIBE_MODEL`, and a refreshable voice status tooltip.
+
 ## v2.4.2 — 2026-12-20
 
 ### Agents
 
+- Swarm plan streaming: the coordinator's incremental plan reader (`_PlanStream`)
+  starts the leader's parallel file prefetch when `reads` closes and launches
+  the team as soon as strategy, rounds, reads, edits (for write swarms) and
+  agents are complete, overlapping the metadata tail with first-wave work.
+  Criteria and todos from the tail are applied idempotently to the mission
+  ledger; non-streaming or single-chunk replies keep the original path.
 - Swarm runtime hardening: a deleted-and-reinstated blackboard key can no
   longer be poisoned by a stale concurrent digest/recall (epoch-guarded cache
   write-back); expired provider calls are rejected before submission and an

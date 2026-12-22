@@ -50,9 +50,6 @@ SAFE_TESTS = (
     "tests/test_agents_toolcalls.py",
     "tests/test_agents_mission.py",
     "tests/test_agents_tools.py",
-    "tests/test_studio_chats.py",
-    "tests/test_studio_chat_solo.py",
-    "tests/test_studio_chat_swarm.py",
     "tests/test_studio_ide.py",
     "tests/test_standards.py",
 )

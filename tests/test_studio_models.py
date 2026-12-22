@@ -157,6 +157,22 @@ def test_chat_requests_are_validated(tmp_path, gateway):
         gateway.chat({**base, "message": "hi"})
 
 
+def test_message_char_limit_can_be_raised_for_exact_internal_prompts(gateway):
+    body = "x" * (gateway_module.MAX_MESSAGE_CHARS + 500) + "TAIL"
+    default = gateway._messages({"messages": [{"role": "user", "content": body}]})
+    assert default[-1]["content"] == body[:gateway_module.MAX_MESSAGE_CHARS]
+    exact = gateway._messages({
+        "messages": [{"role": "user", "content": body}],
+        "max_message_chars": len(body),
+    })
+    assert exact[-1]["content"] == body
+    invalid = gateway._messages({
+        "messages": [{"role": "user", "content": body}],
+        "max_message_chars": 0,
+    })
+    assert invalid[-1]["content"] == body[:gateway_module.MAX_MESSAGE_CHARS]
+
+
 def test_only_two_local_models_stay_loaded(tmp_path, gateway):
     for name in ("a.pt", "b.pt", "c.pt"):
         tiny_drv_checkpoint(tmp_path / "trained-model" / name)
@@ -574,6 +590,12 @@ def test_suggest_model_settings_uses_provider_metadata_and_family_profiles():
                           "default_effort": "medium", "default_enabled": True}})
     assert routed["reasoning_effort"] == "medium"
     assert routed["capabilities"]["interleaved_reasoning"] is True
+    whisper = suggest_model_settings("whisper-1", kind="openai", provider="openai")
+    assert whisper["capabilities"]["transcription"] is True
+    assert whisper["capabilities"]["audio_input"] is False
+    audio = suggest_model_settings("gpt-4o-audio-preview", kind="openai", provider="openai")
+    assert audio["capabilities"]["audio_input"] is True
+    assert audio["capabilities"]["transcription"] is False
 
 
 def test_provider_presets_and_default_token_limits(gateway):

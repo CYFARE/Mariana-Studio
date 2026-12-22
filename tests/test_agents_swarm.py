@@ -32,6 +32,7 @@ from mariana.agents.swarm import (
     _elide,
     _finish_reserve,
     _GatewayCallPool,
+    _PlanStream,
     _SwarmCancel,
     _json_object,
     _normalise_tool_arguments,
@@ -2271,15 +2272,135 @@ def test_an_empty_synthesis_retries_with_a_larger_budget():
     result = coordinator.run(agents=[{"id": "a1", "task": "answer"}],
                              strategy="map_reduce", rounds=0)
     assert result["ok"] is True and result["final"] == "merged answer"
-    assert gateway.synthesis_calls == [(4_000, None), (8_000, None)]
+    assert gateway.synthesis_calls == [(12_000, None), (24_000, None)]
 
 
 def test_the_retry_budget_grows_without_shrinking_a_large_budget():
     assert _retry_tokens(300) == 6_000
     assert _retry_tokens(1_200) == 6_000
     assert _retry_tokens(4_000) == 8_000
-    assert _retry_tokens(8_000) == 12_000
-    assert _retry_tokens(20_000) == 20_000
+    assert _retry_tokens(8_000) == 16_000
+    assert _retry_tokens(20_000) == 40_000
+    assert _retry_tokens(40_000) == 65_536
+    assert _retry_tokens(70_000) == 70_000
+
+
+PNG_DATA_URL = (
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
+
+
+def test_goal_images_reach_planning_members_and_synthesis():
+    class ImageGateway(SwarmGateway):
+        def chat(self, config):
+            self.calls.append(copy.deepcopy(config))
+            system = config["messages"][0]["content"]
+            if "Plan a focused team" in system:
+                return {"reply": json.dumps({
+                    "strategy": "map_reduce", "rounds": 0,
+                    "agents": [{"id": "a1", "task": "inspect"}],
+                }), "usage": {}}
+            if "You are one member of the swarm" in system:
+                return {"reply": json.dumps({"final": "looks like a logo"}),
+                        "usage": {}}
+            if "Synthesise the members' work" in system:
+                return {"reply": json.dumps({"final": "it is a logo"}), "usage": {}}
+            return super().chat(config)
+
+    gateway = ImageGateway()
+    coordinator = SwarmCoordinator(
+        gateway=gateway, swarm_id="swarm-images", goal="inspect logo", model="fake",
+        tools=[], limits=LIMITS, goal_images=[PNG_DATA_URL],
+    )
+    result = coordinator.run(agents=[{"id": "a1", "task": "inspect"}],
+                             strategy="map_reduce", rounds=0)
+
+    assert result["ok"] is True and result["final"] == "it is a logo"
+    phases = []
+    for call in gateway.calls:
+        system = call["messages"][0]["content"]
+        last = call["messages"][-1].get("content")
+        if isinstance(last, list):
+            assert any(part.get("type") == "image_url"
+                       and part["image_url"]["url"] == PNG_DATA_URL
+                       for part in last)
+            phases.append(system)
+    assert any("Plan a focused team" in system for system in phases)
+    assert any("You are one member of the swarm" in system for system in phases)
+    assert any("Synthesise the members' work" in system for system in phases)
+
+
+def test_fit_messages_preserves_native_image_parts():
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-fit-images", goal="inspect", model="fake",
+        tools=[], limits=SwarmLimits(max_agents=1),
+    )
+    image_part = {"type": "image_url", "image_url": {"url": PNG_DATA_URL}}
+    messages = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": [
+            {"type": "text", "text": "task " + "x" * 5_000},
+            image_part,
+        ]},
+        {"role": "assistant", "content": "a" * 1_000},
+        {"role": "user", "content": "u" * 1_000},
+    ]
+    fitted = coordinator._fit_messages(messages, budget=1_200)
+    image_turns = [item for item in fitted if isinstance(item.get("content"), list)]
+    assert len(image_turns) == 1
+    assert image_part in image_turns[0]["content"]
+
+
+def test_synthesis_uses_a_small_declared_output_limit():
+    gateway = SwarmGateway()
+    gateway.output_limit = lambda model_id=None: 2_000
+    coordinator = SwarmCoordinator(
+        gateway=gateway, swarm_id="swarm-synthesis-limit", goal="answer", model="fake",
+        tools=[], limits=LIMITS,
+    )
+    result = coordinator.run(agents=[{"id": "a1", "task": "answer"}],
+                             strategy="map_reduce", rounds=0)
+    assert result["ok"] is True and result["final"] == "merged answer"
+    synthesis = [call for call in gateway.calls
+                 if "Synthesise the members' work" in call["messages"][0]["content"]]
+    assert synthesis and synthesis[0]["max_tokens"] == 2_000
+
+
+def test_high_effort_synthesis_recovers_with_a_low_effort_fallback():
+    class BudgetSynthesis(SwarmGateway):
+        def __init__(self):
+            super().__init__()
+            self.synthesis_calls = []
+
+        def chat(self, config):
+            system = config["messages"][0]["content"]
+            if "Plan a focused team" in system:
+                return {"reply": json.dumps({
+                    "strategy": "map_reduce", "rounds": 0,
+                    "agents": [{"id": "a1", "task": "answer"}],
+                }), "usage": {}}
+            if "You are one member of the swarm" in system:
+                return {"reply": json.dumps({"final": "member finding"}), "usage": {}}
+            if "Synthesise the members' work" in system:
+                self.synthesis_calls.append(
+                    (config["max_tokens"], config.get("reasoning_effort")))
+                if len(self.synthesis_calls) <= 2:
+                    return {"reply": "", "finish_reason": "length",
+                            "usage": {"completion_tokens": config["max_tokens"]}}
+                return {"reply": json.dumps({"final": "recovered synthesis"}), "usage": {}}
+            return super().chat(config)
+
+    gateway = BudgetSynthesis()
+    coordinator = SwarmCoordinator(
+        gateway=gateway, swarm_id="swarm-budget-fallback", goal="answer", model="fake",
+        tools=[], limits=LIMITS, effort="high",
+    )
+    result = coordinator.run(agents=[{"id": "a1", "task": "answer"}],
+                             strategy="map_reduce", rounds=0)
+    assert result["ok"] is True and result["final"] == "recovered synthesis"
+    assert gateway.synthesis_calls == [
+        (12_000, "high"), (24_000, "high"), (12_000, "low"),
+    ]
 
 
 def test_an_exhausted_reasoning_budget_reports_an_actionable_error():
@@ -5265,6 +5386,22 @@ def test_member_model_effort_and_fast_reach_the_member_call():
     assert member["fast"] is True
 
 
+def test_swarm_global_fast_mode_and_off_effort_reach_calls():
+    gateway = DelegationGateway()
+    coordinator = SwarmCoordinator(
+        gateway=gateway, swarm_id="swarm-global-fast", goal="answer",
+        model="fake", tools=[], limits=LIMITS, delegate=True,
+        effort="none", member_effort="none", fast=True,
+    )
+    result = coordinator.run(agents=[{"id": "worker", "task": "answer"}])
+    assert result["ok"] is True, result.get("error")
+    call = gateway.calls[0]
+    assert call["effort"] == "none" and call["reasoning_effort"] == "none"
+    assert call["speed"] == "fast" and call["fast"] is True
+    assert coordinator._turn_effort("work", 2) == "none"
+    assert coordinator._planning_effort() == "none"
+
+
 def test_deny_tools_removes_tools_from_a_member():
     tools = [{"id": "file.read", "type": "file.read"},
              {"id": "git.inspect", "type": "git.inspect"},
@@ -6499,6 +6636,252 @@ def test_blackboard_value_cache_invalidates_on_write_and_delete():
     assert board.delete("finding.cache")
     assert "beta" not in board.digest(limit=4, value_chars=120)
     assert "beta" not in board.recall("beta evidence", limit=2, value_chars=120)
+
+
+def test_plan_stream_reports_completed_values_before_the_object_closes():
+    scanner = _PlanStream()
+    head = ('{"strategy": "map_reduce", "rounds": 0, '
+            '"reads": [{"path": "a.py"}, {"path": "b.py"}], ')
+    completed = scanner.feed(head)
+    assert [(key, value) for key, value in completed] == [
+        ("strategy", "map_reduce"), ("rounds", 0),
+        ("reads", [{"path": "a.py"}, {"path": "b.py"}]),
+    ]
+    assert scanner.closed is False and scanner.invalid is False
+    tail = ('"agents": [{"id": "a", "task": "bracket ] and } in text"}], '
+            '"notes": "done"}')
+    completed = scanner.feed(tail)
+    assert dict(completed)["agents"][0]["task"] == "bracket ] and } in text"
+    assert scanner.closed is True and scanner.values["notes"] == "done"
+    assert scanner.feed("more text") == []
+
+
+def test_streamed_plan_prefetches_reads_before_the_plan_finishes():
+    read_started = threading.Event()
+    calls = []
+
+    def executor(member, tool_id, arguments):
+        calls.append((member["id"], tool_id, arguments["path"]))
+        read_started.set()
+        return {"path": arguments["path"], "content": "CONTENT " + arguments["path"]}, True
+
+    class StreamGateway(SwarmGateway):
+        def __init__(self):
+            super().__init__()
+            self.read_before_tail = None
+
+        def stream(self, config, cancelled=None):
+            system = config["messages"][0]["content"]
+            if "Plan a focused team" in system:
+                self.calls.append(copy.deepcopy(config))
+                head = json.dumps({
+                    "strategy": "map_reduce", "rounds": 0,
+                    "reads": [{"path": "a.py"}, {"path": "b.py"}],
+                })[:-1]
+                tail = (', "agents": [{"id": "worker", "label": "Worker", '
+                        '"role": "reader", "task": "summarise", '
+                        '"tools": ["file.read"]}], "success_criteria": ["ok"], '
+                        '"notes": "done"}')
+                yield {"type": "start"}
+                yield {"type": "delta", "text": head}
+                self.read_before_tail = read_started.wait(1.5)
+                yield {"type": "delta", "text": tail}
+                yield {"type": "done", "reply": head + tail, "usage": {}}
+                return
+            result = super().chat(config)
+            reply = result["reply"]
+            yield {"type": "delta", "text": reply}
+            yield {"type": "done", "reply": reply, "usage": result.get("usage", {})}
+
+    gateway = StreamGateway()
+    coordinator = SwarmCoordinator(
+        gateway=gateway, swarm_id="swarm-stream-prefetch", goal="read the files",
+        model="fake", tools=[{"id": "file.read", "type": "file.read"}],
+        executor=executor,
+        limits=SwarmLimits(max_agents=1, max_steps=3, max_rounds=0, max_seconds=20,
+                           max_messages=40, max_message_chars=200, max_memory_entries=20),
+    )
+    result = coordinator.run(strategy="map_reduce", rounds=0)
+
+    assert result["ok"] is True, result.get("error")
+    assert gateway.read_before_tail is True
+    assert sorted(call for call in calls if call[0] == "leader") == [
+        ("leader", "file.read", "a.py"), ("leader", "file.read", "b.py")]
+    member_calls = [call for call in gateway.calls
+                    if "You are one member" in call["messages"][0]["content"]]
+    assert member_calls
+    assert "CONTENT a.py" in member_calls[0]["messages"][0]["content"]
+
+
+def test_streamed_plan_starts_the_first_wave_before_the_metadata_tail():
+    member_started = threading.Event()
+    events = []
+
+    class StreamGateway(SwarmGateway):
+        def __init__(self):
+            super().__init__()
+            self.member_before_tail = None
+
+        def stream(self, config, cancelled=None):
+            system = config["messages"][0]["content"]
+            if "Plan a focused team" in system:
+                self.calls.append(copy.deepcopy(config))
+                head = ('{"strategy": "map_reduce", "rounds": 0, "reads": [], '
+                        '"edits": [], "agents": [{"id": "worker", "label": '
+                        '"Worker", "role": "reader", "task": "summarise", '
+                        '"tools": ["none"]}]')
+                tail = (', "success_criteria": ["tail criterion"], '
+                        '"todos": [{"id": "t1", "text": "step one", '
+                        '"owner": "worker"}], "notes": "tail done"}')
+                yield {"type": "start"}
+                yield {"type": "delta", "text": head}
+                self.member_before_tail = member_started.wait(1.5)
+                yield {"type": "delta", "text": tail}
+                yield {"type": "done", "reply": head + tail, "usage": {}}
+                return
+            if "You are one member of the swarm" in system:
+                self.calls.append(copy.deepcopy(config))
+                member_started.set()
+                reply = json.dumps({"final": "member answer"})
+                yield {"type": "delta", "text": reply}
+                yield {"type": "done", "reply": reply, "usage": {}}
+                return
+            result = super().chat(config)
+            reply = result["reply"]
+            yield {"type": "delta", "text": reply}
+            yield {"type": "done", "reply": reply, "usage": result.get("usage", {})}
+
+    gateway = StreamGateway()
+    coordinator = SwarmCoordinator(
+        gateway=gateway, swarm_id="swarm-stream-early", goal="summarise", model="fake",
+        tools=[], limits=SwarmLimits(max_agents=1, max_steps=2, max_rounds=0, max_seconds=20,
+                                     max_messages=40, max_message_chars=200,
+                                     max_memory_entries=20),
+        on_event=lambda kind, **fields: events.append((kind, fields)),
+    )
+    result = coordinator.run(strategy="map_reduce", rounds=0)
+
+    assert result["ok"] is True, result.get("error")
+    assert gateway.member_before_tail is True
+    assert result["success_criteria"] == ["tail criterion"]
+    assert result["todos"]["steps"][0]["text"] == "step one"
+    assert result["agents"][0]["output"] == "member answer"
+    plans = [fields for kind, fields in events if kind == "swarm_plan"]
+    assert len(plans) == 1 and plans[0]["agents"][0]["id"] == "worker"
+
+
+def test_streamed_plan_launch_survives_a_failed_plan_event():
+    class StreamGateway(SwarmGateway):
+        def stream(self, config, cancelled=None):
+            system = config["messages"][0]["content"]
+            if "Plan a focused team" in system:
+                self.calls.append(copy.deepcopy(config))
+                head = ('{"strategy": "map_reduce", "rounds": 0, "reads": [], '
+                        '"edits": [], "agents": [{"id": "worker", "label": '
+                        '"Worker", "role": "reader", "task": "summarise", '
+                        '"tools": ["none"]}]')
+                tail = ', "notes": "done"}'
+                yield {"type": "start"}
+                yield {"type": "delta", "text": head}
+                yield {"type": "delta", "text": tail}
+                yield {"type": "done", "reply": head + tail, "usage": {}}
+                return
+            if "You are one member of the swarm" in system:
+                reply = json.dumps({"final": "member answer"})
+            elif "Synthesise the members' work" in system:
+                reply = json.dumps({"final": "merged answer", "summary": "done"})
+            else:
+                reply = json.dumps({"final": "done"})
+            yield {"type": "delta", "text": reply}
+            yield {"type": "done", "reply": reply, "usage": {}}
+
+    gateway = StreamGateway()
+    coordinator = SwarmCoordinator(
+        gateway=gateway, swarm_id="swarm-stream-event-failure", goal="summarise",
+        model="fake", tools=[],
+        limits=SwarmLimits(max_agents=1, max_steps=2, max_rounds=0, max_seconds=20,
+                           max_messages=40, max_message_chars=200, max_memory_entries=20),
+    )
+
+    def fail_plan():
+        raise RuntimeError("plan event failed")
+
+    coordinator._emit_swarm_plan = fail_plan
+    result = coordinator.run(strategy="map_reduce", rounds=0)
+
+    assert result["ok"] is True, result.get("error")
+    assert result["agents"][0]["output"] == "member answer"
+    assert any("Early plan event failed" in item for item in result["warnings"])
+
+
+def test_streamed_edit_plan_prefetches_associated_tests_before_members(tmp_path):
+    workspace = tmp_path / "project"
+    (workspace / "src").mkdir(parents=True)
+    (workspace / "tests").mkdir()
+    (workspace / "src" / "file.py").write_text("value = 0\n", encoding="utf-8")
+    (workspace / "tests" / "test_file.py").write_text(
+        "def test_it(): pass\n", encoding="utf-8")
+    member_started = threading.Event()
+    calls = []
+
+    def executor(member, tool_id, arguments):
+        calls.append((member["id"], tool_id, arguments["path"]))
+        return {"path": arguments["path"], "content": "DATA"}, True
+
+    class StreamGateway(SwarmGateway):
+        def __init__(self):
+            super().__init__()
+            self.member_before_tail = None
+
+        def stream(self, config, cancelled=None):
+            system = config["messages"][0]["content"]
+            if "Plan a focused team" in system:
+                self.calls.append(copy.deepcopy(config))
+                head = ('{"strategy": "map_reduce", "rounds": 0, "reads": [], '
+                        '"edits": [{"path": "src/file.py", "change": "change it"}], '
+                        '"agents": []')
+                tail = (', "success_criteria": ["done"], '
+                        '"todos": [{"id": "t1", "text": "edit", '
+                        '"owner": "edit-src-file.py"}], "notes": "ok"}')
+                yield {"type": "start"}
+                yield {"type": "delta", "text": head}
+                self.member_before_tail = member_started.wait(1.5)
+                yield {"type": "delta", "text": tail}
+                yield {"type": "done", "reply": head + tail, "usage": {}}
+                return
+            if "You are one member of the swarm" in system:
+                self.calls.append(copy.deepcopy(config))
+                member_started.set()
+                reply = json.dumps({"final": "edited"})
+                yield {"type": "delta", "text": reply}
+                yield {"type": "done", "reply": reply, "usage": {}}
+                return
+            result = super().chat(config)
+            reply = result["reply"]
+            yield {"type": "delta", "text": reply}
+            yield {"type": "done", "reply": reply, "usage": result.get("usage", {})}
+
+    gateway = StreamGateway()
+    coordinator = SwarmCoordinator(
+        gateway=gateway, swarm_id="swarm-stream-edit", goal="edit file", model="fake",
+        tools=[{"id": "file.read", "type": "file.read"},
+               {"id": "file.write", "type": "file.write"}],
+        executor=executor, allow_write=True, workspace=workspace,
+        limits=SwarmLimits(max_agents=2, max_steps=2, max_rounds=0, max_seconds=20,
+                           max_messages=40, max_message_chars=200, max_memory_entries=20),
+    )
+    result = coordinator.run(strategy="map_reduce", rounds=0)
+
+    assert result["ok"] is True, result.get("error")
+    assert gateway.member_before_tail is True
+    assert len(result["edit_plan"]) == 1
+    assert result["edit_plan"][0]["path"] == "src/file.py"
+    assert result["edit_plan"][0]["agent"].startswith("edit-src-file")
+    assert result["edit_plan"][0]["change"] == (
+        "Apply the leader's planned change to src/file.py. change it")
+    assert result["reads"] == ["tests/test_file.py"]
+    assert ("leader", "file.read", "tests/test_file.py") in calls
+    assert result["agents"][0]["output"] == "edited"
 
 
 def test_prefetched_reads_seed_the_run_cache_for_members():

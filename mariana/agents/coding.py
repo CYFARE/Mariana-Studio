@@ -44,6 +44,21 @@ IGNORED_DIRS = frozenset({
     ".mariana", ".tox", ".nox", "target", "vendor", "coverage", ".next", ".nuxt",
 })
 
+#: Runtime data directories at a workspace root.  They hold checkpoints, model
+#: weights, datasets, exports, backups and Studio's private agent workspace:
+#: none of it is project source, and walking it made a large workspace's survey
+#: slow and dominated by JSON/SQLite noise instead of the code it describes.
+RUNTIME_DIRS = frozenset({
+    "agent-workspace", "trained-model", "models", "datasets", "exports", "backups",
+})
+
+#: Suffixes that are config by name alone, used by the name-only scan classifier.
+_CONFIG_SUFFIXES = frozenset({
+    ".json", ".jsonc", ".toml", ".yaml", ".yml", ".ini", ".cfg", ".conf",
+    ".properties", ".plist",
+})
+_DOC_LANGUAGES = frozenset({"Markdown", "reStructuredText", "AsciiDoc"})
+
 MAX_SCAN_FILES = 20_000
 MAX_SCAN_DIRS = 5_000
 MAX_LISTED_FILES = 4_000
@@ -1506,6 +1521,116 @@ def _venv_info(folder: Path, root: Path | None = None) -> dict | None:
             "kind": "venv"}
 
 
+_SCAN_NAME_CACHE: dict[str, tuple[str, str]] = {}
+_SCAN_SUFFIX_CACHE: dict[str, tuple[str, str]] = {}
+
+
+def _scan_file_info(name: str, manifest: bool | None = None) -> tuple[str, str]:
+    """Language and kind for one scan entry, from its name alone.
+
+    The survey counts files; it does not need their content.  Reading the first
+    block of every file cost thousands of opens on a large tree (and often hit
+    cold storage) while changing only the ``binary``/``text`` bucket for an
+    unknown suffix.  Plain suffixes are cached once; exact special names
+    (Dockerfile, requirements files, dotfiles, manifests) are cached by name.
+    """
+    lower = name.lower()
+    cached = _SCAN_NAME_CACHE.get(lower)
+    if cached is not None:
+        return cached
+    if manifest is None:
+        manifest = _manifest_info(name) is not None
+    dot = lower.rfind(".")
+    suffix = lower[dot:] if dot > 0 else ""
+    special = _SPECIAL_LANGUAGES.get(lower)
+    named = (manifest or special is not None
+             or lower.startswith((".env", ".git", ".docker"))
+             or lower.endswith((".d.ts", ".d.tsx"))
+             or lower.startswith("dockerfile.")
+             or (lower.startswith("requirements") and lower.endswith(".txt")))
+    if not named:
+        cached_suffix = _SCAN_SUFFIX_CACHE.get(suffix)
+        if cached_suffix is not None:
+            return cached_suffix
+        language = LANGUAGES.get(suffix, "")
+        if suffix == ".svg":
+            kind = "source"
+        elif suffix in IMAGE_SUFFIXES:
+            kind = "image"
+        elif suffix in AUDIO_SUFFIXES:
+            kind = "audio"
+        elif suffix in VIDEO_SUFFIXES:
+            kind = "video"
+        elif suffix in FONT_SUFFIXES:
+            kind = "font"
+        elif suffix in DOCUMENT_SUFFIXES:
+            kind = "document"
+        elif suffix in ARCHIVE_SUFFIXES:
+            kind = "archive"
+        elif suffix in DATABASE_SUFFIXES:
+            kind = "database"
+        elif suffix in DATA_SUFFIXES or suffix == ".csv":
+            kind = "data"
+        elif suffix in _CONFIG_SUFFIXES:
+            kind = "config"
+        elif language and language not in _DOC_LANGUAGES:
+            kind = "source"
+        elif language in _DOC_LANGUAGES:
+            kind = "docs"
+        elif suffix in {".txt", ".log"} or not suffix:
+            kind = "text"
+        else:
+            kind = "binary"
+        result = (language, kind)
+        if len(_SCAN_SUFFIX_CACHE) < 512:
+            _SCAN_SUFFIX_CACHE[suffix] = result
+        return result
+    if special is not None:
+        language = special
+    elif lower.endswith((".d.ts", ".d.tsx")):
+        language = "TypeScript"
+    elif lower.startswith("dockerfile."):
+        language = "Dockerfile"
+    elif lower.startswith("requirements") and lower.endswith(".txt"):
+        language = "Python Requirements"
+    else:
+        language = LANGUAGES.get(suffix, "")
+    if manifest or lower.startswith((".env", ".git", ".docker")):
+        kind = "config"
+    elif suffix == ".svg":
+        kind = "source"
+    elif suffix in IMAGE_SUFFIXES:
+        kind = "image"
+    elif suffix in AUDIO_SUFFIXES:
+        kind = "audio"
+    elif suffix in VIDEO_SUFFIXES:
+        kind = "video"
+    elif suffix in FONT_SUFFIXES:
+        kind = "font"
+    elif suffix in DOCUMENT_SUFFIXES:
+        kind = "document"
+    elif suffix in ARCHIVE_SUFFIXES:
+        kind = "archive"
+    elif suffix in DATABASE_SUFFIXES:
+        kind = "database"
+    elif suffix in DATA_SUFFIXES or suffix == ".csv":
+        kind = "data"
+    elif suffix in _CONFIG_SUFFIXES:
+        kind = "config"
+    elif language and language not in _DOC_LANGUAGES:
+        kind = "source"
+    elif language in _DOC_LANGUAGES:
+        kind = "docs"
+    elif suffix in {".txt", ".log"} or not suffix:
+        kind = "text"
+    else:
+        kind = "binary"
+    result = (language, kind)
+    if len(_SCAN_NAME_CACHE) < 65_536:
+        _SCAN_NAME_CACHE[lower] = result
+    return result
+
+
 def _scan_walk(root: Path, max_files: int) -> dict:
     """One bounded walk that records files, languages, manifests and venvs."""
     files: list[str] = []
@@ -1520,10 +1645,12 @@ def _scan_walk(root: Path, max_files: int) -> dict:
     directories_seen = 0
     truncated = False
     root_text = str(root)
-    stack = [root_text]
+    # Each stack item carries the relative path of its folder so a file's
+    # workspace-relative name is one concatenation instead of a relpath call.
+    stack = [(root_text, "")]
     try:
         while stack:
-            folder = stack.pop()
+            folder, base = stack.pop()
             if directories_seen >= MAX_SCAN_DIRS:
                 truncated = True
                 break
@@ -1546,6 +1673,8 @@ def _scan_walk(root: Path, max_files: int) -> dict:
             keep = []
             for entry in sorted(directories, key=lambda item: item.name):
                 name = entry.name
+                if not base and name in RUNTIME_DIRS:
+                    continue
                 if entry.is_symlink():
                     continue
                 if os.path.isfile(os.path.join(entry.path, "pyvenv.cfg")):
@@ -1555,7 +1684,9 @@ def _scan_walk(root: Path, max_files: int) -> dict:
                     continue
                 if name in IGNORED_DIRS:
                     continue
-                keep.append(entry.path)
+                relative_base = f"{base}/{name}" if base else name
+                keep.append((entry.path, relative_base))
+            prefix = f"{base}/" if base else ""
             for entry in sorted(file_entries, key=lambda item: item.name):
                 name = entry.name
                 if name in _SKIP_SCAN_NAMES:
@@ -1565,21 +1696,17 @@ def _scan_walk(root: Path, max_files: int) -> dict:
                     break
                 scanned += 1
                 try:
-                    relative = os.path.relpath(entry.path, root_text)
-                    if os.sep != "/":
-                        relative = relative.replace(os.sep, "/")
                     size = entry.stat(follow_symlinks=False).st_size
-                except (OSError, ValueError):
+                except OSError:
                     continue
+                relative = prefix + name
                 total_bytes += size
-                path = Path(entry.path)
-                info = classify_file(path)
-                language = info["language"]
+                manifest = _manifest_info(name)
+                language, kind = _scan_file_info(name, manifest=bool(manifest))
                 if language:
                     bucket = languages.setdefault(language, {"files": 0, "bytes": 0})
                     bucket["files"] += 1
                     bucket["bytes"] += size
-                kind = info["kind"]
                 kinds[kind] = kinds.get(kind, 0) + 1
                 if len(files) < MAX_LISTED_FILES:
                     files.append(relative)
@@ -1590,8 +1717,8 @@ def _scan_walk(root: Path, max_files: int) -> dict:
                     direction_counts["tests"] += 1
                 elif _is_source_language(language):
                     direction_counts["source"] += 1
-                if _manifest_info(name) and len(manifests) < MAX_MANIFESTS:
-                    manifests.append(path)
+                if manifest and len(manifests) < MAX_MANIFESTS:
+                    manifests.append(Path(entry.path))
             if truncated:
                 break
             stack.extend(reversed(keep))
@@ -1990,6 +2117,7 @@ def associated_tests(path: str, files, limit: int = 4) -> list[str]:
 
 __all__ = [
     "IGNORED_DIRS", "LANGUAGES", "MANIFEST_INFO", "MAX_OUTLINE_SYMBOLS",
+    "RUNTIME_DIRS",
     "analyze_image", "associated_tests", "available_verification_commands",
     "classify_file", "clean_relative_path", "closest_blocks", "command_available",
     "file_language", "file_sha256", "human_size", "image_dimensions",

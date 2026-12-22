@@ -1,0 +1,380 @@
+<svg width="2560" height="1200" viewBox="0 0 2560 1200" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="lightBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#fbfcff"/>
+      <stop offset="55%" stop-color="#f2f4f9"/>
+      <stop offset="100%" stop-color="#e8ecf5"/>
+    </linearGradient>
+    <linearGradient id="darkBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#272c36"/>
+      <stop offset="55%" stop-color="#222630"/>
+      <stop offset="100%" stop-color="#1b1f27"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#5b74de"/>
+      <stop offset="100%" stop-color="#3f55b0"/>
+    </linearGradient>
+    <linearGradient id="titleGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#3f55b0"/>
+      <stop offset="100%" stop-color="#6b57c9"/>
+    </linearGradient>
+    <linearGradient id="lineGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f19154"/>
+      <stop offset="50%" stop-color="#d9662b"/>
+      <stop offset="100%" stop-color="#b84e1a"/>
+    </linearGradient>
+    <linearGradient id="sparkArea" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#61afef" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#61afef" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="glowBlueLight" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#4c64c5" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#4c64c5" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowBlueDark" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#61afef" stop-opacity="0.17"/>
+      <stop offset="100%" stop-color="#61afef" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowVioletDark" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#c678dd" stop-opacity="0.13"/>
+      <stop offset="100%" stop-color="#c678dd" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="dotsLight" width="30" height="30" patternUnits="userSpaceOnUse">
+      <circle cx="3" cy="3" r="1.5" fill="#c3c9d8"/>
+    </pattern>
+    <pattern id="dotsDark" width="30" height="30" patternUnits="userSpaceOnUse">
+      <circle cx="3" cy="3" r="1.5" fill="#525a6b"/>
+    </pattern>
+    <clipPath id="darkSideClip">
+      <polygon points="1220,0 2560,0 2560,1200 1560,1200"/>
+    </clipPath>
+    <clipPath id="winClip">
+      <rect x="1540" y="150" width="920" height="740" rx="22"/>
+    </clipPath>
+    <filter id="shadowLg" x="-20%" y="-20%" width="140%" height="150%">
+      <feDropShadow dx="0" dy="24" stdDeviation="32" flood-color="#050912" flood-opacity="0.46"/>
+    </filter>
+    <filter id="shadowMd" x="-25%" y="-25%" width="150%" height="160%">
+      <feDropShadow dx="0" dy="14" stdDeviation="20" flood-color="#050912" flood-opacity="0.34"/>
+    </filter>
+    <filter id="shadowSm" x="-15%" y="-15%" width="130%" height="140%">
+      <feDropShadow dx="0" dy="6" stdDeviation="10" flood-color="#111827" flood-opacity="0.14"/>
+    </filter>
+    <filter id="lineGlow" x="-100%" y="-5%" width="300%" height="110%">
+      <feGaussianBlur stdDeviation="13"/>
+    </filter>
+    <style>
+      .b { font-family: 'Adwaita Sans', 'Cantarell', 'Liberation Sans', sans-serif; }
+      .m { font-family: 'Liberation Mono', 'DejaVu Sans Mono', monospace; }
+    </style>
+  </defs>
+
+  <!-- Light field -->
+  <rect width="2560" height="1200" fill="url(#lightBg)"/>
+  <rect width="2560" height="1200" fill="url(#dotsLight)" opacity="0.55"/>
+  <circle cx="260" cy="60" r="640" fill="url(#glowBlueLight)"/>
+  <circle cx="120" cy="1180" r="560" fill="url(#glowBlueLight)" opacity="0.7"/>
+  <g fill="none" stroke="#4c64c5">
+    <circle cx="30" cy="1220" r="230" stroke-opacity="0.11" stroke-width="1.5"/>
+    <circle cx="30" cy="1220" r="360" stroke-opacity="0.095" stroke-width="1.5"/>
+    <circle cx="30" cy="1220" r="490" stroke-opacity="0.08" stroke-width="1.5"/>
+    <circle cx="30" cy="1220" r="620" stroke-opacity="0.065" stroke-width="1.5"/>
+    <circle cx="30" cy="1220" r="750" stroke-opacity="0.05" stroke-width="1.5"/>
+    <circle cx="30" cy="1220" r="430" stroke="#d9662b" stroke-opacity="0.14" stroke-width="1.5" stroke-dasharray="4 14"/>
+  </g>
+
+  <!-- Dark field -->
+  <polygon points="1220,0 2560,0 2560,1200 1560,1200" fill="url(#darkBg)"/>
+  <g clip-path="url(#darkSideClip)">
+    <rect width="2560" height="1200" fill="url(#dotsDark)" opacity="0.45"/>
+    <circle cx="2440" cy="110" r="480" fill="url(#glowBlueDark)"/>
+    <circle cx="2250" cy="1010" r="560" fill="url(#glowVioletDark)"/>
+    <ellipse cx="1980" cy="520" rx="520" ry="380" fill="url(#glowBlueDark)" opacity="0.6"/>
+    <g fill="none" stroke="#61afef">
+      <circle cx="2460" cy="1140" r="150" stroke-opacity="0.10" stroke-width="1.5"/>
+      <circle cx="2460" cy="1140" r="270" stroke-opacity="0.09" stroke-width="1.5"/>
+      <circle cx="2460" cy="1140" r="390" stroke-opacity="0.08" stroke-width="1.5"/>
+      <circle cx="2460" cy="1140" r="510" stroke-opacity="0.07" stroke-width="1.5"/>
+      <circle cx="2460" cy="1140" r="630" stroke-opacity="0.06" stroke-width="1.5"/>
+      <circle cx="2460" cy="1140" r="750" stroke-opacity="0.05" stroke-width="1.5"/>
+      <circle cx="2460" cy="1140" r="430" stroke="#e8834a" stroke-opacity="0.10" stroke-width="1.5" stroke-dasharray="4 14"/>
+    </g>
+  </g>
+
+  <!-- Theme seam -->
+  <line x1="1220" y1="0" x2="1560" y2="1200" stroke="#d9662b" stroke-width="20" stroke-opacity="0.28" filter="url(#lineGlow)"/>
+  <line x1="1220" y1="0" x2="1560" y2="1200" stroke="url(#lineGrad)" stroke-width="5"/>
+
+  <!-- Brand lockup -->
+  <g filter="url(#shadowSm)">
+    <rect x="140" y="128" width="104" height="104" rx="26" fill="url(#accentGrad)"/>
+  </g>
+  <g transform="translate(140 128) scale(3.25)">
+    <path d="M8 23V9l8 9 8-9v14" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <text class="b" x="276" y="184" font-size="44" font-weight="800" letter-spacing="5.5" fill="#1c2130">MARIANA</text>
+  <text class="b" x="278" y="232" font-size="27" font-weight="600" letter-spacing="10.5" fill="#697083">STUDIO</text>
+
+  <!-- Version and license pills -->
+  <rect x="140" y="300" width="164" height="46" rx="23" fill="url(#accentGrad)"/>
+  <text class="b" x="222" y="331" text-anchor="middle" font-size="21" font-weight="700" fill="#ffffff">v2.4.3</text>
+  <rect x="318" y="300" width="286" height="46" rx="23" fill="#ffffff" stroke="#d8dce3"/>
+  <text class="b" x="461" y="330" text-anchor="middle" font-size="19" font-weight="600" fill="#4e5566">Open source · AGPL-3.0</text>
+
+  <!-- Headline -->
+  <text class="b" x="138" y="486" font-size="118" font-weight="800" letter-spacing="-2.5" fill="#191d28">Mariana <tspan fill="url(#titleGrad)">Studio</tspan></text>
+  <text class="b" x="142" y="556" font-size="39" font-weight="500" font-style="italic" fill="#4c64c5">Into the Depths of AI’s Ocean</text>
+
+  <!-- Description -->
+  <g class="b" font-size="26.5" font-weight="400" fill="#545a6b">
+    <text x="142" y="628">Train, fine-tune and deploy models, build agents, code in an agentic IDE,</text>
+    <text x="142" y="668">and export to GGUF, ONNX or safetensors — local or remote, one workspace.</text>
+  </g>
+
+  <!-- Feature pills -->
+  <g filter="url(#shadowSm)">
+    <rect x="140" y="738" width="132" height="54" rx="27" fill="#ffffff" stroke="#d9dde6"/>
+    <rect x="286" y="738" width="180" height="54" rx="27" fill="#ffffff" stroke="#d9dde6"/>
+    <rect x="480" y="738" width="148" height="54" rx="27" fill="#ffffff" stroke="#d9dde6"/>
+    <rect x="642" y="738" width="112" height="54" rx="27" fill="#ffffff" stroke="#d9dde6"/>
+    <rect x="768" y="738" width="148" height="54" rx="27" fill="#ffffff" stroke="#d9dde6"/>
+  </g>
+  <g class="b" font-size="22" font-weight="600" fill="#262b38">
+    <circle cx="167" cy="765" r="5.5" fill="#4c64c5"/>
+    <text x="186" y="773">Train</text>
+    <circle cx="313" cy="765" r="5.5" fill="#a449ab"/>
+    <text x="332" y="773">Fine-tune</text>
+    <circle cx="507" cy="765" r="5.5" fill="#d9662b"/>
+    <text x="526" y="773">Agents</text>
+    <circle cx="669" cy="765" r="5.5" fill="#2f7d8c"/>
+    <text x="688" y="773">IDE</text>
+    <circle cx="795" cy="765" r="5.5" fill="#4a7040"/>
+    <text x="814" y="773">Deploy</text>
+  </g>
+
+  <!-- Highlights -->
+  <g class="b" font-size="19">
+    <line x1="392" y1="882" x2="392" y2="934" stroke="#d8dce3" stroke-width="1.5"/>
+    <line x1="744" y1="882" x2="744" y2="934" stroke="#d8dce3" stroke-width="1.5"/>
+    <text x="140" y="902" font-size="31" font-weight="800" fill="#3f55b0">7<tspan font-size="20" font-weight="600" fill="#262b38"> workspaces</tspan></text>
+    <text x="140" y="932" font-size="16" font-weight="400" fill="#6a7183">Build · use · deploy</text>
+    <text x="428" y="902" font-size="31" font-weight="800" fill="#3f55b0">3<tspan font-size="20" font-weight="600" fill="#262b38"> export formats</tspan></text>
+    <text x="428" y="932" font-size="16" font-weight="400" fill="#6a7183">GGUF · ONNX · safetensors</text>
+    <text x="780" y="902" font-size="31" font-weight="800" fill="#3f55b0">100%<tspan font-size="20" font-weight="600" fill="#262b38"> local support</tspan></text>
+    <text x="780" y="932" font-size="16" font-weight="400" fill="#6a7183">Local or remote models</text>
+  </g>
+
+  <g class="b" font-size="19">
+    <text x="140" y="1070" font-weight="600" fill="#6a7183">github.com/CYFARE/Mariana-Studio</text>
+    <circle cx="490" cy="1063" r="3" fill="#b3b9c6"/>
+    <text x="512" y="1070" font-weight="500" fill="#7b8293">Research you can run</text>
+  </g>
+
+  <!-- IDE preview window -->
+  <g filter="url(#shadowLg)">
+    <rect x="1540" y="150" width="920" height="740" rx="22" fill="#2f343e"/>
+  </g>
+  <g clip-path="url(#winClip)">
+    <rect x="1540" y="150" width="920" height="740" fill="#2f343e"/>
+
+    <!-- Title bar -->
+    <rect x="1540" y="150" width="920" height="56" fill="#262b34"/>
+    <line x1="1540" y1="206" x2="2460" y2="206" stroke="#3b424e" stroke-width="1"/>
+    <circle cx="1576" cy="178" r="6.5" fill="#e06c75" opacity="0.9"/>
+    <circle cx="1598" cy="178" r="6.5" fill="#e5c07b" opacity="0.9"/>
+    <circle cx="1620" cy="178" r="6.5" fill="#98c379" opacity="0.9"/>
+    <text class="b" x="2000" y="184" text-anchor="middle" font-size="16.5" font-weight="500" fill="#a9afbc">Mariana Studio — IDE</text>
+
+    <!-- Sidebar -->
+    <rect x="1540" y="206" width="196" height="684" fill="#2a2f39"/>
+    <line x1="1736" y1="206" x2="1736" y2="890" stroke="#3b424e" stroke-width="1"/>
+    <rect x="1558" y="222" width="36" height="36" rx="9" fill="url(#accentGrad)"/>
+    <g transform="translate(1558 222) scale(1.125)">
+      <path d="M8 23V9l8 9 8-9v14" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <text class="b" x="1604" y="238" font-size="13.5" font-weight="800" letter-spacing="2" fill="#dce0e5">MARIANA</text>
+    <text class="b" x="1604" y="253" font-size="9.5" font-weight="600" letter-spacing="2.6" fill="#8d95a4">STUDIO</text>
+
+    <rect x="1552" y="476" width="172" height="40" rx="9" fill="#293b5b" stroke="#3c5687"/>
+
+    <g fill="none" stroke="#8d95a4" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <g transform="translate(1563 295)">
+        <path d="M2 8.5 L9 2 L16 8.5 V15.5 H11 V11 H7 V15.5 H2 Z"/>
+      </g>
+      <g transform="translate(1563 343)">
+        <path d="M9 1.8 L16.2 5.4 L9 9 L1.8 5.4 Z"/>
+        <path d="M1.8 9 L9 12.6 L16.2 9"/>
+        <path d="M1.8 12.6 L9 16.2 L16.2 12.6"/>
+      </g>
+      <g transform="translate(1563 391)">
+        <path d="M1.5 10 H4.2 L6.3 3.5 L9 14.5 L11.6 7 L13.2 10 H16.5"/>
+      </g>
+      <g transform="translate(1563 439)">
+        <path d="M2 4.5 H16 M2 9 H16 M2 13.5 H16"/>
+        <circle cx="6.2" cy="4.5" r="1.9" fill="#2a2f39"/>
+        <circle cx="11.8" cy="9" r="1.9" fill="#2a2f39"/>
+        <circle cx="5.5" cy="13.5" r="1.9" fill="#2a2f39"/>
+      </g>
+      <g transform="translate(1563 487)" stroke="#85c1ff">
+        <path d="M6 4 L2 9 L6 14"/>
+        <path d="M12 4 L16 9 L12 14"/>
+        <path d="M10.3 3.5 L7.7 14.5"/>
+      </g>
+      <g transform="translate(1563 535)">
+        <circle cx="4.2" cy="4.5" r="2.2"/>
+        <circle cx="13.5" cy="5.5" r="2.2"/>
+        <circle cx="8.5" cy="14" r="2.2"/>
+        <path d="M6.2 5.2 L11.4 5.6 M5.2 6.5 L7.5 12.2 M12.6 7.5 L9.5 12.2"/>
+      </g>
+      <g transform="translate(1563 583)">
+        <path d="M9 13.5 V3 M4.8 7 L9 2.8 L13.2 7 M3 15.8 H15"/>
+      </g>
+    </g>
+    <g class="b" font-size="14.5" font-weight="500" fill="#a9afbc">
+      <text x="1590" y="310">Home</text>
+      <text x="1590" y="358">Models</text>
+      <text x="1590" y="406">Train</text>
+      <text x="1590" y="454">Fine-tune</text>
+      <text x="1590" y="502" font-weight="700" fill="#85c1ff">IDE</text>
+      <text x="1590" y="550">Agents</text>
+      <text x="1590" y="598">Deploy</text>
+    </g>
+
+    <rect x="1556" y="816" width="164" height="46" rx="10" fill="#252a33" stroke="#39414d"/>
+    <circle cx="1574" cy="839" r="4" fill="#98c379"/>
+    <text class="b" x="1586" y="844" font-size="13" font-weight="500" fill="#a9afbc">CUDA · local</text>
+
+    <!-- Editor -->
+    <rect x="1736" y="206" width="404" height="44" fill="#282d36"/>
+    <rect x="1736" y="206" width="112" height="44" fill="#2f343e"/>
+    <rect x="1736" y="206" width="112" height="2" fill="#61afef"/>
+    <line x1="1736" y1="250" x2="2140" y2="250" stroke="#3b424e" stroke-width="1"/>
+    <text class="b" x="1792" y="234" text-anchor="middle" font-size="14" font-weight="600" fill="#dce0e5">train.py</text>
+    <text class="b" x="1905" y="234" text-anchor="middle" font-size="14" font-weight="500" fill="#8a92a1">config.py</text>
+    <text class="b" x="2040" y="234" text-anchor="middle" font-size="14" font-weight="500" fill="#6f7787">generate.py</text>
+
+    <g class="m" font-size="14" fill="#586071" text-anchor="end">
+      <text x="1766" y="300">1</text>
+      <text x="1766" y="332">2</text>
+      <text x="1766" y="364">3</text>
+      <text x="1766" y="396">4</text>
+      <text x="1766" y="428">5</text>
+      <text x="1766" y="460">6</text>
+      <text x="1766" y="492">7</text>
+      <text x="1766" y="524">8</text>
+      <text x="1766" y="556">9</text>
+      <text x="1766" y="588">10</text>
+    </g>
+
+    <g class="m" font-size="15.5" fill="#abb2bf">
+      <text x="1788" y="300"><tspan fill="#c678dd">from</tspan> mariana <tspan fill="#c678dd">import</tspan> <tspan fill="#e5c07b">Config</tspan></text>
+      <text x="1788" y="332"><tspan fill="#c678dd">from</tspan> mariana <tspan fill="#c678dd">import</tspan> <tspan fill="#e5c07b">MarianaLM</tspan></text>
+      <text x="1788" y="396"><tspan fill="#e06c75">cfg</tspan> = <tspan fill="#e5c07b">Config</tspan>(<tspan fill="#e06c75">dim</tspan>=<tspan fill="#d19a66">512</tspan>, <tspan fill="#e06c75">max_loops</tspan>=<tspan fill="#d19a66">2</tspan>)</text>
+      <text x="1788" y="428"><tspan fill="#e06c75">model</tspan> = <tspan fill="#e5c07b">MarianaLM</tspan>(cfg).<tspan fill="#61afef">to</tspan>(<tspan fill="#98c379">"cuda"</tspan>)</text>
+      <text x="1788" y="492"><tspan fill="#e06c75">logits</tspan> = model(tokens)[<tspan fill="#d19a66">0</tspan>]</text>
+      <text x="1788" y="524"><tspan fill="#e06c75">loss</tspan> = <tspan fill="#61afef">cross_entropy</tspan>(logits, y)</text>
+      <text x="1788" y="556"><tspan fill="#e06c75">loss</tspan>.<tspan fill="#61afef">backward</tspan>()</text>
+      <text x="1788" y="588"><tspan fill="#e06c75">optimizer</tspan>.<tspan fill="#61afef">step</tspan>()</text>
+    </g>
+
+    <!-- Terminal -->
+    <rect x="1736" y="640" width="404" height="250" fill="#232730"/>
+    <line x1="1736" y1="640" x2="2140" y2="640" stroke="#3b424e" stroke-width="1"/>
+    <text class="m" x="1756" y="672" font-size="10.5" letter-spacing="1.6" fill="#6f7787">TERMINAL</text>
+    <g class="m" font-size="14" fill="#9aa2b1">
+      <text x="1756" y="714"><tspan fill="#61afef">$</tspan> pytest -q tests/test_model.py</text>
+      <text x="1756" y="750" fill="#98c379">58 passed in 4.21s</text>
+      <text x="1756" y="786">step 4200/6000 | loss 1.42</text>
+      <text x="1756" y="822"><tspan fill="#61afef">$</tspan></text>
+    </g>
+    <rect x="1772" y="806" width="9" height="18" rx="2" fill="#61afef" opacity="0.85"/>
+
+    <!-- Agent panel -->
+    <rect x="2140" y="206" width="320" height="684" fill="#2b303b"/>
+    <line x1="2140" y1="206" x2="2140" y2="890" stroke="#3b424e" stroke-width="1"/>
+
+    <text class="b" x="2160" y="236" font-size="19" font-weight="700" fill="#dce0e5">Agent</text>
+    <rect x="2384" y="218" width="56" height="26" rx="13" fill="#293b5b" stroke="#47679e"/>
+    <text class="b" x="2412" y="236" text-anchor="middle" font-size="13" font-weight="600" fill="#85c1ff">Auto</text>
+
+    <rect x="2160" y="260" width="96" height="27" rx="8" fill="#323946" stroke="#454e5e"/>
+    <text class="b" x="2208" y="278" text-anchor="middle" font-size="12.5" font-weight="500" fill="#bcc3d0">Autonomous</text>
+    <rect x="2264" y="260" width="58" height="27" rx="8" fill="#323946" stroke="#454e5e"/>
+    <text class="b" x="2293" y="278" text-anchor="middle" font-size="12.5" font-weight="500" fill="#bcc3d0">Fast</text>
+    <rect x="2330" y="260" width="58" height="27" rx="8" fill="#323946" stroke="#454e5e"/>
+    <text class="b" x="2359" y="278" text-anchor="middle" font-size="12.5" font-weight="500" fill="#bcc3d0">Max</text>
+
+    <line x1="2160" y1="306" x2="2440" y2="306" stroke="#3a414d" stroke-width="1"/>
+
+    <text class="b" x="2160" y="340" font-size="17" font-weight="700" fill="#dce0e5">Improve training stability</text>
+    <text class="b" x="2160" y="364" font-size="13.5" font-weight="400" fill="#8d95a4">train.py · 2 files changed</text>
+
+    <text class="b" x="2160" y="402" font-size="13" font-weight="500" fill="#8d95a4">Mission</text>
+    <text class="b" x="2440" y="402" text-anchor="end" font-size="13" font-weight="500" fill="#a9afbc">2 / 3 criteria</text>
+    <rect x="2160" y="414" width="280" height="7" rx="3.5" fill="#39414d"/>
+    <rect x="2160" y="414" width="187" height="7" rx="3.5" fill="#61afef"/>
+
+    <circle cx="2168" cy="454" r="8.5" fill="#98c379"/>
+    <path d="M2164 454 L2167 457.2 L2173 450.8" fill="none" stroke="#20252e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <text class="b" x="2184" y="459" font-size="14.5" font-weight="400" fill="#c6ccd7">Survey the training loop</text>
+
+    <circle cx="2168" cy="490" r="8.5" fill="#98c379"/>
+    <path d="M2164 490 L2167 493.2 L2173 486.8" fill="none" stroke="#20252e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <text class="b" x="2184" y="495" font-size="14.5" font-weight="400" fill="#c6ccd7">Add gradient clipping</text>
+
+    <circle cx="2168" cy="526" r="8" fill="none" stroke="#61afef" stroke-width="2.5"/>
+    <circle cx="2168" cy="526" r="2.8" fill="#61afef"/>
+    <text class="b" x="2184" y="531" font-size="14.5" font-weight="500" fill="#dce0e5">Run model tests</text>
+
+    <line x1="2160" y1="558" x2="2440" y2="558" stroke="#3a414d" stroke-width="1"/>
+
+    <!-- Swarm graph -->
+    <text class="b" x="2160" y="598" font-size="16" font-weight="700" fill="#dce0e5">Swarm</text>
+    <text class="b" x="2440" y="598" text-anchor="end" font-size="13" font-weight="500" fill="#8d95a4">3 agents</text>
+    <text class="b" x="2300" y="654" text-anchor="middle" font-size="11.5" font-weight="500" fill="#8d95a4">plan</text>
+    <line x1="2300" y1="692" x2="2198" y2="758" stroke="#5a6374" stroke-width="1.6"/>
+    <line x1="2300" y1="692" x2="2402" y2="758" stroke="#5a6374" stroke-width="1.6"/>
+    <circle cx="2300" cy="692" r="17" fill="#3a3142" stroke="#c678dd" stroke-width="2"/>
+    <path d="M2300 670 L2304 678 L2312 682 L2304 686 L2300 694 L2296 686 L2288 682 L2296 678 Z" fill="#c678dd"/>
+    <circle cx="2198" cy="758" r="14" fill="#293b5b" stroke="#61afef" stroke-width="1.8"/>
+    <circle cx="2402" cy="758" r="14" fill="#3a3428" stroke="#e5c07b" stroke-width="1.8"/>
+    <text class="b" x="2198" y="796" text-anchor="middle" font-size="11.5" font-weight="500" fill="#8d95a4">tests</text>
+    <text class="b" x="2402" y="796" text-anchor="middle" font-size="11.5" font-weight="500" fill="#8d95a4">docs</text>
+  </g>
+  <rect x="1540" y="150" width="920" height="740" rx="22" fill="none" stroke="#4a5261" stroke-width="1.5"/>
+
+  <!-- Export card -->
+  <g filter="url(#shadowMd)">
+    <rect x="2140" y="82" width="320" height="124" rx="18" fill="#2f343e" stroke="#4a5261" stroke-width="1.5"/>
+  </g>
+  <text class="b" x="2162" y="116" font-size="11.5" font-weight="700" letter-spacing="2" fill="#8d95a4">EXPORT</text>
+  <circle cx="2398" cy="112" r="3.5" fill="#98c379"/>
+  <text class="b" x="2438" y="116" text-anchor="end" font-size="12" font-weight="600" fill="#98c379">ready</text>
+  <rect x="2160" y="132" width="68" height="42" rx="10" fill="#363d48" stroke="#4c5565"/>
+  <text class="m" x="2194" y="159" text-anchor="middle" font-size="14" fill="#dce0e5">GGUF</text>
+  <rect x="2236" y="132" width="68" height="42" rx="10" fill="#363d48" stroke="#4c5565"/>
+  <text class="m" x="2270" y="159" text-anchor="middle" font-size="14" fill="#dce0e5">ONNX</text>
+  <rect x="2312" y="132" width="126" height="42" rx="10" fill="#363d48" stroke="#4c5565"/>
+  <text class="m" x="2375" y="159" text-anchor="middle" font-size="14" fill="#dce0e5">safetensors</text>
+
+  <!-- Training card -->
+  <g filter="url(#shadowLg)">
+    <rect x="1248" y="876" width="384" height="196" rx="18" fill="#2f343e" stroke="#4a5261" stroke-width="1.5"/>
+  </g>
+  <text class="b" x="1270" y="914" font-size="16.5" font-weight="700" fill="#dce0e5">Training</text>
+  <rect x="1522" y="894" width="88" height="25" rx="12.5" fill="#303a30" stroke="#4a5f3d"/>
+  <text class="b" x="1566" y="911.5" text-anchor="middle" font-size="12.5" font-weight="600" fill="#a1c181">running</text>
+
+  <text class="b" x="1270" y="976" font-size="44" font-weight="800" fill="#dce0e5">1.42</text>
+  <text class="b" x="1374" y="974" font-size="15" font-weight="500" fill="#8d95a4">loss</text>
+
+  <path d="M1446 940 L1472 952 L1498 946 L1524 964 L1550 976 L1576 968 L1610 984 L1610 992 L1446 992 Z" fill="url(#sparkArea)"/>
+  <path d="M1446 940 L1472 952 L1498 946 L1524 964 L1550 976 L1576 968 L1610 984" fill="none" stroke="#61afef" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="1610" cy="984" r="6" fill="#61afef" opacity="0.22"/>
+  <circle cx="1610" cy="984" r="3.2" fill="#61afef"/>
+
+  <text class="b" x="1270" y="1028" font-size="22" font-weight="700" fill="#61afef">5.57×</text>
+  <text class="b" x="1270" y="1050" font-size="12.5" font-weight="400" fill="#8d95a4">training throughput</text>
+  <text class="b" x="1446" y="1028" font-size="22" font-weight="700" fill="#98c379">−61%</text>
+  <text class="b" x="1446" y="1050" font-size="12.5" font-weight="400" fill="#8d95a4">peak GPU memory</text>
+</svg>

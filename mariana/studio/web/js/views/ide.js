@@ -8,6 +8,7 @@
   const { $, h, api, format, icon } = Studio;
 
   const ROW_HEIGHT = 24;
+  const TREE_ROW_CACHE_LIMIT = 240;
   const COMPOSER_MIN = 44;
   const COMPOSER_MAX = 180;
   const SCROLL_LINE = 48;
@@ -99,6 +100,10 @@
   const BUDGET_RING = 2 * Math.PI * 9;
   const MODE_LABELS = { ask: "Ask", edit: "Edit", auto: "Auto" };
   const MODES = ["ask", "edit", "auto"];
+  const DEFAULT_MODE = "auto";
+  const DEFAULT_EFFORT = "max";
+  const DEFAULT_FAST = true;
+  const DEFAULT_AUTONOMOUS = true;
   const MAX_AGENT_TABS = 16;
   /* Agent-tab state lives on the view while files, explorer and terminal state
      stay shared by every tab assigned to the same workspace. */
@@ -152,6 +157,8 @@
   let transcriptObserver = null;
   let transcriptResizeObserver = null;
   let transcriptLayoutFrame = 0;
+  let threadSearchFrame = 0;
+  const searchLowerCache = new WeakMap();
   const transcriptObservedEntries = new Set();
   let graphView = null;
   let graphProjectId = "";
@@ -160,7 +167,7 @@
   const state = {
     info: null,
     loaded: false,
-    mode: Studio.store.get("ide-mode", "edit"),
+    mode: Studio.store.get("ide-mode", DEFAULT_MODE),
     model: Studio.store.get("ide-model", ""),
     sidebarOpen: Studio.store.get("ide-sidebar", true),
     voiceAuto: Boolean(Studio.store.get("ide-voice-auto", false)),
@@ -298,9 +305,9 @@
       immediate: null,
       composerExpanded: false,
       attachments: [],
-      effort: Studio.store.get(`ide-effort-${base.id}`, "") || "",
-      fast: Boolean(Studio.store.get(`ide-fast-${base.id}`, false)),
-      autonomous: Boolean(Studio.store.get(`ide-autonomous-${base.id}`, false)),
+      effort: Studio.store.get(`ide-effort-${base.id}`, DEFAULT_EFFORT) || "",
+      fast: Boolean(Studio.store.get(`ide-fast-${base.id}`, DEFAULT_FAST)),
+      autonomous: Boolean(Studio.store.get(`ide-autonomous-${base.id}`, DEFAULT_AUTONOMOUS)),
       titleAttempted: new Set(),
       review: null,
       reviewData: null,
@@ -329,7 +336,7 @@
       wakeLock: null,
       statusText: "",
       model: Studio.store.get(`ide-model-${base.id}`, "") || "",
-      mode: Studio.store.get(`ide-mode-${descriptor.id}`, "") || "",
+      mode: Studio.store.get(`ide-mode-${descriptor.id}`, DEFAULT_MODE) || DEFAULT_MODE,
       profile: "",
       context: {
         include: base.loaded && Array.isArray(storedContext) ? [...storedContext] : [],
@@ -684,7 +691,7 @@
     return active && active.id === project.id ? active : null;
   }
 
-  function rememberAgentTabs() {
+  function persistAgentTabs() {
     const tabs = [];
     for (const tab of state.agentTabs) {
       const view = state.views.get(tab.id);
@@ -701,6 +708,10 @@
     }
     Studio.store.set("ide-agent-tabs", tabs.slice(0, MAX_AGENT_TABS));
     Studio.store.set("ide-active-agent-tab", state.active || "");
+  }
+
+  function rememberAgentTabs() {
+    persistAgentTabs();
     renderAgentTabs();
   }
 
@@ -743,7 +754,7 @@
   /* -- status and chrome ---------------------------------------------------- */
   function updateModeBadge() {
     const current = modeFor(activeProject());
-    $("ide-status-mode").textContent = MODE_LABELS[current] || "Edit";
+    $("ide-status-mode").textContent = MODE_LABELS[current] || "Auto";
     $("ide-status-mode").className = `badge${current === "auto" ? " running" : current === "ask" ? " paused" : ""}`;
     const hint = {
       ask: "Ask mode reads and diagnoses only. Switch to Edit to let the agent change files.",
@@ -787,13 +798,18 @@
     const running = Boolean(project && project.running);
     send.disabled = !project || !project.id || sending || !draft;
     const label = sending ? "Sending task" : running ? "Queue message" : "Send message";
-    send.dataset.label = sending ? "Sending…" : running ? "Queue" : "Send";
-    send.title = !project ? "Open a project to start a task."
+    const short = sending ? "Sending…" : running ? "Queue" : "Send";
+    if (send.dataset.label !== short) send.dataset.label = short;
+    const title = !project ? "Open a project to start a task."
       : sending ? "Sending the task…"
         : !draft ? "Type a task first (Enter)"
           : running ? "Queue this message for after the current run (Enter)"
             : "Send the task (Enter). Ctrl+Enter also follows the agent's reads and edits; Ctrl+Shift+Enter interrupts and sends now.";
-    send.setAttribute("aria-label", label);
+    if (send.title !== title) send.title = title;
+    if (send.__ariaLabel !== label) {
+      send.__ariaLabel = label;
+      send.setAttribute("aria-label", label);
+    }
   }
 
   function runClock(seconds) {
@@ -1297,6 +1313,28 @@
       : output.scrollHeight;
   }
 
+  /* Measure and auto-scroll at most once per frame; a command can produce
+     dozens of output chunks before the browser paints. */
+  function scheduleTerminalLayout(project, view, output) {
+    if (view.terminalLayoutFrame) return;
+    const run = () => {
+      view.terminalLayoutFrame = 0;
+      if (activeWorkspaceView(project) !== view) return;
+      // While the view or panel is hidden, scrollHeight/clientHeight are zero;
+      // keep the last known follow state so returning does not jump to the top.
+      const measurable = output.clientHeight > 0;
+      if (measurable) {
+        view.terminalFollow = output.scrollHeight - output.scrollTop - output.clientHeight < 24;
+        view.terminalScrollTop = output.scrollTop;
+      }
+      if (measurable && view.terminalFollow) output.scrollTop = output.scrollHeight;
+    };
+    view.terminalLayoutFrame = true;
+    const frame = typeof requestAnimationFrame === "function"
+      ? requestAnimationFrame(run) : setTimeout(run, 16);
+    if (view.terminalLayoutFrame === true) view.terminalLayoutFrame = frame;
+  }
+
   function appendTerminal(project, text) {
     if (!project || !text) return;
     let next = `${project.terminalOutput}${text}`;
@@ -1310,16 +1348,14 @@
     if (!view) return;
     const output = $("ide-terminal-output");
     if (!output) return;
-    // While the view or panel is hidden, scrollHeight/clientHeight are zero;
-    // keep the last known follow state so returning does not jump to the top.
-    const measurable = output.clientHeight > 0;
-    if (measurable) {
-      view.terminalFollow = output.scrollHeight - output.scrollTop - output.clientHeight < 24;
-      view.terminalScrollTop = output.scrollTop;
+    if (trimmed) {
+      output.textContent = project.terminalOutput;
+    } else {
+      const last = output.lastChild;
+      if (last && last.nodeType === 3 && typeof last.appendData === "function") last.appendData(text);
+      else output.append(document.createTextNode(text));
     }
-    if (trimmed) output.textContent = project.terminalOutput;
-    else output.append(document.createTextNode(text));
-    if (measurable && view.terminalFollow) output.scrollTop = output.scrollHeight;
+    scheduleTerminalLayout(project, view, output);
   }
 
   function focusTerminalInput() {
@@ -1571,13 +1607,13 @@
     }
     const value = String(draft === undefined ? ($("ide-message").value || "") : draft);
     const draftBase = budget.draft && Number(budget.draft.tokens) || 0;
-    let liveDraft;
     const cached = project && project.budgetDraftCache;
-    if (cached && cached.value === value && cached.unit === unit) liveDraft = cached.tokens;
-    else {
-      liveDraft = Studio.tokens.estimate(value, unit) + 4;
-      if (project) project.budgetDraftCache = { value, unit, tokens: liveDraft };
-    }
+    const tokens = Studio.tokens || {};
+    const measured = typeof tokens.advance === "function"
+      ? tokens.advance(cached && cached.unit === unit ? cached : null, value, unit)
+      : { count: typeof tokens.estimate === "function" ? tokens.estimate(value, unit) : 0 };
+    const liveDraft = measured.count + 4;
+    if (project) project.budgetDraftCache = measured;
     const used = Math.max(0, (Number(budget.used_tokens) || 0) - draftBase + liveDraft);
     const window = Number(budget.context_window) || 0;
     return {
@@ -1606,12 +1642,18 @@
     const percentText = $("ide-budget-percent");
     const row = track ? track.closest(".ide-budget") : null;
     const live = project ? liveBudget(project, draft) : null;
-    if (fill && fill.getAttribute("stroke-dasharray") !== String(BUDGET_RING)) {
+    if (fill && fill.__dashArray !== String(BUDGET_RING)) {
+      fill.__dashArray = String(BUDGET_RING);
       fill.setAttribute("stroke-dasharray", String(BUDGET_RING));
+    }
+    const dashOffset = live ? String(BUDGET_RING * (1 - Math.min(100, Math.max(0, live.percent)) / 100))
+      : String(BUDGET_RING);
+    if (fill && fill.__dashOffset !== dashOffset) {
+      fill.__dashOffset = dashOffset;
+      fill.setAttribute("stroke-dashoffset", dashOffset);
     }
     if (!live) {
       if (row) row.classList.remove("warning", "danger");
-      if (fill) fill.setAttribute("stroke-dashoffset", String(BUDGET_RING));
       if (percentText) percentText.textContent = "—";
       if (text) text.textContent = project ? "Context estimate unavailable." : "No project open.";
       if (button) {
@@ -1622,12 +1664,14 @@
       return;
     }
     const percent = Math.max(0, live.percent);
-    const capped = Math.min(100, percent);
     if (row) {
       row.classList.toggle("warning", percent >= 80 && percent <= 100);
       row.classList.toggle("danger", percent > 100);
     }
-    if (fill) fill.setAttribute("stroke-dashoffset", String(BUDGET_RING * (1 - capped / 100)));
+    if (fill && fill.__dashOffset !== dashOffset) {
+      fill.__dashOffset = dashOffset;
+      fill.setAttribute("stroke-dashoffset", dashOffset);
+    }
     const shownPercent = format.percent(percent);
     if (percentText && percentText.textContent !== shownPercent) percentText.textContent = shownPercent;
     const modelName = live.budget.model && (live.budget.model.name || live.budget.model.id);
@@ -1664,13 +1708,20 @@
     const actions = " Voice actions: “Mariana send”, “Mariana stop”, “Mariana new conversation”, “Mariana read that” or “Mariana check project”.";
     if (!voiceStatus) return `Dictate a task.${actions}`;
     if (voiceStatus.available) {
-      return `Dictate with local speech recognition (${voiceStatus.label}); audio stays on this machine.${actions}`;
+      if (voiceStatus.machine_local) {
+        return `Dictate with local speech recognition (${voiceStatus.label}); audio stays on this machine.${actions}`;
+      }
+      return `Dictate with ${voiceStatus.label}; audio is sent to the configured endpoint.${actions}`;
     }
     if (Studio.voice && Studio.voice.browserSupported()) {
       return `Dictate with browser speech recognition; your browser may use a remote service.${actions}`;
     }
     const install = voiceStatus && voiceStatus.install ? ` ${voiceStatus.install}` : "";
-    return `Voice input needs a local Whisper backend or browser support.${install}`;
+    const recording = Studio.voice && Studio.voice.recordingSupported
+      && Studio.voice.recordingSupported();
+    return recording
+      ? `Voice input can record, but needs a transcription backend.${install}`
+      : `Voice input needs a transcription backend or browser support.${install}`;
   }
 
   function updateVoiceButton(project, voiceState) {
@@ -1848,7 +1899,7 @@
       project.voice = active;
       if (isActive(project)) updateVoiceControls(project);
       setStatus(project, active.mode === "local"
-        ? "Recording locally. Click the microphone again to stop and transcribe."
+        ? "Recording. Click the microphone again to stop and transcribe."
         : "Listening with browser speech recognition. Click the microphone again to stop.");
     } catch (error) {
       project.voice = null;
@@ -1879,7 +1930,7 @@
 
   function modeFor(project) {
     const value = project && project.mode;
-    return MODES.includes(value) ? value : "edit";
+    return MODES.includes(value) ? value : DEFAULT_MODE;
   }
 
   function rememberTabMode(project, mode) {
@@ -2385,6 +2436,211 @@
   let projectsTabKey = "";
   let agentTabsKey = "";
   let projectDragWorkspace = "";
+  let projectDropTarget = null;
+  let tabSortingWired = false;
+  let tabsRenderPending = false;
+  let projectsRenderPending = false;
+  let agentTabsRenderPending = false;
+  /* js/sortable.js settles a dropped tab for ~190ms; wait past it before a
+     deferred render reconciles a change that arrived mid-drag. */
+  const TAB_SETTLE_WAIT = 240;
+
+  /* -- tab reordering ------------------------------------------------------- */
+  /* File, project and agent tabs share Studio.sortable.  A reorder mutates the
+     owning state in place and never re-renders synchronously, so the drop
+     animation and focused tab survive; the next normal render reconciles. */
+  function tabBarDragging(root) {
+    return Boolean(root && root.classList
+      && typeof root.classList.contains === "function"
+      && root.classList.contains("tab-sortable-active"));
+  }
+
+  function agentTabAtPoint(x, y) {
+    if (typeof document === "undefined" || typeof document.elementFromPoint !== "function") return null;
+    const node = document.elementFromPoint(x, y);
+    if (!node || typeof node.closest !== "function") return null;
+    return node.closest(".ide-agent-tab");
+  }
+
+  function markAgentDropTarget(next) {
+    if (projectDropTarget === next) return;
+    if (projectDropTarget) projectDropTarget.classList.remove("drop-target");
+    projectDropTarget = next || null;
+    if (projectDropTarget) projectDropTarget.classList.add("drop-target");
+  }
+
+  function clearAgentDropTargets() {
+    if (projectDropTarget) projectDropTarget.classList.remove("drop-target");
+    projectDropTarget = null;
+    if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return;
+    for (const node of document.querySelectorAll(".ide-agent-tab.drop-target")) {
+      node.classList.remove("drop-target");
+    }
+  }
+
+  function clearProjectDragState() {
+    projectDragWorkspace = "";
+    if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+      for (const node of document.querySelectorAll(".ide-project-tab.dragging")) {
+        node.classList.remove("dragging");
+      }
+    }
+    clearAgentDropTargets();
+  }
+
+  function reorderOpenTabs(project, paths) {
+    const open = project && project.open;
+    if (!Array.isArray(open) || open.length < 2 || !Array.isArray(paths) || paths.length < 2) return false;
+    const byPath = new Map(open.map(tab => [tab.path, tab]));
+    const next = [];
+    const seen = new Set();
+    for (const path of paths) {
+      const tab = byPath.get(path);
+      if (!tab || seen.has(path)) continue;
+      seen.add(path);
+      next.push(tab);
+    }
+    for (const tab of open) if (!seen.has(tab.path)) next.push(tab);
+    if (next.length !== open.length) return false;
+    if (next.every((tab, index) => open[index] === tab)) return false;
+    open.splice(0, open.length, ...next);
+    return true;
+  }
+
+  function reorderProjectList(workspaces) {
+    if (!Array.isArray(workspaces) || workspaces.length < 2 || state.projects.length < 2) return false;
+    const known = new Set(state.projects);
+    const next = [];
+    const seen = new Set();
+    for (const id of workspaces) {
+      if (!known.has(id) || seen.has(id)) continue;
+      seen.add(id);
+      next.push(id);
+    }
+    for (const id of state.projects) if (!seen.has(id)) next.push(id);
+    if (next.length !== state.projects.length) return false;
+    if (next.every((id, index) => state.projects[index] === id)) return false;
+    state.projects.splice(0, state.projects.length, ...next);
+    rememberProjects();
+    return true;
+  }
+
+  function reorderAgentTabList(viewIds) {
+    if (!Array.isArray(viewIds) || viewIds.length < 2) return false;
+    const visible = state.agentTabs.filter(tab => state.views.has(tab.id)
+      && state.projects.includes(tab.workspace));
+    if (visible.length !== viewIds.length) return false;
+    const byId = new Map(visible.map(tab => [tab.id, tab]));
+    const ordered = [];
+    const seen = new Set();
+    for (const id of viewIds) {
+      const tab = byId.get(id);
+      if (!tab || seen.has(id)) continue;
+      seen.add(id);
+      ordered.push(tab);
+    }
+    if (ordered.length !== visible.length) return false;
+    if (ordered.every((tab, index) => visible[index] === tab)) return false;
+    const visibleSet = new Set(visible);
+    let cursor = 0;
+    for (let index = 0; index < state.agentTabs.length; index += 1) {
+      if (!visibleSet.has(state.agentTabs[index])) continue;
+      state.agentTabs[index] = ordered[cursor];
+      cursor += 1;
+    }
+    persistAgentTabs();
+    return true;
+  }
+
+  function wireTabSorting() {
+    if (tabSortingWired || !Studio.sortable || typeof Studio.sortable.attach !== "function") return;
+    const fileRoot = $("ide-file-tabs");
+    const projectRoot = $("ide-project-tabs");
+    const agentRoot = $("ide-agent-tabs");
+    if (!fileRoot || !projectRoot || !agentRoot) return;
+    tabSortingWired = true;
+
+    Studio.sortable.attach(fileRoot, {
+      key: item => item.dataset.path,
+      onReorder(newItems) {
+        const paths = newItems.map(item => item.dataset.path).filter(Boolean);
+        const project = activeProject() || tabsProject;
+        if (!project || !viewAlive(project)) return;
+        if (reorderOpenTabs(project, paths)) rememberProject(project);
+      },
+      onDragEnd() {
+        if (!tabsRenderPending) return;
+        tabsRenderPending = false;
+        setTimeout(() => {
+          if (tabBarDragging(fileRoot)) {
+            tabsRenderPending = true;
+            return;
+          }
+          const project = activeProject() || tabsProject;
+          if (project && viewAlive(project)) renderTabs(project);
+          else renderTabs(null);
+        }, TAB_SETTLE_WAIT);
+      },
+    });
+
+    Studio.sortable.attach(projectRoot, {
+      key: item => item.dataset.workspace,
+      onDragStart(state) {
+        clearProjectDragState();
+        projectDragWorkspace = state.item.dataset.workspace || "";
+        state.item.classList.add("dragging");
+        markAgentDropTarget(agentTabAtPoint(state.lastX, state.lastY));
+      },
+      onDragMove(state) {
+        markAgentDropTarget(agentTabAtPoint(state.lastX, state.lastY));
+      },
+      externalDrop(state) {
+        const target = agentTabAtPoint(state.lastX, state.lastY);
+        if (!target) return false;
+        const viewId = target.dataset ? target.dataset.view : "";
+        const workspaceId = (state.item.dataset && state.item.dataset.workspace)
+          || projectDragWorkspace || "";
+        markAgentDropTarget(null);
+        if (!viewId || !workspaceId) return false;
+        projectDragWorkspace = "";
+        void assignViewToWorkspace(viewId, workspaceId);
+        return true;
+      },
+      onDragEnd() {
+        clearProjectDragState();
+        if (!projectsRenderPending) return;
+        projectsRenderPending = false;
+        setTimeout(() => {
+          if (tabBarDragging(projectRoot)) {
+            projectsRenderPending = true;
+            return;
+          }
+          renderProjects();
+        }, TAB_SETTLE_WAIT);
+      },
+      onReorder(newItems) {
+        reorderProjectList(newItems.map(item => item.dataset.workspace).filter(Boolean));
+      },
+    });
+
+    Studio.sortable.attach(agentRoot, {
+      key: item => item.dataset.view,
+      onReorder(newItems) {
+        reorderAgentTabList(newItems.map(item => item.dataset.view).filter(Boolean));
+      },
+      onDragEnd() {
+        if (!agentTabsRenderPending) return;
+        agentTabsRenderPending = false;
+        setTimeout(() => {
+          if (tabBarDragging(agentRoot)) {
+            agentTabsRenderPending = true;
+            return;
+          }
+          renderAgentTabs();
+        }, TAB_SETTLE_WAIT);
+      },
+    });
+  }
 
   function agentTabTitle(view, tab) {
     if (view && view.session && view.session.title) return view.session.title;
@@ -2404,6 +2660,10 @@
         Boolean(view && view.running), Boolean(view && view.session && view.session.id)];
     })]);
     if (key === agentTabsKey && root.childElementCount) return;
+    if (tabBarDragging(root)) {
+      agentTabsRenderPending = true;
+      return;
+    }
     agentTabsKey = key;
     Studio.ui.render(root);
     for (const tab of tabs) {
@@ -2420,6 +2680,7 @@
         onclick: () => { void activateView(tab.id); },
         onkeydown: event => {
           if (event.target !== element) return;
+          if (event.altKey) return;
           if (event.key === "Enter" || event.key === " ") {
             event.preventDefault();
             void activateView(tab.id);
@@ -2444,8 +2705,11 @@
         ondrop: event => {
           event.preventDefault();
           element.classList.remove("drop-target");
-          const workspaceId = projectDragWorkspace
-            || (event.dataTransfer && event.dataTransfer.getData("text/plain")) || "";
+          let workspaceId = projectDragWorkspace || "";
+          if (!workspaceId && event.dataTransfer) {
+            workspaceId = event.dataTransfer.getData("application/x-ide-workspace")
+              || event.dataTransfer.getData("text/plain") || "";
+          }
           projectDragWorkspace = "";
           if (workspaceId) void assignViewToWorkspace(tab.id, workspaceId);
         },
@@ -2743,6 +3007,10 @@
         views.some(view => view.running), views.length];
     })]);
     if (key === projectsTabKey && (root.childElementCount || !showTabs)) return;
+    if (tabBarDragging(root)) {
+      projectsRenderPending = true;
+      return;
+    }
     projectsTabKey = key;
     Studio.ui.render(root);
     if (!showTabs) return;
@@ -2758,11 +3026,11 @@
         "aria-selected": String(active),
         title: `${projectName(id)}${views.length > 1 ? ` · ${views.length} agent tabs` : ""}`,
         "aria-controls": "ide-body",
-        draggable: "true",
         dataset: { workspace: id },
         onclick: () => activateProject(id),
         onkeydown: event => {
           if (event.target !== tab) return;
+          if (event.altKey) return;
           if (event.key === "Enter" || event.key === " ") {
             event.preventDefault();
             activateProject(id);
@@ -2778,22 +3046,6 @@
           }
         },
         oncontextmenu: event => projectMenu(event, id),
-        ondragstart: event => {
-          projectDragWorkspace = id;
-          if (event.dataTransfer) {
-            event.dataTransfer.effectAllowed = "copyMove";
-            event.dataTransfer.setData("text/plain", id);
-            try { event.dataTransfer.setData("application/x-ide-workspace", id); } catch (error) { /* optional type */ }
-          }
-          tab.classList.add("dragging");
-        },
-        ondragend: () => {
-          projectDragWorkspace = "";
-          tab.classList.remove("dragging");
-          for (const target of document.querySelectorAll(".ide-agent-tab.drop-target")) {
-            target.classList.remove("drop-target");
-          }
-        },
       },
       h("span", { class: "truncate", text: projectName(id) }),
       views.length > 1
@@ -3068,6 +3320,24 @@
     }
   }
 
+  function unindexChildren(map, node) {
+    if (!map || !node || !Array.isArray(node.children) || !node.children.length) return;
+    const stack = [];
+    for (let index = 0; index < node.children.length; index += 1) {
+      const child = node.children[index];
+      if (child) stack.push(child);
+    }
+    while (stack.length) {
+      const current = stack.pop();
+      if (current.path) map.delete(current.path);
+      const children = current.children;
+      if (!Array.isArray(children)) continue;
+      for (let index = 0; index < children.length; index += 1) {
+        if (children[index]) stack.push(children[index]);
+      }
+    }
+  }
+
   function reindexTree(project) {
     const map = new Map();
     indexNodesInto(map, project.treeRoot || []);
@@ -3085,33 +3355,28 @@
   }
 
   function inheritChildren(project, node, children) {
-    node.children = Array.isArray(children) ? children : [];
     const map = project.treeIndex;
+    if (map) unindexChildren(map, node);
+    node.children = Array.isArray(children) ? children : [];
     if (!map) return;
     map.set(node.path, node);
     indexNodesInto(map, node.children);
   }
 
   function replaceChildren(project, node, children) {
-    node.children = Array.isArray(children) ? children : [];
     const map = project.treeIndex;
+    if (map) unindexChildren(map, node);
+    node.children = Array.isArray(children) ? children : [];
     if (!map) return;
-    const prefix = `${node.path}/`;
-    for (const key of Array.from(map.keys())) {
-      if (key.startsWith(prefix)) map.delete(key);
-    }
     map.set(node.path, node);
     indexNodesInto(map, node.children);
   }
 
   function clearChildren(project, node) {
-    node.children = [];
     const map = project.treeIndex;
+    if (map) unindexChildren(map, node);
+    node.children = [];
     if (!map) return;
-    const prefix = `${node.path}/`;
-    for (const key of Array.from(map.keys())) {
-      if (key.startsWith(prefix)) map.delete(key);
-    }
     map.set(node.path, node);
   }
 
@@ -3194,6 +3459,59 @@
     project.paintEnd = -1;
   }
 
+  const treeNodeIds = new WeakMap();
+  let treeNodeSeq = 0;
+
+  function treeNodeId(node) {
+    let id = treeNodeIds.get(node);
+    if (!id) {
+      treeNodeSeq += 1;
+      id = treeNodeSeq;
+      treeNodeIds.set(node, id);
+    }
+    return id;
+  }
+
+  /* Everything treeRow() reads to build the row, so an unchanged row can reuse
+     its element instead of recreating buttons, icons and drag listeners on
+     every scroll frame. */
+  function treeRowKey(project, row) {
+    const node = row.node;
+    const selected = Boolean(project.selection && project.selection.has(node.path));
+    const parts = [treeNodeId(node), node.type, row.depth, row.flat ? 1 : 0,
+      selected ? 1 : 0];
+    if (node.type === "dir") {
+      parts.push(!row.flat && project.expanded.has(node.path) ? 1 : 0,
+        project.loadingDirs.has(node.path) ? 1 : 0,
+        project.changedDirs && project.changedDirs.has(node.path) ? 1 : 0,
+        node.loaded ? 1 : 0, node.loaded ? (node.children || []).length : -1);
+    } else {
+      const tab = project.open.find(item => item.path === node.path);
+      const change = project.changePaths && project.changePaths.get(node.path);
+      parts.push(project.activePath === node.path ? 1 : 0,
+        tab && tab.dirty ? 1 : 0, change || "",
+        node.bytes === undefined ? "" : node.bytes);
+    }
+    return parts.join("\u0000");
+  }
+
+  function treeWindowRow(project, row, cache) {
+    const key = treeRowKey(project, row);
+    const path = row.node.path;
+    const cached = cache.get(path);
+    if (cached && cached.key === key) {
+      cache.delete(path);
+      cache.set(path, cached);
+      return cached.element;
+    }
+    const element = treeRow(project, row);
+    cache.set(path, { key, element });
+    while (cache.size > TREE_ROW_CACHE_LIMIT) {
+      cache.delete(cache.keys().next().value);
+    }
+    return element;
+  }
+
   function renderTree(project) {
     const root = $("ide-tree");
     if (!project) {
@@ -3242,7 +3560,7 @@
     paintTreeWindow(project, true);
     root.scrollTop = restore;
     project.scrollTop = root.scrollTop;
-    paintTreeWindow(project, true);
+    paintTreeWindow(project);
   }
 
   function paintTreeWindow(project, force = false) {
@@ -3261,23 +3579,27 @@
     const { spacerTop, windowElement, spacerBottom } = project.treeDom;
     spacerTop.style.height = `${start * ROW_HEIGHT}px`;
     spacerBottom.style.height = `${Math.max(0, total - end) * ROW_HEIGHT}px`;
-    Studio.ui.render(windowElement);
+    const cache = project.treeRowCache || (project.treeRowCache = new Map());
+    const nodes = [];
     for (let index = start; index < end; index += 1) {
       const row = project.rows[index];
-      if (row) windowElement.append(treeRow(project, row));
+      if (row) nodes.push(treeWindowRow(project, row, cache));
     }
+    Studio.ui.render(windowElement, nodes);
   }
 
   function selectionNodes(project) {
     if (!project || !project.selection || !project.selection.size) return [];
-    const byPath = new Map();
-    for (const row of project.rows || []) byPath.set(row.node.path, row.node);
-    for (const item of project.filterRows || []) {
-      if (item && item.path) byPath.set(item.path, item);
+    let filterByPath = null;
+    if (project.filterRows && project.filterRows.length) {
+      filterByPath = new Map();
+      for (const item of project.filterRows) {
+        if (item && item.path) filterByPath.set(item.path, item);
+      }
     }
     const nodes = [];
     for (const path of project.selection) {
-      const node = byPath.get(path) || findNode(project, path);
+      const node = (filterByPath && filterByPath.get(path)) || findNode(project, path);
       if (node) nodes.push({ ...node, path: node.path || path });
     }
     return nodes;
@@ -3573,18 +3895,17 @@
 
   function pruneTreeSelection(project) {
     if (!project || !project.selection || !project.selection.size) return;
-    const alive = new Set();
-    const collect = nodes => {
-      for (const node of nodes || []) {
-        alive.add(node.path);
-        if (node.type === "dir") collect(node.children);
+    let filterPaths = null;
+    if (project.filterRows && project.filterRows.length) {
+      filterPaths = new Set();
+      for (const item of project.filterRows) {
+        if (item && item.path) filterPaths.add(item.path);
       }
-    };
-    collect(project.treeRoot);
-    for (const item of project.filterRows || []) {
-      if (item && item.path) alive.add(item.path);
     }
-    const next = new Set([...project.selection].filter(path => alive.has(path)));
+    const next = new Set();
+    for (const path of project.selection) {
+      if ((filterPaths && filterPaths.has(path)) || findNode(project, path)) next.add(path);
+    }
     if (next.size !== project.selection.size) {
       project.selection = next;
       if (!next.has(project.selectionAnchor)) project.selectionAnchor = "";
@@ -4196,7 +4517,12 @@
 
   function renderTabs(project) {
     const root = $("ide-file-tabs");
+    if (!root) return;
     if (!project) {
+      if (tabBarDragging(root)) {
+        tabsRenderPending = true;
+        return;
+      }
       tabsProject = null;
       tabsKey = "";
       Studio.ui.render(root);
@@ -4205,6 +4531,10 @@
     const key = JSON.stringify([project.id, project.activePath,
       project.open.map(tab => [tab.path, Boolean(tab.dirty), Boolean(tab.stale), Boolean(tab.partial)])]);
     if (tabsProject === project && key === tabsKey && root.childElementCount) return;
+    if (tabBarDragging(root)) {
+      tabsRenderPending = true;
+      return;
+    }
     tabsProject = project;
     tabsKey = key;
     const scrollLeft = root.scrollLeft;
@@ -4220,6 +4550,7 @@
         "aria-selected": String(tab.path === project.activePath),
         title: `${tab.path}${tab.partial ? " (large file preview)" : ""}${tab.stale ? " (changed on disk)" : ""}`,
         "aria-controls": "ide-editor-host",
+        dataset: { path: tab.path },
         onclick: () => activateTab(project, tab.path),
         onauxclick: event => {
           if (event.button === 1) {
@@ -4230,6 +4561,7 @@
         oncontextmenu: event => tabMenu(event, project, tab),
         onkeydown: event => {
           if (event.target !== wrapper) return;
+          if (event.altKey) return;
           if (event.key === "Enter" || event.key === " ") {
             event.preventDefault();
             activateTab(project, tab.path);
@@ -4791,7 +5123,9 @@
         onCursor(line, column) {
           const view = activeWorkspaceView(project);
           if (view && activeTab(view) === tab) {
-            $("ide-status-position").textContent = `Ln ${line}, Col ${column}`;
+            const status = $("ide-status-position");
+            const next = `Ln ${line}, Col ${column}`;
+            if (status.textContent !== next) status.textContent = next;
             markOutlineLine(line);
           }
         },
@@ -6592,22 +6926,32 @@
     }
   }
 
-  function updateJumpButton(project) {
+  function setClassFlag(element, className, on) {
+    if (!element) return;
+    if (element.classList.contains(className) !== on) element.classList.toggle(className, on);
+  }
+
+  function updateJumpButton(project, metrics) {
     if (!isActive(project)) return;
     const root = $("ide-transcript");
     const button = $("ide-scroll-latest");
-    const show = !project.followOutput && root.scrollHeight - root.clientHeight > 8;
-    button.classList.toggle("hidden", !show);
+    const scrollHeight = metrics && metrics.scrollHeight !== undefined
+      ? metrics.scrollHeight : root.scrollHeight;
+    const clientHeight = metrics && metrics.clientHeight !== undefined
+      ? metrics.clientHeight : root.clientHeight;
+    const scrollTop = metrics && metrics.scrollTop !== undefined ? metrics.scrollTop : root.scrollTop;
+    const distance = Math.max(0, scrollHeight - clientHeight);
+    const show = !project.followOutput && distance > 8;
+    setClassFlag(button, "hidden", !show);
     const top = $("ide-scroll-top");
-    if (top) top.classList.toggle("hidden", root.scrollTop <= SCROLL_SLACK);
+    setClassFlag(top, "hidden", scrollTop <= SCROLL_SLACK);
     const wrap = root.closest ? root.closest(".ide-transcript-wrap") : null;
-    if (wrap) wrap.classList.toggle("show-top-control", root.scrollTop > SCROLL_SLACK);
+    setClassFlag(wrap, "show-top-control", scrollTop > SCROLL_SLACK);
     const user = $("ide-scroll-user");
     if (user) {
-      const hasUser = Boolean(root.querySelector(".ide-entry.user"));
-      const showUser = hasUser && !project.followOutput
-        && root.scrollHeight - root.clientHeight > 8;
-      user.classList.toggle("hidden", !showUser);
+      const hasUser = root.__hasUser !== undefined
+        ? Boolean(root.__hasUser) : Boolean(root.querySelector(".ide-entry.user"));
+      setClassFlag(user, "hidden", !(hasUser && show));
     }
   }
 
@@ -6647,9 +6991,13 @@
   function handleTranscriptScroll(project) {
     if (!project || !isActive(project)) return;
     const root = $("ide-transcript");
-    const distance = root.scrollHeight - root.scrollTop - root.clientHeight;
+    const scrollHeight = root.scrollHeight;
+    const clientHeight = root.clientHeight;
+    const scrollTop = root.scrollTop;
+    const distance = scrollHeight - scrollTop - clientHeight;
     const atBottom = distance < SCROLL_SLACK;
     const readerScrolled = transcriptNow() - (Number(project.scrollInputAt) || 0) < 600;
+    let metrics = { scrollHeight, clientHeight, scrollTop };
     if (atBottom) {
       project.followOutput = true;
     } else if (readerScrolled) {
@@ -6657,8 +7005,9 @@
       project.scrollInputAt = 0;
     } else if (project.followOutput) {
       scrollTranscript(project);
+      metrics.scrollTop = root.scrollTop;
     }
-    updateJumpButton(project);
+    updateJumpButton(project, metrics);
     if (root.scrollTop <= SCROLL_TOP_LOAD) {
       const total = ((project.session && project.session.transcript) || []).length;
       const shown = root.querySelectorAll(":scope > .ide-entry:not(.live)").length;
@@ -6819,13 +7168,24 @@
     }
   }
 
+  /* Lowercasing a long transcript text node again for every query keystroke
+     is pure waste: reuse the folded string while nodeValue is unchanged. */
+  function lowerNodeText(node) {
+    const raw = node.nodeValue || "";
+    const cached = searchLowerCache.get(node);
+    if (cached && cached.raw === raw) return cached.lower;
+    const lower = raw.toLowerCase();
+    searchLowerCache.set(node, { raw, lower });
+    return lower;
+  }
+
   function threadSearchRanges(query) {
     const root = $("ide-transcript");
     const needle = String(query || "").toLowerCase();
     if (!root || !needle) return [];
     const matches = [];
     const limit = 4000;
-    const articles = Array.from(root.querySelectorAll(".ide-entry"));
+    const articles = root.querySelectorAll(".ide-entry");
     for (const article of articles) {
       if (matches.length >= limit) break;
       if (!article || typeof document.createTreeWalker !== "function") continue;
@@ -6839,7 +7199,7 @@
       });
       let node = walker.nextNode();
       while (node && matches.length < limit) {
-        const text = node.nodeValue.toLowerCase();
+        const text = lowerNodeText(node);
         let from = 0;
         while (matches.length < limit) {
           const at = text.indexOf(needle, from);
@@ -6859,12 +7219,14 @@
   function applyThreadSearchHighlights(matches, index) {
     const root = $("ide-transcript");
     if (root) {
-      for (const node of Array.from(root.querySelectorAll(".ide-entry.ide-search-hit"))) {
+      for (const node of root.querySelectorAll(".ide-entry.ide-search-hit")) {
         node.classList.remove("ide-search-hit", "active");
       }
+      const hits = new Set();
       for (const match of matches) {
-        if (match.article) match.article.classList.add("ide-search-hit");
+        if (match && match.article) hits.add(match.article);
       }
+      for (const article of hits) article.classList.add("ide-search-hit");
       const currentArticle = matches[index] && matches[index].article;
       if (currentArticle) currentArticle.classList.add("active");
     }
@@ -7144,7 +7506,9 @@
 
   /* Follow new output only while the reader is at the bottom.  Checking the
      distance after a large tool card is inserted is too late, so the scroll
-     listener records the intent before the transcript grows. */
+     listener records the intent before the transcript grows.  A burst of
+     stream events shares one animation frame instead of reading layout and
+     scheduling a callback per event. */
   function scrollTranscript(project, force = false) {
     if (!isActive(project)) return;
     if (force) project.followOutput = true;
@@ -7153,13 +7517,21 @@
       return;
     }
     const root = $("ide-transcript");
+    if (project.scrollFrame) return;
     const stick = () => {
+      project.scrollFrame = 0;
       if (!isActive(project) || !project.followOutput) return;
       root.scrollTop = root.scrollHeight;
       updateJumpButton(project);
     };
     root.scrollTop = root.scrollHeight;
-    requestAnimationFrame(stick);
+    if (typeof requestAnimationFrame !== "function") {
+      stick();
+      return;
+    }
+    project.scrollFrame = true;
+    const frame = requestAnimationFrame(stick);
+    if (project.scrollFrame === true) project.scrollFrame = frame;
   }
 
   /* Thinking is an inline transcript block, not a full-panel takeover: while a
@@ -8593,21 +8965,45 @@
     }
   }
 
-  function resizeComposerHeight(project, force = true) {
+  function resizeComposerHeight(project, force = true, deferred = false) {
     const input = $("ide-message");
     if (!input) return;
-    if (project && project.composerExpanded) {
-      if (input.style.height) input.style.height = "";
-      input.__composerExpandedSized = true;
+    const apply = () => {
+      if (project && project.composerExpanded) {
+        if (input.style.height) input.style.height = "";
+        input.__composerExpandedSized = true;
+        input.__composerSizedValue = input.value;
+        return;
+      }
+      if (!force && !input.__composerExpandedSized
+        && input.__composerSizedValue === input.value && input.style.height) return;
+      input.style.height = "auto";
+      input.style.height = `${Math.min(COMPOSER_MAX, Math.max(COMPOSER_MIN, input.scrollHeight || COMPOSER_MIN))}px`;
+      input.__composerExpandedSized = false;
       input.__composerSizedValue = input.value;
+    };
+    if (!deferred) {
+      const pending = input.__composerHeightFrame;
+      if (pending && pending !== true && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(pending);
+      }
+      input.__composerHeightFrame = 0;
+      apply();
       return;
     }
-    if (!force && !input.__composerExpandedSized
-      && input.__composerSizedValue === input.value && input.style.height) return;
-    input.style.height = "auto";
-    input.style.height = `${Math.min(COMPOSER_MAX, Math.max(COMPOSER_MIN, input.scrollHeight || COMPOSER_MIN))}px`;
-    input.__composerExpandedSized = false;
-    input.__composerSizedValue = input.value;
+    // Typing only needs the textarea re-measured once per frame; each measure
+    // writes the height and forces a synchronous layout.
+    if (input.__composerHeightFrame) return;
+    if (typeof requestAnimationFrame !== "function") {
+      apply();
+      return;
+    }
+    input.__composerHeightFrame = true;
+    const frame = requestAnimationFrame(() => {
+      input.__composerHeightFrame = 0;
+      apply();
+    });
+    if (input.__composerHeightFrame === true) input.__composerHeightFrame = frame;
   }
 
   function updateComposerExpand(project, force = true) {
@@ -8687,6 +9083,7 @@
       ],
     }));
     root.__entryCount = 0;
+    root.__hasUser = false;
     project.followOutput = true;
     updateJumpButton(project);
   }
@@ -8748,8 +9145,16 @@
     if (excess <= 0) return;
     const nearBottom = root.scrollHeight - root.scrollTop - root.clientHeight < SCROLL_SLACK * 2;
     const before = root.scrollHeight;
-    for (const node of nodes.slice(0, excess)) node.remove();
+    let removedUser = false;
+    for (const node of nodes.slice(0, excess)) {
+      if (node.__entry && node.__entry.role === "user") removedUser = true;
+      node.remove();
+    }
     root.__entryCount = Math.max(0, nodes.length - excess);
+    if (removedUser) {
+      root.__hasUser = typeof root.querySelector === "function"
+        ? Boolean(root.querySelector(".ide-entry.user")) : false;
+    }
     if (!nearBottom) root.scrollTop = Math.max(0, root.scrollTop - (before - root.scrollHeight));
     transcriptNote(project);
   }
@@ -8786,12 +9191,13 @@
       if (entries[i] && entries[i].role === "user") { seenUser = true; break; }
     }
     const nodes = [];
+    let hasUser = false;
     for (let index = 0; index < visible.length; index += 1) {
       const entry = visible[index];
       const node = renderEntry(project, entry, { lazy: index < eagerFrom, hasPreviousUser: seenUser });
       node.__entry = entry;
       nodes.push(node);
-      if (entry && entry.role === "user") seenUser = true;
+      if (entry && entry.role === "user") { seenUser = true; hasUser = true; }
       if (entry && entry.role === "tool" && entry.pending) {
         const pending = project.pendingTools.get(entry.call);
         if (pending) pending.card = node;
@@ -8801,6 +9207,7 @@
       root.append(...nodes.slice(start, start + 128));
     }
     root.__entryCount = nodes.length;
+    root.__hasUser = hasUser;
     project.followOutput = following;
     transcriptNote(project);
     if (hadLive) showLive(project);
@@ -8830,10 +9237,11 @@
     if (!isActive(project)) return null;
     const root = $("ide-transcript");
     const empty = root.querySelector(".empty");
-    if (empty) { root.replaceChildren(); root.__entryCount = 0; }
+    if (empty) { root.replaceChildren(); root.__entryCount = 0; root.__hasUser = false; }
     const node = renderEntry(project, entry);
     if (node) node.__entry = entry;
     setThreadEmptyState(false);
+    if (entry && entry.role === "user") root.__hasUser = true;
     if (project.live && project.live.node && project.live.node.parentNode === root) {
       root.insertBefore(node, project.live.node);
     } else root.append(node);
@@ -8892,13 +9300,23 @@
     return String(line || "").match(/[A-Za-z0-9_$]+|\s+|[^\sA-Za-z0-9_$]+/g) || [];
   }
 
+  function isWhitespaceAt(text, index) {
+    const code = text.charCodeAt(index);
+    if (code === 32 || (code >= 9 && code <= 13)) return true;
+    return code > 127 && /\s/.test(text.charAt(index));
+  }
+
+  function tokenIsWhitespace(token) {
+    return isWhitespaceAt(token, 0);
+  }
+
   function diffTokenRanges(tokens, keep) {
     const ranges = [];
     let offset = 0;
     let start = -1;
     for (let index = 0; index < tokens.length; index += 1) {
       const token = tokens[index];
-      const changed = !keep[index] && !/^\s+$/.test(token);
+      const changed = !keep[index] && !tokenIsWhitespace(token);
       if (changed) {
         if (start < 0) start = offset;
       } else if (start >= 0) {
@@ -8909,6 +9327,28 @@
     }
     if (start >= 0) ranges.push([start, offset]);
     return ranges;
+  }
+
+  /* Mark the identical token prefix and suffix before running the bounded
+     LCS table, so a small edit inside a long line does not pay for the whole
+     line squared. */
+  function markCommonTokens(left, right, keepLeft, keepRight) {
+    const limit = Math.min(left.length, right.length);
+    let prefix = 0;
+    while (prefix < limit && left[prefix] === right[prefix]) {
+      keepLeft[prefix] = 1;
+      keepRight[prefix] = 1;
+      prefix += 1;
+    }
+    let suffix = 0;
+    const maximum = limit - prefix;
+    while (suffix < maximum && left[left.length - 1 - suffix] === right[right.length - 1 - suffix]) {
+      keepLeft[left.length - 1 - suffix] = 1;
+      keepRight[right.length - 1 - suffix] = 1;
+      suffix += 1;
+    }
+    return { leftStart: prefix, leftEnd: left.length - suffix,
+      rightStart: prefix, rightEnd: right.length - suffix };
   }
 
   /* Pair adjacent -/+ lines and mark differing tokens.  Zed paints those
@@ -8925,28 +9365,38 @@
       for (let pair = 0; pair < pairs; pair += 1) {
         const left = diffTokens(removed[pair].text);
         const right = diffTokens(added[pair].text);
-        const leftWidth = right.length + 1;
-        if (!left.length || !right.length || left.length * right.length > 50000) continue;
-        const dp = new Uint16Array((left.length + 1) * leftWidth);
-        for (let a = left.length - 1; a >= 0; a -= 1) {
-          for (let b = right.length - 1; b >= 0; b -= 1) {
-            dp[a * leftWidth + b] = left[a] === right[b]
-              ? dp[(a + 1) * leftWidth + b + 1] + 1
-              : Math.max(dp[(a + 1) * leftWidth + b], dp[a * leftWidth + b + 1]);
-          }
-        }
+        if (!left.length || !right.length) continue;
         const keepLeft = new Uint8Array(left.length);
         const keepRight = new Uint8Array(right.length);
-        let a = 0;
-        let b = 0;
-        while (a < left.length && b < right.length) {
-          if (left[a] === right[b]) {
-            keepLeft[a] = 1;
-            keepRight[b] = 1;
-            a += 1;
-            b += 1;
-          } else if (dp[(a + 1) * leftWidth + b] >= dp[a * leftWidth + b + 1]) a += 1;
-          else b += 1;
+        const span = markCommonTokens(left, right, keepLeft, keepRight);
+        const leftSize = span.leftEnd - span.leftStart;
+        const rightSize = span.rightEnd - span.rightStart;
+        if (leftSize && rightSize && leftSize * rightSize <= 50000) {
+          const width = rightSize + 1;
+          const dp = new Uint16Array((leftSize + 1) * width);
+          for (let a = leftSize - 1; a >= 0; a -= 1) {
+            const token = left[span.leftStart + a];
+            const row = a * width;
+            const nextRow = row + width;
+            for (let b = rightSize - 1; b >= 0; b -= 1) {
+              dp[row + b] = token === right[span.rightStart + b]
+                ? dp[nextRow + b + 1] + 1
+                : Math.max(dp[nextRow + b], dp[row + b + 1]);
+            }
+          }
+          let a = 0;
+          let b = 0;
+          while (a < leftSize && b < rightSize) {
+            const x = span.leftStart + a;
+            const y = span.rightStart + b;
+            if (left[x] === right[y]) {
+              keepLeft[x] = 1;
+              keepRight[y] = 1;
+              a += 1;
+              b += 1;
+            } else if (dp[(a + 1) * width + b] >= dp[a * width + b + 1]) a += 1;
+            else b += 1;
+          }
         }
         removed[pair].wordRanges = diffTokenRanges(left, keepLeft);
         added[pair].wordRanges = diffTokenRanges(right, keepRight);
@@ -8955,27 +9405,40 @@
     return rows;
   }
 
-  function diffSpanSegments(cell, value, tokens, ranges, kind) {
-    const boundaries = new Set([0, value.length]);
-    for (const token of tokens || []) {
-      boundaries.add(Math.max(0, Math.min(value.length, token.start)));
-      boundaries.add(Math.max(0, Math.min(value.length, token.end)));
+  function diffSpanSegments(cell, value, tokensInput, rangesInput, kind) {
+    const tokens = tokensInput || [];
+    const ranges = rangesInput || [];
+    const length = value.length;
+    const boundaries = [0, length];
+    for (let index = 0; index < tokens.length; index += 1) {
+      const token = tokens[index];
+      boundaries.push(Math.max(0, Math.min(length, token.start)));
+      boundaries.push(Math.max(0, Math.min(length, token.end)));
     }
-    for (const range of ranges || []) {
-      boundaries.add(Math.max(0, Math.min(value.length, range[0])));
-      boundaries.add(Math.max(0, Math.min(value.length, range[1])));
+    for (let index = 0; index < ranges.length; index += 1) {
+      const range = ranges[index];
+      boundaries.push(Math.max(0, Math.min(length, range[0])));
+      boundaries.push(Math.max(0, Math.min(length, range[1])));
     }
-    const points = Array.from(boundaries).sort((left, right) => left - right);
-    for (let index = 0; index < points.length - 1; index += 1) {
-      const start = points[index];
-      const end = points[index + 1];
+    boundaries.sort((left, right) => left - right);
+    let tokenIndex = 0;
+    let rangeIndex = 0;
+    for (let index = 0; index < boundaries.length - 1; index += 1) {
+      const start = boundaries[index];
+      const end = boundaries[index + 1];
       if (end <= start) continue;
-      const token = (tokens || []).find(item => item.start <= start && item.end >= end);
-      const word = (ranges || []).some(range => start >= range[0] && end <= range[1]);
-      const classes = [];
-      if (token && token.type) classes.push(`tok-${token.type}`);
-      if (word) classes.push(`diff-word ${kind}`);
-      if (classes.length) cell.append(h("span", { class: classes.join(" "), text: value.slice(start, end) }));
+      while (tokenIndex < tokens.length && tokens[tokenIndex].end <= start) tokenIndex += 1;
+      const token = tokenIndex < tokens.length && tokens[tokenIndex].start <= start
+        && tokens[tokenIndex].end >= end ? tokens[tokenIndex] : null;
+      while (rangeIndex < ranges.length && ranges[rangeIndex][1] <= start) rangeIndex += 1;
+      let word = false;
+      for (let cursor = rangeIndex; cursor < ranges.length && ranges[cursor][0] <= start; cursor += 1) {
+        if (ranges[cursor][1] >= end) { word = true; break; }
+      }
+      let className = "";
+      if (token && token.type) className = `tok-${token.type}`;
+      if (word) className = className ? `${className} diff-word ${kind}` : `diff-word ${kind}`;
+      if (className) cell.append(h("span", { class: className, text: value.slice(start, end) }));
       else if (typeof document.createTextNode === "function") {
         cell.append(document.createTextNode(value.slice(start, end)));
       } else cell.append(h("span", { text: value.slice(start, end) }));
@@ -10374,7 +10837,22 @@
       pre.__liveText = text;
     }
     pre.classList.toggle("empty", !text);
-    if (card.open) pre.scrollTop = pre.scrollHeight;
+    if (card.open && !card.__liveScrollFrame) {
+      /* Stream ticks arrive many times per second; pinning the output box once
+         per frame avoids a synchronous layout read per chunk. */
+      const pin = () => {
+        card.__liveScrollFrame = 0;
+        if (!card.open || pre.isConnected === false) return;
+        pre.scrollTop = pre.scrollHeight;
+      };
+      if (typeof requestAnimationFrame !== "function") {
+        pin();
+      } else {
+        card.__liveScrollFrame = true;
+        const frame = requestAnimationFrame(pin);
+        if (card.__liveScrollFrame === true) card.__liveScrollFrame = frame;
+      }
+    }
   }
 
   function toolActionButton(iconName, label, onclick, options = {}) {
@@ -11198,10 +11676,12 @@
       thinking.element,
       output);
     project.live = { kind: "thinking", node, preview, output, thinking,
-      status: thinking.summary, timer: null, thinkingTimer: null, thinkingStarted: 0 };
+      status: thinking.summary, timer: null, thinkingTimer: null, thinkingStarted: 0,
+      hasText: Boolean(text.trim()), thinkingFinished: false, mode: "",
+      jsonFinal: false, jsonPlan: false, jsonScanned: 0, previewText: "" };
     const root = $("ide-transcript");
     const empty = root.querySelector(".empty");
-    if (empty) { root.replaceChildren(); root.__entryCount = 0; }
+    if (empty) { root.replaceChildren(); root.__entryCount = 0; root.__hasUser = false; }
     setThreadEmptyState(false);
     root.append(node);
     project.liveText = text;
@@ -11242,24 +11722,51 @@
   }
 
   function scheduleLivePreview(project) {
-    if (!isActive(project) || !project.live) return;
-    project.live.output.classList.remove("hidden");
-    if (project.liveText.trim()) finishThinking(project);
-    const trimmed = project.liveText.trimStart();
-    if (trimmed.startsWith("{") || trimmed.startsWith("```json")) {
-      clearTimeout(project.live.timer);
-      const kind = /"final"\s*:/.test(trimmed) ? "writing the answer"
-        : /"plan"\s*:/.test(trimmed) ? "updating the plan" : "preparing a tool call";
-      Studio.markdown.reset(project.live.preview);
-      project.live.preview.classList.remove("markdown");
-      project.live.preview.textContent = kind === "writing the answer"
-        ? "Writing the answer…"
-        : kind === "updating the plan" ? "Updating the plan…" : "Preparing a tool call…";
-      scrollLive(project);
+    const live = project.live;
+    if (!isActive(project) || !live) return;
+    live.output.classList.remove("hidden");
+    if (live.hasText && !live.thinkingFinished) {
+      live.thinkingFinished = true;
+      finishThinking(project);
+    }
+    if (live.mode !== "json" && live.mode !== "markdown") {
+      const trimmed = project.liveText.trimStart();
+      if (trimmed.startsWith("{") || trimmed.startsWith("```json")) live.mode = "json";
+      else if (trimmed && !"```json".startsWith(trimmed.slice(0, 7))) live.mode = "markdown";
+    }
+    if (live.mode === "json") {
+      clearTimeout(live.timer);
+      /* Tool-call JSON streams for seconds; remember which top-level key has
+         appeared and scan only the new tail instead of running both regexes
+         over the whole accumulated text on every delta. */
+      if (!live.jsonFinal) {
+        const text = project.liveText;
+        const scanFrom = Math.max(0, live.jsonScanned - 16);
+        const slice = text.slice(scanFrom);
+        if (/"final"\s*:/.test(slice)) live.jsonFinal = true;
+        if (/"plan"\s*:/.test(slice)) live.jsonPlan = true;
+        let end = text.length;
+        while (end > 0 && isWhitespaceAt(text, end - 1)) end -= 1;
+        let pendingStart = -1;
+        if (text.endsWith("\"final\"", end)) pendingStart = end - 7;
+        else if (text.endsWith("\"plan\"", end)) pendingStart = end - 6;
+        live.jsonScanned = pendingStart >= 0 ? pendingStart + 1 : text.length;
+      }
+      const kind = live.jsonFinal ? "writing the answer"
+        : live.jsonPlan ? "updating the plan" : "preparing a tool call";
+      if (live.previewText !== kind) {
+        live.previewText = kind;
+        Studio.markdown.reset(live.preview);
+        live.preview.classList.remove("markdown");
+        live.preview.textContent = kind === "writing the answer"
+          ? "Writing the answer…"
+          : kind === "updating the plan" ? "Updating the plan…" : "Preparing a tool call…";
+        scrollLive(project);
+      }
       return;
     }
-    clearTimeout(project.live.timer);
-    project.live.timer = setTimeout(() => {
+    clearTimeout(live.timer);
+    live.timer = setTimeout(() => {
       if (!project.live || !isActive(project)) return;
       const visible = project.liveText.slice(-20000);
       /* Past the preview window the prefix changes on every tick, so the
@@ -11340,10 +11847,11 @@
   }
 
   function appendTail(text, chunk, limit) {
-    const addition = String(chunk || "");
+    const addition = chunk === undefined || chunk === null ? "" : String(chunk);
     if (!addition) return text || "";
-    const next = `${text || ""}${addition}`;
-    return next.length > limit ? next.slice(-limit) : next;
+    const base = text || "";
+    if (base.length + addition.length <= limit) return base + addition;
+    return (base + addition).slice(-limit);
   }
 
   function handleEvent(project, event) {
@@ -11397,6 +11905,9 @@
           if (!project.live) showLive(project);
           project.liveText = appendTail(project.liveText, event.text, 40000);
           if (project.live) {
+            if (!project.live.hasText && /\S/.test(String(event.text || ""))) {
+              project.live.hasText = true;
+            }
             project.live.output.classList.remove("hidden");
             scheduleLivePreview(project);
           }
@@ -11455,7 +11966,7 @@
           const card = renderToolEntry(entry, true);
           const root = $("ide-transcript");
           const empty = root.querySelector(".empty");
-          if (empty) { root.replaceChildren(); root.__entryCount = 0; }
+          if (empty) { root.replaceChildren(); root.__entryCount = 0; root.__hasUser = false; }
           root.append(card);
           if (typeof root.__entryCount === "number") root.__entryCount += 1;
           else root.__entryCount = shownEntries(root);
@@ -14156,24 +14667,36 @@
     input.click();
   }
 
+  /* The composer's @-mention is the whitespace-delimited token ending at the
+     caret. Scanning backwards over that token avoids copying the entire draft
+     prefix on every keystroke (``value.slice(0, caret)`` was O(draft)). */
+  function mentionAt(value, caret) {
+    if (!value || caret <= 0) return null;
+    let index = caret;
+    while (index > 0 && !isWhitespaceAt(value, index - 1)) index -= 1;
+    if (index >= caret) return null;
+    if (value.charCodeAt(index) !== 64) return null;
+    const at = value.indexOf("@", index + 1);
+    if (at >= 0 && at < caret) return null;
+    return { start: index, query: value.slice(index + 1, caret) };
+  }
+
   function onComposerInput() {
     const project = activeProject();
     const input = $("ide-message");
     if (!project || !input) return;
-    resizeComposerHeight(project);
+    resizeComposerHeight(project, false, true);
     project.draft = input.value;
     project.budgetLocked = false;
     updateBudgetMeter(project, input.value);
     updateSendButton(project);
     const caret = input.selectionStart || 0;
-    const before = input.value.slice(0, caret);
-    const match = /(^|\s)@([^\s@]*)$/.exec(before);
-    if (match && state.viewActive) {
+    const mention = mentionAt(input.value, caret);
+    if (mention && state.viewActive) {
       // Replace the trigger "@" and the query, not just the query, so choosing
       // a file inserts its path instead of leaving a stray "@" in the message.
       hideSlashMenu(project);
-      const start = Math.max(0, caret - match[2].length - 1);
-      if (!project.mention) openMention(project, start, match[2]);
+      if (!project.mention) openMention(project, mention.start, mention.query);
     } else if (project.mention) {
       closeMention(project);
     }
@@ -16073,7 +16596,7 @@
       modeControl = Studio.ui.segmented($("ide-mode"), value => {
         setAgentMode(value);
       });
-      if (!MODES.includes(state.mode)) state.mode = "edit";
+      if (!MODES.includes(state.mode)) state.mode = DEFAULT_MODE;
       modeControl.select(modeFor(activeProject()), false);
       updateModeBadge();
       updateFollowControl();
@@ -16178,6 +16701,7 @@
         event.preventDefault();
         event.currentTarget.scrollLeft += event.deltaY;
       }, { passive: false });
+      wireTabSorting();
       $("ide-file-filter").addEventListener("input", onFilterInput);
       $("ide-new-file").addEventListener("click", () => newFile(activeProject(), ""));
       $("ide-new-folder").addEventListener("click", () => newFolder(activeProject(), ""));
@@ -16880,8 +17404,14 @@
       });
       const searchInput = $("ide-thread-search-input");
       searchInput.addEventListener("input", () => {
-        const project = activeProject();
-        if (project) runThreadSearch(project);
+        if (threadSearchFrame) return;
+        const run = () => {
+          threadSearchFrame = 0;
+          const project = activeProject();
+          if (project) runThreadSearch(project);
+        };
+        threadSearchFrame = typeof requestAnimationFrame === "function"
+          ? requestAnimationFrame(run) : setTimeout(run, 16);
       });
       searchInput.addEventListener("keydown", event => {
         if (event.isComposing) return;
@@ -16949,6 +17479,10 @@
         }).catch(() => { /* voice status is optional */ });
       }
       Studio.ui.render($("ide-editor-host"), Studio.ui.loading("Opening the IDE…"));
+      Studio.on("voice:status", value => {
+        state.voiceStatus = value;
+        updateVoiceControls(activeProject());
+      });
       Studio.on("models", () => {
         if (!state.loaded) return;
         fillModelSelect();

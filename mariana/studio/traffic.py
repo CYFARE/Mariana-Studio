@@ -17,6 +17,7 @@ the original by ``parent_id``.
 from __future__ import annotations
 
 import base64
+import copy
 import http.client
 import ipaddress
 import json
@@ -32,7 +33,7 @@ import urllib.parse
 import zlib
 from pathlib import Path
 
-from ..agents.envguard import redact_text
+from ..agents.envguard import is_secret_name, redact_text
 from ..workspace import ensure_workspace
 from .errors import BadRequestError, ConflictError, NotFoundError, UnavailableError
 
@@ -77,6 +78,106 @@ def _redact_header_rows(items) -> list:
                 else redact_text(value, limit=4_000)})
         else:
             result.append(item)
+    return result
+
+
+def redact_traffic(data: dict) -> dict:
+    """Redact credential headers and token-like text before a model reads traffic."""
+    def headers(items):
+        result = []
+        for item in items if isinstance(items, list) else []:
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                name, value = str(item[0]), str(item[1])
+                result.append([
+                    name, "[redacted]" if name.lower() in _SECRET_HEADERS
+                    else redact_text(value, limit=4_000)])
+            elif isinstance(item, dict):
+                name = str(item.get("name") or "")
+                value = str(item.get("value") or "")
+                result.append({
+                    **item, "name": name[:200],
+                    "value": "[redacted]" if name.lower() in _SECRET_HEADERS
+                    else redact_text(value, limit=4_000)})
+            else:
+                result.append(item)
+        return result
+
+    bounded = dict(data)
+    if isinstance(data.get("url"), str):
+        bounded["url"] = redact_text(data["url"], limit=4_000)
+    if isinstance(data.get("response_preview"), str):
+        bounded["response_preview"] = redact_text(data["response_preview"], limit=1_000)
+    for side in ("request", "response"):
+        bounded[f"{side}_headers"] = headers(data.get(f"{side}_headers"))
+        if isinstance(data.get(f"{side}_body"), str):
+            bounded[f"{side}_body"] = redact_text(
+                data[f"{side}_body"][:200_000], limit=60_000)
+    return bounded
+
+
+def redact_traffic_listing(data: dict) -> dict:
+    """Redact every summary row returned by a traffic listing/search tool."""
+    if not isinstance(data, dict):
+        return data
+    result = dict(data)
+    exchanges = result.get("exchanges")
+    if isinstance(exchanges, list):
+        result["exchanges"] = [redact_traffic(item) if isinstance(item, dict) else item
+                               for item in exchanges]
+    return result
+
+
+def redact_har(document: dict) -> dict:
+    """Redact headers, cookies, URLs and bodies in an exported HAR document."""
+    if not isinstance(document, dict):
+        return document
+    result = copy.deepcopy(document)
+    log = result.get("log")
+    if not isinstance(log, dict):
+        return result
+    for entry in log.get("entries") or []:
+        if not isinstance(entry, dict):
+            continue
+        request = entry.get("request")
+        if isinstance(request, dict):
+            request["headers"] = redact_traffic({
+                "request_headers": request.get("headers")})["request_headers"]
+            if isinstance(request.get("url"), str):
+                request["url"] = redact_text(request["url"], limit=4_000)
+            if isinstance(request.get("cookies"), list):
+                request["cookies"] = [
+                    {**cookie, "value": "[redacted]"}
+                    if isinstance(cookie, dict) and cookie.get("value") is not None
+                    else cookie for cookie in request["cookies"]]
+            if isinstance(request.get("queryString"), list):
+                cleaned_query = []
+                for item in request["queryString"]:
+                    if not isinstance(item, dict):
+                        cleaned_query.append(item)
+                        continue
+                    name = str(item.get("name") or "")
+                    value = str(item.get("value") or "")
+                    cleaned_query.append({
+                        **item, "name": name[:200],
+                        "value": ("[redacted]" if is_secret_name(name)
+                                  else redact_text(value, limit=4_000)),
+                    })
+                request["queryString"] = cleaned_query
+            post = request.get("postData")
+            if isinstance(post, dict) and isinstance(post.get("text"), str):
+                post["text"] = redact_text(post["text"], limit=60_000)
+        response = entry.get("response")
+        if isinstance(response, dict):
+            response["headers"] = redact_traffic({
+                "response_headers": response.get("headers")})["response_headers"]
+            if isinstance(response.get("cookies"), list):
+                response["cookies"] = [
+                    {**cookie, "value": "[redacted]"}
+                    if isinstance(cookie, dict) and cookie.get("value") is not None
+                    else cookie for cookie in response["cookies"]]
+            content = response.get("content")
+            if isinstance(content, dict) and isinstance(content.get("text"), str):
+                content["text"] = redact_text(content["text"], limit=60_000)
     return result
 
 

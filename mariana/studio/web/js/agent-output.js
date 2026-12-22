@@ -6,6 +6,7 @@
 (function () {
   const Studio = window.Studio;
   const JSON_START = /^\s*[\[{]/;
+  const HUNK_ROW = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 
   const SHEBANGS = [
     [/^#!.*\b(?:python|python3)\b/, "python"],
@@ -137,9 +138,21 @@
     const text = String(value || "");
     if (!text) return false;
     let fileHeaders = 0;
-    for (const line of text.split("\n", 120)) {
-      if (line.startsWith("@@ ")) return true;
-      if (line.startsWith("--- ") || line.startsWith("+++ ")) fileHeaders += 1;
+    let start = 0;
+    let line = 0;
+    while (line < 120) {
+      const newline = text.indexOf("\n", start);
+      const end = newline < 0 ? text.length : newline;
+      if (end - start >= 3) {
+        if (text.startsWith("@@ ", start)) return true;
+        if (text.startsWith("--- ", start) || text.startsWith("+++ ", start)) {
+          fileHeaders += 1;
+          if (fileHeaders >= 2) return true;
+        }
+      }
+      if (newline < 0) break;
+      start = newline + 1;
+      line += 1;
     }
     return fileHeaders >= 2;
   }
@@ -153,28 +166,31 @@
     let oldLeft = 0;
     let newLeft = 0;
     return function kind(line) {
-      const text = String(line || "");
-      const header = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(text);
-      if (header) {
-        oldLeft = header[1] === undefined ? 1 : Number(header[1]);
-        newLeft = header[2] === undefined ? 1 : Number(header[2]);
-        inHunk = oldLeft > 0 || newLeft > 0;
-        return "hunk";
+      const text = line === null || line === undefined ? "" : String(line);
+      if (text.charCodeAt(0) === 64) {
+        const header = HUNK_ROW.exec(text);
+        if (header) {
+          oldLeft = header[2] === undefined ? 1 : Number(header[2]);
+          newLeft = header[4] === undefined ? 1 : Number(header[4]);
+          inHunk = oldLeft > 0 || newLeft > 0;
+          return "hunk";
+        }
       }
       if (!inHunk) {
         return text.startsWith("--- ") || text.startsWith("+++ ") ? "meta" : "";
       }
+      const first = text.charCodeAt(0);
       let result = "";
-      if (text.startsWith("+")) {
+      if (first === 43) {
         result = "add";
         newLeft -= 1;
-      } else if (text.startsWith("-")) {
+      } else if (first === 45) {
         result = "del";
         oldLeft -= 1;
-      } else if (text.startsWith(" ")) {
+      } else if (first === 32) {
         oldLeft -= 1;
         newLeft -= 1;
-      } else if (!text.startsWith("\\")) {
+      } else if (first !== 92) {
         inHunk = false;
         return "";
       }
@@ -184,13 +200,46 @@
   }
 
   function diffStats(value) {
+    const text = String(value || "");
     let added = 0;
     let removed = 0;
-    const kindOf = diffWalker();
-    for (const line of String(value || "").split("\n")) {
-      const kind = kindOf(line);
-      if (kind === "add") added += 1;
-      else if (kind === "del") removed += 1;
+    let oldLeft = 0;
+    let newLeft = 0;
+    let inHunk = false;
+    let start = 0;
+    const length = text.length;
+    while (true) {
+      const newline = text.indexOf("\n", start);
+      const end = newline < 0 ? length : newline;
+      if (end > start && text.charCodeAt(start) === 64) {
+        const header = HUNK_ROW.exec(text.slice(start, end));
+        if (header) {
+          oldLeft = header[2] === undefined ? 1 : Number(header[2]);
+          newLeft = header[4] === undefined ? 1 : Number(header[4]);
+          inHunk = oldLeft > 0 || newLeft > 0;
+          if (newline < 0) break;
+          start = newline + 1;
+          continue;
+        }
+      }
+      if (inHunk) {
+        const first = end > start ? text.charCodeAt(start) : -1;
+        if (first === 43) {
+          added += 1;
+          newLeft -= 1;
+        } else if (first === 45) {
+          removed += 1;
+          oldLeft -= 1;
+        } else if (first === 32) {
+          oldLeft -= 1;
+          newLeft -= 1;
+        } else if (first !== 92) {
+          inHunk = false;
+        }
+        if (oldLeft <= 0 && newLeft <= 0) inHunk = false;
+      }
+      if (newline < 0) break;
+      start = newline + 1;
     }
     return { added, removed };
   }
@@ -200,40 +249,60 @@
      line arithmetic testable without a DOM. */
   function diffRows(value, limit = 500) {
     const rows = [];
+    const source = String(value || "");
+    const maxRows = Math.max(0, Math.floor(Number(limit)));
+    if (!maxRows) return rows;
+    let end = source.length;
+    if (end > 0 && source.charCodeAt(end - 1) === 10) end -= 1;
     let oldLine = 0;
     let newLine = 0;
     let oldLeft = 0;
     let newLeft = 0;
     let inHunk = false;
-    for (const line of String(value || "").replace(/\n$/, "").split("\n").slice(0, limit)) {
-      const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
-      if (header) {
-        oldLine = Number(header[1]);
-        newLine = Number(header[3]);
-        oldLeft = header[2] === undefined ? 1 : Number(header[2]);
-        newLeft = header[4] === undefined ? 1 : Number(header[4]);
-        inHunk = oldLeft > 0 || newLeft > 0;
-        rows.push({ kind: "hunk", text: line });
-        continue;
+    let start = 0;
+    let count = 0;
+    while (count < maxRows) {
+      const newline = source.indexOf("\n", start);
+      const lineEnd = newline < 0 || newline > end ? end : newline;
+      const line = source.slice(start, lineEnd);
+      const first = lineEnd > start ? source.charCodeAt(start) : 0;
+      count += 1;
+      if (first === 64) {
+        const header = HUNK_ROW.exec(line);
+        if (header) {
+          oldLine = Number(header[1]);
+          newLine = Number(header[3]);
+          oldLeft = header[2] === undefined ? 1 : Number(header[2]);
+          newLeft = header[4] === undefined ? 1 : Number(header[4]);
+          inHunk = oldLeft > 0 || newLeft > 0;
+          rows.push({ kind: "hunk", text: line });
+          if (lineEnd >= end) break;
+          start = lineEnd + 1;
+          continue;
+        }
       }
       if (!inHunk) {
         const meta = line.startsWith("--- ") || line.startsWith("+++ ");
         rows.push({ kind: meta ? "meta" : "", text: line });
+        if (lineEnd >= end) break;
+        start = lineEnd + 1;
         continue;
       }
-      if (line.startsWith("\\")) {
+      if (first === 92) {
         rows.push({ kind: "meta", text: line });
+        if (lineEnd >= end) break;
+        start = lineEnd + 1;
         continue;
       }
-      if (line.startsWith("+")) {
+      if (first === 43) {
         rows.push({ kind: "add", new: newLine, text: line.slice(1) });
         newLine += 1;
         newLeft -= 1;
-      } else if (line.startsWith("-")) {
+      } else if (first === 45) {
         rows.push({ kind: "del", old: oldLine, text: line.slice(1) });
         oldLine += 1;
         oldLeft -= 1;
-      } else if (line.startsWith(" ") || line === "") {
+      } else if (first === 32 || lineEnd === start) {
         rows.push({ kind: "context", old: oldLine, new: newLine, text: line.slice(1) });
         oldLine += 1;
         newLine += 1;
@@ -242,9 +311,13 @@
       } else {
         inHunk = false;
         rows.push({ kind: "", text: line });
+        if (lineEnd >= end) break;
+        start = lineEnd + 1;
         continue;
       }
       if (oldLeft <= 0 && newLeft <= 0) inHunk = false;
+      if (lineEnd >= end) break;
+      start = lineEnd + 1;
     }
     return rows;
   }

@@ -399,7 +399,6 @@
 .doc-viewer-compact .doc-stage { padding: var(--space-3); }
 .doc-viewer-compact .doc-edit-bar { padding: 8px; }
 
-.chat-preview-body .doc-viewer,
 .ide-editor-host > .doc-viewer,
 .ide-editor-host > .ide-preview .doc-viewer {
   height: 100%;

@@ -53,7 +53,10 @@ card with one slim header row (active file and icon-only **Ask/Edit/Auto** switc
 on the left; the icon model picker, agent-options popover and compact context
 meter on the right), a clean task textarea and one bottom toolbar of icon
 actions with mic, stop and Send. Reasoning effort, fast mode and autonomous mode
-live in the agent-options popover next to the model picker. Refresh, layout, providers,
+live in the agent-options popover next to the model picker. New tabs start in
+**Auto** mode with reasoning effort set to **Max**, **Fast mode** on and
+**Autonomous mode** on; saved per-tab and per-workspace choices still win.
+Refresh, layout, providers,
 **Check project**, **Revert session edits**, **Close project**, focus mode and
 the shortcut reference live under the **More** menu; every one of them is also
 in the command palette.
@@ -363,9 +366,20 @@ the shared byte cache, and read-only session documents and transcript summaries
 are cached by file signature and transcript identity. The live watcher, tree,
 file index, stats, session listing and agent file tools walk with `os.scandir`
 directory entries, avoiding a `Path` plus extra `stat`/`lstat`/`resolve` calls
-per entry while keeping the same symlink containment checks. The frontend
-explorer lookup index, syntax token cache and append-only live tool output are
-described in `docs/frontend-performance.md`.
+per entry while keeping the same symlink containment checks. The lazy tree's
+folder probe stops at the first visible child instead of listing and sorting
+the whole folder, `_language_name` finds the suffix directly without
+`os.path.splitext` and caches unknown suffixes, and the watcher classifies each
+entry in one pass and skips non-regular files from its stat mode. On a
+synthetic workspace of 8,800 files, an interleaved A/B median measured a
+depth-1 tree call at 0.65 ms instead of 2.84 ms (4.4×), a cold `_stats` pass at
+14.4 ms instead of 18.8 ms, a cold path index at 24.1 ms instead of 32.2 ms,
+and 2,000 language lookups at 0.60 ms instead of 1.32 ms (Python 3.14). The
+watcher remains stat-syscall bound and is at parity within measurement noise.
+The frontend explorer lookup index, syntax token cache and
+append-only live tool output are described in `docs/frontend-performance.md`, as
+are the editor's incremental line index, bracket search and streaming follow
+coalescing.
 
 ### Window layout
 
@@ -428,11 +442,26 @@ divider left behind is the restore handle.
 
 ### Voice input and narration
 
-The microphone button dictates into the task box at the cursor. Studio prefers
-a **local** speech-to-text backend when one is installed; otherwise it uses the
-browser's speech recogniser where available. Browser dictation may send audio to
-the browser vendor's service, so install a local backend if the project must stay
-on this machine:
+The microphone button dictates into the task box at the cursor. Studio records
+the microphone in the browser and transcribes through the first available
+backend:
+
+1. **Local Whisper** — `faster-whisper` (the **Voice input** dependency group),
+   a whisper.cpp binary/model, or the OpenAI Whisper CLI. Audio stays on this
+   machine.
+2. **A saved transcription endpoint** — an OpenAI-compatible endpoint in Models
+   with a transcription model (`whisper-1`, `whisper-large-v3`, `voxtral-mini`,
+   …), or the OpenAI, Groq and Mistral presets, which use their transcription
+   model with the configured key. Select one explicitly with
+   `MARIANA_TRANSCRIBE_ENDPOINT` (endpoint id or name) and override the model
+   with `MARIANA_TRANSCRIBE_MODEL`.
+3. **An audio-capable chat model** — a saved endpoint whose model accepts
+   `input_audio` (for example `gpt-4o-audio-preview`), or any endpoint where
+   **Audio input in chat** is enabled in its capabilities. Studio records WAV
+   for this path.
+
+Install a local backend from the Dependencies panel (**Voice input**) or
+manually:
 
 ```bash
 pip install faster-whisper
@@ -441,10 +470,15 @@ export MARIANA_WHISPER_CPP=/path/to/whisper-cli
 export MARIANA_WHISPER_CPP_MODEL=/path/to/ggml-base.en.bin
 ```
 
-The first local run may download the selected Whisper model. Recordings are
-bounded, transcribed by a background job under `agent-workspace/voice`, and the
-temporary audio is deleted when the job ends. The current run appears in the
-Jobs panel and can be cancelled there.
+The first local run may download the selected Whisper model. Recording uses
+`MediaRecorder` when available and falls back to a Web Audio WAV recorder when
+`MediaRecorder` is missing, so dictation also works in browsers without voice
+transcription support. If no server backend is configured, the browser's speech
+recogniser is used where available; browser dictation may send audio to the
+browser vendor's service. Recordings are bounded, transcribed by a background
+job under `agent-workspace/voice`, and the temporary audio is deleted when the
+job ends. Local failures fall through to the next configured endpoint. The
+current run appears in the Jobs panel and can be cancelled there.
 
 Assistant replies have a **read aloud** button. The speaker toggle in the agent
 header reads each completed reply automatically; both use the browser's local
@@ -539,8 +573,8 @@ headless mode, and only then the compact headless shell. Every launch carries
 needs a visible browser. `MARIANA_BROWSER_BIN` selects a specific browser binary
 and `MARIANA_BROWSER_PROFILE` moves the profile elsewhere.
 
-The `browser.*` abilities use the same launch policy when the panel is not open
-(for example in Chat): the full bundled Chromium, the headless shell, then an
+The `browser.*` abilities use the same launch policy when the panel is not open:
+the full bundled Chromium, the headless shell, then an
 installed Chrome or Edge. If no build can start, the error names
 `python -m playwright install chromium` or
 `python -m playwright install-deps chromium` instead of a raw protocol error.
@@ -694,7 +728,7 @@ waits for the user; a client with no way to answer denies the call. **Allow for
 this thread** remembers that tool for the rest of the conversation, while
 **Allow once** covers only the current call. While the permission dialog is
 open, `Shift+Alt+A` allows once, `Shift+Alt+Q` allows for the thread and
-`Shift+Alt+X` denies. The same policy applies to the IDE, Solo chat, AML flows
+`Shift+Alt+X` denies. The same policy applies to the IDE, AML flows
 and swarm members.
 
 ### Asking the user
@@ -1154,6 +1188,19 @@ adds the text to every member prompt that has a read tool, so independent
 agents do not spend their first round repeating the same file reads. The survey is bounded and also
 seeded on the shared blackboard for later recall; a failed read is a warning,
 not a failed swarm.
+
+**Streamed startup.** With a streaming provider, the swarm reads the leader's
+JSON as it arrives instead of waiting for the closing brace. The `reads` array
+starts its parallel prefetch immediately; when the team fields close, the
+members are built, `swarm_plan` is published and the first wave starts while
+the leader is still writing criteria, todos and notes. Those tail fields are
+applied to the mission ledger when they complete. Read-only calls that already
+carry explicit tasks get an explicit read-only tool grant and skip the leader
+planning round-trip altogether. The repository survey classifies names instead
+of opening files and skips the root runtime folders (`agent-workspace`,
+`trained-model`, `models`, `datasets`, `exports`, `backups`), and the project
+map and watcher skip the same folders, so a large runtime store no longer
+delays or pollutes a swarm's start.
 
 ### 3D Agents graph
 
@@ -1762,7 +1809,7 @@ recursion is bounded. There is no separate subagent tool or setting.
 The model picker lists every catalog chat model, including saved endpoints. The
 **providers** button beside it opens the shared provider flow: add an
 OpenAI-compatible, Ollama or Anthropic endpoint, manage saved endpoints, or
-refresh the catalog. The same dialog is used by Chat, Agents and the Models view,
+refresh the catalog. The same dialog is used by Agents and the Models view,
 so an external API added anywhere appears in every model picker. Selecting a
 fetched model fills its best-known context window, output limit, reasoning
 effort and capability flags automatically; those settings can also be edited or
@@ -1825,8 +1872,8 @@ All routes are loopback-only and follow Studio's error contract
 | `GET` | `/api/ide/workspaces/{id}/file?path=` | Read a file and its version; `start` and `limit` read a line range. |
 | `GET` | `/api/ide/workspaces/{id}/preview?path=` | Metadata plus a source, image, hex or structured document preview for any file, including binary; `start`/`limit` apply to text. Document responses carry `render: "document"` and a normalised `document` block model (`blocks`, `outline`, `editable`, pages/slides/sheet data) with a version for saving. |
 | `PUT` | `/api/ide/workspaces/{id}/document` | Save an accepted document preview `{path, data_url, expected_version}`; checks the version, writes atomically and returns the refreshed preview. |
-| `POST` | `/api/documents/inspect` | Parse an uploaded document `{name, mime?, data_url}` into the same normalised preview model (used by Chat attachments). |
-| `POST` | `/api/documents/edit` | Server-sent `start`/`delta`/`done` events for a marked-area edit `{kind: "document"|"mermaid", model, instruction, selection, source}`; `source` is a data URL, Mermaid text, or a workspace/chat file reference. Returns the updated preview bytes for acceptance and never writes the file itself. |
+| `POST` | `/api/documents/inspect` | Parse an uploaded document `{name, mime?, data_url}` into the same normalised preview model. |
+| `POST` | `/api/documents/edit` | Server-sent `start`/`delta`/`done` events for a marked-area edit `{kind: "document"|"mermaid", model, instruction, selection, source}`; `source` is a data URL, Mermaid text, or a workspace file reference. Returns the updated preview bytes for acceptance and never writes the file itself. |
 | `GET` | `/api/ide/workspaces/{id}/skills` | Workspace and user skills the coding agent can load. |
 | `GET` | `/api/ide/workspaces/{id}/skills/{name}` | One skill with its editable instructions. |
 | `POST` | `/api/ide/workspaces/{id}/skills` | Create `{id?, name, description?, instructions, scope?}`. |
@@ -1846,8 +1893,9 @@ All routes are loopback-only and follow Studio's error contract
 | `GET` | `/api/ide/worktrees?workspace=` | Delegation worktrees, newest first. |
 | `POST` | `/api/ide/workspaces/{id}/worktrees` | Create `{label?}` detached Git worktree and return `{worktree, workspace}`. |
 | `DELETE` | `/api/ide/worktrees/{id}?force=` | Remove a worktree; `force=1` discards uncommitted work. |
-| `GET` | `/api/ide/voice` | Local speech backend, install hint, recording limits and privacy note. |
+| `GET` | `/api/ide/voice` | Transcription backend, fallbacks, install hint, recording limits and privacy note. |
 | `POST` | `/api/ide/voice/transcribe` | Start a transcription job for `{audio, format, language?, model?}`; follow `GET /api/jobs/{id}`. |
+| `POST` | `/api/ide/voice/install` | Install the fixed `voice` requirement group (`faster-whisper`) as a background job. |
 | `POST` | `/api/ide/workspaces/{id}/search` | `{query, regex?, case_sensitive?, include?, max_results?}`. |
 | `POST` | `/api/ide/workspaces/{id}/diagnostics` | `{path?}` project checks. |
 | `POST` | `/api/ide/workspaces/{id}/terminal` | Server-sent `start`/`output`/`done` events for `{command, cwd?, timeout?}`; same shell opt-in as the panel. |
@@ -1931,9 +1979,11 @@ curl -sN $BASE/api/ide/runs/$RUN/events
   skill file changes. The skills popup creates, edits and deletes workspace or
   user skills through explicit CRUD routes. Only metadata enters the prompt
   until the model calls `skill.read`; nothing from a skill is executed, and
-  symlinked or oversized files are skipped. The Skills workspace adds an
-  open-source catalog with a model-backed security review before load; see
-  `docs/skills-marketplace.md`.
+  symlinked files are skipped. Skill files are not rejected or hidden by a
+  character cap: large skills are listed, editable and returned in pages with
+  `next_start`, so the model's context window decides how much it loads. The
+  Skills workspace adds an open-source catalog with a model-backed security
+  review before load; see `docs/skills-marketplace.md`.
 - The preview route resolves workspace paths with the same sandbox as the
   editor. Binary files are read-only, image data URLs are size-capped, and HTML
   or SVG is shown as an image rather than executed as a document. Document

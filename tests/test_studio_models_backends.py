@@ -1335,3 +1335,49 @@ def test_image_parts_survive_the_gateway_and_adapt_for_each_backend():
     assert adapted["messages"][0]["content"] == "Describe this\n[1 attached image]"
     assert "tools" in adapted
     assert payload["messages"][0]["content"] == content
+
+
+def test_audio_parts_reach_audio_capable_endpoints_and_are_noted_by_text_models(gateway):
+    from mariana.studio.models.gateway import _bounded_content, _flatten_content
+
+    audio = {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}
+    content = [{"type": "text", "text": "Transcribe this"}, audio]
+    assert _bounded_content(content) == content
+    assert _flatten_content(content) == (
+        "Transcribe this\n[1 attached audio clip; this model cannot transcribe them]")
+
+    audio_endpoint = add(gateway, "Audio chat", "openai", "https://api.openai.com/v1",
+                         model="gpt-4o-audio-preview", api_key="k")
+    _, request = gateway.prepare({
+        "model": audio_endpoint["id"],
+        "messages": [{"role": "user", "content": content}],
+        "max_tokens": 100,
+    })
+    assert request.messages[0]["content"] == content
+    assert audio_endpoint["capabilities"]["audio_input"] is True
+
+    text_endpoint = add(gateway, "Text chat", "openai", "https://api.openai.com/v1",
+                        model="gpt-4o-mini", api_key="k")
+    _, request = gateway.prepare({
+        "model": text_endpoint["id"],
+        "messages": [{"role": "user", "content": content}],
+        "max_tokens": 100,
+    })
+    assert isinstance(request.messages[0]["content"], str)
+    assert "1 attached audio clip" in request.messages[0]["content"]
+    assert text_endpoint["capabilities"]["audio_input"] is False
+
+
+def test_gateway_keeps_fast_mode_spellings_in_sync(gateway):
+    entry = add(gateway, "Fast option", "openai", "https://example.test/v1",
+                model="gpt-test", api_key="k")
+    messages = [{"role": "user", "content": "hi"}]
+
+    _, request = gateway.prepare({"model": entry["id"], "messages": messages, "fast": True})
+    assert request.options["fast"] is True and request.options["speed"] == "fast"
+
+    _, request = gateway.prepare({"model": entry["id"], "messages": messages, "speed": "fast"})
+    assert request.options["fast"] is True and request.options["speed"] == "fast"
+
+    _, request = gateway.prepare({"model": entry["id"], "messages": messages})
+    assert "fast" not in request.options and "speed" not in request.options

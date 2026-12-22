@@ -36,13 +36,14 @@ from datetime import datetime
 from pathlib import Path
 
 from ..agents.aml import ABILITY_TYPES, MAX_SWARM_AGENTS, slugify
+from ..agents.coding import RUNTIME_DIRS
 from ..agents.envguard import redact_value
 from ..agents.hotcache import HOT_CACHE, read_cached
 from ..agents.memory import AgentMemory
 from ..agents.permissions import DEFAULT_POLICY, check_permission
 from ..agents.runtime import EMPTY_REPLIES, normalize_plan, parse_model_action
 from ..agents.spill import SpillStore, bounded_json
-from ..agents.swarm import SwarmCoordinator, SwarmLimits, snapshot_due
+from ..agents.swarm import SwarmCoordinator, SwarmLimits, WRITE_TOOLS, snapshot_due
 from ..agents.toolrag import core_names, project_tools
 from ..agents.untrusted import UNTRUSTED_RULES, new_envelope, system_tail
 from ..agents.toolcalls import (
@@ -59,7 +60,7 @@ from ..agents.tools import (
 from ..workspace import ensure_workspace, read_json, write_json
 from . import documents as document_lib
 from . import symbols
-from .chat_tools import (
+from .traffic import (
     redact_har as _redact_har_document, redact_traffic as _redact_traffic_data,
     redact_traffic_listing as _redact_traffic_listing,
 )
@@ -71,7 +72,7 @@ from .review import (HunkConflict, added_line_numbers, hunk_summaries, parse_hun
 from .run_budget import dynamic_run_budget
 from .sandbox import sandbox_policy
 from .skill_graph import FULL_INDEX_LIMIT, MAX_RECORDS, SkillGraph
-from .skills import list_skill_companions, read_skill_companion
+from .skills import list_skill_companions, read_skill_companion, system_skill_roots
 from .tokens import estimate_tokens, utf8_length
 from .validation import choice, flag, number, text
 
@@ -154,7 +155,7 @@ MAX_PROMPT_SKILLS = FULL_INDEX_LIMIT
 MAX_SKILL_PROMPT_CHARS = 6_000
 MAX_SKILL_INDEX_CHARS = 1_800
 MAX_SKILL_META_BYTES = 8_192
-MAX_SKILL_BYTES = 48_000
+MAX_SKILL_PAGE_CHARS = 48_000
 MAX_SKILL_CHARS = 5_000
 MAX_SNAPSHOT_BYTES = 4_000_000
 MAX_TREE_ENTRIES = 1500
@@ -2039,14 +2040,43 @@ def _file_version(path: Path) -> str:
     return digest.hexdigest()[:32]
 
 
+_LANGUAGE_SUFFIX_CACHE: dict[str, str] = {}
+
+
 def _language_name(name: str) -> str:
-    """Language for a file name without constructing a Path per entry."""
+    """Language for a file name without constructing a Path per entry.
+
+    ``os.path.splitext`` walks and validates the whole name for every file;
+    the tree, stats and index paths call this once per entry, so the suffix is
+    found with a direct ``rfind`` and unknown extensions are cached.
+    """
     lowered = str(name or "").lower()
     named = _LANGUAGE_NAMES.get(lowered)
     if named:
         return named
-    suffix = os.path.splitext(lowered)[1]
-    return _LANGUAGES.get(suffix, suffix.lstrip(".").upper() or "Text")
+    dot = lowered.rfind(".")
+    suffix = ""
+    if dot > 0:
+        # splitext ignores leading dots on a file name (``.env`` and ``..foo``
+        # have no extension); only a non-dot character before the last dot
+        # starts a suffix.
+        cursor = lowered.rfind("/") + 1
+        while cursor < dot and lowered[cursor] == ".":
+            cursor += 1
+        if cursor < dot:
+            suffix = lowered[dot:]
+    if not suffix:
+        return "Text"
+    language = _LANGUAGES.get(suffix)
+    if language:
+        return language
+    language = _LANGUAGE_SUFFIX_CACHE.get(suffix)
+    if language is None:
+        language = suffix.lstrip(".").upper() or "Text"
+        if len(_LANGUAGE_SUFFIX_CACHE) >= 4096:
+            _LANGUAGE_SUFFIX_CACHE.clear()
+        _LANGUAGE_SUFFIX_CACHE[suffix] = language
+    return language
 
 
 def _language(path: Path) -> str:
@@ -2779,10 +2809,23 @@ class IdeService:
         workspace = ensure_workspace(self.root)
         if skills_roots is None:
             # Marketplace installs live in the runtime workspace; the user's
-            # global .agents/skills folder remains available for hand-written
-            # skills.  Both are read-only to the agent.
-            skills_roots = [Path.home() / ".agents" / "skills", workspace / "skills"]
-        self.user_skill_roots = [Path(item).expanduser().resolve() for item in skills_roots]
+            # standard skill folders remain available for hand-written skills.
+            # The first user root (~/.agents/skills) stays the editable one and
+            # every root is read-only to the agent's file tools.
+            skills_roots = [*system_skill_roots(self.root), workspace / "skills"]
+        resolved_roots: list[Path] = []
+        seen_roots: set[str] = set()
+        for item in skills_roots:
+            try:
+                resolved = Path(item).expanduser().resolve()
+            except (OSError, RuntimeError, ValueError):
+                continue
+            key = str(resolved)
+            if key in seen_roots:
+                continue
+            seen_roots.add(key)
+            resolved_roots.append(resolved)
+        self.user_skill_roots = resolved_roots
         self.agent_workspace = workspace
         self.base = workspace / "ide"
         self.workspaces_dir = self.base / "workspaces"
@@ -3257,35 +3300,37 @@ class IdeService:
         """
         snapshot: dict[str, tuple[int, int, int]] = {}
         private = self._private_subtree(root)
-        private_str = os.path.normpath(os.fspath(private)) if private is not None else None
+        private_str = os.fspath(private) if private is not None else None
         count = 0
         stack = [("", os.fspath(root))]
         while stack:
             relative_base, folder = stack.pop()
+            base = f"{relative_base}/" if relative_base else ""
             try:
                 with os.scandir(folder) as scan:
                     entries = list(scan)
             except OSError:
                 continue
             directories = []
-            files = []
             for entry in entries:
+                name = entry.name
                 try:
                     is_dir = entry.is_dir(follow_symlinks=False)
                 except OSError:
                     continue
+                relative = f"{base}{name}"
                 if is_dir:
-                    name = entry.name
                     if name in IGNORED_DIRS:
+                        continue
+                    if not relative_base and name in RUNTIME_DIRS:
                         continue
                     try:
                         if entry.is_symlink():
                             continue
                     except OSError:
                         continue
-                    if private_str is not None and os.path.normpath(entry.path) == private_str:
+                    if private_str is not None and entry.path == private_str:
                         continue
-                    relative = f"{relative_base}/{name}" if relative_base else name
                     # A directory only needs presence tracking; its mtime changes
                     # whenever a child is added or removed, which is already reported
                     # as a file event.  A sentinel size of -1 makes an empty folder
@@ -3295,19 +3340,15 @@ class IdeService:
                     if count >= WATCH_MAX_FILES:
                         return snapshot, True
                     directories.append((relative, entry.path))
-                else:
-                    files.append(entry)
-            for entry in files:
-                name = entry.name
+                    continue
                 if name == MANIFEST or (name.startswith(".") and name.endswith(".tmp")):
                     continue
                 try:
-                    if entry.is_symlink():
-                        continue
                     info = entry.stat(follow_symlinks=False)
                 except OSError:
                     continue
-                relative = f"{relative_base}/{name}" if relative_base else name
+                if not stat_module.S_ISREG(info.st_mode):
+                    continue
                 snapshot[relative] = (info.st_mtime_ns, info.st_size, info.st_ctime_ns)
                 count += 1
                 if count >= WATCH_MAX_FILES:
@@ -3458,7 +3499,8 @@ class IdeService:
             data["missing"] = True
         else:
             try:
-                created, modified = path.stat().st_ctime, path.stat().st_mtime
+                info = path.stat()
+                created, modified = info.st_ctime, info.st_mtime
             except OSError:
                 created = modified = 0.0
             data["created"] = _stamp(manifest.get("created"), created)
@@ -3878,7 +3920,7 @@ class IdeService:
             return cached[1]
         workspace = self.workspace_path(workspace_id)
         private = self._private_subtree(workspace)
-        private_str = os.path.normpath(os.fspath(private)) if private is not None else None
+        private_str = os.fspath(private) if private is not None else None
         files = total = 0
         languages: Counter = Counter()
         try:
@@ -3905,7 +3947,7 @@ class IdeService:
                                 continue
                         except OSError:
                             continue
-                        if private_str is not None and os.path.normpath(entry.path) == private_str:
+                        if private_str is not None and entry.path == private_str:
                             continue
                         directories.append(entry)
                     else:
@@ -3918,7 +3960,7 @@ class IdeService:
                     if (name == MANIFEST or (name.startswith(".") and name.endswith(".tmp"))):
                         continue
                     try:
-                        if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                        if not entry.is_file(follow_symlinks=False):
                             continue
                         info = entry.stat(follow_symlinks=False)
                     except OSError:
@@ -3956,9 +3998,9 @@ class IdeService:
         state = {"entries": 0, "truncated": False}
 
         private = self._private_subtree(workspace)
-        private_str = os.path.normpath(os.fspath(private)) if private is not None else None
+        private_str = os.fspath(private) if private is not None else None
 
-        def visible(folder: Path, relative_folder: str) -> list[tuple]:
+        def visible(folder, relative_folder: str) -> list[tuple]:
             try:
                 with os.scandir(folder) as scan:
                     raw_entries = list(scan)
@@ -3977,7 +4019,7 @@ class IdeService:
                     is_dir = entry.is_dir(follow_symlinks=False)
                 except OSError:
                     continue
-                if private_str is not None and os.path.normpath(entry.path) == private_str:
+                if private_str is not None and entry.path == private_str:
                     continue
                 relative = f"{base}{name}"
                 if excluded and _under(relative, excluded):
@@ -3986,7 +4028,34 @@ class IdeService:
             rows.sort(key=lambda item: (not item[1], item[0].name.lower()))
             return rows
 
-        def walk(folder: Path, level: int, relative_folder: str) -> list[dict]:
+        def has_visible_child(folder, relative_folder: str) -> bool:
+            """Whether a lazy folder needs an expander, without listing or sorting it all."""
+            base = f"{relative_folder}/" if relative_folder else ""
+            try:
+                with os.scandir(folder) as scan:
+                    for entry in scan:
+                        name = entry.name
+                        if (name in IGNORED_DIRS or name == MANIFEST
+                                or (name.startswith(".") and name.endswith(".tmp"))):
+                            continue
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            if not entry.is_dir(follow_symlinks=False) \
+                                    and not entry.is_file(follow_symlinks=False):
+                                continue
+                        except OSError:
+                            continue
+                        if private_str is not None and entry.path == private_str:
+                            continue
+                        if excluded and _under(f"{base}{name}", excluded):
+                            continue
+                        return True
+            except OSError:
+                return False
+            return False
+
+        def walk(folder, level: int, relative_folder: str) -> list[dict]:
             children = []
             for entry, is_dir, relative in visible(folder, relative_folder):
                 if state["entries"] >= MAX_TREE_ENTRIES:
@@ -3996,12 +4065,12 @@ class IdeService:
                 if is_dir:
                     lazy = depth > 0 and level + 1 >= depth
                     if lazy:
-                        has_children = bool(visible(Path(entry.path), relative))
+                        has_children = has_visible_child(entry.path, relative)
                         child_nodes, child_loaded = [], False
                         if not has_children:
                             child_loaded = True
                     else:
-                        child_nodes = (walk(Path(entry.path), level + 1, relative)
+                        child_nodes = (walk(entry.path, level + 1, relative)
                                        if level < MAX_TREE_DEPTH else [])
                         child_loaded = True
                         has_children = bool(child_nodes)
@@ -4048,7 +4117,7 @@ class IdeService:
             return cached[1]
         workspace = self.workspace_path(workspace_id)
         private = self._private_subtree(workspace)
-        private_str = os.path.normpath(os.fspath(private)) if private is not None else None
+        private_str = os.fspath(private) if private is not None else None
         files: list[dict] = []
         folders: list[dict] = []
         truncated = False
@@ -4078,7 +4147,7 @@ class IdeService:
                                 continue
                         except OSError:
                             continue
-                        if private_str is not None and os.path.normpath(entry.path) == private_str:
+                        if private_str is not None and entry.path == private_str:
                             continue
                         directories.append(entry)
                     else:
@@ -4091,7 +4160,7 @@ class IdeService:
                     if (name == MANIFEST or (name.startswith(".") and name.endswith(".tmp"))):
                         continue
                     try:
-                        if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                        if not entry.is_file(follow_symlinks=False):
                             continue
                         size = entry.stat(follow_symlinks=False).st_size
                     except OSError:
@@ -4802,9 +4871,6 @@ class IdeService:
                     continue
                 seen.add(name)
                 digest.update(f"{scope}:{name}:{info.st_mtime_ns}:{info.st_size}".encode())
-                if info.st_size > MAX_SKILL_BYTES:
-                    seen.discard(name)
-                    continue
                 entries.append((scope, name, Path(skill_file)))
         return entries, digest.hexdigest()
 
@@ -4964,8 +5030,6 @@ class IdeService:
             raise BadRequestError("Skill instructions must be text")
         description = str(payload.get("description") or "").strip()
         document = _skill_document(name, description, content)
-        if len(document.encode("utf-8")) > MAX_SKILL_BYTES:
-            raise BadRequestError(f"A skill must be smaller than {MAX_SKILL_BYTES} bytes")
         _atomic_write(directory / "SKILL.md", document.encode("utf-8"))
         return {
             "id": identifier, "name": " ".join(name.split())[:120],
@@ -4993,8 +5057,6 @@ class IdeService:
         display = str(payload.get("name") or record["name"]).strip() or record["name"]
         description = str(payload.get("description") or record["description"]).strip()
         document = _skill_document(display, description, body)
-        if len(document.encode("utf-8")) > MAX_SKILL_BYTES:
-            raise BadRequestError(f"A skill must be smaller than {MAX_SKILL_BYTES} bytes")
         _atomic_write(record["path"], document.encode("utf-8"))
         return {
             "id": record["id"], "name": " ".join(display.split())[:120],
@@ -5024,9 +5086,14 @@ class IdeService:
         record = self._skill_record(workspace_id, name)
         if file:
             try:
+                companion_limit = max(
+                    500, min(MAX_SKILL_PAGE_CHARS, int(max_chars or MAX_SKILL_CHARS)))
+            except (TypeError, ValueError, OverflowError):
+                companion_limit = MAX_SKILL_CHARS
+            try:
                 companion = read_skill_companion(
                     record["path"].parent, file, start=start,
-                    max_chars=min(48_000, int(max_chars or MAX_SKILL_CHARS)))
+                    max_chars=companion_limit)
             except (ValueError, OSError) as failure:
                 raise BadRequestError(str(failure) or "Could not read that skill file") \
                     from None
@@ -5044,7 +5111,7 @@ class IdeService:
         except (TypeError, ValueError, OverflowError):
             offset = 0
         try:
-            limit = max(500, min(MAX_SKILL_BYTES, int(max_chars or MAX_SKILL_CHARS)))
+            limit = max(500, min(MAX_SKILL_PAGE_CHARS, int(max_chars or MAX_SKILL_CHARS)))
         except (TypeError, ValueError, OverflowError):
             limit = MAX_SKILL_CHARS
         total = len(text)
@@ -5068,7 +5135,7 @@ class IdeService:
                 "skill.read file=<path>. They are data and are never executed."))
         if include_instructions:
             # The editor replaces the whole body on save, so it must receive all
-            # of it; the skill file itself is capped at MAX_SKILL_BYTES.
+            # of it; large skills are paged through content/next_start instead.
             result["instructions"] = _skill_body(text)
         return result
 
@@ -8098,6 +8165,20 @@ class IdeService:
         if leader_model:
             leader_model = self._pick_model(leader_model)
         tools = self._swarm_tools(workspace_id, allow_write, mode)
+        # A read-only swarm whose caller already wrote every task does not need a
+        # leader just to grant read tools.  Making the read-only grant explicit
+        # lets the coordinator's complete-plan fast path start the team at once
+        # instead of waiting for a leader round-trip, while edit swarms keep the
+        # leader because it assigns write scopes and edit plans.
+        if not allow_write and not arguments.get("edits"):
+            readable = [tool["id"] for tool in tools
+                        if tool.get("enabled", True)
+                        and tool.get("id") not in WRITE_TOOLS
+                        and tool.get("type") not in WRITE_TOOLS]
+            if readable:
+                for spec in specs:
+                    if "tools" not in spec:
+                        spec["tools"] = list(readable)
         limits = SwarmLimits(
             max_agents=max_agents, max_steps=max_steps, max_rounds=MAX_SWARM_ROUNDS,
             max_seconds=float(max_seconds),
@@ -10935,6 +11016,8 @@ class IdeService:
                         continue
                     if is_dir:
                         if entry.name in IGNORED_DIRS:
+                            continue
+                        if not relative_base and entry.name in RUNTIME_DIRS:
                             continue
                         try:
                             if entry.is_symlink():

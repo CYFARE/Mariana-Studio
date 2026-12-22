@@ -67,6 +67,7 @@ GROUPS = (
     RequirementGroup("finetune", "Fine-tuning", "Transformers chat, adapters and training", "requirements-finetune.txt"),
     RequirementGroup("export", "Export toolchain", "GGUF, ONNX and safetensors conversion", "requirements-export.txt"),
     RequirementGroup("data", "Dataset tooling", "Hugging Face downloads and Parquet corpus support", "requirements-data.txt"),
+    RequirementGroup("voice", "Voice input", "Local Whisper transcription (faster-whisper)", "requirements-voice.txt"),
     RequirementGroup("browser", "Embedded browser",
                      "Playwright and a Chromium build for the IDE browser panel",
                      "requirements-browser.txt", browser=True),

@@ -126,7 +126,7 @@
       state.run = new Studio.trainingViz.RunPanel("train", {
         empty: "train-empty", content: "train-active", status: "train-status", title: "train-title", stage: "train-stage",
         progress: "train-progress", stats: "train-stats", chart: "train-chart", logs: "train-logs",
-        pause: "train-pause", cancel: "train-cancel", chat: "train-chat",
+        pause: "train-pause", cancel: "train-cancel",
       });
       renderTechniques(); renderModes(); renderFields();
       $("train-mode").addEventListener("change", () => { state.mode = $("train-mode").value; renderFields(); });

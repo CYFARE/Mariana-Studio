@@ -84,7 +84,6 @@ def read_system(app, request):
             "chat_ready": sum(1 for entry in models if entry["available"] and entry["capabilities"].get("chat")),
             "tunable": sum(1 for entry in models if entry["capabilities"].get("finetune")),
             "agents": len(app.agents.list_agents()),
-            "chats": len(app.chats.list()),
             "active_jobs": len(app.jobs.active()),
         },
         "runtimes": app.gateway.runtimes(),

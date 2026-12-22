@@ -13,7 +13,12 @@ abstract: >-
   Light/One Dark agent cards and diffs. The Studio also provides an IDE coding
   agent with reviewable snapshots, multi-project agent
   tabs, inline live edit review, an authenticated browser panel, a workbench
-  dock, team rooms, and MCP/ACP integrations. The IDE and Chat render PDF, DOCX,
+  dock, team rooms, and MCP/ACP integrations. Voice input records with the
+  browser or Web Audio and transcribes through a local backend, an
+  OpenAI-compatible transcription endpoint or an audio-capable chat model, with
+  browser dictation as the last resort. Skills can be installed, created or
+  improved from typed or dictated descriptions, and system skills from local
+  agent directories are listed and loadable. The IDE renders PDF, DOCX,
   XLSX, PPTX, ODT, ODS, ODP, RTF and EPUB documents as structured pages,
   slides and sheets, and marked text, table cells or diagram elements stream a
   live AI edit preview that writes only on accept; Mermaid support covers
@@ -31,7 +36,8 @@ abstract: >-
   MCP/ACP discovery, notifications and cancellation are expanded. The swarm
   runtime recovers a member that exhausts its output budget on hidden reasoning
   from the observations already collected, batches provider calls across phases
-  and caches IPC and shared-memory hot paths, and the mission ledger preserves
+  and caches IPC and shared-memory hot paths, streams the leader plan so reads
+  prefetch and the first wave starts early, and the mission ledger preserves
   corroboration metadata and coerces malformed numeric fields while keeping
   exact-limit JSON queries complete. Web and news
   search run through a unified provider registry with more than fifty built-in
@@ -46,8 +52,8 @@ authors:
   - name: "Mariana contributors"
 repository-code: "https://github.com/CYFARE/Mariana"
 license: AGPL-3.0-only
-version: "2.4.2"
-date-released: "2026-12-20"
+version: "2.4.3"
+date-released: "2026-12-22"
 keywords:
   - language-model
   - diffusion
@@ -100,3 +106,7 @@ keywords:
   - document-editing
   - mermaid-diagrams
   - 3d-visualization
+  - voice-input
+  - speech-to-text
+  - skills-marketplace
+  - drag-and-drop

@@ -52,7 +52,7 @@ def _source_dict(body: dict) -> dict:
     raw = body.get("source")
     if not isinstance(raw, dict):
         raise BadRequestError(
-            "A source is required: a data URL, text, or a workspace/conversation file path")
+            "A source is required: a data URL, text, or a workspace file path")
     return raw
 
 
@@ -79,22 +79,14 @@ def _read_source_bytes(source: dict, kind: str, app) -> tuple[bytes, str, str, d
         mime = documents.document_mime(name, mime, data)
         return data, name or "document", mime, {"data_url": True, "version": None}
     workspace_id = _bounded(source.get("workspace_id"), 80)
-    chat_id = _bounded(source.get("chat_id"), 80)
     path = _bounded(source.get("path"), 500)
-    if workspace_id or chat_id:
+    if workspace_id:
         if not path:
             raise BadRequestError("A file path is required for a workspace source")
-        service = None
-        identity = ""
-        if workspace_id:
-            service = getattr(app, "ide", None)
-            identity = workspace_id
-        else:
-            service = getattr(app, "chat_swarm", None)
-            identity = chat_id
+        service = getattr(app, "ide", None)
         if service is None or not hasattr(service, "document_source"):
             raise BadRequestError("That workspace source is not available in this server")
-        record = service.document_source(identity, path)
+        record = service.document_source(workspace_id, path)
         data = bytes(record.get("data") or b"")
         name = name or record.get("name") or path.rsplit("/", 1)[-1]
         mime = documents.document_mime(name, record.get("mime") or "", data)
@@ -106,7 +98,7 @@ def _read_source_bytes(source: dict, kind: str, app) -> tuple[bytes, str, str, d
             except UnicodeDecodeError:
                 raise BadRequestError(f"{name} must be UTF-8 text to edit a diagram") from None
             mime = "text/vnd.mermaid"
-        meta = {"workspace_id": workspace_id, "chat_id": chat_id, "path": path,
+        meta = {"workspace_id": workspace_id, "path": path,
                 "version": record.get("version"), "bytes": len(data)}
         return data, name, mime, meta
     raise BadRequestError(

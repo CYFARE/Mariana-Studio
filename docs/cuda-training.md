@@ -185,8 +185,8 @@ bf16 eager. Backward passes differ from eager only by bf16 rounding order.
 Generation also specialises the clean AR path: when every `times` and `region`
 entry is zero, the relative embeddings and the adaLN delta are exactly zero, so
 `MarianaLM.forward(..., zero_conditioning=True)` skips both. This is a strict
-identity, verified in `tests/test_model.py`. `/api/chat` and the CLI already use
-it through `generate.py`, `latent.py` and `saint.py`.
+identity, verified in `tests/test_model.py`. `/v1/chat/completions` and the CLI
+already use it through `generate.py`, `latent.py` and `saint.py`.
 
 ## QuietAttention (softmax1)
 

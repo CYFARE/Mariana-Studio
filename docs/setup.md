@@ -160,6 +160,7 @@ On Windows, add `%USERPROFILE%\.pyenv\pyenv-win\bin` and
 | `data` | `requirements-data.txt` | Hugging Face datasets, Hub client, Parquet |
 | `export` | `requirements-export.txt` | GGUF, ONNX, ONNX Runtime, safetensors |
 | `finetune` | `requirements-finetune.txt` | Transformers and safetensors |
+| `voice` | `requirements-voice.txt` | Local speech-to-text with faster-whisper |
 | `browser` | `requirements-browser.txt` | Playwright and the matching Chromium build for the IDE browser panel |
 
 Only one device profile is installed at a time. Optional groups are installed

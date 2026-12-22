@@ -1,8 +1,8 @@
 # Agent operations: boundaries, capture, approvals and reliability
 
 This runbook covers the cross-cutting agent services that sit behind the IDE,
-Chat Solo/Swarm, AML flows and the HTTP API. Every surface shares one
-implementation, stdlib-first and CPU-only testable.
+AML flows and the HTTP API. Every surface shares one implementation,
+stdlib-first and CPU-only testable.
 
 ## Untrusted-data boundary
 
@@ -17,9 +17,9 @@ per-message nonce:
 ```
 
 Markers reproduced inside a payload are neutralized before framing.
-`UNTRUSTED_RULES` is appended once to IDE, Chat, Swarm and AML system prompts
+`UNTRUSTED_RULES` is appended once to IDE, Swarm and AML system prompts
 (`system_tail`), while the rules themselves never live inside editable project
-instructions. Observation messages in the IDE, Chat and flows wrap their JSON in
+instructions. Observation messages in the IDE and flows wrap their JSON in
 one message-scoped envelope; the envelope is advisory and never replaces
 permission checks or sandboxing.
 
@@ -27,7 +27,7 @@ permission checks or sandboxing.
 
 `mariana/agents/spill.py` stores oversized observations under
 `agent-workspace/spill/<namespace>/spill-<id>.txt` (atomic writes, bounded reads,
-expiry and file caps). The IDE and Chat bound observations as before, but when a
+expiry and file caps). The IDE bounds observations as before, but when a
 structural trim cannot fit the result they call `bounded_json(..., spill)`,
 which returns `truncated`, `preview`, `spill_id`, `spill_chars` and a hint. The
 model reads the rest with the read-only `spill.read` tool (`spill_id`, `offset`,
@@ -48,7 +48,7 @@ disk.
 - API: `GET /api/traffic`, `/search`, `/surface`, `/stats`, `/har`,
   `GET/DELETE /api/traffic/{id}`, `POST /api/traffic/{id}/replay`,
   `POST /api/traffic/prune`, `DELETE /api/traffic`, `POST /api/traffic/har`.
-- IDE/Chat tools: `traffic.search`, `traffic.get`, `traffic.surface`,
+- IDE tools: `traffic.search`, `traffic.get`, `traffic.surface`,
   `traffic.har`, `traffic.replay`. `traffic.get` redacts credential headers and
   token-shaped body text before the model sees it.
 - Replay validates the target URL, blocks cloud metadata and private/loopback
@@ -65,13 +65,13 @@ parameter names and auth header names — never values.
 process group in the owner's workspace; `cwd` cannot escape it. Output is a
 bounded ring buffer with absolute cursors (`cursor` / `next_cursor`), input is
 capped, idle and lifetime reaping runs on every operation, and `close()` kills
-the process group. Each session belongs to one owner (workspace/session or chat
-id) and cannot be read or written by another owner. Child environments are
+the process group. Each session belongs to one owner (a workspace or session id)
+and cannot be read or written by another owner. Child environments are
 sanitized by `agents/envguard.py` with `sandbox.env_allow` as the allow-list.
 
 - API: `GET /api/shells`, `POST /api/shells`, `POST /api/shells/{id}/send`,
   `GET /api/shells/{id}/read`, `DELETE /api/shells/{id}`.
-- IDE Auto and Chat OS-access tools: `shell.open`, `shell.send`, `shell.read`,
+- IDE Auto OS-access tools: `shell.open`, `shell.send`, `shell.read`,
   `shell.close`, `shell.list`.
 - Server consent is still required (`MARIANA_AGENT_ALLOW_SHELL` or
   `allow_os_access`); the API returns 503 when shells are disabled.
@@ -79,10 +79,10 @@ sanitized by `agents/envguard.py` with `sandbox.env_allow` as the allow-list.
 ## Side questions (`/btw`)
 
 `mariana/studio/side_questions.py` answers a follow-up from a frozen snapshot
-of the main IDE/Chat/Swarm context, without tools, transcript writes or model
+of the main IDE/Swarm context, without tools, transcript writes or model
 context changes for the running task.
 
-- The IDE, Chat Solo and Chat Swarm capture the snapshot before each model turn
+- The IDE captures the snapshot before each model turn
   (`agent-workspace/side-questions/<parent>.json`, debounced atomic flush).
 - One running request per parent and a global cap; timeouts and cancellation are
   enforced; question/answer history is bounded per parent.
@@ -94,8 +94,8 @@ context changes for the running task.
 
 ## Approvals, elicitation and remote links
 
-`mariana/studio/approvals.py` is the single pending-request registry for the IDE
-and Chat, with a persisted audit trail and one-time remote tokens.
+`mariana/studio/approvals.py` is the single pending-request registry for the IDE,
+with a persisted audit trail and one-time remote tokens.
 
 - Pending requests carry `kind` (permission/elicitation), tool, reason, redacted
   argument preview, workspace/run/parent ids, expiry and options.
@@ -110,7 +110,7 @@ and Chat, with a persisted audit trail and one-time remote tokens.
   control is on.
 - IDE permission and `ask_user` dialogs register with the registry and resolve
   through the same path whether answered in the panel, by an API client or by a
-  remote link. Chat confirm-gated tools wait on the same registry.
+  remote link.
 - `approvals.turbo` (or profile `turbo`) auto-approves confirm-gated tools with a
   `decided_by="turbo"` audit row; hard denials are never overridden.
   `approvals.judge_enabled` + `judge_model` consult a conservative model judge
@@ -125,8 +125,8 @@ and Chat, with a persisted audit trail and one-time remote tokens.
 ## Unattended long runs
 
 Autonomous mode is available to the IDE (composer toggle, request flag or
-profile key), Chat Solo/Swarm (conversation settings checkbox) and AML flows
-(`settings.autonomous`). It rolls step/time or iteration budgets forward while
+profile key) and AML flows (`settings.autonomous`). It rolls step/time or
+iteration budgets forward while
 progress continues, auto-approves confirm-gated tools through the audit path,
 and returns non-blocking guidance for questions. The IDE retries transient
 endpoint failures with exponential backoff, retries an empty/truncated
@@ -153,8 +153,8 @@ run. Health lives in `agent-workspace/model-health.json` and is exposed at
 model, lane, status, latency, prompt/output/cache tokens, context window and
 byte composition (system, tools, user, assistant, other, last message, tool
 results). Request/response bodies are opt-in (`llm_telemetry.record_bodies`) and
-redacted. Lanes are `ide`, `chat-solo`, `swarm-leader`, `swarm-member`,
-`agent-flow` and `judge`. API: `GET /api/llm/telemetry`,
+redacted. Lanes are `ide`, `swarm-leader`, `swarm-member`, `agent-flow` and
+`judge`. API: `GET /api/llm/telemetry`,
 `GET /api/llm/telemetry/calls[/{id}]`, `POST /api/llm/telemetry/prune`,
 `DELETE /api/llm/telemetry`.
 
@@ -162,7 +162,7 @@ redacted. Lanes are `ide`, `chat-solo`, `swarm-leader`, `swarm-member`,
 
 `mariana/studio/sandbox.py` reads `settings.sandbox` once per ability call and
 passes `env_allow`, `network_allow`, `network_deny`, `memory_mb` and
-`cpu_seconds` to `execute_ability`. The IDE and Chat pass the same policy to
+`cpu_seconds` to `execute_ability`. The IDE passes the same policy to
 every ability and custom tool, so command-line, HTTP and environment behaviour
 does not differ by surface. Environment variables are scrubbed by
 `agents/envguard.py` (provider/Studio/agent secrets removed, explicit allow-list
@@ -189,8 +189,8 @@ can never widen these lists.
   `script` tools with validated parameter schemas, `{{param}}` rendering with
   no shell, sanitized environments, bounded redacted output, and
   `SecretVault`-protected headers/env at rest. They appear as `custom:<id>` tools
-  in the IDE and Chat, still subject to the permission policy and server OS
-  opt-in. API under `/api/custom-tools`, including `/catalog` and `/test`.
+  in the IDE, still subject to the permission policy and server OS opt-in. API
+  under `/api/custom-tools`, including `/catalog` and `/test`.
 
 ## Mission archive and skill bundles
 

@@ -453,7 +453,7 @@
       state.run = new Studio.trainingViz.RunPanel("finetune", {
         empty: "finetune-run-empty", content: "finetune-run-content", status: "finetune-status", title: "finetune-run-title", stage: "finetune-run-stage",
         progress: "finetune-progress", stats: "finetune-stats", chart: "finetune-chart", logs: "finetune-logs",
-        pause: "finetune-pause", cancel: "finetune-cancel", chat: "finetune-chat",
+        pause: "finetune-pause", cancel: "finetune-cancel",
       });
       state.tabs = Studio.ui.tabs($("finetune-tabs"), name => {
         state.lastTab = name;

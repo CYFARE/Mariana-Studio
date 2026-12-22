@@ -85,10 +85,8 @@ def test_injection_is_bounded_framed_and_tracks_usage(tmp_path):
         "workspace_id", "ignore")
 
 
-def test_ide_and_chat_prompts_receive_injected_lessons(tmp_path):
-    from mariana.studio.chat_solo import ChatSolo
+def test_ide_prompts_receive_injected_lessons(tmp_path):
     from mariana.studio.ide import IdeService
-    from tests.test_studio_chat_solo import SoloGateway, chat_config
     from tests.test_studio_ide import ScriptedGateway
 
     store = _store(tmp_path, mode="inject")
@@ -107,14 +105,6 @@ def test_ide_and_chat_prompts_receive_injected_lessons(tmp_path):
         assert "[[MARIANA_DATA nonce=" in prompt
     finally:
         service.close()
-
-    chat_store = _store(tmp_path / "chatlessons", mode="inject")
-    chat_store.add("Always run the mapped test before the full suite.",
-                   workspace_id="chat-lesson1")
-    chat = ChatSolo(tmp_path / "chatlessons", SoloGateway(), lessons=chat_store)
-    prepared = chat.prepare(chat_config(chat_id="chat-lesson1", tools={"files": True}))
-    assert "Lessons from earlier runs" in prepared.system
-    assert "mapped test" in prepared.system
 
 
 def test_invalid_workspace_ids_are_rejected_without_wiping_global_lessons(tmp_path):

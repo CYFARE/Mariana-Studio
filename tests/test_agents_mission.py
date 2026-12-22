@@ -1035,6 +1035,23 @@ def test_adding_a_node_replaces_any_stale_cold_copy_of_the_same_id():
     assert all(item["label"] != "Old" for item in graph.cold_snapshot())
 
 
+def test_refinement_hint_anchor_index_follows_a_replaced_hint():
+    graph = SwarmGraph(max_nodes=20)
+    graph.add_node("fact", "Same", "same detail", author="a")
+    graph.add_node("fact", "Same", "same detail", author="b")
+    assert graph.consolidate()["merged"] == 1
+    hint = next(node for node in graph.find("hint") if node["label"] == "Graph refined")
+    assert graph.anchor(hint["id"], "path:old.py") is True
+    assert "path:old.py" in {row["ref"] for row in graph.snapshot()["anchors"]}
+
+    graph.add_node("fact", "Other", "other detail", author="a")
+    graph.add_node("fact", "Other", "other detail", author="b")
+    assert graph.consolidate()["merged"] == 1
+    hint = next(node for node in graph.find("hint") if node["label"] == "Graph refined")
+    assert hint["anchors"] == []
+    assert "path:old.py" not in {row["ref"] for row in graph.snapshot()["anchors"]}
+
+
 def test_restored_node_survives_and_keeps_its_anchors():
     graph = SwarmGraph(max_nodes=2)
     goal = graph.add_node("goal", "Goal")

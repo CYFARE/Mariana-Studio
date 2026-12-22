@@ -196,9 +196,8 @@ amortise thread startup.
 The complete CPU suite passes in `.venv-nogil` with free-threaded torch, NumPy,
 Transformers, safetensors, pyarrow, gguf and onnxruntime wheels; install them
 with `create --install --extras all` before `test --full`. The safe subset used by
-`venv_matrix.py test` covers agent schema/tool calls/missions/tools,
-conversation storage, Chat Solo/Swarm and the IDE service without optional GPU
-or network dependencies.
+`venv_matrix.py test` covers agent schema/tool calls/missions/tools and the IDE
+service without optional GPU or network dependencies.
 
 Guardrails:
 

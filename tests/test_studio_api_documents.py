@@ -7,7 +7,6 @@ import json
 import pytest
 
 from mariana.studio import documents
-from mariana.workspace import chat_files_path
 from tests.helpers import (
     minimal_docx, minimal_pdf, read_events, request, request_error, studio,
 )
@@ -139,8 +138,8 @@ def test_pdf_document_preview_and_edit_over_http(api):
     assert "Edited PDF text" in text
 
 
-def test_mermaid_edit_and_chat_workspace_files(api):
-    server, base, tmp, gateway = api
+def test_mermaid_edit_returns_updated_source(api):
+    _, base, _, gateway = api
     gateway.chunks = ["flowchart LR\n  A --> C\n"]
     source = "flowchart LR\n  A --> B\n"
     events = read_events(base + "/api/documents/edit", {
@@ -151,34 +150,6 @@ def test_mermaid_edit_and_chat_workspace_files(api):
     }, limit=20)
     done = events[-1]
     assert done["type"] == "done" and "A --> C" in done["source"]
-
-    chat = request(base + "/api/chats", {"messages": []})["chat"]
-    root = chat_files_path(tmp, chat["id"], create=True)
-    (root / "notes.docx").write_bytes(minimal_docx("Chat document", "Heading"))
-    record = request(base + f"/api/chats/{chat['id']}/file?path=notes.docx")["file"]
-    assert record["kind"] == "document" and record["render"] == "document"
-    assert record["document"]["blocks"][1]["text"] == "Chat document"
-    assert record["data_url"].startswith("data:")
-
-    updated_data = documents.encode_data_url(
-        minimal_docx("Updated chat document", "Heading"),
-        documents.DOCUMENT_MIME["docx"])
-    saved = request(base + f"/api/chats/{chat['id']}/file", {
-        "path": "notes.docx", "data_url": updated_data,
-        "expected_version": record["version"],
-    }, method="PUT")
-    assert saved["file"]["document"]["blocks"][1]["text"] == "Updated chat document"
-    assert saved["file"]["version"] != record["version"]
-
-    status, error = request_error(base + f"/api/chats/{chat['id']}/file", {
-        "path": "notes.docx", "data_url": updated_data,
-        "expected_version": record["version"],
-    }, method="PUT")
-    assert status == 409 and "changed in the workspace" in error["error"]
-
-    status, error = request_error(
-        base + f"/api/chats/{chat['id']}/file?path=../escape.docx")
-    assert status == 400 and "outside" in error["error"]
 
 
 def test_edit_validation_errors_arrive_before_the_stream(api):
@@ -201,33 +172,3 @@ def test_edit_validation_errors_arrive_before_the_stream(api):
     status, body = request_error(base + "/api/documents/edit", base_body)
     assert status == 400 and "Endpoint offline" in body["error"]
 
-
-def test_chat_stores_document_attachments_with_extracted_text(api):
-    _, base, _, _ = api
-    data_url = documents.encode_data_url(minimal_docx("Attached doc", "Heading"),
-                                         documents.DOCUMENT_MIME["docx"])
-    created = request(base + "/api/chats", {"messages": [{
-        "role": "user", "content": "Summarize this",
-        "attachments": [{
-            "id": "a1", "kind": "document", "name": "brief.docx",
-            "mime": documents.DOCUMENT_MIME["docx"], "size": 100,
-            "data_url": data_url, "text": "Heading\nAttached doc",
-        }],
-    }]})
-    chat_id = created["chat"]["id"]
-    loaded = request(base + f"/api/chats/{chat_id}")["chat"]
-    attachment = loaded["messages"][0]["attachments"][0]
-    assert attachment["kind"] == "document"
-    assert attachment["data_url"] == data_url
-    assert "Attached doc" in attachment["text"]
-
-    rejected = request(base + "/api/chats", {"messages": [{
-        "role": "user", "content": "bad",
-        "attachments": [{
-            "id": "a2", "kind": "document", "name": "x.exe",
-            "mime": "application/x-msdownload", "size": 4,
-            "data_url": "data:application/x-msdownload;base64,AAAA",
-        }],
-    }]})
-    loaded_bad = request(base + f"/api/chats/{rejected['chat']['id']}")["chat"]
-    assert "attachments" not in loaded_bad["messages"][0]

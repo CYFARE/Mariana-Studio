@@ -3,8 +3,9 @@
     <header class="skills-head">
       <div class="grow">
         <h2>Skills</h2>
-        <p class="muted small">Open-source instruction packs for coding, review, docs, security and analysis. Review a skill before loading it; loaded skills are offered to Chat and the IDE agent.</p>
+        <p class="muted small">Create skills from typed or dictated instructions, improve them with review, and discover skills installed on this system. Loaded skills are offered to Chat and the IDE agent.</p>
       </div>
+      <button id="skills-new" class="button small primary" type="button" aria-label="New skill" title="Create a new skill with text or voice"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg><span>New skill</span></button>
       <button id="skills-browser" class="icon-button" type="button" aria-label="Open the Studio browser here" title="Open the Studio browser here"><svg class="icon" aria-hidden="true"><use href="#i-globe"/></svg></button>
       <button id="skills-download-page" class="icon-button" type="button" aria-label="Download the open page as Markdown" title="Download the open page as Markdown"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg></button>
       <button id="skills-from-browser" class="icon-button" type="button" aria-label="Create a skill from the page open in the Studio browser" title="Create a skill from the page open in the Studio browser"><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg></button>
@@ -17,6 +18,7 @@
     <div id="skills-installed" role="tabpanel" class="skills-panel">
       <div id="skills-merge-bar" class="skills-merge-bar hidden"></div>
       <div id="skills-installed-grid" class="skills-grid"></div>
+      <section id="skills-discovered" class="skills-section hidden" aria-label="Discovered on this system"></section>
     </div>
     <div id="skills-marketplace" role="tabpanel" class="skills-panel hidden">
       <div id="skills-marketplace-grid" class="skills-grid"></div>

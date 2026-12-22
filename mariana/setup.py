@@ -55,6 +55,7 @@ EXTRAS = {
     "export": "requirements-export.txt",
     "finetune": "requirements-finetune.txt",
     "browser": "requirements-browser.txt",
+    "voice": "requirements-voice.txt",
 }
 _VERSION = re.compile(r"^(\d+)\.(\d+)(?:\.(\d+))?$")
 _VERSION_FIELD = re.compile(r"^(\d+\.\d+(?:\.\d+)?)")

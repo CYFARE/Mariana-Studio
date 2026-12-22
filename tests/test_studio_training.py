@@ -592,11 +592,11 @@ def test_http_training_and_chat_workflow(tmp_path):
         })
         assert status == 400 and "already exists" in error["error"]
 
-        result = request(base + "/api/chat", {
-            "checkpoint": job["checkpoint"], "message": "Hello", "history": [],
-            "max_tokens": 2, "temperature": 0, "device": "cpu",
+        result = request(base + "/v1/chat/completions", {
+            "model": job["checkpoint"], "messages": [{"role": "user", "content": "Hello"}],
+            "max_completion_tokens": 2, "temperature": 0, "device": "cpu",
         })
-        assert result["kind"] == "DRV-LM" and result["reply"]
+        assert result["choices"][0]["message"]["content"]
         assert result["model"].endswith("workflow.pt")
 
 

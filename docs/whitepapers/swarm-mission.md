@@ -1,6 +1,6 @@
 # Swarm mission ledger: graph, criteria, traces, todolist and timeline
 
-**Whitepaper · Mariana v2.4.1 · 2026-12-18**
+**Whitepaper · Mariana v2.4.3 · 2026-12-22**
 
 A Mariana swarm is a leader model plus member models that run tools in
 parallel, exchange messages, review each other and return one synthesis. The
@@ -23,8 +23,8 @@ grouping, not a dependency edge: the lead and its subagents run in the same firs
 wave unless a real hand-off requires `depends_on`, so hierarchy never serialises
 the team by itself. The coordinator seeds the lead/subagent `spawns` edges in the
 mission graph, adds the team relationship to member prompts, reviews each
-team's work with its lead first, and groups the agent rows in the IDE and Chat
-cards. A lead that is missing, self-referential or part of a cycle is dropped
+team's work with its lead first, and groups the agent rows in the IDE swarm card.
+A lead that is missing, self-referential or part of a cycle is dropped
 locally; the run continues with the remaining edges and a warning.
 
 The mission ledger adds four bounded, in-memory structures to one
@@ -252,8 +252,8 @@ review round, keeping a re-review distinguishable from the first pass.
   can change data, never a tool grant or a write scope.
 - The snapshot and result expose `todos`, `graph`, `trace`, `traces`,
   `trace_agents`, `timeline`, `criteria`, `progress` and a bounded `mission`
-  report; Chat and IDE cards render the todolist, criteria, activity and graph
-  incrementally, and keep them when the conversation is reloaded.
+  report; the IDE swarm card renders the todolist, criteria, activity and graph
+  incrementally, and keeps them when the conversation is reloaded.
 
 ## Coding-task context, verification and file ownership
 
@@ -264,7 +264,14 @@ plan and to every member's stable system prefix: languages, parsed manifests and
 dependencies, test/lint/build/run commands, test files and frameworks, entry
 points, monorepo packages, Python virtual environments and available toolchains.
 The scan never starts a process and is capped by file count, dependency count and
-prompt characters.
+prompt characters. It classifies entries from names without opening files,
+caches name/suffix results and skips root runtime directories (`agent-workspace`,
+`trained-model`, `models`, `datasets`, `exports`, `backups`), so model weights,
+datasets and Studio's private workspace neither delay the survey nor dominate
+its language and test-file statistics. With a streaming provider, the plan
+reader reports top-level JSON fields as they close: the read survey prefetches
+before the leader finishes, and the first wave starts once the team fields are
+complete while the metadata tail is still being written and applied.
 
 The same scan supplies two deterministic optimisations:
 
@@ -355,8 +362,8 @@ the payload stays small on a large repository.
   tools, a provider failure and reviewer mission searches) asserts mission
   invariants, one live result node per member, idempotent claims, blocker
   preservation, trace counts, and prompt, concurrency and event-size bounds.
-- `tests/test_studio_chats.py` verifies the new mission views survive the
-  bounded Chat-card sanitiser.
+- `tests/test_studio_ide.py` verifies the mission report and
+  `tests/test_studio_assets.py` verifies the swarm card views.
 
 ## Citation
 
@@ -366,7 +373,7 @@ the payload stays small on a large repository.
   author      = {{Mariana contributors}},
   institution = {Mariana},
   year        = {2026},
-  version     = {2.4.1},
+  version     = {2.4.3},
   url         = {https://github.com/CYFARE/Mariana/blob/main/docs/whitepapers/swarm-mission.md}
 }
 ```

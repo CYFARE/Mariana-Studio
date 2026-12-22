@@ -1,6 +1,6 @@
 <p align="center">
   <a name="readme-top"></a>
-  <img src="github-assets/banner.png" alt="Mariana Studio: the Home workspace in its light and dark themes" width="100%">
+  <img src="github-assets/banner.png" alt="Mariana Studio banner: the IDE with an autonomous agent panel and training metrics across light and dark themes" width="100%">
 </p>
 <h1 align="center">Mariana Studio</h1>
  
@@ -11,7 +11,7 @@
   <strong>A one-stop research and development studio for language models.</strong>
 </p>
 <p align="center">
-  <a href="VERSION.txt"><img src="https://img.shields.io/badge/version-2.4.2-4c64c5?labelColor=2f343e" alt="Version 2.4.2"></a>
+  <a href="VERSION.txt"><img src="https://img.shields.io/badge/version-2.4.3-4c64c5?labelColor=2f343e" alt="Version 2.4.3"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-4c64c5?labelColor=2f343e" alt="License: AGPL-3.0"></a>
   <img src="https://img.shields.io/badge/python-3.10%2B-4c64c5?labelColor=2f343e&logo=python&logoColor=white" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/devices-CUDA%20%7C%20XPU%20%7C%20MPS%20%7C%20CPU-4c64c5?labelColor=2f343e" alt="CUDA, XPU, MPS and CPU">
@@ -28,9 +28,9 @@
 ---
  
 Train a compact byte-level hybrid diffusion–autoregressive model from scratch,
-fine-tune local or Hugging Face checkpoints, chat with anything you can run,
-build and schedule agents, code in an agentic IDE, evaluate, and export to GGUF,
-ONNX or safetensors — all from one local workspace.
+fine-tune local or Hugging Face checkpoints, build and schedule agents, code in
+an agentic IDE that can use any local or remote model, evaluate, and export to
+GGUF, ONNX or safetensors — all from one local workspace.
  
 > **Research you can run.** Every technique ships with a whitepaper, a runbook
 > and the code that implements it.
@@ -41,7 +41,7 @@ ONNX or safetensors — all from one local workspace.
   <tr>
     <td width="50%" valign="top">
       <p><b>🧭 One workspace</b></p>
-      <p>Data, training, fine-tuning, chat, agents, IDE, evaluation and deployment behind a single local UI.</p>
+      <p>Data, training, fine-tuning, agents, IDE, evaluation and deployment behind a single local UI.</p>
     </td>
     <td width="50%" valign="top">
       <p><b>🧾 Research with receipts</b></p>
@@ -71,7 +71,7 @@ ONNX or safetensors — all from one local workspace.
 </table>
 ## One studio, the whole workflow
  
-Eight workspaces share one local UI: three ways to get a model, four ways to
+Seven workspaces share one local UI: three ways to get a model, three ways to
 put it to work, and a Home dashboard with live telemetry.
  
 ```mermaid
@@ -82,18 +82,17 @@ flowchart LR
         finetune(["Fine-tune"])
     end
     subgraph use["Use"]
-        chat(["Chat"])
         agents(["Agents"])
         ide(["IDE"])
         deploy(["Deploy"])
     end
     models & train & finetune --> model{{"your models"}}
-    model --> chat & agents & ide & deploy
+    model --> agents & ide & deploy
  
     classDef workspace fill:#4c64c5,stroke:#3f55b0,color:#ffffff
     classDef core fill:#2f343e,stroke:#61afef,color:#ffffff
     classDef group fill:none,stroke:#8b949e,stroke-dasharray:4 4
-    class models,train,finetune,chat,agents,ide,deploy workspace
+    class models,train,finetune,agents,ide,deploy workspace
     class model core
     class build,use group
 ```
@@ -102,16 +101,16 @@ flowchart LR
 | :-: | --- | --- |
 | 🏠 | **Home** | Live GPU, memory, disk and job telemetry, recent work and quick actions. |
 | 🧠 | **Models** | Discover and download checkpoints, GGUF/ONNX models, Hugging Face repos, Ollama and llama.cpp models, and OpenAI-compatible endpoints. Claude, Kimi and Gemini plans can also be connected with a direct sign-in instead of an API key. |
-| 📈 | **Train** | Corpus inspection, Smart Options, Sprint-DRV/Legacy/NCM training, the AXIOM corpus codec, live loss, pause/save and a direct handoff to Chat. |
+| 📈 | **Train** | Corpus inspection, Smart Options, Sprint-DRV/Legacy/NCM training, the AXIOM corpus codec, live loss and pause/save. |
 | 🎛️ | **Fine-tune** | LoRA, final-layer or full fine-tuning for Mariana and Hugging Face models, with dataset discovery and a validated plan. |
-| 💬 | **Chat** | Persistent streaming chats with local or remote models, image and document previews (PDF, DOCX, ODT, XLSX, PPTX, RTF, EPUB), Mermaid diagrams and live mark-and-describe editing, dictation, a context meter, and a leader-planned agent swarm or Solo mode. |
+
 | 🤖 | **Agents** | Canvas-first AML/AMP agent designer with debugger, schedules, templates and live runs. |
 | 💻 | **IDE** | Agentic coding in project workspaces with skills, diagnostics, snapshots, revert and Ask/Edit/Auto modes. Remote folders open over SSH, SFTP, SCP, FTP or FTPS as local-speed mirrored workspaces with auto-push and conflict-aware sync. Panels resize, stack, swap sides and dock the terminal, browser and team room from top-right controls; the terminal accepts natural-language commands for review. MCP servers and ACP agents appear as agent tools, and VNC/RDP launch from the team panel. |
 | 🧰 | **Workbench** | A Studio-wide dock available in every workspace: a persistent project terminal, the shared authenticated browser, and a Mariana assistant that can read the open page and terminal output. Panels float, collapse, dock and resize from every side. Capture a page as Markdown or draft a reviewed skill from it, including from Skills. |
 | 🎛️ | **Unified settings** | One validated Settings workspace for appearance, workbench, MCP/ACP, team, access control, models, updates and about, with write-only secrets and admin-only writes. |
 | 🔐 | **Access control** | Optional local sign-in gate for RDP or publicly reachable Studio: seeded `admin`/`admin`, admin-managed accounts and roles, PBKDF2 passwords, non-expiring HttpOnly sessions, and a server-enforced lock screen that leaves running jobs and streams untouched. |
 | 👥 | **Team** | IDE team rooms with presence, chat, peer-to-peer voice/video/screen sharing over WebRTC, and platform VNC/RDP viewer brokers. Rooms can use LAN, SIP/VoIP, Bluetooth PAN, LoRa/packet radio, satellite, MANET, Reticulum, Yggdrasil, ZeroTier/Tailscale, Tor or serial links. |
-| 🧩 | **Skills** | An open-source skill marketplace with a model-backed security review before load, plus evaluate, improve and merge. A cached metadata graph lets the model search 10,000 installed skills and load only the ones a task needs. |
+| 🧩 | **Skills** | An open-source skill marketplace with a model-backed security review before load, plus create, evaluate, improve and merge from typed or dictated instructions. It discovers skills installed on the system in standard agent folders as well as `MARIANA_SKILL_DIRS`; a cached metadata graph lets the model search 10,000 installed skills and load only the ones a task needs. |
 | 🚀 | **Deploy** | GGUF/ONNX/safetensors export, Ollama registration and an OpenAI-compatible local API. |
  
 ## Quick start

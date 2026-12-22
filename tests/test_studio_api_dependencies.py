@@ -19,7 +19,7 @@ def test_dependency_status_and_install_route(tmp_path):
     with studio(tmp_path) as (server, base):
         status = request(base + "/api/dependencies")
         assert [group["id"] for group in status["groups"]] == [
-            "core", "finetune", "export", "data", "browser"]
+            "core", "finetune", "export", "data", "voice", "browser"]
         assert status["auto_install"] is False and status["pip"] is True
         browser = next(group for group in status["groups"] if group["id"] == "browser")
         assert browser["title"] == "Embedded browser"

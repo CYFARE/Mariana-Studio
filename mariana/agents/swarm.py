@@ -123,7 +123,11 @@ VERIFY_RESERVE_RATIO = 0.2
 # A reasoning model can spend a small output budget on hidden thinking and return nothing
 # visible, or stop mid-sentence when the budget runs out.  One retry at a larger budget is
 # cheaper than losing a member or the leader's synthesis; the cap keeps that retry bounded.
-MAX_RETRY_TOKENS = 12_000
+MAX_RETRY_TOKENS = 65_536
+# Chat passes the newest user images to the planner, members and synthesis as native
+# content parts.  The cap keeps one request from carrying an unbounded image list.
+MAX_GOAL_IMAGES = 8
+MAX_GOAL_IMAGE_CHARS = 8_000_000
 # A member that is still gathering evidence when its budget ends gets one bounded
 # extension instead of being stopped mid-research.  The ceiling keeps a looping
 # model from spending the run's whole time budget in one phase.
@@ -616,6 +620,207 @@ def _json_object(text: str) -> dict | None:
     return None
 
 
+class _PlanStream:
+    """Incremental top-level reader for a streamed leader plan JSON object.
+
+    The gateway streams the leader's reply token by token.  Waiting for the
+    closing brace made the first wave start only after the leader had written
+    every todo and note.  This scanner follows the top-level keys and reports
+    each value as soon as its matching bracket or quote closes, so reads can
+    prefetch and the team can launch while the leader writes the remaining
+    metadata.  It never replaces the final ``_json_object`` parse; a malformed
+    or unusual reply simply never triggers an early launch.
+    """
+
+    def __init__(self):
+        self._raw = ""
+        self._pos = 0
+        self._state = "seek"
+        self._key_start = 0
+        self._key = ""
+        self._value_start = 0
+        self._value_kind = ""
+        self._depth = 0
+        self._escape = False
+        self._in_string = False
+        self.values: dict = {}
+        self.closed = False
+        self.invalid = False
+
+    def feed(self, chunk: str) -> list[tuple[str, object]]:
+        """Consume one delta and return newly completed top-level pairs."""
+        if not chunk or self._state == "done" or self.invalid:
+            return []
+        self._raw += chunk
+        raw = self._raw
+        size = len(raw)
+        completed: list[tuple[str, object]] = []
+        while self._pos < size:
+            state = self._state
+            if state == "seek":
+                index = raw.find("{", self._pos)
+                if index < 0:
+                    self._pos = size
+                    break
+                self._pos = index + 1
+                self._state = "key_or_end"
+                continue
+            if state == "key_or_end":
+                char = raw[self._pos]
+                if char in " \t\r\n":
+                    self._pos += 1
+                    continue
+                if char == "}":
+                    self._pos += 1
+                    self._state = "done"
+                    self.closed = True
+                    break
+                if char == ",":
+                    self._pos += 1
+                    continue
+                if char == '"':
+                    self._key_start = self._pos + 1
+                    self._pos += 1
+                    self._escape = False
+                    self._state = "key"
+                    continue
+                self.invalid = True
+                break
+            if state == "key":
+                char = raw[self._pos]
+                if self._escape:
+                    self._escape = False
+                    self._pos += 1
+                    continue
+                if char == "\\":
+                    self._escape = True
+                    self._pos += 1
+                    continue
+                if char != '"':
+                    self._pos += 1
+                    continue
+                try:
+                    self._key = json.loads('"' + raw[self._key_start:self._pos] + '"')
+                except (json.JSONDecodeError, ValueError):
+                    self.invalid = True
+                    break
+                self._pos += 1
+                self._state = "colon"
+                continue
+            if state == "colon":
+                char = raw[self._pos]
+                if char in " \t\r\n":
+                    self._pos += 1
+                    continue
+                if char != ":":
+                    self.invalid = True
+                    break
+                self._pos += 1
+                self._state = "value_start"
+                continue
+            if state == "value_start":
+                char = raw[self._pos]
+                if char in " \t\r\n":
+                    self._pos += 1
+                    continue
+                self._value_start = self._pos
+                if char in "{[":
+                    self._value_kind = "container"
+                    self._depth = 1
+                    self._escape = False
+                    self._pos += 1
+                elif char == '"':
+                    self._value_kind = "string"
+                    self._escape = False
+                    self._pos += 1
+                else:
+                    self._value_kind = "literal"
+                self._state = "value"
+                continue
+            if state == "value":
+                if self._value_kind == "string":
+                    while self._pos < size:
+                        char = raw[self._pos]
+                        if self._escape:
+                            self._escape = False
+                        elif char == "\\":
+                            self._escape = True
+                        elif char == '"':
+                            self._pos += 1
+                            if not self._accept(raw[self._value_start:self._pos], completed):
+                                break
+                            self._state = "after_value"
+                            break
+                        self._pos += 1
+                    continue
+                if self._value_kind == "container":
+                    in_string = getattr(self, "_in_string", False)
+                    while self._pos < size:
+                        char = raw[self._pos]
+                        if in_string:
+                            if self._escape:
+                                self._escape = False
+                            elif char == "\\":
+                                self._escape = True
+                            elif char == '"':
+                                in_string = False
+                        elif char == '"':
+                            in_string = True
+                        elif char in "{[":
+                            self._depth += 1
+                        elif char in "}]":
+                            self._depth -= 1
+                            if self._depth == 0:
+                                self._pos += 1
+                                if not self._accept(
+                                        raw[self._value_start:self._pos], completed):
+                                    break
+                                self._state = "after_value"
+                                break
+                        self._pos += 1
+                    self._in_string = in_string
+                    continue
+                # Literal: wait for its delimiter so a chunk boundary inside
+                # true/false/null or a number never truncates the value.
+                start = self._pos
+                while self._pos < size and raw[self._pos] not in ",} \t\r\n":
+                    self._pos += 1
+                if self._pos >= size:
+                    self._pos = start
+                    break
+                if not self._accept(raw[self._value_start:self._pos], completed):
+                    break
+                self._state = "after_value"
+                continue
+            if state == "after_value":
+                char = raw[self._pos]
+                if char in " \t\r\n":
+                    self._pos += 1
+                    continue
+                if char == ",":
+                    self._pos += 1
+                    self._state = "key_or_end"
+                    continue
+                if char == "}":
+                    self._pos += 1
+                    self._state = "done"
+                    self.closed = True
+                    break
+                self.invalid = True
+                break
+        return completed
+
+    def _accept(self, text: str, completed: list[tuple[str, object]]) -> bool:
+        try:
+            value = json.loads(text)
+        except (json.JSONDecodeError, ValueError):
+            self.invalid = True
+            return False
+        self.values[self._key] = value
+        completed.append((self._key, value))
+        return True
+
+
 def _model_action(text: str, known_tools: set[str] | None = None) -> dict | None:
     """The model's native DSML calls, or its JSON action.
 
@@ -637,6 +842,46 @@ def _string(value) -> str:
     if value is None:
         return ""
     return json.dumps(value, ensure_ascii=False, indent=2, default=str)
+
+
+def _content_text(value) -> str:
+    """The visible text of a message string or OpenAI-style content-part list."""
+    if isinstance(value, list):
+        return "".join(
+            str(part.get("text", "")) for part in value
+            if isinstance(part, dict) and part.get("type", "text") == "text"
+        )
+    return "" if value is None else str(value)
+
+
+def _content_images(value) -> list[dict]:
+    """Native image content parts carried by one message."""
+    if not isinstance(value, list):
+        return []
+    return [part for part in value
+            if isinstance(part, dict) and part.get("type") == "image_url"]
+
+
+def _content_chars(value) -> int:
+    return len(_content_text(value))
+
+
+def _content_nonempty(value) -> bool:
+    return bool(_content_text(value).strip()) or bool(_content_images(value))
+
+
+def _content_with_text(value, text: str):
+    """Replace a content list's text while preserving its image parts."""
+    if not isinstance(value, list):
+        return text
+    images = _content_images(value)
+    if not images:
+        return text
+    parts = []
+    if text:
+        parts.append({"type": "text", "text": text})
+    parts.extend(images)
+    return parts
 
 
 def _as_list(value) -> list:
@@ -1613,9 +1858,9 @@ class SwarmCoordinator:
                  briefing: str = "", max_workers: int | None = None,
                  allow_os_access: bool = False, criteria=(), effort: str = "",
                  reflection: bool = True, adaptive_effort: bool = True,
-                 member_model: str = "", member_effort: str = "",
+                 member_model: str = "", member_effort: str = "", fast: bool = False,
                  delegate: bool = False, edit_plan=None, workspace=None,
-                 verify=None, verifier=None):
+                 verify=None, verifier=None, goal_images=None):
         goal_text = _clean_text(goal, 12_000)
         if not goal_text:
             raise SwarmError("A swarm needs a goal")
@@ -1648,11 +1893,19 @@ class SwarmCoordinator:
         self.shared_memory = bool(shared_memory)
         self.reflection = bool(reflection)
         self.adaptive_effort = bool(adaptive_effort)
-        self.effort = effort if effort in {"low", "medium", "high", "xhigh", "max"} else ""
+        self.effort = (effort if effort in
+                       {"none", "low", "medium", "high", "xhigh", "max"} else "")
         self.member_model = str(member_model or "").strip()[:200]
         member_effort = str(member_effort or "").strip().lower()
         self.member_effort = (member_effort if member_effort in
-                              {"low", "medium", "high", "xhigh", "max"} else "")
+                              {"none", "low", "medium", "high", "xhigh", "max"} else "")
+        self.fast = bool(fast)
+        raw_images = goal_images if isinstance(goal_images, (list, tuple)) else []
+        self.goal_images = [
+            str(url) for url in raw_images[:MAX_GOAL_IMAGES]
+            if isinstance(url, str) and url.startswith("data:image/")
+            and "," in url and len(url) <= MAX_GOAL_IMAGE_CHARS
+        ]
         # A one-member swarm is a delegation, not a team: leader planning and
         # synthesis are pure overhead.  Callers can force it explicitly.  Keeping
         # this a constructor flag lets direct coordinator callers keep a leader
@@ -1831,6 +2084,17 @@ class SwarmCoordinator:
         self._timeline = SwarmTimeline(
             limit=max(80, min(500, self.limits.max_agents * 32)))
         self._mission_lock = threading.Lock()
+        # Early plan streaming: the first wave can launch while the leader is
+        # still writing the metadata tail of its JSON plan.
+        self._prefetch_job: dict | None = None
+        self._early_plan_started = False
+        self._early_specs: list[dict] = []
+        self._early_work_thread: threading.Thread | None = None
+        self._early_work_done: threading.Event | None = None
+        self._early_work_error: BaseException | None = None
+        self._early_criteria_applied = False
+        self._early_todos_applied = False
+        self._early_defer_todos = False
         # Loop termination state: graph convergence across rounds.
         self._convergence_stable = 0
         self._last_convergence = 0.0
@@ -1864,38 +2128,34 @@ class SwarmCoordinator:
         try:
             specs = (self._delegate_plan(agents) if self.delegate
                      else self._plan(agents, strategy, rounds))
-            self._build_members(specs)
-            if (self.strategy == "pipeline" and len(self._members) > 1
-                    and not any(member.depends_on for member in self._members)):
-                self.warnings.append(
-                    "This pipeline has no dependencies; its stages run one after another "
-                    "and share the time budget. Map & reduce is faster for independent work.")
-            self._emit("swarm_plan", swarm=self.id, strategy=self.strategy,
-                       rounds=self._requested_rounds, agents=[m.to_dict() for m in self._members],
-                       success_criteria=list(self.success_criteria),
-                       reads=[item["path"] for item in self.planned_reads],
-                       edit_plan=list(self.edit_plan),
-                       todos=self._todos.snapshot(),
-                       progress=self._todos.progress(),
-                       graph=self._graph.snapshot(node_limit=24, edge_limit=32),
-                       timeline=self._timeline.snapshot(limit=8),
-                       criteria=self._graph.find("criterion")[:8],
-                       notes=self.reason, message=f"Plan ready: {len(self._members)} agent(s)")
-            self._prefetch_reads()
-            self.status = "running"
-            self.phase = "work"
-            if self.strategy == "pipeline":
-                for member in self._pipeline_order():
-                    self._roll_autonomous_deadline()
-                    if self.timed_out or time.monotonic() >= self.work_deadline:
-                        self.timed_out = True
-                        self.warnings.append(
-                            "The work budget ended before the pipeline finished; later "
-                            "stages were skipped.")
-                        break
-                    self._run_phase("work", [member])
+            if self._early_plan_started:
+                # The plan stream already built the members, emitted the plan and
+                # started the first wave while the leader was still writing the
+                # metadata tail.  Wait for that work instead of launching twice.
+                self._await_early_work()
             else:
-                self._run_work()
+                self._build_members(specs)
+                if (self.strategy == "pipeline" and len(self._members) > 1
+                        and not any(member.depends_on for member in self._members)):
+                    self.warnings.append(
+                        "This pipeline has no dependencies; its stages run one after another "
+                        "and share the time budget. Map & reduce is faster for independent work.")
+                self._emit_swarm_plan()
+                self._prefetch_reads()
+                self.status = "running"
+                self.phase = "work"
+                if self.strategy == "pipeline":
+                    for member in self._pipeline_order():
+                        self._roll_autonomous_deadline()
+                        if self.timed_out or time.monotonic() >= self.work_deadline:
+                            self.timed_out = True
+                            self.warnings.append(
+                                "The work budget ended before the pipeline finished; later "
+                                "stages were skipped.")
+                            break
+                        self._run_phase("work", [member])
+                else:
+                    self._run_work()
             if (self._members and not self.timed_out
                     and all(member.status == "failed" for member in self._members)):
                 raise SwarmError("Every swarm member failed")
@@ -2022,6 +2282,7 @@ class SwarmCoordinator:
             return self.result
         finally:
             self.updated = time.time()
+            self._stop_early_work()
             self._gateway_pool.close()
             try:
                 self._read_pool.shutdown(wait=False, cancel_futures=True)
@@ -2173,17 +2434,13 @@ class SwarmCoordinator:
             reads.append({"path": path, "args": arguments})
         return reads
 
-    def _prefetch_reads(self) -> None:
-        """Read the leader's file list concurrently for the whole team.
+    @staticmethod
+    def _read_item_key(item: dict) -> str:
+        return json.dumps(item, sort_keys=True, default=str, ensure_ascii=False,
+                          separators=(",", ":"))
 
-        Members still have their own tools; the survey removes the repeated
-        first-round reads that otherwise serialize a coding swarm.  A failure
-        is reported as a warning and never blocks the run.
-        """
-        if not self.planned_reads or self.executor is None:
-            return
-        if time.monotonic() >= self.work_deadline:
-            return
+    def _prefetch_fetch(self, items: list[dict]) -> tuple[list[tuple], int]:
+        """Read one list of planned files concurrently in the read pool."""
         leader = {"id": "leader", "label": "Leader", "role": "leader",
                   "tools": ["file.read"], "writes": [], "read_only": True,
                   "phase": "planning"}
@@ -2204,10 +2461,42 @@ class SwarmCoordinator:
                     time.monotonic() - started, before_hot)
 
         revision = self._workspace_revision
+        return list(self._read_pool.map(fetch, items)), revision
+
+    def _begin_prefetch(self, items: list[dict]) -> None:
+        """Start the leader's parallel reads while the leader is still streaming.
+
+        The fetch returns plain results and has no side effects, so the plan can
+        still replace its read list before the survey is applied.
+        """
+        if (not items or self.executor is None or self._prefetch_job is not None
+                or time.monotonic() >= self.work_deadline):
+            return
+        job = {"items": list(items), "keys": [self._read_item_key(item) for item in items],
+               "results": None, "revision": self._workspace_revision,
+               "error": None, "done": threading.Event(), "thread": None}
+
+        def run() -> None:
+            try:
+                results, revision = self._prefetch_fetch(job["items"])
+                job["results"] = results
+                job["revision"] = revision
+            except BaseException as failure:  # noqa: BLE001 - re-raised on the waiter
+                job["error"] = failure
+            finally:
+                job["done"].set()
+
+        thread = threading.Thread(target=run, name=f"{self.id}-prefetch", daemon=True)
+        job["thread"] = thread
+        self._prefetch_job = job
         try:
-            results = list(self._read_pool.map(fetch, self.planned_reads))
-        except (SwarmCancelled, SwarmTimeout):
-            raise
+            thread.start()
+        except RuntimeError:
+            job["error"] = SwarmError("Could not start the prefetch worker")
+            job["done"].set()
+
+    def _prefetch_apply(self, results: list[tuple], revision: int) -> None:
+        """Seed the survey, run cache and blackboard from fetched reads."""
         blocks: list[str] = []
         for path, observation, ok, error, arguments, elapsed, before_hot in results:
             if not ok or not isinstance(observation, dict):
@@ -2257,6 +2546,44 @@ class SwarmCoordinator:
         self._emit("swarm_leader", swarm=self.id, phase="planning",
                    reads=len(blocks),
                    message=f"Leader read {len(blocks)} file(s) in parallel")
+
+    def _prefetch_reads(self) -> None:
+        """Read the leader's file list concurrently for the whole team.
+
+        Members still have their own tools; the survey removes the repeated
+        first-round reads that otherwise serialize a coding swarm.  A failure
+        is reported as a warning and never blocks the run.  When the plan
+        stream started reads early, this waits for that fetch and adds any
+        test reads the edit plan appended after it.
+        """
+        if not self.planned_reads or self.executor is None:
+            return
+        if time.monotonic() >= self.work_deadline:
+            return
+        items = list(self.planned_reads)
+        keys = [self._read_item_key(item) for item in items]
+        by_key: dict[str, tuple] = {}
+        job = self._prefetch_job
+        revision = self._workspace_revision
+        if job is not None:
+            job["done"].wait()
+            if job.get("error") is not None:
+                raise job["error"]
+            revision = job.get("revision", revision)
+            for key, result in zip(job["keys"], job["results"] or []):
+                by_key[key] = result
+        missing = [(key, item) for key, item in zip(keys, items) if key not in by_key]
+        if missing:
+            fetched, current_revision = self._prefetch_fetch([item for _, item in missing])
+            if job is None:
+                revision = current_revision
+            for (key, _item), result in zip(missing, fetched):
+                by_key[key] = result
+        try:
+            ordered = [by_key[key] for key in keys]
+            self._prefetch_apply(ordered, revision)
+        except (SwarmCancelled, SwarmTimeout):
+            raise
 
     def _planned_edits(self, value) -> list[dict]:
         """Turn a leader edit plan into one parallel editor per file."""
@@ -2387,56 +2714,11 @@ class SwarmCoordinator:
                     if len(self.planned_reads) >= MAX_PLAN_READS:
                         return
 
-    def _plan(self, agents, strategy: str, rounds: int) -> list[dict]:
-        explicit = self._normalise_agents(agents)
-        requested_rounds = max(0, min(self.limits.max_rounds, _int_value(rounds)))
-        self._requested_rounds = requested_rounds
-        # A caller that supplies complete agent specs has already done the
-        # planning.  Starting immediately saves a full leader round-trip on the
-        # critical path; a leader is still used when tools or scopes are open.
-        write_ids = {tool["id"] for tool in self.tools if tool["type"] in WRITE_TOOLS}
-        complete = bool(explicit) and not self.caller_edits and all(
-            item["task"] and item["tools_explicit"]
-            and (not ("*" in item["tools"]
-                      or any(tool in write_ids for tool in item["tools"]))
-                 or item["writes_explicit"])
-            for item in explicit
-        )
-        if complete and not self.dry_run:
-            chosen = strategy if strategy in SWARM_STRATEGIES else "auto"
-            self.strategy = (chosen if chosen != "auto" else
-                             ("peer_review" if requested_rounds else "map_reduce"))
-            self.reason = "Caller-supplied agent plan used directly."
-            self.leader_notes.append(self.reason)
-            self._emit("swarm_leader", swarm=self.id, phase="planning",
-                       message="Using caller-supplied agents; leader planning skipped")
-            return explicit[: self.limits.max_agents]
-        plan: dict | None = None
-        if not self.dry_run:
-            prompt = self._leader_plan_prompt(explicit, strategy, requested_rounds)
-            try:
-                reply, usage = self._complete(
-                    self.leader_model, prompt, temperature=0.15,
-                    max_tokens=max(2_500, min(16_000, 2_000 + self.limits.max_agents * 200)),
-                    label="leader", phase="planning", effort=self._planning_effort(),
-                )
-            except (SwarmCancelled, SwarmTimeout):
-                raise
-            except Exception as failure:  # noqa: BLE001 - a failed leader must not stop the swarm
-                self.warnings.append(f"Leader planning failed: {failure}; using a default plan.")
-                self._emit("swarm_leader", swarm=self.id, phase="planning",
-                           message="Leader planning failed; using a safe default")
-                reply, usage = "", {}
-            self._add_usage(usage)
-            plan = _json_object(reply) if reply else None
-            if plan is None:
-                self.warnings.append("The leader returned no JSON plan; using a safe default.")
-                self._emit("swarm_leader", swarm=self.id, phase="planning",
-                           text=reply[:600], message="Leader produced free text; using a default plan")
-            else:
-                self._emit("swarm_leader", swarm=self.id, phase="planning",
-                           text=_string(plan.get("notes") or plan.get("reason") or "")[:600],
-                           message="Leader plan received")
+    def _apply_leader_plan(self, explicit: list[dict], plan: dict | None,
+                           strategy: str, requested_rounds: int,
+                           *, early: bool = False) -> list[dict]:
+        """Apply the team-shaping fields of a leader plan and return specs."""
+        plan = plan if isinstance(plan, dict) else None
         chosen_strategy = str((plan or {}).get("strategy") or strategy or "auto").lower()
         if chosen_strategy not in SWARM_STRATEGIES:
             chosen_strategy = "auto"
@@ -2450,12 +2732,15 @@ class SwarmCoordinator:
             planned_rounds = requested_rounds
         self._requested_rounds = max(0, min(requested_rounds, planned_rounds,
                                              self.limits.max_rounds))
-        self.reason = _clean_text((plan or {}).get("notes") or (plan or {}).get("reason") or "", 600)
+        if not early or (plan and ("notes" in plan or "reason" in plan)):
+            self.reason = _clean_text(
+                (plan or {}).get("notes") or (plan or {}).get("reason") or "", 600)
         plan_criteria = _clean_criteria(
             (plan or {}).get("success_criteria") or (plan or {}).get("criteria") or [])
         self.success_criteria = _clean_criteria([*self.caller_criteria, *plan_criteria])
-        self.planned_reads = self._planned_reads(
-            (plan or {}).get("reads") or (plan or {}).get("read"))
+        if not early or (plan and ("reads" in plan or "read" in plan)):
+            self.planned_reads = self._planned_reads(
+                (plan or {}).get("reads") or (plan or {}).get("read"))
         planned = self._normalise_agents((plan or {}).get("agents"))
         edit_specs = self._normalise_agents(self._planned_edits(
             (plan or {}).get("edits") or self.caller_edits))
@@ -2502,6 +2787,218 @@ class SwarmCoordinator:
                     + (f"; cleared {cleared} unknown owner(s)" if cleared else ""),
                     actor="leader", round_no=self.round)
         return selected
+
+    def _apply_plan_tail(self, plan: dict | None, selected: list[dict]) -> None:
+        """Apply criteria, todos and notes from the leader's plan tail.
+
+        The first wave may already be running when the streamed tail arrives; the
+        mission ledgers are locked and criteria are added idempotently.
+        """
+        plan = plan if isinstance(plan, dict) else {}
+        reason = _clean_text(plan.get("notes") or plan.get("reason") or "", 600)
+        if reason:
+            self.reason = reason
+        changed = False
+        if not self._early_criteria_applied:
+            plan_criteria = _clean_criteria(
+                plan.get("success_criteria") or plan.get("criteria") or [])
+            if plan_criteria:
+                merged = _clean_criteria([*self.caller_criteria, *plan_criteria])
+                if merged != self.success_criteria:
+                    self.success_criteria = merged
+                    self._seed_extra_criteria(plan_criteria)
+                    changed = True
+        source = (plan.get("todos") or plan.get("mission") or plan.get("todolist")
+                  or plan.get("steps"))
+        if source and not self._early_todos_applied:
+            self._todos.replace(source)
+            cleared = self._todos.prune_owners({item["id"] for item in selected})
+            self._timeline.record(
+                "todo", f"Leader planned {len(self._todos)} mission step(s)"
+                + (f"; cleared {cleared} unknown owner(s)" if cleared else ""),
+                actor="leader", round_no=self.round)
+            self._early_todos_applied = True
+            changed = True
+        elif self._early_defer_todos and not len(self._todos):
+            self._seed_default_todos()
+            changed = True
+        if changed:
+            self._emit_mission("Leader plan details applied", debounce=True)
+
+    def _emit_swarm_plan(self) -> None:
+        self._emit("swarm_plan", swarm=self.id, strategy=self.strategy,
+                   rounds=self._requested_rounds,
+                   agents=[m.to_dict() for m in self._members],
+                   success_criteria=list(self.success_criteria),
+                   reads=[item["path"] for item in self.planned_reads],
+                   edit_plan=list(self.edit_plan),
+                   todos=self._todos.snapshot(),
+                   progress=self._todos.progress(),
+                   graph=self._graph.snapshot(node_limit=24, edge_limit=32),
+                   timeline=self._timeline.snapshot(limit=8),
+                   criteria=self._graph.find("criterion")[:8],
+                   notes=self.reason, message=f"Plan ready: {len(self._members)} agent(s)")
+
+    def _maybe_start_early_plan(self, explicit: list[dict], strategy: str,
+                                requested_rounds: int, scanner: _PlanStream) -> None:
+        """Launch the first wave once the streamed team fields are complete."""
+        if self._early_plan_started or self.dry_run or scanner.closed or scanner.invalid:
+            return
+        values = scanner.values
+        if not values or "agents" not in values or "strategy" not in values \
+                or "rounds" not in values:
+            return
+        if "reads" not in values and "read" not in values:
+            return
+        if self.allow_write and "edits" not in values:
+            return
+        chosen = str(values.get("strategy") or strategy or "auto").lower()
+        if chosen not in SWARM_STRATEGIES:
+            chosen = "auto"
+        if chosen == "auto":
+            chosen = "peer_review" if requested_rounds else "map_reduce"
+        if chosen in {"pipeline", "delegate"}:
+            return
+        partial = dict(values)
+        try:
+            selected = self._apply_leader_plan(
+                explicit, partial, strategy, requested_rounds, early=True)
+        except Exception as failure:  # noqa: BLE001 - fall back to normal planning
+            self.warnings.append(f"Early plan preparation failed: {failure}")
+            return
+        criteria_done = "success_criteria" in partial or "criteria" in partial
+        todos_done = bool(partial.get("todos") or partial.get("mission")
+                          or partial.get("todolist") or partial.get("steps"))
+        self._early_criteria_applied = criteria_done
+        self._early_todos_applied = todos_done
+        self._early_defer_todos = not todos_done
+        self._early_specs = selected
+        try:
+            self._build_members(selected, defer_todos=not todos_done)
+        except Exception as failure:  # noqa: BLE001 - fall back to normal planning
+            self.warnings.append(f"Early member setup failed: {failure}")
+            self._members.clear()
+            self._by_id.clear()
+            return
+        self._early_plan_started = True
+        done = threading.Event()
+        self._early_work_done = done
+        self._early_work_error = None
+        try:
+            self._emit("swarm_leader", swarm=self.id, phase="planning",
+                       message="Leader team ready; launching the first wave")
+            self._emit_swarm_plan()
+        except Exception as failure:  # noqa: BLE001 - the plan event must not stop the wave
+            self.warnings.append(f"Early plan event failed: {failure}")
+        self.status = "running"
+        self.phase = "work"
+
+        def launch() -> None:
+            try:
+                self._prefetch_reads()
+                self._run_work()
+            except BaseException as failure:  # noqa: BLE001 - re-raised by run()
+                self._early_work_error = failure
+            finally:
+                done.set()
+
+        thread = threading.Thread(target=launch, name=f"{self.id}-early-work", daemon=True)
+        self._early_work_thread = thread
+        try:
+            thread.start()
+        except RuntimeError as failure:
+            self._early_work_error = SwarmError(f"Could not start the early work thread: {failure}")
+            done.set()
+
+    def _await_early_work(self) -> None:
+        done = self._early_work_done
+        if done is not None:
+            done.wait()
+        error = self._early_work_error
+        if error is not None:
+            self._early_work_error = None
+            raise error
+
+    def _stop_early_work(self) -> None:
+        thread = self._early_work_thread
+        if thread is None or not thread.is_alive():
+            return
+        now = time.monotonic()
+        self.deadline = min(self.deadline, now)
+        self.work_deadline = min(self.work_deadline, now)
+        thread.join(timeout=0.5)
+
+    def _plan(self, agents, strategy: str, rounds: int) -> list[dict]:
+        explicit = self._normalise_agents(agents)
+        requested_rounds = max(0, min(self.limits.max_rounds, _int_value(rounds)))
+        self._requested_rounds = requested_rounds
+        # A caller that supplies complete agent specs has already done the
+        # planning.  Starting immediately saves a full leader round-trip on the
+        # critical path; a leader is still used when tools or scopes are open.
+        write_ids = {tool["id"] for tool in self.tools if tool["type"] in WRITE_TOOLS}
+        complete = bool(explicit) and not self.caller_edits and all(
+            item["task"] and item["tools_explicit"]
+            and (not ("*" in item["tools"]
+                      or any(tool in write_ids for tool in item["tools"]))
+                 or item["writes_explicit"])
+            for item in explicit
+        )
+        if complete and not self.dry_run:
+            chosen = strategy if strategy in SWARM_STRATEGIES else "auto"
+            self.strategy = (chosen if chosen != "auto" else
+                             ("peer_review" if requested_rounds else "map_reduce"))
+            self.reason = "Caller-supplied agent plan used directly."
+            self.leader_notes.append(self.reason)
+            self._emit("swarm_leader", swarm=self.id, phase="planning",
+                       message="Using caller-supplied agents; leader planning skipped")
+            return explicit[: self.limits.max_agents]
+        plan: dict | None = None
+        if not self.dry_run:
+            prompt = self._leader_plan_prompt(explicit, strategy, requested_rounds)
+            scanner = _PlanStream()
+            prefetch_started = False
+
+            def on_plan_delta(chunk: str) -> None:
+                nonlocal prefetch_started
+                completed = scanner.feed(chunk)
+                if not completed:
+                    return
+                for key, value in completed:
+                    if key in {"reads", "read"} and not prefetch_started:
+                        reads = self._planned_reads(value)
+                        if reads and self.executor is not None:
+                            prefetch_started = True
+                            self._begin_prefetch(reads)
+                self._maybe_start_early_plan(explicit, strategy, requested_rounds, scanner)
+
+            try:
+                reply, usage = self._complete(
+                    self.leader_model, prompt, temperature=0.15,
+                    max_tokens=max(2_500, min(16_000, 2_000 + self.limits.max_agents * 200)),
+                    label="leader", phase="planning", effort=self._planning_effort(),
+                    on_delta=on_plan_delta,
+                )
+            except (SwarmCancelled, SwarmTimeout):
+                raise
+            except Exception as failure:  # noqa: BLE001 - a failed leader must not stop the swarm
+                self.warnings.append(f"Leader planning failed: {failure}; using a default plan.")
+                self._emit("swarm_leader", swarm=self.id, phase="planning",
+                           message="Leader planning failed; using a safe default")
+                reply, usage = "", {}
+            self._add_usage(usage)
+            plan = _json_object(reply) if reply else None
+            if plan is None:
+                self.warnings.append("The leader returned no JSON plan; using a safe default.")
+                self._emit("swarm_leader", swarm=self.id, phase="planning",
+                           text=reply[:600], message="Leader produced free text; using a default plan")
+            else:
+                self._emit("swarm_leader", swarm=self.id, phase="planning",
+                           text=_string(plan.get("notes") or plan.get("reason") or "")[:600],
+                           message="Leader plan received")
+        if self._early_plan_started:
+            self._apply_plan_tail(plan, self._early_specs)
+            return self._early_specs
+        return self._apply_leader_plan(explicit, plan, strategy, requested_rounds)
 
     def _merge_agents(self, explicit: list[dict], planned: list[dict]) -> list[dict]:
         """Explicit tasks win; the leader may add roles, tools, scopes and extra agents."""
@@ -2608,7 +3105,7 @@ class SwarmCoordinator:
             description = _clean_text(item.get("description") or "", 400)
             model = _clean_text(item.get("model") or self.member_model or "", 200)
             effort = str(item.get("effort") or self.member_effort or "").strip().lower()
-            if effort not in {"", "low", "medium", "high", "xhigh", "max"}:
+            if effort not in {"", "none", "low", "medium", "high", "xhigh", "max"}:
                 self.warnings.append(
                     f"{member_id} asked for an unsupported effort {effort!r}; "
                     "the swarm's default is used.")
@@ -2652,7 +3149,7 @@ class SwarmCoordinator:
         """Whether a tool changes files, by id or by its granted ability type."""
         return tool_id in WRITE_TOOLS or self._tool_type(tool_id) in WRITE_TOOLS
 
-    def _build_members(self, specs: list[dict]) -> None:
+    def _build_members(self, specs: list[dict], *, defer_todos: bool = False) -> None:
         available = {tool["id"] for tool in self.tools if tool.get("enabled", True)}
         for spec in specs[: self.limits.max_agents]:
             requested = spec["tools"]
@@ -2739,7 +3236,7 @@ class SwarmCoordinator:
         self._resolve_leads()
         self._resolve_dependencies()
         self._seed_blackboard()
-        self._seed_mission()
+        self._seed_mission(defer_todos=defer_todos)
         if not self.allow_ipc:
             self._emit("swarm_leader", swarm=self.id, phase="planning",
                        message="Agent-to-agent messaging is disabled for this swarm")
@@ -2928,7 +3425,7 @@ class SwarmCoordinator:
                         "The shared plan could not fit swarm memory; each member keeps its "
                         "own task in its prompt.")
 
-    def _seed_mission(self) -> None:
+    def _seed_mission(self, *, defer_todos: bool = False) -> None:
         """Anchor the plan in the graph and give the planner a usable todolist."""
         goal = self._graph.add_node(
             "goal", "Goal", self.goal, author="leader", status="active")
@@ -2958,16 +3455,44 @@ class SwarmCoordinator:
                 if parent.intent_id:
                     self._graph.add_edge(parent.intent_id, member.intent_id,
                                          "spawns", member.lead)
-        if not len(self._todos):
-            self._todos.replace([
-                {"id": member.id, "text": member.task, "status": "pending",
-                 "owner": member.id, "depends_on": list(member.depends_on)}
-                for member in self._members
-            ])
-            self._timeline.record(
-                "todo", f"Todolist seeded with {len(self._members)} step(s)",
-                actor="leader", round_no=self.round)
+        if not defer_todos:
+            self._seed_default_todos()
         self._emit_mission("Mission plan ready")
+
+    def _seed_default_todos(self) -> None:
+        """Seed one todo per member when neither the caller nor leader wrote any."""
+        if len(self._todos) or not self._members:
+            return
+        self._todos.replace([
+            {"id": member.id, "text": member.task, "status": "pending",
+             "owner": member.id, "depends_on": list(member.depends_on)}
+            for member in self._members
+        ])
+        self._timeline.record(
+            "todo", f"Todolist seeded with {len(self._members)} step(s)",
+            actor="leader", round_no=self.round)
+
+    def _seed_extra_criteria(self, criteria: list[str]) -> list[str]:
+        """Add leader criteria that arrived after an early launch seeded the goal."""
+        existing = {str(node.get("label") or "").strip().lower()
+                    for node in self._graph.find("criterion")}
+        goal = next((node for node in self._graph.find("goal")), None)
+        parent = goal["id"] if goal else ""
+        added: list[str] = []
+        with self._mission_lock:
+            for criterion in criteria:
+                key = criterion.strip().lower()
+                if not key or key in existing:
+                    continue
+                node = self._graph.add_node(
+                    "criterion", criterion, "", author="leader", status="open",
+                    parent=parent, edge_kind="spawns")
+                existing.add(key)
+                added.append(criterion)
+                self._timeline.record(
+                    "criterion", f"Criterion seeded: {criterion}", actor="leader",
+                    ref=node["id"], round_no=self.round)
+        return added
 
     def _emit_mission(self, message: str, *, debounce: bool = False) -> None:
         """Publish the ledger without flooding the stream during a tool burst."""
@@ -3826,12 +4351,16 @@ class SwarmCoordinator:
             "Review not recorded", "Plan recorded. Continue",
             "STEP BUDGET:",
         )
-        texts = [
-            str(item.get("content") or "") for item in messages
-            if item.get("role") == "user"
-            and not str(item.get("content") or "").startswith(COMPACTED_PREFIX)
-            and not any(marker in str(item.get("content") or "") for marker in markers)
-        ]
+        texts = []
+        for item in messages:
+            if item.get("role") != "user":
+                continue
+            content = _content_text(item.get("content"))
+            if content.startswith(COMPACTED_PREFIX):
+                continue
+            if any(marker in content for marker in markers):
+                continue
+            texts.append(content)
         texts = [text for text in texts if text.strip()]
         if len(texts) <= 1:
             return ""
@@ -3850,12 +4379,16 @@ class SwarmCoordinator:
             "You are about to finish", "Tool budget reached",
             "Review not recorded", "Plan recorded. Continue",
         )
-        observations = [
-            str(item.get("content") or "") for item in messages
-            if item.get("role") == "user"
-            and not str(item.get("content") or "").startswith(COMPACTED_PREFIX)
-            and not any(marker in str(item.get("content") or "") for marker in coordinator)
-        ]
+        observations = []
+        for item in messages:
+            if item.get("role") != "user":
+                continue
+            content = _content_text(item.get("content"))
+            if content.startswith(COMPACTED_PREFIX):
+                continue
+            if any(marker in content for marker in coordinator):
+                continue
+            observations.append(content)
         observations = [text for text in observations if text.strip()]
         if len(observations) <= 1:
             return ""
@@ -6507,7 +7040,7 @@ class SwarmCoordinator:
                 '"summary": "<one paragraph>", "warnings": ["..."], '
                 '"unmet_criteria": ["<criterion without evidence>"], "confidence": 0.0-1.0}.'
             )},
-            {"role": "user", "content": (
+            {"role": "user", "content": self._goal_content(
                 f"Goal: {self.goal[:4_000]}\nStrategy: {self.strategy}\n\n"
                 + (("Success criteria (check each against the answer):\n"
                     + "\n".join(f"- {item}" for item in self.success_criteria) + "\n\n")
@@ -6540,11 +7073,24 @@ class SwarmCoordinator:
                    if self.conflicts else "")
             )},
         ]
+        # Reasoning models can spend the whole output budget on hidden thinking:
+        # a synthesis that failed at 4k tokens retried at 8k and failed again on
+        # high-effort endpoints.  Start with enough room for the answer plus
+        # reasoning, and let the model's declared output limit cap it.
+        synthesis_tokens = max(12_000, min(16_000, 12_000 + grouped * 500))
+        # A declared provider limit (even a small one) is authoritative; never
+        # send a max_tokens above it and make the endpoint reject the request.
+        synthesis_limit = max(1, min(synthesis_tokens,
+                                     self._output_limit(self.leader_model)))
+
+        def call_synthesis(effort: str | None, allow_retry: bool = True):
+            return self._complete(
+                self.leader_model, prompt, temperature=0.2,
+                max_tokens=synthesis_limit, label="leader", phase="synthesis",
+                effort=effort, _allow_retry=allow_retry)
+
         try:
-            reply, usage = self._complete(self.leader_model, prompt, temperature=0.2,
-                                          max_tokens=max(4_000, min(12_000, 4_000 + grouped * 500)),
-                                          label="leader", phase="synthesis",
-                                          effort=self.effort or None)
+            reply, usage = call_synthesis(self.effort or None)
         except SwarmCancelled:
             raise
         except SwarmTimeout:
@@ -6556,10 +7102,37 @@ class SwarmCoordinator:
                 "assembled from the members' completed work.")
             reply, usage = "", {}
         except Exception as failure:  # noqa: BLE001 - assemble the members' work instead
-            self.warnings.append(f"Leader synthesis failed: {failure}; member results are returned.")
-            reply, usage = "", {}
+            if ("output budget" in str(failure).lower()
+                    and self.effort and self.effort not in {"none", "low"}):
+                self.warnings.append(
+                    "Leader synthesis hit its output budget; retrying once with lower "
+                    "reasoning effort.")
+                try:
+                    reply, usage = call_synthesis("low", allow_retry=False)
+                except SwarmCancelled:
+                    raise
+                except SwarmTimeout:
+                    self.timed_out = True
+                    self.warnings.append(
+                        "The time budget ended before the leader could synthesise; the "
+                        "answer is assembled from the members' completed work.")
+                    reply, usage = "", {}
+                except Exception as second:  # noqa: BLE001 - fall back to member results
+                    self.warnings.append(
+                        f"Leader synthesis failed: {second}; member results are returned.")
+                    reply, usage = "", {}
+            else:
+                self.warnings.append(
+                    f"Leader synthesis failed: {failure}; member results are returned.")
+                reply, usage = "", {}
         self._add_usage(usage)
         action = self._model_action(reply) if reply else None
+        if action is not None and "final" not in action:
+            for key in ("answer", "report", "content", "output"):
+                value = action.get(key)
+                if isinstance(value, (str, int, float)) and str(value).strip():
+                    action = {**action, "final": value}
+                    break
         if action is not None and "final" in action:
             final = _usable_text(_string(action["final"])).strip()
             summary = _clean_text(action.get("summary") or "", 1_200)
@@ -6739,9 +7312,14 @@ class SwarmCoordinator:
                 "evidence each part needs and which parts can run at the same time. Reply with "
                 "only one JSON object:\n"
                 '{"strategy": "map_reduce|peer_review|debate|pipeline", "rounds": 0-'
-                + str(self.limits.max_rounds) + ', "success_criteria": ["<testable check>"], '
+                + str(self.limits.max_rounds) + ', '
                 '"reads": [{"path": "<relative file>", "start_line": <optional>, '
                 '"end_line": <optional>}], '
+                '"edits": [{"path": "<relative file>", "change": "<what to change>", '
+                '"old": "<exact current text, optional>", '
+                '"new": "<exact replacement, optional>", '
+                '"content": "<full new content, optional>", '
+                '"verify": "<check>"}], '
                 '"agents": [{"id": "<lowercase-id>", "label": "<short name>", '
                 '"role": "<role>", "task": "<specific task>", '
                 '"lead": "<team lead id, optional>", '
@@ -6751,15 +7329,15 @@ class SwarmCoordinator:
                 '"depends_on": ["<agent id>"], '
                 '"plan": [{"text": "<step>", "status": "pending|active|done"}], '
                 '"instruction": "<short direction>"}], '
+                '"success_criteria": ["<testable check>"], '
                 '"todos": [{"id": "<short id>", "text": "<mission step>", '
                 '"status": "pending|active|done", "owner": "<agent id>", '
                 '"depends_on": ["<todo id>"]}], '
-                '"edits": [{"path": "<relative file>", "change": "<what to change>", '
-                '"old": "<exact current text, optional>", '
-                '"new": "<exact replacement, optional>", '
-                '"content": "<full new content, optional>", '
-                '"verify": "<check>"}], '
                 '"notes": "<one short paragraph>"}\n'
+                "Keep that field order and always include reads, edits and agents "
+                "(use [] for an empty reads or edits list): the runtime prefetches reads "
+                "and starts the first wave as soon as those fields close, while you finish "
+                "the criteria, todolist and notes. "
                 f"Rules: 1-{self.limits.max_agents} agents, unique ids, every task independently "
                 "useful, no duplicate work. You have a free hand to use as many agents as the "
                 "work needs, up to the limit. Prefer one member per genuinely independent "
@@ -6829,7 +7407,7 @@ class SwarmCoordinator:
                 + "\nDo not ask for secrets, credentials, shell commands outside the tools, or "
                   "network destinations that are not granted."
             )},
-            {"role": "user", "content": (
+            {"role": "user", "content": self._goal_content(
                 f"Goal: {self.goal[:6_000]}\nRequested strategy: {strategy}\n"
                 f"Time budget: {int(self.limits.max_seconds)} seconds shared by all stages\n"
                 f"Feedback rounds allowed: 0-{rounds} (choose at most this)\n"
@@ -7128,7 +7706,7 @@ class SwarmCoordinator:
             inbox,
         ])
         return [{"role": "system", "content": system_text},
-                {"role": "user", "content": task}]
+                {"role": "user", "content": self._goal_content(task)}]
 
     def _swarm_context(self, member: SwarmMember) -> str:
         lines = [
@@ -7423,12 +8001,12 @@ class SwarmCoordinator:
         if len(messages) <= 4:
             return
         ledger_at = 2 if (len(messages) > 2
-                          and str(messages[2].get("content") or "").startswith(COMPACTED_PREFIX)
+                          and _content_text(messages[2].get("content")).startswith(COMPACTED_PREFIX)
                           ) else -1
-        previous_handles = (CONTEXT_HANDLE.findall(str(messages[2].get("content") or ""))
-                            if ledger_at == 2 else [])
+        previous_handles = (CONTEXT_HANDLE.findall(
+            _content_text(messages[2].get("content"))) if ledger_at == 2 else [])
         body = 3 if ledger_at == 2 else 2
-        total = sum(len(str(item.get("content") or "")) for item in messages)
+        total = sum(_content_chars(item.get("content")) for item in messages)
         dropped: list[dict] = []
         while total > budget and len(messages) - body > 6:
             # Drop a whole turn (an assistant message and every observation it
@@ -7445,11 +8023,13 @@ class SwarmCoordinator:
             removed = messages[body:end]
             del messages[body:end]
             dropped.extend(removed)
-            total -= sum(len(str(item.get("content") or "")) for item in removed)
+            total -= sum(_content_chars(item.get("content")) for item in removed)
         if not dropped:
             return
+        dropped_text = [{**item, "content": _content_text(item.get("content"))}
+                        for item in dropped]
         text = "\n\n".join(
-            f"{item.get('role') or 'turn'}: {item.get('content') or ''}" for item in dropped)
+            f"{item.get('role') or 'turn'}: {item.get('content') or ''}" for item in dropped_text)
         handle = ""
         if self._context_enabled:
             handle = self._context_bank.put(
@@ -7461,7 +8041,7 @@ class SwarmCoordinator:
                 handles.append(match)
         if handle:
             handles.append(handle)
-        episode = compact_turns(dropped, max(600, min(2_400, budget // 2)), self.goal)
+        episode = compact_turns(dropped_text, max(600, min(2_400, budget // 2)), self.goal)
         if handles:
             ledger = (
                 COMPACTED_PREFIX + " Earlier turns were compacted to stay inside the context "
@@ -7480,7 +8060,7 @@ class SwarmCoordinator:
                 + "\n" + episode
             )
         self._record_compression(
-            sum(len(str(item.get('content') or '')) for item in dropped), len(ledger),
+            sum(_content_chars(item.get("content")) for item in dropped), len(ledger),
             episode=True)
         entry = {"role": "user", "content": ledger}
         if ledger_at == 2:
@@ -7530,16 +8110,50 @@ class SwarmCoordinator:
         return max(500, budget)
 
     # -- model calls -----------------------------------------------------
+    def _goal_content(self, text: str):
+        """The goal text, plus the newest user images when the caller sent any."""
+        if not self.goal_images:
+            return text
+        parts = []
+        if text:
+            parts.append({"type": "text", "text": text})
+        parts.extend({"type": "image_url", "image_url": {"url": url}}
+                     for url in self.goal_images)
+        return parts
+
+    def _output_limit(self, model: str) -> int:
+        """The provider's recommended output cap, with a bounded fallback."""
+        resolver = getattr(self.gateway, "output_limit", None)
+        if callable(resolver):
+            try:
+                value = int(resolver(model) or 0)
+            except Exception:  # noqa: BLE001 - a probe must not block a model call
+                value = 0
+            if value > 0:
+                return value
+        return 16_384
+
     def _planning_effort(self) -> str | None:
-        """Plan quickly on a short run; keep the configured effort for deep work."""
-        if not self.adaptive_effort or not self.effort:
+        """Plan quickly on a short run; keep the configured effort for deep work.
+
+        Planning is a bounded JSON team selection, not the task itself.  A short
+        run also asks for low effort when the caller left effort at the model
+        default, so a reasoning model does not spend its startup budget thinking
+        before the first wave can launch.  ``adaptive_effort=False`` or an
+        explicitly configured effort keeps the caller's choice.
+        """
+        if self.effort == "none":
+            return "none"
+        if not self.adaptive_effort:
             return self.effort or None
         if self.limits.max_seconds <= 300:
             return "low"
-        return self.effort
+        return self.effort or None
 
     def _turn_effort(self, phase: str, iteration: int) -> str | None:
         """Spend reasoning on the first turn and the final answer, not every tool loop."""
+        if self.effort == "none":
+            return "none"
         if not self.adaptive_effort or not self.effort:
             return self.effort or None
         if phase == "review":
@@ -7644,7 +8258,8 @@ class SwarmCoordinator:
                   _allow_retry: bool = True, effort: str | None = None,
                   with_tools: bool = False, empty_ok: bool = False,
                   deadline: float | None = None,
-                  capture: dict | None = None) -> tuple[str, dict]:
+                  capture: dict | None = None,
+                  on_delta: Callable[[str], None] | None = None) -> tuple[str, dict]:
         self._roll_autonomous_deadline()
         if (self.limits.autonomous and deadline is not None
                 and deadline < self.work_deadline):
@@ -7678,7 +8293,7 @@ class SwarmCoordinator:
         if effort:
             config["reasoning_effort"] = effort
             config["effort"] = effort
-        if member is not None and member.fast:
+        if self.fast or (member is not None and member.fast):
             config["speed"] = "fast"
             config["fast"] = True
         if with_tools and self.tools:
@@ -7770,6 +8385,13 @@ class SwarmCoordinator:
                         if kind == "delta":
                             text = str(event.get("text") or "")
                             parts.append(text)
+                            if on_delta is not None:
+                                try:
+                                    on_delta(text)
+                                except Exception as failure:  # noqa: BLE001
+                                    self.warnings.append(
+                                        f"Streaming plan reader stopped: {failure}")
+                                    on_delta = None
                             if member is not None:
                                 pending_parts.append(text)
                                 if time.time() - emitted >= 0.12:
@@ -7898,34 +8520,46 @@ class SwarmCoordinator:
         system = messages[0] if messages and messages[0].get("role") == "system" else None
         reserve = min(4_000, max(1_000, budget // 5))
         if system is not None:
-            raw_system = str(system.get("content") or "")
+            raw_system = _content_text(system.get("content"))
             system_limit = max(500, budget - reserve)
             if len(raw_system) <= system_limit:
                 body = messages[1:]
-                if (all(str(item.get("content") or "") for item in body)
+                if (all(_content_nonempty(item.get("content")) for item in body)
                         and len(raw_system) + sum(
-                            len(str(item.get("content") or "")) for item in body)
+                            _content_chars(item.get("content")) for item in body)
                         <= budget):
                     # Everything already fits: skip rebuilding every message dict
                     # on each tool turn of a long conversation.
                     return messages
             system = {**system, "content": _elide(raw_system, system_limit)}
         body = messages[1:] if system is not None else list(messages)
-        body_budget = budget - (len(system["content"]) if system is not None else 0)
+        body_budget = budget - (_content_chars(system["content"]) if system is not None else 0)
         fitted = []
         for message in reversed(body):
-            content = str(message.get("content") or "")
-            if not content or body_budget <= 0:
+            raw = message.get("content")
+            has_images = bool(_content_images(raw))
+            content = _content_text(raw)
+            if not content and not has_images:
                 continue
-            if len(content) > body_budget:
-                content = compress_text(content, body_budget, self.goal, prefix=False)
-            fitted.append({**message, "content": content})
-            body_budget -= len(content)
+            if not has_images and body_budget <= 0:
+                continue
+            if has_images:
+                if body_budget > 0 and len(content) > body_budget:
+                    content = compress_text(content, body_budget, self.goal, prefix=False)
+                elif body_budget <= 0:
+                    content = ""
+                fitted.append({**message, "content": _content_with_text(raw, content)})
+                body_budget -= len(content)
+            else:
+                if len(content) > body_budget:
+                    content = compress_text(content, body_budget, self.goal, prefix=False)
+                fitted.append({**message, "content": content})
+                body_budget -= len(content)
         fitted.reverse()
         if system is not None:
             return [system, *fitted]
         if not fitted:
-            return [{"role": "user", "content": self.goal}]
+            return [{"role": "user", "content": self._goal_content(self.goal)}]
         return fitted
 
     def _add_usage(self, usage: dict) -> None:

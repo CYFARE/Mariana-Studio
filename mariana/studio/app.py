@@ -11,9 +11,6 @@ from .acp import AcpManager
 from .approvals import ApprovalRegistry
 from .auth import AuthService
 from .browser import BrowserService
-from .chat_solo import ChatSolo
-from .chat_swarm import ChatSwarm
-from .chats import ChatStore
 from .custom_tools import CustomToolStore
 from .dependencies import DependencyManager
 from .deploy import DeployService
@@ -32,7 +29,7 @@ from .remote import RemoteService
 from .settings import SettingsStore
 from .shells import ShellSessionService
 from .side_questions import SideQuestionService
-from .skills import SkillStore
+from .skills import SkillStore, system_skill_roots
 from .team import TeamService
 from .telemetry import Telemetry
 from .terminal import TerminalService
@@ -76,7 +73,10 @@ class Studio:
         self.custom_tools = CustomToolStore(
             self.root, settings=self.settings.get, vault=self.vault)
         self.missions = MissionStore(self.root, settings=self.settings.get)
-        self.skills = SkillStore(self.root, self.gateway)
+        self.skills = SkillStore(
+            self.root, self.gateway,
+            discover_roots=system_skill_roots(self.root),
+            settings=self.settings.get)
         self.gateway.training_active = lambda: self.training.active
         self.training.before_start.append(self.gateway.release_gpu)
         self.downloads = DownloadManager(
@@ -100,23 +100,11 @@ class Studio:
         self.remote = RemoteService(self.root, settings=self.settings.get,
                                     vault=self.vault, ide=self.ide, jobs=self.jobs)
         self.ide.remote = self.remote
-        self.voice = VoiceService(self.root, self.jobs)
+        self.voice = VoiceService(
+            self.root, self.jobs, gateway=self.gateway, settings=self.settings.get)
         self.workbench = WorkbenchService(
             self.root, self.gateway, settings=self.settings.get,
             browser=self.browser, terminal=self.terminal)
-        self.chats = ChatStore(self.root)
-        self.chat_solo = ChatSolo(self.root, self.gateway, settings=self.settings.get,
-                                  skills=self.skills, traffic=self.traffic,
-                                  approvals=self.approvals, shells=self.shells,
-                                  side_questions=self.side_questions,
-                                  lessons=self.lessons, custom_tools=self.custom_tools,
-                                  mcp=self.mcp, remote=self.remote)
-        self.chat_swarm = ChatSwarm(self.root, self.gateway, settings=self.settings.get,
-                                    skills=self.skills, traffic=self.traffic,
-                                    approvals=self.approvals, shells=self.shells,
-                                    side_questions=self.side_questions,
-                                    lessons=self.lessons, custom_tools=self.custom_tools,
-                                    mcp=self.mcp, missions=self.missions, remote=self.remote)
         self.deploy = DeployService(self.root, self.jobs, self.gateway)
         self.dependencies = DependencyManager(
             self.root, self.jobs, self.settings.get,
@@ -142,7 +130,7 @@ class Studio:
             self._closed = True
         self.monitor.close()
         for service in (self.mcp, self.acp, self.browser, self.terminal, self.team, self.remote,
-                        self.ide, self.voice, self.agents, self.chat_solo, self.chat_swarm,
+                        self.ide, self.voice, self.agents,
                         self.training, self.updates, self.jobs, self.auth, self.traffic,
                         self.side_questions, self.shells, self.notifications,
                         self.approvals, self.llm_telemetry, self.lessons,
