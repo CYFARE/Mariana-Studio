@@ -110,3 +110,16 @@ def test_tool_hot_cache_rejects_an_oversize_result():
     cache = ToolHotCache()
     assert cache.put("k", "x" * (hotcache.MAX_TOOL_CACHE_RESULT + 1)) is False
     assert cache.stats()["entries"] == 0
+
+
+def test_tool_hot_cache_keys_normalise_relative_paths():
+    canonical = ToolHotCache.key(
+        "/workspace", "file.read", "sig", {"path": "x.txt"}, digest="d")
+    for spelling in ("./x.txt", "sub/../x.txt", "sub//./../x.txt", "sub\\..\\x.txt"):
+        assert ToolHotCache.key(
+            "/workspace", "file.read", "sig", {"path": spelling},
+            digest="d") == canonical
+    assert ToolHotCache.key(
+        "/workspace", "file.read", "sig", {"path": "sub/../x.txt"},
+        digest="d", path="x.txt") == canonical
+    assert canonical.startswith("/workspace\x1fx.txt\x1f")

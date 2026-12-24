@@ -2,6 +2,153 @@
 
 All notable changes to Mariana Studio are recorded here, newest first.
 
+## v2.4.4 — 2026-12-24
+
+### Fixes
+
+- Bug sweep of the editing/diagnostics path: incremental Python syntax
+  diagnostics now fall back to a full parse whenever a slice reports an issue
+  or contains a partial future import, so parser messages keep file-level line
+  numbers and mid-file `from __future__` imports are caught; content-shared
+  syntax results rewrite the issue `path` for the requesting file; and the
+  semantic validator now rejects walrus expressions rebinding comprehension
+  iteration variables, repeated `global`/`nonlocal` declarations after a use or
+  assignment, and reports declaration conflicts at the same line and message as
+  CPython. Anchor extraction keeps path anchors ahead of bare-file anchors even
+  with hundreds of file tokens, cross-run hot-cache keys use canonical
+  workspace-relative paths and write invalidation covers ancestor directories,
+  and a malformed `runtime.json` marker is ignored instead of raising a
+  `TypeError` during packaged setup.
+- Large agent swarms no longer queue on the diagnostics CPU path. Compile-time
+  Python syntax errors are checked by a pure-Python AST validator instead of
+  `compile(tree)` (which scaled only ~1.3× at 32 threads), pyflakes' `Checker`
+  reference cycles are released so checkers free by refcount (500 checks with
+  GC off: 4.4 M tracked objects / 1.4 GB RSS → no growth), and a refcounted GC
+  window raises the young-generation threshold only while syntax checks are
+  active and restores the caller's threshold when the last check exits
+  (32-thread `ast.parse`: 84–116 ms → ~31 ms median). Syntax results are also
+  cached by content with single-flight parsing and the validator's per-scope
+  allocations were cut. The 32-lane 64 KiB swarm-edit benchmark dropped from
+  331 ms wall / 303 ms median call to ~26–33 ms wall / ~9 ms median call for
+  identical copy payloads; 32 distinct 66 KiB quick checks run at ~50 ms
+  median, and diagnostics hot paths never call the reference compiler.
+- `code.diagnostics` and automatic post-edit diagnostics now report pyflakes
+  warnings again: pyflakes 4.x messages have no `.code` attribute, and the old
+  collector's `AttributeError` was swallowed, silently dropping every warning.
+  Building the pyflakes annotation wrapper once instead of per annotation also
+  removes a super-linear free-threaded CPython contention path (8 concurrent
+  131 KiB checks: 25.5 s → 0.27 s), and `DecodedText` builds line offsets with
+  `itertools.accumulate`. The pyflakes fast path also skips the no-op deferred
+  annotation handlers pyflakes 4.x schedules for unannotated arguments and
+  returns, avoids empty `TypeScope` setup, and `_diagnose_text` parses the AST
+  once for both syntax validation and pyflakes instead of compiling twice.
+- `scripts/parallel_bench.py` reports timings to microsecond precision so
+  sub-millisecond runs (such as the 2-task JSON contract test) do not round to
+  zero after the compression speedup below.
+- Context anchors preserve complete file extensions (`foo.hpp`, `bar.json`
+  were truncated to `foo.h`, `bar.js`) and no longer turn `obj.method` into an
+  `obj.m` anchor. Long single-line observations no longer pay a whole-text
+  case-insensitive regex scan per anchor extraction; non-ASCII lines still use
+  the Unicode-aware error matcher.
+- The embedded browser panel is responsive to clicks and typing again. Chromium
+  now pushes live frames through CDP screencast while the panel is viewing, the
+  browser worker pumps frames between commands and stops the stream when idle,
+  clicks are forwarded immediately (the second click of a double click carries
+  `click_count` 2), input invalidates the cached frame, and pointer moves are
+  coalesced outside the input queue.
+- Packaged restarts now relaunch the outer AppImage, binary, Flatpak, macOS app
+  or Windows executable with the original launcher arguments instead of
+  re-execing the internal runtime Python. `mstudio` records
+  `MARIANA_INSTALL_FORMAT` and `MARIANA_LAUNCHER_COMMAND` when it enters the
+  prepared runtime, and the Flatpak host commands restore host XDG defaults
+  (`XDG_DATA_HOME` etc.) because `flatpak-spawn --host` otherwise forwards the
+  sandbox `~/.var/app/<id>/data` paths.
+
+### Studio
+
+- Updates are format-aware across every distribution: `mstudio update` and
+  Studio's update job detect git checkout, AppImage, Flatpak, standalone Linux
+  binary, macOS `.app` and Windows zip; download the matching release asset
+  (with redirect-host/size checks and optional `SHA256SUMS-<version>.txt`
+  verification), install atomically (AppImage/binary replace, Flatpak bundle via
+  `flatpak-spawn --host flatpak install --user --reinstall`, macOS bundle swap,
+  Windows rename), and relaunch with the original arguments (`execv` for
+  AppImage/binary, detached spawn for Flatpak/macOS/Windows). Studio exposes
+  `install` metadata (`format`, `can_self_update`, `reasons`, `target`,
+  `launcher`) in `GET /api/updates`, offers **Update now** for packaged builds,
+  and restarts automatically after a successful update (`auto_restart`). The
+  Flatpak manifest grants `--talk-name=org.freedesktop.Flatpak`; `build.py`
+  exports the versioned standalone binary and `SHA256SUMS-<version>.txt`.
+- Added the `mstudio` command and the `packages/` toolchain: one cross-platform
+  launcher that opens Studio by default (like `zed`), forwards the Mariana model
+  CLI, selects the checkout's `.venv-nogil`/`.venv` lane or prepares a per-user
+  runtime for packaged builds (system Python or uv fallback, `setup`, `runtime`,
+  `--device`/`--extras`/`--recreate`, `--root`), and packages Mariana Studio as
+  a PyInstaller binary, Linux AppImage, Flatpak (runtime Python plus per-user
+  venv bootstrap), macOS `mstudio.app`, Windows portable zip and a per-user
+  installer with desktop entry, hicolor icons and AppStream metadata. Studio's
+  `--root` option and `server.run(root=...)` select the data root.
+- Unified the feature architecture for future expansion: `Studio` now registers
+  every service through `_service(name, service)` for automatic reverse-order
+  shutdown, API modules have one `API_MODULE_ORDER` registry, frontend views
+  validate their names, titles, sections and navigation, and IDE capability
+  sets share one definition. Added `mariana/architecture.py`, the
+  `python scripts/architecture.py` inventory/audit command and
+  `tests/test_architecture.py`, covering layer boundaries, API/route contracts,
+  frontend wiring, service registration and the AML ability/executor mapping.
+- Playwright browser automation and inspection are substantially richer:
+  bounded network/console/error/dialog/download telemetry with sensitive
+  headers redacted; block/mock request rules; geolocation, permissions,
+  timezone, dialog policy, performance metrics and frame-tree inspection;
+  snapshot collections for headings, metadata, frames, selection, console,
+  errors and filtered network entries; and DOM/eval capabilities for element
+  counts, existence, computed styles, roles, accessible names and state.
+- `browser.act` adds double/right click, clear, typing, key down/up, drag, raw
+  mouse move/click/down/up, text/URL/load-state/function waits and bounded
+  downloads. `browser.dom` adds matching click/hover/press/type/clear actions
+  and richer element state reads. AML/AMP advance to 1.28.
+
+### IDE
+
+- Large-scale editing is much faster. Automatic post-edit diagnostics run full
+  syntax + pyflakes for files up to 64 KiB and a new incremental top-level
+  syntax checker above that (`diagnostics.deep: false`, with explicit
+  `code.diagnostics` still running the full pass). The review diff trims the
+  unchanged line prefix/suffix before matching, repeated edits reuse a cached
+  decoded pre-image snapshot, and agent edits evict only the written file from
+  the decoded-read cache. Measured on the benchmark workspace, a 131 KiB Python
+  edit dropped from 144 ms to 2.6 ms warm, a 1 MiB edit to 14.8 ms warm, and
+  8 parallel 131 KiB writes from 25.7 s to 22 ms warm (217 ms cold). Added
+  `scripts/swarm_edit_bench.py` and
+  [`docs/editing-performance.md`](docs/editing-performance.md).
+- Agent edits of an existing visible file patch the workspace stats and path
+  index caches by byte delta (copy-on-write under the lock) instead of
+  re-walking the whole project; on an 8,000-file workspace that avoids a
+  7.8 ms stats rebuild and a 14.8 ms index rebuild per edit. Creates, deletes,
+  missing snapshots and truncated caches still drop and rebuild as before.
+
+### Agents
+
+- Swarm read reuse is scoped per file and directory: single-file reads carry a
+  per-path revision and `file.list` an ancestor-directory revision, so a file
+  write invalidates that file, its ancestor listings and workspace-wide results
+  while cached reads of unrelated files stay valid. Unknown-target writes
+  (shell, archives, directory moves/copies, untargeted deletes) still clear the
+  whole scoped cache, and in-flight results are checked against their scope
+  revision before being stored. The cross-run hot cache key includes the target
+  path and invalidates per path.
+- Anchor extraction uses one linear token scan plus extension/path validation
+  instead of whole-text lookbehind regexes: a 24 KiB JSON observation dropped
+  from 5.3–6.5 ms to 0.6–1.6 ms per `extract_anchors` call, which runs on every
+  swarm tool observation.
+- `file.search` (Python fallback) walks with `os.scandir` entries as string
+  path/relative pairs, scans literal queries once over decoded text instead of
+  lowering every line, and checks ASCII files byte-wise before decoding so
+  non-matching files skip decode, SHA-256 and the line table. On an 8,000-file
+  tree the walk dropped from 20.7 ms to 5.3 ms, an absent search from 273 ms
+  to 93 ms cold and from 82 ms to 34 ms warm. `code.diagnostics` and
+  `code.symbols` use the same string walker.
+
 ## v2.4.3 — 2026-12-22
 
 ### Studio

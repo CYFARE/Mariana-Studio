@@ -11,7 +11,7 @@
   <strong>A one-stop research and development studio for language models.</strong>
 </p>
 <p align="center">
-  <a href="VERSION.txt"><img src="https://img.shields.io/badge/version-2.4.3-4c64c5?labelColor=2f343e" alt="Version 2.4.3"></a>
+  <a href="VERSION.txt"><img src="https://img.shields.io/badge/version-2.4.4-4c64c5?labelColor=2f343e" alt="Version 2.4.4"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-4c64c5?labelColor=2f343e" alt="License: AGPL-3.0"></a>
   <img src="https://img.shields.io/badge/python-3.10%2B-4c64c5?labelColor=2f343e&logo=python&logoColor=white" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/devices-CUDA%20%7C%20XPU%20%7C%20MPS%20%7C%20CPU-4c64c5?labelColor=2f343e" alt="CUDA, XPU, MPS and CPU">
@@ -149,6 +149,20 @@ python mariana.py studio
 Edge is installed, and serves an installable web-app manifest so the same app
 window is available from the browser too. Without a Chromium browser it falls
 back to the default browser tab; add `--no-browser` to skip opening it.
+
+**Or install the single command `mstudio`** (like `zed` opens Zed):
+
+```bash
+python packages/install.py    # builds and installs mstudio for this user
+mstudio                      # opens Studio; train/gen/export also pass through
+```
+
+The same launcher ships as a standalone binary, Linux AppImage, Flatpak, macOS
+`mstudio.app` and Windows zip. Build or install any of them with
+[`packages/build.py`](packages/README.md); the full matrix, data locations and
+runtime bootstrap are in [docs/packaging.md](docs/packaging.md). `mstudio update`
+and Studio's update panel update whichever format is installed in place and
+relaunch it (see [docs/update.md](docs/update.md)).
  
 Other commands worth knowing:
  
@@ -156,7 +170,8 @@ Other commands worth knowing:
 | --- | --- |
 | `python mariana.py` | Smoke-test train on the built-in demo corpus |
 | `python -m mariana train --data corpus.txt` | Train on your own text |
-| `python mariana.py update` | Update from the latest GitHub release |
+| `python mariana.py update` | Update a checkout from the latest GitHub release |
+| `mstudio update` | Update a checkout or packaged build in place and relaunch |
  
 `setup` prefers [pyenv](https://github.com/pyenv/pyenv) (installing the
 requested CPython line when it is missing), installs [uv](https://docs.astral.sh/uv/)
@@ -248,11 +263,13 @@ Runner commands and caveats are in [docs/export.md](docs/export.md).
 | I want to… | Read |
 | --- | --- |
 | Set up a new machine | [Setup guide](docs/setup.md) |
+| Install or package the `mstudio` command | [Packaging guide](docs/packaging.md) · [packages/](packages/README.md) |
 | Train, fine-tune or distill | [Training guide](README_training.md) · [Distillation](docs/distillation.md) |
 | Fine-tune on a 6-8 GB GPU | [Low-VRAM fine-tuning](docs/low-vram-finetuning.md) |
 | Run Sprint-DRV, SAINT, AXIOM or NCM | [Sprint-DRV](docs/fast-training.md) · [SAINT](docs/latent-language.md) · [AXIOM](docs/axiom.md) · [NCM](docs/ncm.md) |
 | Maximise CUDA training throughput | [CUDA training](docs/cuda-training.md) · [Sprint-DRV](docs/fast-training.md) |
 | Keep the Studio frontend fast | [Frontend performance](docs/frontend-performance.md) |
+| Scale large-swarm code editing | [Editing performance](docs/editing-performance.md) |
 | Build agents or use the coding IDE | [Agents](docs/agentic.md) · [IDE](docs/ide.md) |
 | Operate approvals, traffic, shells, failover or telemetry | [Agent operations](docs/agent-operations.md) |
 | Work on remote servers or remote folders | [Remote servers and folders](docs/remote.md) |
@@ -263,13 +280,14 @@ Runner commands and caveats are in [docs/export.md](docs/export.md).
 | Export and serve | [Export guide](docs/export.md) |
 | Update the checkout | [Update guide](docs/update.md) |
 | Run MoE + MTP + SAINT on a small GPU | [Low-VRAM training](docs/low-vram.md) |
-| Understand the architecture and engineering standard | [architecture.txt](architecture.txt) · [AGENTS.md](AGENTS.md) |
+| Understand the architecture and engineering standard | [architecture.txt](architecture.txt) · [Studio architecture](docs/architecture.md) · [AGENTS.md](AGENTS.md) |
  
 The full index is [docs/README.md](docs/README.md).
  
 ## Tests
  
 ```bash
+python scripts/architecture.py      # architecture inventory and contract audit
 python -m pytest -q                 # complete CPU suite
 python -m pyflakes mariana tests    # unused imports and undefined names
 ```

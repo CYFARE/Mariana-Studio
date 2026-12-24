@@ -527,9 +527,9 @@ def _open_studio_window(url: str) -> None:
 
 
 def run(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True,
-        allow_remote: bool = False) -> None:
+        allow_remote: bool = False, root: str | Path | None = None) -> None:
     """Serve Studio until interrupted, releasing models and runtimes on every exit path."""
-    server = make_server(host, port, allow_remote=allow_remote)
+    server = make_server(host, port, root=root, allow_remote=allow_remote)
     server.app.updates.start()  # automatic release check after boot; never blocks
     threading.Thread(target=_check_dependencies, args=(server.app,),
                      name="studio-dependencies", daemon=True).start()

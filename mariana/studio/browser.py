@@ -16,6 +16,8 @@ methods therefore submit a command to a small queue and wait for its result.
 
 from __future__ import annotations
 
+import base64
+import fnmatch
 import json
 import math
 import os
@@ -46,7 +48,36 @@ MAX_COOKIES = 500
 MAX_PAGES = 20
 MAX_STORAGE_ITEMS = 500
 MAX_SESSIONS = 50
-FRAME_MAX_AGE = 0.22
+MAX_NETWORK_ENTRIES = 300
+MAX_CONSOLE_ENTRIES = 200
+MAX_PAGE_ERRORS = 100
+MAX_DIALOG_HISTORY = 50
+MAX_DOWNLOADS = 50
+MAX_ROUTE_RULES = 50
+MAX_RULE_BODY = 200_000
+MAX_LOG_TEXT = 2_000
+MAX_FRAME_COUNT = 50
+BROWSER_PERMISSIONS = frozenset({
+    "accelerometer", "ambient-light-sensor", "background-sync", "camera",
+    "clipboard-read", "clipboard-write", "geolocation", "gyroscope", "local-fonts",
+    "magnetometer", "microphone", "midi", "midi-sysex", "notifications",
+    "payment-handler", "persistent-storage", "publickey-credentials-get",
+    "screen-wake-lock", "storage-access", "sync-xhr", "usb", "window-management",
+    "xr-spatial-tracking",
+})
+_SENSITIVE_HEADERS = frozenset({
+    "authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key",
+    "x-auth-token", "api-key", "x-access-token",
+})
+FRAME_MAX_AGE = 0.02
+# Live frames come from Chromium's CDP Page.startScreencast while the panel is
+# viewing.  The worker pumps Playwright's event loop between commands so pushed
+# frames are delivered without a screenshot command blocking input, and stops
+# the stream when no frame has been requested for this long.
+SCREENCAST_IDLE_SECONDS = 12.0
+SCREENCAST_FIRST_FRAME_WAIT = 0.6
+SCREENCAST_POLL_SECONDS = 0.008
+SCREENCAST_PUMP_MS = 8
 # Interactive actions fail fast on a missing, hidden or inert control instead
 # of burning the whole caller timeout; wait_for and navigation still use the
 # requested timeout.
@@ -54,10 +85,15 @@ ACTION_WAIT_MS = 6_000
 DOM_ACTIONS = frozenset({
     "query", "text", "html", "attribute", "value", "bbox", "set_text", "set_html",
     "insert_html", "set_attribute", "remove_attribute", "fill", "select", "check",
-    "uncheck", "click", "focus", "blur", "scroll_into_view", "remove", "wait_for",
+    "uncheck", "click", "dblclick", "rightclick", "hover", "press", "type", "clear",
+    "focus", "blur", "scroll_into_view", "remove", "wait_for", "count", "exists",
+    "visible", "enabled", "checked", "focused", "computed", "outer_html",
+    "text_content", "accessible_name", "role",
 })
 CONTEXT_ACTIONS = frozenset({
     "info", "open", "switch", "close", "viewport", "headers", "offline", "media",
+    "geolocation", "permissions", "timezone", "route", "unroute", "routes",
+    "network", "console", "performance", "frames", "dialog", "clear_logs",
 })
 SESSION_ACTIONS = frozenset({
     "info", "cookies", "set_cookie", "remove_cookie", "clear_cookies", "storage",
@@ -69,6 +105,53 @@ _SESSION_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,48}\Z")
 
 _SAFE_SCHEMES = frozenset({"http", "https"})
 _STATE_KEYS = ("url", "title", "headless", "dialog", "viewport")
+
+
+def _redact_headers(value) -> dict[str, str]:
+    """Bound and mask request/response headers kept for inspection."""
+    if not isinstance(value, dict):
+        return {}
+    cleaned: dict[str, str] = {}
+    for index, (key, item) in enumerate(value.items()):
+        if index >= 40:
+            break
+        name = str(key or "")[:100]
+        text = str(item if item is not None else "")[:300]
+        if name.lower() in _SENSITIVE_HEADERS:
+            text = "[redacted]"
+        cleaned[name] = text
+    return cleaned
+
+
+def _rule_matches(rule: dict, url: str) -> bool:
+    pattern = str(rule.get("pattern") or "")
+    if not pattern:
+        return False
+    if any(token in pattern for token in "*?["):
+        return fnmatch.fnmatch(url, pattern)
+    return url == pattern or pattern in url
+
+
+def _status_matches(entry_status, wanted) -> bool:
+    if wanted in (None, ""):
+        return True
+    if entry_status is None:
+        return False
+    text = str(wanted).strip().lower()
+    try:
+        code = int(entry_status)
+    except (TypeError, ValueError):
+        return False
+    if text.endswith("xx") and text[:1].isdigit():
+        return code // 100 == int(text[0])
+    if text == "error":
+        return code == 0 or code >= 400
+    if text == "ok":
+        return code < 400
+    try:
+        return code == int(text)
+    except ValueError:
+        return False
 
 _LINKS_SCRIPT = r"""
 () => {
@@ -129,6 +212,44 @@ _FORMS_SCRIPT = r"""
     if (out.length >= 40) break;
   }
   return out;
+}
+"""
+
+_PAGE_INFO_SCRIPT = r"""
+() => {
+  const clean = value => String(value || '').replace(/\s+/g, ' ').trim();
+  const headings = [];
+  for (const node of document.querySelectorAll('h1,h2,h3,h4,h5,h6')) {
+    const text = clean(node.innerText || node.textContent).slice(0, 200);
+    if (!text) continue;
+    const item = {level: Number(String(node.tagName || 'h1').slice(1)) || 1, text: text};
+    const id = String(node.id || '').trim();
+    if (/^[A-Za-z][A-Za-z0-9_-]{0,80}$/.test(id)) item.selector = '#' + id;
+    headings.push(item);
+    if (headings.length >= 50) break;
+  }
+  const meta = {};
+  for (const node of document.querySelectorAll('meta[name],meta[property]')) {
+    const key = clean(node.getAttribute('name') || node.getAttribute('property')).slice(0, 80);
+    const content = clean(node.getAttribute('content')).slice(0, 300);
+    if (key && content && !(key in meta)) meta[key] = content;
+  }
+  const active = document.activeElement;
+  let activeInfo = null;
+  if (active && active !== document.body) {
+    activeInfo = {tag: String(active.tagName || '').toLowerCase()};
+    const id = String(active.id || '').trim();
+    if (id) activeInfo.id = id.slice(0, 120);
+    const name = clean(active.getAttribute('name') || active.getAttribute('aria-label') || '').slice(0, 120);
+    if (name) activeInfo.name = name;
+  }
+  const selection = window.getSelection ? String(window.getSelection() || '').slice(0, 2000) : '';
+  return {lang: document.documentElement.lang || '', headings: headings,
+          meta: meta, active: activeInfo, selection: selection,
+          scroll: {x: Math.round(window.scrollX || 0), y: Math.round(window.scrollY || 0),
+                   width: Math.round(document.documentElement.scrollWidth || 0),
+                   height: Math.round(document.documentElement.scrollHeight || 0)},
+          viewport: {width: window.innerWidth || 0, height: window.innerHeight || 0}};
 }
 """
 
@@ -350,6 +471,28 @@ class PlaywrightEngine:
         self._pending_requests: dict[int, dict] = {}
         self._pending_order: deque = deque()
         self._watched_pages: set[int] = set()
+        self._cdp = None
+        self._screencast_page = None
+        self._screencast_active = False
+        self._screencast_frame: bytes | None = None
+        self._screencast_quality = FRAME_QUALITY
+        self._screencast_activity = 0.0
+        self._screencast_seq = 0
+        self._network: deque = deque()
+        self._network_by_request: dict[int, dict] = {}
+        self._network_seq = 0
+        self._console: deque = deque()
+        self._page_errors: deque = deque()
+        self._dialogs: deque = deque()
+        self._downloads: deque = deque()
+        self._dialog_policy = {"accept": False, "prompt_text": ""}
+        self._rules: list[dict] = []
+        self._rule_seq = 0
+        self._permissions: list[str] = []
+        self._permission_origin = ""
+        self._timezone = ""
+        self._timezone_sessions: dict[int, object] = {}
+        self._geolocation = None
 
     # -- lifecycle --------------------------------------------------------
     def start(self) -> dict:
@@ -418,6 +561,7 @@ class PlaywrightEngine:
 
     def close(self) -> None:
         self.running = False
+        self._stop_screencast()
         for closer in (getattr(self._context, "close", None),
                        getattr(self._playwright, "stop", None)):
             if closer is None:
@@ -432,6 +576,131 @@ class PlaywrightEngine:
         self._pending_requests.clear()
         self._pending_order.clear()
         self._watched_pages.clear()
+        for session in self._timezone_sessions.values():
+            try:
+                session.detach()
+            except Exception:  # noqa: BLE001
+                pass
+        self._timezone_sessions.clear()
+        self._network.clear()
+        self._network_by_request.clear()
+        self._console.clear()
+        self._page_errors.clear()
+        self._dialogs.clear()
+        self._downloads.clear()
+        self._rules.clear()
+        self._screencast_frame = None
+
+    # -- pushed live frames -----------------------------------------------
+    def _stop_screencast(self) -> None:
+        cdp = self._cdp
+        active = self._screencast_active
+        self._cdp = None
+        self._screencast_page = None
+        self._screencast_active = False
+        self._screencast_frame = None
+        self._screencast_seq = 0
+        if cdp is None:
+            return
+        if active:
+            try:
+                cdp.send("Page.stopScreencast")
+            except Exception:  # noqa: BLE001 - a closing page drops the session
+                pass
+        detach = getattr(cdp, "detach", None)
+        if detach is not None:
+            try:
+                detach()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _on_screencast_frame(self, event) -> None:
+        if not isinstance(event, dict):
+            return
+        cdp = self._cdp
+        session_id = event.get("sessionId")
+        if session_id is not None and cdp is not None:
+            try:
+                # Acknowledge every frame or Chromium stops sending new ones.
+                cdp.send("Page.screencastFrameAck", {"sessionId": session_id})
+            except Exception:  # noqa: BLE001 - the session closed mid-frame
+                pass
+        data = event.get("data")
+        if not isinstance(data, str) or not data:
+            return
+        try:
+            self._screencast_frame = base64.b64decode(data)
+        except Exception:  # noqa: BLE001 - ignore a damaged frame
+            return
+        self._screencast_activity = time.monotonic()
+        self._screencast_seq += 1
+
+    def _pump_events(self, milliseconds: int = SCREENCAST_PUMP_MS) -> bool:
+        """Let Playwright dispatch CDP screencast events on the worker thread."""
+        page = self._screencast_page
+        if page is None or not self._screencast_active:
+            return False
+        try:
+            page.wait_for_timeout(int(milliseconds))
+            return True
+        except Exception:  # noqa: BLE001 - the page or CDP session is gone
+            self._stop_screencast()
+            return False
+
+    def needs_pump(self) -> bool:
+        """Whether the worker should keep pumping frames while the queue is idle."""
+        if not self._screencast_active or not self.running:
+            return False
+        page = self._screencast_page
+        if page is None:
+            return False
+        try:
+            if page.is_closed():
+                self._stop_screencast()
+                return False
+        except Exception:  # noqa: BLE001
+            self._stop_screencast()
+            return False
+        return True
+
+    def pump(self) -> None:
+        """Deliver queued screencast frames, stopping an idle stream."""
+        if not self._screencast_active:
+            return
+        if time.monotonic() - self._screencast_activity > SCREENCAST_IDLE_SECONDS:
+            self._stop_screencast()
+            return
+        self._pump_events()
+
+    def _start_screencast(self, page, quality: int) -> bool:
+        self._stop_screencast()
+        context = self._context
+        new_session = getattr(context, "new_cdp_session", None) if context is not None else None
+        if not callable(new_session):
+            return False
+        try:
+            cdp = new_session(page)
+        except Exception:  # noqa: BLE001 - non-Chromium engines have no CDP session
+            return False
+        self._cdp = cdp
+        self._screencast_page = page
+        self._screencast_active = True
+        self._screencast_quality = int(quality)
+        self._screencast_frame = None
+        self._screencast_seq = 0
+        try:
+            cdp.on("Page.screencastFrame", self._on_screencast_frame)
+            cdp.send("Page.startScreencast", {
+                "format": "jpeg",
+                "quality": int(quality),
+                "maxWidth": int(self.viewport["width"]),
+                "maxHeight": int(self.viewport["height"]),
+                "everyNthFrame": 1,
+            })
+        except Exception:  # noqa: BLE001 - fall back to one-off screenshots
+            self._stop_screencast()
+            return False
+        return True
 
     def state(self) -> dict:
         self._last_url = self._safe_url()
@@ -478,21 +747,26 @@ class PlaywrightEngine:
         pages = [page for page in (self._context.pages if self._context else [])
                  if not page.is_closed()]
         if pages:
+            self._stop_screencast()
             self._page = pages[-1]
             self._watch_page(self._page)
             return self._page
         if self._context is not None and self.running:
             try:
+                self._stop_screencast()
                 self._page = self._context.new_page()
                 self._watch_page(self._page)
+                self._apply_timezone(self._page)
                 return self._page
             except Exception:  # noqa: BLE001 - the context is closing
                 return None
         return None
 
     def _adopt_page(self, page) -> None:
+        self._stop_screencast()
         self._page = page
         self._watch_page(page)
+        self._apply_timezone(page)
         try:
             page.bring_to_front()
         except Exception:  # noqa: BLE001 - a popup can be closed immediately
@@ -502,23 +776,43 @@ class PlaywrightEngine:
         self.running = False
 
     def _watch_page(self, page) -> None:
-        """Follow popups, capture traffic and keep dialogs bounded."""
-        try:
-            page.on("dialog", self._on_dialog)
-        except Exception:  # noqa: BLE001
-            pass
+        """Follow popups, record inspection telemetry and capture traffic."""
         marker = id(page)
         if marker in self._watched_pages:
             return
         self._watched_pages.add(marker)
-        if self._capture is None:
-            return
-        try:
-            page.on("request", self._on_request)
-            page.on("response", self._on_response)
-            page.on("requestfailed", self._on_request_failed)
-        except Exception:  # noqa: BLE001 - an older Playwright may lack an event
-            pass
+        for event, handler in (
+            ("dialog", self._on_dialog),
+            ("request", self._on_request),
+            ("response", self._on_response),
+            ("requestfailed", self._on_request_failed),
+            ("console", self._on_console),
+            ("pageerror", self._on_page_error),
+            ("download", self._on_download),
+        ):
+            try:
+                page.on(event, handler)
+            except Exception:  # noqa: BLE001 - an older Playwright may lack an event
+                pass
+
+    def _append_network(self, entry: dict, key: int) -> None:
+        entry["_request_key"] = key
+        self._network.append(entry)
+        self._network_by_request[key] = entry
+        while len(self._network) > MAX_NETWORK_ENTRIES:
+            oldest = self._network.popleft()
+            oldest_key = oldest.get("_request_key")
+            if (oldest_key is not None
+                    and self._network_by_request.get(oldest_key) is oldest):
+                self._network_by_request.pop(oldest_key, None)
+
+    @staticmethod
+    def _public_network(entry: dict) -> dict:
+        item = {key: value for key, value in entry.items()
+                if not str(key).startswith("_")}
+        if item.get("duration_ms") is not None:
+            item["duration_ms"] = round(float(item["duration_ms"]), 2)
+        return item
 
     def _on_request(self, request) -> None:
         try:
@@ -526,22 +820,52 @@ class PlaywrightEngine:
             if not url.startswith(("http://", "https://")):
                 return
             key = id(request)
-            if len(self._pending_requests) >= 400 and self._pending_order:
-                oldest = self._pending_order.popleft()
-                self._pending_requests.pop(oldest, None)
             try:
                 headers = dict(request.headers or {})
             except Exception:  # noqa: BLE001
                 headers = {}
+            capture = self._capture is not None
+            body = b""
+            if capture:
+                try:
+                    body = request.post_data_buffer or b""
+                except Exception:  # noqa: BLE001
+                    body = b""
+                if len(self._pending_requests) >= 400 and self._pending_order:
+                    oldest = self._pending_order.popleft()
+                    self._pending_requests.pop(oldest, None)
+                self._pending_requests[key] = {
+                    "ts": time.monotonic(),
+                    "method": str(getattr(request, "method", "GET")),
+                    "url": url, "headers": headers, "body": body,
+                }
+                self._pending_order.append(key)
+            page_url = ""
             try:
-                body = request.post_data_buffer
+                frame = getattr(request, "frame", None)
+                if frame is not None:
+                    page_url = str(getattr(frame, "url", "") or "")[:2_000]
             except Exception:  # noqa: BLE001
-                body = None
-            self._pending_requests[key] = {
-                "ts": time.monotonic(), "method": str(getattr(request, "method", "GET")),
-                "url": url, "headers": headers, "body": body or b"",
-            }
-            self._pending_order.append(key)
+                page_url = ""
+            self._network_seq += 1
+            self._append_network({
+                "id": self._network_seq,
+                "ts": time.time(),
+                "_started": time.monotonic(),
+                "method": str(getattr(request, "method", "GET")),
+                "url": url[:2_000],
+                "resource_type": str(getattr(request, "resource_type", "") or ""),
+                "headers": _redact_headers(headers),
+                "status": None,
+                "ok": None,
+                "failure": "",
+                "response_headers": {},
+                "content_type": "",
+                "size": None,
+                "duration_ms": None,
+                "body_preview": "",
+                "page": page_url,
+            }, key)
         except Exception:  # noqa: BLE001 - capture must never break the page
             pass
 
@@ -560,19 +884,48 @@ class PlaywrightEngine:
             url = str(getattr(request, "url", "") or "")
             if not url.startswith(("http://", "https://")):
                 return
-            pending = self._pending_requests.pop(id(request), None)
+            key = id(request)
+            entry = self._network_by_request.pop(key, None)
+            pending = self._pending_requests.pop(key, None)
             headers = {}
             try:
                 headers = dict(response.headers or {})
             except Exception:  # noqa: BLE001
                 headers = {}
+            status = int(getattr(response, "status", 0) or 0)
+            content_type = ""
+            for name, value in headers.items():
+                if str(name).lower() == "content-type":
+                    content_type = str(value)[:200]
+                    break
+            if entry is not None:
+                entry["status"] = status
+                entry["ok"] = status < 400
+                entry["response_headers"] = _redact_headers(headers)
+                entry["content_type"] = content_type
+                entry["duration_ms"] = (
+                    (time.monotonic() - entry.get("_started", time.monotonic())) * 1000.0)
+                entry["url"] = str(getattr(response, "url", url) or url)[:2_000]
+                try:
+                    length = headers.get("content-length") or headers.get("Content-Length")
+                    if length:
+                        entry["size"] = int(length)
+                except (TypeError, ValueError):
+                    pass
             body = b""
-            try:
-                length = headers.get("content-length") or headers.get("Content-Length")
-                if not length or int(length) <= 4_000_000:
-                    body = response.body() or b""
-            except Exception:  # noqa: BLE001 - redirects/closed responses have no body
-                body = b""
+            if self._capture is not None:
+                try:
+                    length = headers.get("content-length") or headers.get("Content-Length")
+                    if not length or int(length) <= 4_000_000:
+                        body = response.body() or b""
+                except Exception:  # noqa: BLE001 - redirects/closed responses have no body
+                    body = b""
+                if entry is not None and body:
+                    lowered = content_type.lower()
+                    if any(token in lowered for token in
+                           ("text/", "json", "javascript", "xml")):
+                        entry["body_preview"] = body[:4_000].decode(
+                            "utf-8", errors="replace")
             duration = 0.0
             if pending is not None:
                 duration = (time.monotonic() - pending.get("ts", time.monotonic())) * 1000.0
@@ -580,7 +933,7 @@ class PlaywrightEngine:
                 "method": (pending or {}).get("method")
                 or str(getattr(request, "method", "GET")),
                 "url": url,
-                "status": int(getattr(response, "status", 0) or 0),
+                "status": status,
                 "request_headers": (pending or {}).get("headers") or {},
                 "request_body": (pending or {}).get("body") or b"",
                 "response_headers": headers, "response_body": body,
@@ -595,7 +948,16 @@ class PlaywrightEngine:
             url = str(getattr(request, "url", "") or "")
             if not url.startswith(("http://", "https://")):
                 return
-            pending = self._pending_requests.pop(id(request), None) or {}
+            key = id(request)
+            entry = self._network_by_request.pop(key, None)
+            if entry is not None:
+                entry["failure"] = str(getattr(request, "failure", "") or "failed")[:300]
+                entry["ok"] = False
+                if entry.get("status") is None:
+                    entry["status"] = 0
+                entry["duration_ms"] = (
+                    (time.monotonic() - entry.get("_started", time.monotonic())) * 1000.0)
+            pending = self._pending_requests.pop(key, None) or {}
             duration = (time.monotonic() - pending.get("ts", time.monotonic())) * 1000.0
             self._emit_capture({
                 "method": pending.get("method") or str(getattr(request, "method", "GET")),
@@ -609,19 +971,98 @@ class PlaywrightEngine:
         except Exception:  # noqa: BLE001
             pass
 
-    def _on_dialog(self, dialog) -> None:
-        self._dialog = f"{dialog.type}: {dialog.message}"[:500]
+    def _on_console(self, message) -> None:
         try:
-            dialog.dismiss()
+            location = getattr(message, "location", None) or {}
+            self._console.append({
+                "type": str(getattr(message, "type", "log") or "log")[:40],
+                "text": str(getattr(message, "text", "") or "")[:MAX_LOG_TEXT],
+                "url": str(location.get("url", "") if isinstance(location, dict) else "")[:1_000],
+                "line": int(location.get("lineNumber", 0) or 0)
+                if isinstance(location, dict) else 0,
+                "column": int(location.get("columnNumber", 0) or 0)
+                if isinstance(location, dict) else 0,
+                "ts": time.time(),
+            })
+            while len(self._console) > MAX_CONSOLE_ENTRIES:
+                self._console.popleft()
         except Exception:  # noqa: BLE001
             pass
 
-    # -- guards -----------------------------------------------------------
+    def _on_page_error(self, error) -> None:
+        try:
+            self._page_errors.append({
+                "message": str(error or "")[:MAX_LOG_TEXT],
+                "name": type(error).__name__,
+                "ts": time.time(),
+            })
+            while len(self._page_errors) > MAX_PAGE_ERRORS:
+                self._page_errors.popleft()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_download(self, download) -> None:
+        try:
+            self._downloads.append({
+                "suggested_filename": str(
+                    getattr(download, "suggested_filename", "") or "")[:200],
+                "url": str(getattr(download, "url", "") or "")[:2_000],
+                "ts": time.time(),
+            })
+            while len(self._downloads) > MAX_DOWNLOADS:
+                self._downloads.popleft()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_dialog(self, dialog) -> None:
+        message = f"{dialog.type}: {dialog.message}"[:500]
+        self._dialog = message
+        self._dialogs.append({
+            "type": str(getattr(dialog, "type", "") or "")[:40],
+            "message": str(getattr(dialog, "message", "") or "")[:MAX_LOG_TEXT],
+            "url": self._last_url[:1_000],
+            "ts": time.time(),
+        })
+        while len(self._dialogs) > MAX_DIALOG_HISTORY:
+            self._dialogs.popleft()
+        policy = self._dialog_policy
+        try:
+            if policy.get("accept"):
+                dialog.accept(str(policy.get("prompt_text") or "")[:1_000])
+            else:
+                dialog.dismiss()
+        except Exception:  # noqa: BLE001
+            pass
+
+    # -- guards and request rules -----------------------------------------
     def _route(self, route) -> None:
-        """Guard subrequests while an agent operation explicitly asks for it."""
-        if self._guard is not None and not self._allow_private:
-            url = str(getattr(route.request, "url", "") or "")
-            if url.startswith(("http://", "https://")):
+        """Apply configured mock/block rules, then guard private subrequests."""
+        url = str(getattr(route.request, "url", "") or "")
+        if url.startswith(("http://", "https://")):
+            for rule in list(self._rules):
+                if not _rule_matches(rule, url):
+                    continue
+                try:
+                    if rule.get("kind") == "block":
+                        route.abort()
+                        return
+                    if rule.get("kind") == "mock":
+                        delay = _bounded_int(rule.get("delay_ms"), 0, 0, 2_000)
+                        if delay:
+                            time.sleep(delay / 1_000.0)
+                        headers = dict(rule.get("headers") or {})
+                        content_type = str(rule.get("content_type") or "")
+                        if content_type:
+                            headers.setdefault("Content-Type", content_type)
+                        route.fulfill(
+                            status=_bounded_int(rule.get("status"), 200, 100, 599),
+                            headers=headers,
+                            body=str(rule.get("body") or ""),
+                        )
+                        return
+                except Exception:  # noqa: BLE001 - fall through to normal routing
+                    break
+            if self._guard is not None and not self._allow_private:
                 try:
                     self._guard(url)
                 except Exception:  # noqa: BLE001 - a blocked request is the point
@@ -757,6 +1198,47 @@ class PlaywrightEngine:
                 result["aria"] = str(page.locator("body").aria_snapshot() or "")[:40_000]
             except Exception:  # noqa: BLE001 - older Playwright has no ARIA snapshot
                 pass
+        if any(params.get(flag) for flag in
+               ("include_headings", "include_meta", "include_selection")):
+            try:
+                info = page.evaluate(_PAGE_INFO_SCRIPT) or {}
+            except Exception:  # noqa: BLE001 - a page without a document is still a page
+                info = {}
+            if isinstance(info, dict):
+                if params.get("include_headings"):
+                    result["headings"] = list(info.get("headings") or [])[:50]
+                if params.get("include_meta"):
+                    result["meta"] = dict(info.get("meta") or {})
+                    result["lang"] = str(info.get("lang") or "")
+                if params.get("include_selection"):
+                    result["selection"] = str(info.get("selection") or "")
+                    result["active"] = info.get("active")
+                    result["scroll"] = info.get("scroll") or {}
+                    result["viewport"] = info.get("viewport") or {}
+        if params.get("include_frames"):
+            frames = self.frames_info()
+            result["frames"] = frames.get("frames") or []
+            result["frame_count"] = frames.get("total", len(result["frames"]))
+        if params.get("include_console") or params.get("include_errors"):
+            logs = self.console_log({
+                "limit": _bounded_int(params.get("console_limit"), 50, 1, MAX_CONSOLE_ENTRIES),
+            })
+            if params.get("include_console"):
+                result["console"] = logs.get("messages") or []
+                result["dialogs"] = logs.get("dialogs") or []
+                result["downloads"] = logs.get("downloads") or []
+            if params.get("include_errors"):
+                result["page_errors"] = logs.get("errors") or []
+        if params.get("include_network"):
+            network = self.network_log({
+                "limit": _bounded_int(params.get("network_limit"), 50, 1, MAX_NETWORK_ENTRIES),
+                "url": params.get("network_url"),
+                "method": params.get("network_method"),
+                "status": params.get("network_status"),
+                "type": params.get("network_type"),
+            })
+            result["network"] = network.get("entries") or []
+            result["network_total"] = network.get("total", len(result["network"]))
         if self._dialog:
             result["note"] = f"The page raised a dialog: {self._dialog}"
             self._dialog = ""
@@ -873,13 +1355,43 @@ class PlaywrightEngine:
                 if kind == "wait":
                     page.wait_for_timeout(int(action.get("ms") or 500))
                 elif kind == "wait_for":
-                    page.wait_for_selector(action["selector"], timeout=timeout_ms)
+                    state = str(action.get("state") or "visible")
+                    if state not in {"attached", "detached", "hidden", "visible"}:
+                        state = "visible"
+                    page.wait_for_selector(action["selector"], state=state, timeout=timeout_ms)
+                elif kind == "wait_for_text":
+                    page.get_by_text(
+                        str(action.get("text") or action.get("value") or ""),
+                        exact=bool(action.get("exact")),
+                    ).first.wait_for(state="visible", timeout=timeout_ms)
+                elif kind == "wait_for_url":
+                    page.wait_for_url(str(action.get("pattern") or action.get("url") or ""),
+                                      timeout=timeout_ms)
+                elif kind == "wait_for_load_state":
+                    state = str(action.get("state") or "load")
+                    if state not in {"commit", "domcontentloaded", "load", "networkidle"}:
+                        state = "load"
+                    page.wait_for_load_state(state, timeout=timeout_ms)
+                elif kind == "wait_for_function":
+                    page.wait_for_function(action["expression"], timeout=timeout_ms)
                 elif kind == "click":
                     self._action_target(page, action["selector"], kind, timeout_ms).click(
                         timeout=action_timeout)
+                elif kind == "dblclick":
+                    self._action_target(page, action["selector"], kind, timeout_ms).dblclick(
+                        timeout=action_timeout)
+                elif kind == "rightclick":
+                    self._action_target(page, action["selector"], kind, timeout_ms).click(
+                        button="right", timeout=action_timeout)
                 elif kind == "fill":
                     self._action_target(page, action["selector"], kind, timeout_ms).fill(
                         action.get("value", ""), timeout=action_timeout)
+                elif kind == "clear":
+                    self._action_target(page, action["selector"], kind, timeout_ms).fill(
+                        "", timeout=action_timeout)
+                elif kind == "type":
+                    self._action_target(page, action["selector"], kind, timeout_ms) \
+                        .press_sequentially(action.get("value", ""), timeout=action_timeout)
                 elif kind == "press":
                     if action.get("selector"):
                         self._action_target(
@@ -887,6 +1399,14 @@ class PlaywrightEngine:
                                 action["key"], timeout=action_timeout)
                     else:
                         page.keyboard.press(action["key"])
+                elif kind in {"key_down", "key_up"}:
+                    key = str(action.get("key") or "")
+                    if not key:
+                        raise BadRequestError(f"{kind} needs a key")
+                    if kind == "key_down":
+                        page.keyboard.down(key)
+                    else:
+                        page.keyboard.up(key)
                 elif kind == "select":
                     self._action_target(page, action["selector"], kind, timeout_ms).select_option(
                         action.get("value", ""), timeout=action_timeout)
@@ -902,6 +1422,44 @@ class PlaywrightEngine:
                 elif kind == "blur":
                     self._action_target(page, action["selector"], kind, timeout_ms).blur(
                         timeout=action_timeout)
+                elif kind == "drag":
+                    source = self._action_target(page, action["selector"], kind, timeout_ms)
+                    if action.get("target"):
+                        target = self._action_target(page, action["target"], kind, timeout_ms)
+                        source.drag_to(target, timeout=action_timeout)
+                    else:
+                        box = source.bounding_box(timeout=action_timeout)
+                        if not box:
+                            raise RuntimeError("Drag source has no bounding box")
+                        start_x = box["x"] + box["width"] / 2.0
+                        start_y = box["y"] + box["height"] / 2.0
+                        end_x = float(action.get("to_x", start_x))
+                        end_y = float(action.get("to_y", start_y))
+                        steps = _bounded_int(action.get("steps"), 10, 1, 50)
+                        page.mouse.move(start_x, start_y)
+                        page.mouse.down()
+                        page.mouse.move(end_x, end_y, steps=steps)
+                        page.mouse.up()
+                elif kind in {"mouse_move", "mouse_click", "mouse_down", "mouse_up"}:
+                    width = int(self.viewport["width"])
+                    height = int(self.viewport["height"])
+                    x = _coordinate(action.get("x"), width)
+                    y = _coordinate(action.get("y"), height)
+                    button = str(action.get("button") or "left").lower()
+                    if button not in {"left", "middle", "right"}:
+                        button = "left"
+                    if kind == "mouse_move":
+                        page.mouse.move(x, y)
+                    elif kind == "mouse_click":
+                        page.mouse.click(x, y, button=button,
+                                         click_count=_bounded_int(
+                                             action.get("click_count"), 1, 1, 3))
+                    elif kind == "mouse_down":
+                        page.mouse.move(x, y)
+                        page.mouse.down(button=button)
+                    else:
+                        page.mouse.move(x, y)
+                        page.mouse.up(button=button)
                 elif kind == "scroll":
                     page.mouse.wheel(int(action.get("dx") or 0), int(action.get("dy") or 600))
                 elif kind == "goto":
@@ -916,6 +1474,20 @@ class PlaywrightEngine:
                 elif kind == "upload":
                     self._action_target(page, action["selector"], kind, timeout_ms).set_input_files(
                         action["path"], timeout=action_timeout)
+                elif kind == "download":
+                    path = str(action.get("path") or "").strip()
+                    if not path:
+                        raise BadRequestError("download needs a target path")
+                    target = self._action_target(page, action["selector"], kind, timeout_ms)
+                    with page.expect_download(timeout=timeout_ms) as download_info:
+                        target.click(timeout=action_timeout)
+                    download = download_info.value
+                    download.save_as(path)
+                    outcome.update({
+                        "path": path,
+                        "suggested_filename": str(
+                            getattr(download, "suggested_filename", "") or "")[:200],
+                    })
                 else:
                     raise BadRequestError(f"Unknown browser action {kind!r}")
             except Exception as failure:  # noqa: BLE001 - report the page's own error
@@ -1006,8 +1578,27 @@ class PlaywrightEngine:
         page = self.page
         if page is None:
             raise UnavailableError("The browser window was closed")
+        quality = max(20, min(90, int(quality)))
+        self._screencast_activity = time.monotonic()
+        if (not self._screencast_active or self._screencast_page is not page
+                or self._screencast_quality != quality):
+            self._start_screencast(page, quality)
+        if self._screencast_frame is not None and self._screencast_page is page:
+            # Chromium pushes frames as the page paints; serve the newest one
+            # without a screenshot round-trip on the input worker.
+            return self._screencast_frame, self._frame_state()
+        if self._screencast_active:
+            deadline = time.monotonic() + SCREENCAST_FIRST_FRAME_WAIT
+            while (self._screencast_active and self._screencast_frame is None
+                   and time.monotonic() < deadline):
+                if not self._pump_events():
+                    break
+            if self._screencast_frame is not None and self._screencast_page is page:
+                return self._screencast_frame, self._frame_state()
+        # Fallback for engines without a CDP session (and for a frame that
+        # never arrived): one bounded screenshot instead of an endless wait.
         options = {
-            "type": "jpeg", "quality": max(20, min(90, int(quality))),
+            "type": "jpeg", "quality": quality,
             "caret": "hide", "scale": "css", "timeout": 5_000,
         }
         try:
@@ -1039,7 +1630,15 @@ class PlaywrightEngine:
             x = _coordinate(event.get("x"), width)
             y = _coordinate(event.get("y"), height)
             if kind == "click":
-                page.mouse.click(x, y)
+                count = _bounded_int(event.get("click_count"), 1, 1, 3)
+                if count > 1:
+                    # The panel already sent the first click; this press carries
+                    # clickCount 2 so the page sees a real double-click sequence.
+                    page.mouse.move(x, y)
+                    page.mouse.down(click_count=count)
+                    page.mouse.up(click_count=count)
+                else:
+                    page.mouse.click(x, y)
             elif kind == "dblclick":
                 page.mouse.dblclick(x, y)
             else:
@@ -1091,7 +1690,8 @@ class PlaywrightEngine:
     def dom(self, action: str, selector: str, url: str | None = None, guard=None,
             allow_private: bool = True, value: str = "", attribute: str = "",
             all_matches: bool = False, html_position: str = "beforeend",
-            max_chars: int = 20_000, timeout_ms: int = 15_000) -> dict:
+            max_chars: int = 20_000, timeout_ms: int = 15_000,
+            state: str = "visible") -> dict:
         def run():
             if url:
                 page = self.page
@@ -1104,14 +1704,25 @@ class PlaywrightEngine:
                 raise UnavailableError("The browser window was closed")
             locator = page.locator(selector)
             if action == "wait_for":
-                locator.first.wait_for(state="visible", timeout=timeout_ms)
+                wait_state = state if state in {"attached", "detached", "hidden", "visible"} else "visible"
+                locator.first.wait_for(state=wait_state, timeout=timeout_ms)
                 return self._dom_result(page, action, selector, [], 1, False)
             try:
                 locator.first.wait_for(state="attached", timeout=min(3_000, timeout_ms))
             except Exception:  # noqa: BLE001 - report an empty result below
                 pass
             total = locator.count()
-            reads = {"query", "text", "html", "attribute", "value", "bbox"}
+            reads = {"query", "text", "html", "attribute", "value", "bbox",
+                     "computed", "outer_html", "text_content", "accessible_name",
+                     "role", "visible", "enabled", "checked", "focused"}
+            if action == "count":
+                result = self._dom_result(page, action, selector, [], total, False)
+                result.update({"value": total, "count": total})
+                return result
+            if action == "exists":
+                result = self._dom_result(page, action, selector, [], total, False)
+                result.update({"value": total > 0, "count": total})
+                return result
             if total == 0:
                 if action in reads:
                     return self._dom_result(page, action, selector, [], 0, False)
@@ -1124,8 +1735,9 @@ class PlaywrightEngine:
                 try:
                     if action == "query":
                         item.update(self._dom_read(handle, timeout_ms))
-                    elif action in {"text", "html", "attribute", "value", "bbox"}:
-                        item.update(self._dom_value(handle, action, attribute, timeout_ms))
+                    elif action in reads:
+                        item.update(self._dom_value(handle, action, attribute, timeout_ms,
+                                                    value))
                     else:
                         self._dom_write(handle, action, value, attribute, html_position,
                                         timeout_ms)
@@ -1186,7 +1798,8 @@ class PlaywrightEngine:
                 "attributes": dict(attributes or []), "bbox": box}
 
     @staticmethod
-    def _dom_value(handle, action: str, attribute: str, timeout_ms: int) -> dict:
+    def _dom_value(handle, action: str, attribute: str, timeout_ms: int,
+                   value: str = "") -> dict:
         if action == "text":
             return {"text": str(handle.inner_text(timeout=timeout_ms) or "")[:20_000]}
         if action == "html":
@@ -1196,6 +1809,45 @@ class PlaywrightEngine:
                     "value": handle.get_attribute(attribute, timeout=timeout_ms)}
         if action == "value":
             return {"value": str(handle.input_value(timeout=timeout_ms) or "")[:20_000]}
+        if action == "outer_html":
+            return {"html": str(handle.evaluate("el => el.outerHTML") or "")[:20_000]}
+        if action == "text_content":
+            return {"text": str(handle.evaluate("el => el.textContent || ''") or "")[:20_000]}
+        if action == "role":
+            return {"role": str(handle.evaluate(
+                "el => el.getAttribute('role') || ({a:'link',button:'button',"
+                "input: (el.type === 'checkbox' ? 'checkbox' : el.type === 'radio' ? 'radio' : 'textbox'),"
+                "select:'combobox',textarea:'textbox',img:'img',h1:'heading',h2:'heading',"
+                "h3:'heading',h4:'heading',h5:'heading',h6:'heading',nav:'navigation',"
+                "main:'main',header:'banner',footer:'contentinfo',form:'form',"
+                "table:'table',ul:'list',ol:'list',li:'listitem'}[String(el.tagName || '').toLowerCase()]"
+                " || '') || ''") or "")[:80]}
+        if action == "accessible_name":
+            return {"name": str(handle.evaluate(
+                "el => { const label = el.getAttribute('aria-label'); if (label) return label;"
+                " const by = el.getAttribute('aria-labelledby'); if (by) { const node = document.getElementById(by);"
+                " if (node) return (node.innerText || node.textContent || ''); }"
+                " if (el.labels && el.labels.length) return (el.labels[0].innerText || '');"
+                " return el.getAttribute('alt') || el.getAttribute('title') || el.getAttribute('placeholder')"
+                " || el.innerText || el.textContent || ''; }") or "")[:500]}
+        if action in {"visible", "enabled", "checked", "focused"}:
+            script = {
+                "visible": "el => { const s = getComputedStyle(el); const r = el.getBoundingClientRect();"
+                           " return !!(r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'); }",
+                "enabled": "el => !el.disabled && !(el.closest && el.closest('[inert]'))",
+                "checked": "el => !!el.checked",
+                "focused": "el => el === document.activeElement",
+            }[action]
+            return {"value": bool(handle.evaluate(script))}
+        if action == "computed":
+            wanted = [item.strip() for item in str(value or "").split(",") if item.strip()][:30]
+            return {"styles": handle.evaluate(
+                "(el, wanted) => { const style = getComputedStyle(el);"
+                " const names = wanted.length ? wanted : ['display','visibility','opacity',"
+                "'color','background-color','font-size','font-weight','position','z-index',"
+                "'overflow','pointer-events','cursor','transform','border-radius','width','height'];"
+                " const out = {}; for (const name of names) out[name] = style.getPropertyValue(name);"
+                " return out; }", wanted) or {}}
         return {"bbox": handle.bounding_box(timeout=timeout_ms)}
 
     @staticmethod
@@ -1226,6 +1878,20 @@ class PlaywrightEngine:
             getattr(handle, action)(timeout=timeout_ms)
         elif action == "click":
             handle.click(timeout=timeout_ms)
+        elif action == "dblclick":
+            handle.dblclick(timeout=timeout_ms)
+        elif action == "rightclick":
+            handle.click(button="right", timeout=timeout_ms)
+        elif action == "hover":
+            handle.hover(timeout=timeout_ms)
+        elif action == "press":
+            if not value:
+                raise BadRequestError("press needs a key in value")
+            handle.press(value, timeout=timeout_ms)
+        elif action == "type":
+            handle.press_sequentially(value, timeout=timeout_ms)
+        elif action == "clear":
+            handle.fill("", timeout=timeout_ms)
         elif action == "focus":
             handle.focus(timeout=timeout_ms)
         elif action == "blur":
@@ -1239,7 +1905,7 @@ class PlaywrightEngine:
 
     def evaluate(self, expression: str, url: str | None = None, guard=None,
                  allow_private: bool = True, max_chars: int = 20_000,
-                 timeout_ms: int = 30_000) -> dict:
+                 timeout_ms: int = 30_000, arg=None) -> dict:
         def run():
             if url:
                 page = self.page
@@ -1251,7 +1917,8 @@ class PlaywrightEngine:
             if page is None:
                 raise UnavailableError("The browser window was closed")
             try:
-                value = page.evaluate(expression)
+                value = (page.evaluate(expression, arg) if arg is not None
+                         else page.evaluate(expression))
             except Exception as failure:  # noqa: BLE001 - a page error is actionable
                 raise BadRequestError(f"JavaScript evaluation failed: {failure}") from None
             try:
@@ -1266,12 +1933,182 @@ class PlaywrightEngine:
 
         return self._with_guard(guard, allow_private, run)
 
+    # -- inspection -------------------------------------------------------
+    def network_log(self, params: dict | None = None) -> dict:
+        params = params or {}
+        url_filter = str(params.get("url") or "").strip().lower()[:500]
+        method = str(params.get("method") or "").strip().upper()[:16]
+        kind = str(params.get("resource_type") or params.get("type") or "").strip().lower()[:40]
+        wanted_status = params.get("status")
+        limit = _bounded_int(params.get("limit"), 100, 1, MAX_NETWORK_ENTRIES)
+        entries = []
+        for entry in self._network:
+            if url_filter and url_filter not in str(entry.get("url") or "").lower():
+                continue
+            if method and str(entry.get("method") or "").upper() != method:
+                continue
+            if kind and str(entry.get("resource_type") or "").lower() != kind:
+                continue
+            if not _status_matches(entry.get("status"), wanted_status):
+                continue
+            entries.append(entry)
+        total = len(entries)
+        selected = entries[-limit:]
+        return {"ok": True, "engine": "panel", "shared": True,
+                "entries": [self._public_network(item) for item in selected],
+                "count": len(selected), "total": total,
+                "truncated": total > limit,
+                "url": self._safe_url(), "title": self._safe_title()}
+
+    def console_log(self, params: dict | None = None) -> dict:
+        params = params or {}
+        kind = str(params.get("type") or "").strip().lower()[:40]
+        query = str(params.get("query") or "").strip().lower()[:300]
+        limit = _bounded_int(params.get("limit"), 100, 1, MAX_CONSOLE_ENTRIES)
+        messages = [dict(item) for item in self._console
+                    if (not kind or item.get("type") == kind)
+                    and (not query or query in str(item.get("text") or "").lower())]
+        total = len(messages)
+        messages = messages[-limit:]
+        errors = [dict(item) for item in self._page_errors
+                  if not query or query in str(item.get("message") or "").lower()]
+        errors_total = len(errors)
+        errors = errors[-limit:]
+        dialogs = [dict(item) for item in list(self._dialogs)[-limit:]]
+        downloads = [dict(item) for item in list(self._downloads)[-limit:]]
+        return {"ok": True, "engine": "panel", "shared": True,
+                "messages": messages, "errors": errors,
+                "dialogs": dialogs, "downloads": downloads,
+                "count": len(messages), "total": total,
+                "error_count": len(errors), "errors_total": errors_total,
+                "truncated": total > limit or errors_total > limit,
+                "url": self._safe_url(), "title": self._safe_title()}
+
+    def performance(self) -> dict:
+        page = self.page
+        if page is None:
+            raise UnavailableError("The browser window was closed")
+        metrics: dict[str, float] = {}
+        cdp = self._cdp if (self._cdp is not None
+                            and self._screencast_page is page) else None
+        detach = False
+        if cdp is None and self._context is not None:
+            try:
+                cdp = self._context.new_cdp_session(page)
+                detach = True
+            except Exception:  # noqa: BLE001
+                cdp = None
+        if cdp is not None:
+            try:
+                cdp.send("Performance.enable")
+                payload = cdp.send("Performance.getMetrics") or {}
+                for item in payload.get("metrics") or []:
+                    name = str(item.get("name") or "")
+                    if not name:
+                        continue
+                    try:
+                        metrics[name] = round(float(item.get("value") or 0.0), 3)
+                    except (TypeError, ValueError):
+                        continue
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                if detach:
+                    try:
+                        cdp.detach()
+                    except Exception:  # noqa: BLE001
+                        pass
+        timing = {}
+        try:
+            timing = page.evaluate(
+                "() => { const nav = performance.getEntriesByType('navigation')[0];"
+                " const out = {resources: performance.getEntriesByType('resource').length};"
+                " if (nav) { out.navigation = {domContentLoaded: nav.domContentLoadedEventEnd,"
+                " load: nav.loadEventEnd, responseEnd: nav.responseEnd,"
+                " transferSize: nav.transferSize, encodedBodySize: nav.encodedBodySize,"
+                " decodedBodySize: nav.decodedBodySize}; }"
+                " for (const item of performance.getEntriesByType('paint')) {"
+                " out[item.name] = item.startTime; } return out; }")
+        except Exception:  # noqa: BLE001
+            timing = {}
+        return {"ok": True, "engine": "panel", "shared": True,
+                "metrics": metrics, "timing": timing or {},
+                "url": self._safe_url(), "title": self._safe_title()}
+
+    def frames_info(self) -> dict:
+        page = self.page
+        if page is None:
+            raise UnavailableError("The browser window was closed")
+        frames = []
+        try:
+            all_frames = list(page.frames)
+        except Exception:  # noqa: BLE001
+            all_frames = []
+        index_by_frame = {id(frame): index for index, frame in enumerate(all_frames)}
+        for index, frame in enumerate(all_frames[:MAX_FRAME_COUNT]):
+            parent = getattr(frame, "parent_frame", None)
+            frames.append({
+                "index": index,
+                "url": str(getattr(frame, "url", "") or "")[:2_000],
+                "name": str(getattr(frame, "name", "") or "")[:200],
+                "is_main": frame == getattr(page, "main_frame", None),
+                "parent": index_by_frame.get(id(parent), -1) if parent is not None else -1,
+            })
+        return {"ok": True, "engine": "panel", "shared": True,
+                "frames": frames, "count": len(frames),
+                "total": len(all_frames), "truncated": len(all_frames) > MAX_FRAME_COUNT,
+                "url": self._safe_url(), "title": self._safe_title()}
+
+    def _apply_timezone(self, page) -> None:
+        if self._context is None or page is None:
+            return
+        key = id(page)
+        existing = self._timezone_sessions.pop(key, None)
+        if not self._timezone:
+            if existing is not None:
+                try:
+                    existing.send("Emulation.setTimezoneOverride", {"timezoneId": ""})
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    existing.detach()
+                except Exception:  # noqa: BLE001
+                    pass
+            return
+        cdp = existing
+        if cdp is None:
+            try:
+                cdp = self._context.new_cdp_session(page)
+            except Exception:  # noqa: BLE001
+                return
+        try:
+            # The override is scoped to an attached CDP session on some
+            # Chromium builds, so keep the session until the override changes.
+            cdp.send("Emulation.setTimezoneOverride", {"timezoneId": self._timezone})
+            self._timezone_sessions[key] = cdp
+        except Exception:  # noqa: BLE001
+            try:
+                cdp.detach()
+            except Exception:  # noqa: BLE001
+                pass
+
+    @staticmethod
+    def _rule_view(rule: dict) -> dict:
+        body = str(rule.get("body") or "")
+        view = {key: value for key, value in rule.items() if key != "body"}
+        view["body_length"] = len(body)
+        view["body_preview"] = body[:500]
+        return view
+
     def context_action(self, action: str, index: int = 0, url: str | None = None,
                        width: int | None = None, height: int | None = None,
                        headers: dict | None = None, offline: bool | None = None,
                        color_scheme: str | None = None,
                        reduced_motion: str | None = None, guard=None,
-                       allow_private: bool = True, timeout_ms: int = 30_000) -> dict:
+                       allow_private: bool = True, timeout_ms: int = 30_000,
+                       params: dict | None = None) -> dict:
+        params = params or {}
+
         def run():
             context = self._context
             if context is None:
@@ -1283,13 +2120,16 @@ class PlaywrightEngine:
                 if len(pages) >= MAX_PAGES:
                     raise BadRequestError(f"At most {MAX_PAGES} tabs are allowed")
                 page = context.new_page()
+                self._stop_screencast()
                 self._page = page
                 self._watch_page(page)
+                self._apply_timezone(page)
                 if url:
                     page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
                     self._settle(page, timeout_ms)
                 return self._context_result()
             if action == "switch":
+                self._stop_screencast()
                 self._page = self._select_page(index)
                 try:
                     self._page.bring_to_front()
@@ -1299,17 +2139,21 @@ class PlaywrightEngine:
             if action == "close":
                 target = self._select_page(index)
                 was_active = target is self.page
+                if was_active:
+                    self._stop_screencast()
                 target.close()
                 remaining = self._pages()
                 if not remaining:
                     self._page = context.new_page()
                     self._watch_page(self._page)
+                    self._apply_timezone(self._page)
                 elif was_active:
                     self._page = remaining[-1]
                 return self._context_result()
             if action == "viewport":
                 self.viewport = {"width": int(width or self.viewport["width"]),
                                  "height": int(height or self.viewport["height"])}
+                self._stop_screencast()
                 for page in pages:
                     page.set_viewport_size(self.viewport)
                 return self._context_result()
@@ -1322,10 +2166,135 @@ class PlaywrightEngine:
                 context.set_offline(self._offline)
                 return self._context_result()
             if action == "media":
-                for page in pages:
-                    page.emulate_media(color_scheme=color_scheme,
-                                       reduced_motion=reduced_motion)
+                options = {}
+                for key, value in (("color_scheme", params.get("color_scheme", color_scheme)),
+                                   ("reduced_motion", params.get("reduced_motion", reduced_motion)),
+                                   ("forced_colors", params.get("forced_colors")),
+                                   ("contrast", params.get("contrast")),
+                                   ("media", params.get("media"))):
+                    if value not in (None, ""):
+                        options[key] = value
+                if options:
+                    for page in pages:
+                        page.emulate_media(**options)
                 return self._context_result()
+            if action == "geolocation":
+                latitude = params.get("latitude")
+                longitude = params.get("longitude")
+                if latitude is None or longitude is None:
+                    context.set_geolocation(None)
+                    self._geolocation = None
+                else:
+                    self._geolocation = {
+                        "latitude": max(-90.0, min(90.0, float(latitude))),
+                        "longitude": max(-180.0, min(180.0, float(longitude))),
+                        "accuracy": max(0.0, min(100_000.0,
+                                              float(params.get("accuracy") or 0.0))),
+                    }
+                    context.set_geolocation(self._geolocation)
+                return self._context_result()
+            if action == "permissions":
+                raw = params.get("permissions", params.get("permission"))
+                items = raw if isinstance(raw, list) else ([raw] if raw else [])
+                permissions = []
+                for item in items[:20]:
+                    name = str(item or "").strip()
+                    if name not in BROWSER_PERMISSIONS:
+                        raise BadRequestError(
+                            f"Unknown browser permission {name!r}; use one of "
+                            + ", ".join(sorted(BROWSER_PERMISSIONS)))
+                    permissions.append(name)
+                origin = str(params.get("origin") or "").strip()[:500]
+                if permissions:
+                    context.grant_permissions(permissions, origin=origin or None)
+                    self._permissions = permissions
+                    self._permission_origin = origin
+                else:
+                    context.clear_permissions()
+                    self._permissions = []
+                    self._permission_origin = ""
+                return self._context_result()
+            if action == "timezone":
+                timezone = str(params.get("timezone") or "").strip()[:64]
+                if timezone and not re.fullmatch(r"[A-Za-z0-9_+./-]+", timezone):
+                    raise BadRequestError("timezone must be an IANA name such as Europe/London")
+                self._timezone = timezone
+                for page in pages:
+                    self._apply_timezone(page)
+                return self._context_result()
+            if action == "route":
+                kind = str(params.get("kind") or "block").strip().lower()
+                if kind not in {"block", "mock"}:
+                    raise BadRequestError("route kind must be block or mock")
+                pattern = str(params.get("pattern") or params.get("url") or "").strip()[:500]
+                if not pattern:
+                    raise BadRequestError("route needs a pattern or url")
+                if len(self._rules) >= MAX_ROUTE_RULES:
+                    self._rules.pop(0)
+                self._rule_seq += 1
+                rule = {
+                    "id": self._rule_seq, "kind": kind, "pattern": pattern,
+                    "status": _bounded_int(params.get("status"), 200, 100, 599),
+                    "headers": _clean_headers(params.get("headers")),
+                    "content_type": str(params.get("content_type") or "")[:200],
+                    "body": str(params.get("body") or "")[:MAX_RULE_BODY],
+                    "delay_ms": _bounded_int(params.get("delay_ms"), 0, 0, 2_000),
+                }
+                self._rules.append(rule)
+                result = self._context_result()
+                result.update({"rule": self._rule_view(rule), "rules": len(self._rules)})
+                return result
+            if action == "routes":
+                result = self._context_result()
+                result.update({"rules": [self._rule_view(item) for item in self._rules],
+                               "rule_count": len(self._rules)})
+                return result
+            if action == "unroute":
+                rule_id = params.get("id")
+                pattern = str(params.get("pattern") or "").strip()
+                clear = bool(params.get("all")) or (rule_id in (None, "") and not pattern)
+                before = len(self._rules)
+                if clear:
+                    self._rules.clear()
+                else:
+                    kept = []
+                    for rule in self._rules:
+                        match_id = rule_id not in (None, "") and str(rule.get("id")) == str(rule_id)
+                        match_pattern = pattern and rule.get("pattern") == pattern
+                        if not (match_id or match_pattern):
+                            kept.append(rule)
+                    self._rules = kept
+                result = self._context_result()
+                result.update({"removed": before - len(self._rules),
+                               "rule_count": len(self._rules)})
+                return result
+            if action == "dialog":
+                self._dialog_policy = {
+                    "accept": bool(params.get("accept")),
+                    "prompt_text": str(params.get("prompt_text") or "")[:1_000],
+                }
+                result = self._context_result()
+                result.update({"dialog_policy": dict(self._dialog_policy)})
+                return result
+            if action == "clear_logs":
+                cleared = {"network": len(self._network), "console": len(self._console),
+                           "errors": len(self._page_errors), "dialogs": len(self._dialogs)}
+                self._network.clear()
+                self._network_by_request.clear()
+                self._console.clear()
+                self._page_errors.clear()
+                self._dialogs.clear()
+                result = self._context_result()
+                result.update({"cleared": cleared})
+                return result
+            if action == "network":
+                return self.network_log(params)
+            if action == "console":
+                return self.console_log(params)
+            if action == "performance":
+                return self.performance()
+            if action == "frames":
+                return self.frames_info()
             raise BadRequestError(f"Unknown context action {action!r}")
 
         return self._with_guard(guard, allow_private, run)
@@ -1358,7 +2327,15 @@ class PlaywrightEngine:
                             "header_names": list(self._header_names),
                             "user_agent": str(probe.get("user_agent") or ""),
                             "locale": str(probe.get("locale") or ""),
-                            "timezone": str(probe.get("timezone") or "")},
+                            "timezone": str(probe.get("timezone") or ""),
+                            "timezone_override": self._timezone,
+                            "permissions": list(self._permissions),
+                            "permission_origin": self._permission_origin,
+                            "dialog_policy": dict(self._dialog_policy),
+                            "route_count": len(self._rules),
+                            "network_entries": len(self._network),
+                            "console_messages": len(self._console),
+                            "page_errors": len(self._page_errors)},
                 "pages": summaries, "active": active,
                 "viewport": dict(self.viewport),
                 "url": self._safe_url(), "title": self._safe_title()}
@@ -2012,10 +2989,34 @@ class BrowserService:
             raise UnavailableError(f"The browser operation failed: {error}") from error
         return box.value
 
+    def _next_command(self, engine):
+        """Wait for the next queued command, pumping pushed frames while idle."""
+        pumpable = False
+        if engine is not None:
+            needs_pump = getattr(engine, "needs_pump", None)
+            if callable(needs_pump):
+                try:
+                    pumpable = bool(needs_pump())
+                except Exception:  # noqa: BLE001 - a broken pump must not block commands
+                    pumpable = False
+        if not pumpable:
+            return self._queue.get()
+        try:
+            return self._queue.get(timeout=SCREENCAST_POLL_SECONDS)
+        except queue.Empty:
+            try:
+                engine.pump()
+            except Exception:  # noqa: BLE001 - a failed pump must not stop the worker
+                pass
+            return None
+
     def _loop(self) -> None:
         engine = None
         while True:
-            _priority, _order, name, kwargs, box = self._queue.get()
+            item = self._next_command(engine)
+            if item is None:
+                continue
+            _priority, _order, name, kwargs, box = item
             if name == "shutdown":
                 if engine is not None:
                     try:
@@ -2126,8 +3127,8 @@ class BrowserService:
             self._state["last_command_at"] = time.time()
             self._state["last_error"] = ""
             if name in {"navigate", "back", "forward", "reload", "act", "fetch", "shot",
-                        "dom", "evaluate", "context_action", "session_action"}:
-                self._frame_at = 0.0  # the next frame must show the new page
+                        "dom", "evaluate", "context_action", "session_action", "input"}:
+                self._frame_at = 0.0  # the next frame must show the new page or click
 
     # -- navigation used by the panel ------------------------------------
     def navigate(self, url: str, timeout_ms: int = 30_000) -> dict:
@@ -2258,6 +3259,11 @@ class BrowserService:
                 "html_position must be beforebegin, afterbegin, beforeend or afterend")
         max_chars = _bounded_int(params.get("max_chars"), 20_000, 500, MAX_EVAL_CHARS)
         timeout_ms = _bounded_int(params.get("timeout"), 30, 5, 120) * 1_000
+        state = str(params.get("state") or "visible").strip().lower()
+        if state not in {"attached", "detached", "hidden", "visible"}:
+            state = "visible"
+        if action == "press" and not str(params.get("value") or "").strip():
+            raise BadRequestError("press needs a key in value")
         self.ensure_started()
         return dict(self._submit(
             "dom", timeout=timeout_ms / 1000 + 20.0, action=action, selector=selector,
@@ -2265,7 +3271,7 @@ class BrowserService:
             value=_clean_text(params.get("value"), 20_000),
             attribute=str(params.get("attribute") or "")[:200],
             all_matches=flag(params, "all"), html_position=position,
-            max_chars=max_chars, timeout_ms=timeout_ms,
+            max_chars=max_chars, timeout_ms=timeout_ms, state=state,
         ))
 
     def evaluate(self, params: dict, guard=None, allow_private: bool = True) -> dict:
@@ -2278,11 +3284,14 @@ class BrowserService:
         url = _optional_url(params.get("url"))
         max_chars = _bounded_int(params.get("max_chars"), 20_000, 500, MAX_EVAL_CHARS)
         timeout_ms = _bounded_int(params.get("timeout"), 30, 5, 120) * 1_000
+        extra = {}
+        if "arg" in params:
+            extra["arg"] = params.get("arg")
         self.ensure_started()
         return dict(self._submit(
             "evaluate", timeout=timeout_ms / 1000 + 20.0, expression=expression,
             url=url, guard=guard, allow_private=allow_private, max_chars=max_chars,
-            timeout_ms=timeout_ms,
+            timeout_ms=timeout_ms, **extra,
         ))
 
     def context(self, params: dict, guard=None, allow_private: bool = True) -> dict:
@@ -2304,13 +3313,92 @@ class BrowserService:
         if reduced_motion not in {"no-preference", "reduce"}:
             raise BadRequestError("reduced_motion must be no-preference or reduce")
         timeout_ms = _bounded_int(params.get("timeout"), 30, 5, 120) * 1_000
+        extra: dict = {}
+        if action == "geolocation":
+            latitude = params.get("latitude")
+            longitude = params.get("longitude")
+            if latitude is not None or longitude is not None:
+                if latitude is None or longitude is None:
+                    raise BadRequestError("geolocation needs both latitude and longitude")
+                try:
+                    lat = max(-90.0, min(90.0, float(latitude)))
+                    lon = max(-180.0, min(180.0, float(longitude)))
+                    accuracy = max(0.0, min(100_000.0, float(params.get("accuracy") or 0.0)))
+                except (TypeError, ValueError):
+                    raise BadRequestError(
+                        "latitude, longitude and accuracy must be numbers") from None
+                extra = {"latitude": lat, "longitude": lon, "accuracy": accuracy}
+        elif action == "permissions":
+            raw = params.get("permissions", params.get("permission"))
+            items = raw if isinstance(raw, list) else ([raw] if raw else [])
+            names = []
+            for item in items[:20]:
+                name = str(item or "").strip()
+                if name not in BROWSER_PERMISSIONS:
+                    raise BadRequestError(
+                        f"Unknown browser permission {name!r}; use one of "
+                        + ", ".join(sorted(BROWSER_PERMISSIONS)))
+                names.append(name)
+            extra = {"permissions": names,
+                     "origin": str(params.get("origin") or "").strip()[:500]}
+        elif action == "timezone":
+            timezone = str(params.get("timezone") or "").strip()[:64]
+            if timezone and not re.fullmatch(r"[A-Za-z0-9_+./-]+", timezone):
+                raise BadRequestError("timezone must be an IANA name such as Europe/London")
+            extra = {"timezone": timezone}
+        elif action == "route":
+            kind = str(params.get("kind") or "block").strip().lower()
+            if kind not in {"block", "mock"}:
+                raise BadRequestError("route kind must be block or mock")
+            pattern = str(params.get("pattern") or params.get("url") or "").strip()[:500]
+            if not pattern:
+                raise BadRequestError("route needs a pattern or url")
+            extra = {
+                "kind": kind, "pattern": pattern,
+                "status": _bounded_int(params.get("status"), 200, 100, 599),
+                "headers": _clean_headers(params.get("headers")),
+                "content_type": str(params.get("content_type") or "")[:200],
+                "body": str(params.get("body") or "")[:MAX_RULE_BODY],
+                "delay_ms": _bounded_int(params.get("delay_ms"), 0, 0, 2_000),
+            }
+        elif action == "unroute":
+            extra = {"id": params.get("id"),
+                     "pattern": str(params.get("pattern") or "").strip()[:500],
+                     "all": flag(params, "all")}
+        elif action == "dialog":
+            extra = {"accept": flag(params, "accept"),
+                     "prompt_text": str(params.get("prompt_text") or "")[:1_000]}
+        elif action in {"network", "console"}:
+            extra = {
+                "url": str(params.get("url") or "")[:500],
+                "method": str(params.get("method") or "")[:16],
+                "type": str(params.get("type") or params.get("resource_type") or "")[:40],
+                "status": params.get("status"),
+                "query": str(params.get("query") or "")[:300],
+                "limit": _bounded_int(params.get("limit"), 100, 1,
+                                      MAX_NETWORK_ENTRIES if action == "network"
+                                      else MAX_CONSOLE_ENTRIES),
+            }
+        elif action == "media":
+            forced = str(params.get("forced_colors") or "").strip()
+            if forced and forced not in {"active", "none"}:
+                raise BadRequestError("forced_colors must be active or none")
+            contrast = str(params.get("contrast") or "").strip()
+            if contrast and contrast not in {"more", "no-preference"}:
+                raise BadRequestError("contrast must be more or no-preference")
+            media_type = str(params.get("media") or "").strip()
+            if media_type and media_type not in {"screen", "print"}:
+                raise BadRequestError("media must be screen or print")
+            extra = {key: value for key, value in
+                     (("forced_colors", forced), ("contrast", contrast),
+                      ("media", media_type)) if value}
         self.ensure_started()
         return dict(self._submit(
             "context_action", timeout=timeout_ms / 1000 + 20.0, action=action,
             index=index, url=url, width=width, height=height, headers=headers,
             offline=flag(params, "offline"), color_scheme=color_scheme,
             reduced_motion=reduced_motion, guard=guard,
-            allow_private=allow_private, timeout_ms=timeout_ms,
+            allow_private=allow_private, timeout_ms=timeout_ms, params=extra,
         ))
 
     def session(self, params: dict, guard=None, allow_private: bool = True) -> dict:

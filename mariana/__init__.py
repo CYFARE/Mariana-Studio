@@ -8,7 +8,7 @@ modules load.
 
 from __future__ import annotations
 
-__version__ = "2.4.3"
+__version__ = "2.4.4"
 __all__ = [
     "Config",
     "MarianaLM",

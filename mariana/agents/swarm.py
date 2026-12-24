@@ -193,6 +193,19 @@ CACHEABLE_TOOLS = frozenset({
     "http.fetch", "news.headlines", "browser.fetch", "text.diff", "json.query",
     "json.validate", "code.symbols", "archive.list",
 })
+# A single-file read depends only on that file; a directory listing depends on
+# the entries under that directory.  Their cache keys carry a per-path revision
+# so a write to one file keeps every other file's cached read alive.
+FILE_SCOPED_CACHE_TOOLS = frozenset({
+    "file.read", "file.inspect", "code.outline", "csv.read",
+})
+DIR_SCOPED_CACHE_TOOLS = frozenset({"file.list"})
+# Tools whose write targets are known exact files, so cache invalidation can
+# be exact.  Directory moves/copies, archives and shell commands stay
+# conservative and clear the caches that could depend on any path.
+PATH_SCOPED_WRITE_TOOLS = frozenset({
+    "file.write", "file.edit", "file.patch", "csv.write",
+})
 NETWORK_TOOLS = frozenset({"web.search", "http.fetch", "news.headlines", "browser.fetch"})
 TOOL_CACHE_TTL = 120.0
 TOOL_CACHE_NETWORK_TTL = 30.0
@@ -2072,6 +2085,13 @@ class SwarmCoordinator:
         self._compression = {"raw_chars": 0, "compact_chars": 0, "episodes": 0}
         self._compression_lock = threading.Lock()
         self._workspace_revision = 0
+        # Per-path revisions let one file's write invalidate that file's cached
+        # reads without discarding every other file's cached reads.  The epoch
+        # rises when a write's targets are unknown (a shell command) and makes
+        # every previous per-path key unreachable.
+        self._cache_epoch = 0
+        self._path_revisions: dict[str, int] = {}
+        self._dir_revisions: dict[str, int] = {}
         # Mission ledger: intents and facts with lineage, searchable worker
         # traces, and one dependency-aware todolist shared across rounds.
         self._graph = SwarmGraph(
@@ -2521,15 +2541,17 @@ class SwarmCoordinator:
                     separators=(",", ":"))
                 signature = self._tool_signature("file.read", arguments_json)
                 digest = hashlib.sha256(signature.encode("utf-8")).hexdigest()
+                scope = self._tool_scope("file.read", "file.read", arguments)
                 cache_key = self._tool_cache_key(
-                    "file.read", "file.read", digest, revision)
+                    "file.read", "file.read", digest,
+                    self._scope_revision(scope), scope=scope)
                 self._store_tool_cache(cache_key, encoded, elapsed, TOOL_CACHE_TTL)
                 if (before_hot and self._hot_scope
                         and self._hot_signature("file.read", "file.read",
                                                 arguments) == before_hot):
                     hot_key = TOOL_HOT_CACHE.key(
                         self._hot_scope, "file.read", before_hot, arguments,
-                        digest=digest)
+                        digest=digest, path=self._hot_cache_path(arguments))
                     TOOL_HOT_CACHE.put(hot_key, encoded, elapsed=elapsed,
                                        ttl=TOOL_CACHE_TTL)
             if self.shared_memory:
@@ -5315,6 +5337,28 @@ class SwarmCoordinator:
             return ""
         return file_signature(candidate)
 
+    def _hot_cache_path(self, arguments) -> str:
+        """The workspace-relative path a hot-cache key is scoped to."""
+        if not isinstance(arguments, dict):
+            return ""
+        raw = arguments.get("path") or arguments.get("file")
+        if not isinstance(raw, str) or not raw.strip():
+            return ""
+        text = raw.strip().strip("`'\"").replace("\\", "/")
+        if self.workspace is None:
+            normalized = _relative_target(text)
+            return "" if normalized == "../" else normalized
+        candidate = Path(text).expanduser()
+        if not candidate.is_absolute():
+            candidate = self.workspace / candidate
+        try:
+            resolved = candidate.resolve(strict=False)
+            relative = resolved.relative_to(self.workspace).as_posix()
+        except (OSError, ValueError):
+            normalized = _relative_target(text)
+            return "" if normalized == "../" else normalized
+        return "" if relative in {"", "."} else relative
+
     @staticmethod
     def _tool_signature(tool_id: str, arguments_json: str) -> str:
         return ('{"input":' + arguments_json + ',"tool":'
@@ -5324,12 +5368,86 @@ class SwarmCoordinator:
     def _is_network_tool(tool_id: str, tool_type: str) -> bool:
         return tool_id in NETWORK_TOOLS or tool_type in NETWORK_TOOLS
 
+    def _tool_scope(self, tool_id: str, tool_type: str, arguments) -> tuple[str, str]:
+        """The narrowest cache scope a read tool depends on, else ``("", "")``."""
+        args = arguments if isinstance(arguments, dict) else {}
+        if tool_id in FILE_SCOPED_CACHE_TOOLS or tool_type in FILE_SCOPED_CACHE_TOOLS:
+            raw = args.get("path")
+            if not raw:
+                raw = args.get("file")
+            path = _relative_target(raw)
+            if path and path != "../":
+                return "file", path
+            return "", ""
+        if tool_id in DIR_SCOPED_CACHE_TOOLS or tool_type in DIR_SCOPED_CACHE_TOOLS:
+            raw = args.get("path") or "."
+            path = _relative_target(raw)
+            if path == "../":
+                return "", ""
+            return "dir", path
+        return "", ""
+
+    def _scope_revision(self, scope) -> str:
+        """A token for the current revision of one cache scope."""
+        if scope:
+            kind, path = scope
+            if kind == "file":
+                return f"p{self._cache_epoch}:{self._path_revisions.get(path, 0)}"
+            if kind == "dir":
+                return f"d{self._cache_epoch}:{self._dir_revisions.get(path, 0)}"
+        return f"g{self._cache_epoch}:{self._workspace_revision}"
+
     def _tool_cache_key(self, tool_id: str, tool_type: str, digest: str,
-                        revision: int | None = None) -> str:
+                        revision=None, scope=None) -> str:
         if self._is_network_tool(tool_id, tool_type):
             return f"net:{digest}"
-        current = self._workspace_revision if revision is None else revision
-        return f"ws{current}:{digest}"
+        if scope:
+            kind, path = scope
+            token = (self._scope_revision(scope) if revision is None
+                     else str(revision))
+            if kind == "file":
+                return f"wsf\x1f{path}\x1f{token}\x1f{digest}"
+            if kind == "dir":
+                return f"wsd\x1f{path}\x1f{token}\x1f{digest}"
+        if revision is None:
+            token = f"g{self._cache_epoch}:{self._workspace_revision}"
+        else:
+            token = f"g{self._cache_epoch}:{revision}"
+        return f"ws{token}:{digest}"
+
+    @staticmethod
+    def _ancestor_directories(path: str) -> set[str]:
+        """A relative path and every directory above it (including the root)."""
+        directories = {"", path}
+        current = ""
+        parts = [part for part in str(path).split("/") if part]
+        for part in parts[:-1]:
+            current = f"{current}/{part}" if current else part
+            directories.add(current)
+        return directories
+
+    def _write_cache_paths(self, tool_id: str, tool_type: str, arguments,
+                           observation) -> list[str] | None:
+        """Exact files a write changed, or ``None`` when the target is unknown."""
+        kind = tool_type if tool_type else tool_id
+        if (tool_id not in PATH_SCOPED_WRITE_TOOLS
+                and tool_type not in PATH_SCOPED_WRITE_TOOLS):
+            return None
+        targets = list(tool_write_targets(kind, arguments or {}))
+        if isinstance(observation, dict):
+            extra = observation.get("changed_files")
+            if isinstance(extra, list):
+                targets.extend(str(item) for item in extra if isinstance(item, str))
+        normalized: list[str] = []
+        for value in targets:
+            path = _relative_target(value)
+            if not path or path == "../":
+                return None
+            if path not in normalized:
+                normalized.append(path)
+        if not normalized:
+            return None
+        return normalized
 
     def _store_tool_cache(self, key: str, encoded: str, elapsed: float,
                           ttl: float) -> None:
@@ -5385,12 +5503,12 @@ class SwarmCoordinator:
         return None
 
     def _tool_cache_finish(self, key: str, event: threading.Event, *, encoded: str | None,
-                           elapsed: float, ok: bool, tool_id: str, revision: int,
-                           tool_type: str = "") -> None:
+                           elapsed: float, ok: bool, tool_id: str, revision: str,
+                           tool_type: str = "", scope=None) -> None:
         network = self._is_network_tool(tool_id, tool_type or self._tool_type(tool_id))
         store = bool(ok and encoded is not None and len(encoded) <= TOOL_CACHE_MAX_RESULT)
-        if store and not network and revision != self._workspace_revision:
-            store = False  # a write landed while this read was in flight
+        if store and not network and revision != self._scope_revision(scope):
+            store = False  # a write landed in this scope while the read was in flight
         try:
             if store:
                 ttl = TOOL_CACHE_NETWORK_TTL if network else TOOL_CACHE_TTL
@@ -5400,16 +5518,68 @@ class SwarmCoordinator:
                 self._tool_inflight.pop(key, None)
             event.set()
 
-    def _invalidate_tool_cache(self) -> None:
-        """A successful write makes every cached read potentially stale."""
+    def _invalidate_tool_cache(self, paths: list[str] | None = None) -> None:
+        """Invalidate cached reads affected by a write.
+
+        With exact written ``paths`` the cache keeps single-file results for
+        every other file and only drops workspace-wide results (search, tree,
+        git, ...), listings of ancestor directories, and entries for the files
+        that changed.  ``None`` means the targets are unknown (a shell command
+        or an archive extraction), so everything is dropped.
+        """
+        unknown = paths is None
+        normalized: list[str] = []
+        if paths is not None:
+            for value in paths:
+                path = _relative_target(value)
+                if not path or path == "../":
+                    unknown = True
+                    break
+                if path not in normalized:
+                    normalized.append(path)
+        hot_paths: list[str] = []
         with self._tool_cache_lock:
             self._workspace_revision += 1
-            self._tool_cache.clear()
-            self._tool_cache_chars = 0
+            if unknown:
+                self._cache_epoch += 1
+                self._path_revisions.clear()
+                self._dir_revisions.clear()
+                self._tool_cache.clear()
+                self._tool_cache_chars = 0
+            else:
+                prefixes = ["wsg"]
+                for path in normalized:
+                    self._path_revisions[path] = self._path_revisions.get(path, 0) + 1
+                    prefixes.append(f"wsf\x1f{path}\x1f")
+                    hot_paths.append(path)
+                    for directory in self._ancestor_directories(path):
+                        self._dir_revisions[directory] = \
+                            self._dir_revisions.get(directory, 0) + 1
+                        prefixes.append(f"wsd\x1f{directory}\x1f")
+                doomed = [key for key in self._tool_cache
+                          if any(key.startswith(prefix) for prefix in prefixes)]
+                for key in doomed:
+                    dropped = self._tool_cache.pop(key, None)
+                    if dropped is not None:
+                        self._tool_cache_chars -= len(dropped[2])
+                if (len(self._path_revisions) > 4096
+                        or len(self._dir_revisions) > 4096):
+                    # Keep the revision maps bounded: fall back to a full drop.
+                    self._cache_epoch += 1
+                    self._path_revisions.clear()
+                    self._dir_revisions.clear()
+                    self._tool_cache.clear()
+                    self._tool_cache_chars = 0
         if self._hot_scope:
-            # Cross-run entries are scoped to the workspace; a write there can
-            # invalidate a sibling file's entry too, which is safe and cheap.
-            TOOL_HOT_CACHE.invalidate(self._hot_scope + "\x1f")
+            if unknown:
+                TOOL_HOT_CACHE.invalidate(self._hot_scope + "\x1f")
+            else:
+                prefixes: set[str] = set()
+                for path in hot_paths:
+                    for directory in self._ancestor_directories(path):
+                        prefixes.add(self._hot_scope + "\x1f" + directory + "\x1f")
+                for prefix in prefixes:
+                    TOOL_HOT_CACHE.invalidate(prefix)
 
     def _path_lock(self, path: str) -> threading.Lock:
         with self._path_locks_guard:
@@ -5671,19 +5841,23 @@ class SwarmCoordinator:
                          if self._hot_scope else "")
         digest = (hashlib.sha256(signature.encode("utf-8")).hexdigest()
                   if (cacheable or hot_signature) else "")
-        cache_key = (self._tool_cache_key(tool_id, tool_type, digest)
+        scope = (self._tool_scope(tool_id, tool_type, arguments)
+                 if cacheable else ("", ""))
+        cache_key = (self._tool_cache_key(tool_id, tool_type, digest, scope=scope)
                      if cacheable else "")
         hot_key = (TOOL_HOT_CACHE.key(self._hot_scope, tool_type or tool_id,
-                                      hot_signature, arguments, digest=digest)
+                                      hot_signature, arguments, digest=digest,
+                                      path=self._hot_cache_path(arguments))
                    if hot_signature else "")
         hot_entry = TOOL_HOT_CACHE.get(hot_key) if hot_key else None
         cached = None
         cache_event = None
         cache_leader = False
-        cache_revision = self._workspace_revision
+        cache_revision = self._scope_revision(scope)
         # One anchor extraction feeds the evidence index and the context bank;
         # the same multi-kilobyte observation used to be scanned twice.
         evidence_anchors: list[str] = []
+        anchors_ready = False
         if hot_entry is not None:
             encoded_hot, elapsed_hot = hot_entry
             cached = (time.monotonic() + 1.0, True, encoded_hot, elapsed_hot)
@@ -5691,6 +5865,7 @@ class SwarmCoordinator:
                 self._hot_stats["hits"] += 1
                 self._hot_stats["saved_seconds"] += float(elapsed_hot)
             evidence_anchors = extract_anchors(encoded_hot, limit=16)
+            anchors_ready = True
             self._remember_evidence(anchors=evidence_anchors[:10])
         elif cache_key:
             while cached is None and not cache_leader:
@@ -5703,6 +5878,7 @@ class SwarmCoordinator:
                 self._tool_cache_finish(
                     cache_key, cache_event, encoded=None, elapsed=0.0, ok=False,
                     tool_id=tool_id, revision=cache_revision, tool_type=tool_type,
+                    scope=scope,
                 )
                 cache_leader = False
             return budget_message
@@ -5790,11 +5966,13 @@ class SwarmCoordinator:
                 except (TypeError, ValueError):
                     encoded = json.dumps(str(observation), ensure_ascii=False)
                 evidence_anchors = extract_anchors(encoded, limit=16)
+                anchors_ready = True
                 self._remember_evidence(anchors=evidence_anchors[:10])
                 if ok and (tool_id in WRITE_TOOLS or tool_type in WRITE_TOOLS
                            or tool_id in WRITE_ABILITY_TYPES
                            or tool_type in WRITE_ABILITY_TYPES):
-                    self._invalidate_tool_cache()
+                    self._invalidate_tool_cache(self._write_cache_paths(
+                        tool_id, tool_type, arguments, observation))
                     if (tool_id in SOURCE_WRITE_TOOLS
                             or tool_type in SOURCE_WRITE_TOOLS):
                         self._verification_pending = True
@@ -5804,6 +5982,7 @@ class SwarmCoordinator:
                         cache_key, cache_event, encoded=encoded,
                         elapsed=time.monotonic() - started, ok=ok,
                         tool_id=tool_id, revision=cache_revision, tool_type=tool_type,
+                        scope=scope,
                     )
             if (ok and hot_key and encoded is not None
                     and self._hot_signature(tool_id, tool_type, arguments) == hot_signature):
@@ -5818,7 +5997,7 @@ class SwarmCoordinator:
         preview_cap = max(self.limits.max_observation_chars,
                           min(self._context_pool.used(member.id),
                               self.limits.max_context_item_chars))
-        if not evidence_anchors and encoded:
+        if not anchors_ready and encoded:
             evidence_anchors = extract_anchors(encoded, limit=16)
         handle = ""
         if self._context_enabled and len(encoded) > preview_cap:

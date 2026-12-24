@@ -254,6 +254,587 @@ def test_diagnostics_reuses_unmodified_file_results(tmp_path, monkeypatch):
     assert calls["count"] == 2 and changed["files_checked"] == 1
 
 
+def test_diagnose_text_reuses_its_parse_for_pyflakes(tmp_path):
+    from mariana.agents import tools as tools_module
+
+    source = (
+        "from __future__ import annotations\n"
+        "import os\n"
+        "type Alias[T] = list[T]\n"
+        "def f(a: int, b: 'Missing') -> 'AlsoMissing':\n"
+        "    return a\n"
+        "class Box[T]:\n"
+        "    def get(self) -> T:\n"
+        "        return self.value\n"
+        "def pick[T: Bounded](x: T) -> T:\n"
+        "    return x\n"
+        "handle = lambda x, y=1: x + z\n"
+    )
+    direct = tools_module._pyflakes_issues(source, "sample.py")
+    diagnosed = tools_module._diagnose_text(source, "sample.py", ".py")
+    assert diagnosed == direct
+    messages = "\n".join(issue["message"] for issue in diagnosed)
+    assert "'os' imported but unused" in messages
+    assert "undefined name 'Missing'" in messages
+    assert "undefined name 'Bounded'" in messages
+    assert "undefined name 'z'" in messages
+
+    broken = "def broken(:\n    pass\n"
+    assert (tools_module._diagnose_text(broken, "bad.py", ".py")
+            == tools_module._syntax_issues(broken, "bad.py", ".py"))
+
+
+def test_pyflakes_reuses_one_annotation_wrapper_between_checks(monkeypatch):
+    import functools
+
+    from mariana.agents import tools as tools_module
+
+    source = (
+        "import os\n\n"
+        "def annotated(value: int) -> int:\n"
+        "    return value\n"
+    )
+    warm = tools_module._pyflakes_issues(source, "annotated.py")
+    assert any("os" in issue["message"] for issue in warm)
+    calls: list[str] = []
+    original = functools.update_wrapper
+
+    def counted(wrapper, wrapped, *args, **kwargs):
+        calls.append(getattr(wrapped, "__name__", ""))
+        return original(wrapper, wrapped, *args, **kwargs)
+
+    monkeypatch.setattr(functools, "update_wrapper", counted)
+    issues = tools_module._pyflakes_issues(source, "annotated.py")
+    assert issues == warm
+    # pyflakes used to rebuild a functools.wraps wrapper for every annotation;
+    # that per-annotation function attribute write is what livelocked the
+    # free-threaded interpreter when several agents checked files at once.
+    assert calls == []
+
+    results: dict[int, list[dict]] = {}
+
+    def worker(index: int) -> None:
+        text = f"import unused_{index}\n\ndef fn_{index}():\n    return {index}\n"
+        results[index] = tools_module._pyflakes_issues(text, f"file_{index}.py")
+
+    threads = [threading.Thread(target=worker, args=(index,)) for index in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert len(results) == 4
+    for index, issues_for_file in results.items():
+        assert any(f"unused_{index}" in issue["message"]
+                   for issue in issues_for_file), issues_for_file
+
+
+def test_incremental_python_syntax_reparses_only_the_edited_blocks(monkeypatch):
+    from mariana.agents import tools as tools_module
+
+    def block(index: int) -> str:
+        return (
+            f"def function_{index:06d}(value):\n"
+            f"    total = value + {index}\n"
+            f"    return total\n\n"
+        )
+
+    source = '"""Big module."""\n' + "".join(block(i) for i in range(400))
+    key = f"incremental-syntax-{id(source)}"
+    assert tools_module.quick_diagnostic_issues(key, "big.py", source, ".py") == []
+
+    slices: list[int] = []
+    original = tools_module._compile_and_spans
+
+    def counted(text, relative, line_offset=0):
+        slices.append(len(text))
+        return original(text, relative, line_offset)
+
+    monkeypatch.setattr(tools_module, "_compile_and_spans", counted)
+    edited = source.replace("    total = value + 123\n",
+                            "    total = value * 2 + 123\n", 1)
+    assert edited != source
+    assert tools_module.quick_diagnostic_issues(key, "big.py", edited, ".py") == []
+    assert slices and max(slices) < len(source) // 4
+
+    broken = edited.replace("    total = value * 2 + 123\n",
+                            "    total = value * 2 +\n", 1)
+    issues = tools_module.quick_diagnostic_issues(key, "big.py", broken, ".py")
+    expected_line = broken.splitlines().index("    total = value * 2 +") + 1
+    assert issues and issues[0]["rule"] == "syntax"
+    assert issues[0]["line"] == expected_line
+    assert issues[0]["path"] == "big.py"
+
+    assert tools_module.quick_diagnostic_issues(key, "big.py", edited, ".py") == []
+    # Structural edits: inserting, decorating, deleting and indenting blocks all
+    # move the top-level spans; the incremental result must match a full parse.
+    variants = [
+        "def added(x):\n    return x\n\n" + edited,
+        edited.replace("def function_000010(value):",
+                       "@staticmethod\ndef function_000010(value):", 1),
+        edited.replace("def function_000020(value):\n"
+                       "    total = value + 20\n"
+                       "    return total\n\n", "", 1),
+        "if True:\n" + "".join(
+            "    " + line + "\n" for line in
+            block(7).rstrip("\n").split("\n")) + "\n" + edited,
+        edited + "# trailing comment\n",
+    ]
+    import ast
+
+    for candidate in variants:
+        assert tools_module.quick_diagnostic_issues(
+            key, "big.py", candidate, ".py") == []
+        entry = tools_module._SYNTAX_CACHE[key]
+        assert entry[0] == candidate
+        assert entry[1] == tools_module._top_level_spans(ast.parse(candidate))
+
+
+def test_incremental_python_syntax_matches_full_compile_on_mutations():
+    import random
+
+    from mariana.agents import tools as tools_module
+
+    template = (
+        '"""Module."""\nimport os\nimport sys\n\nCONSTANT = 1\n\n'
+        "@staticmethod\n"
+        "def decorated(value):\n    return value\n\n"
+        "class Widget:\n"
+        "    def render(self, text):\n        return text\n\n"
+        "def helper(a, b=2):\n"
+        "    total = a + b\n"
+        "    if total > 10:\n        return total\n"
+        "    return 0\n"
+    )
+    rng = random.Random(2026)
+    key = "incremental-mutations"
+    assert tools_module.quick_diagnostic_issues(key, "m.py", template, ".py") == []
+    for _ in range(80):
+        lines = template.splitlines(keepends=True)
+        for _ in range(rng.randint(1, 2)):
+            position = rng.randrange(len(lines))
+            choice = rng.choice(["insert", "delete", "replace", "indent", "dedent"])
+            if choice == "insert":
+                lines[position:position] = rng.choice([
+                    ["@staticmethod\n"], ["def added(x):\n", "    return x\n"],
+                    ["    # comment\n"], ["\n"], ["return 1\n"],
+                    ["if True:\n"], ["    return 1\n"],
+                ])
+            elif choice == "delete":
+                del lines[position]
+            elif choice == "replace":
+                lines[position] = rng.choice([
+                    "    return value + 1\n", "def broken(:\n",
+                    "    return 2\n", "if True:\n", "@property\n", "    x = 2\n",
+                ])
+            elif choice == "indent":
+                lines[position] = "    " + lines[position]
+            elif lines[position].startswith("    "):
+                lines[position] = lines[position][4:]
+        candidate = "".join(lines)
+        try:
+            compile(candidate, "m.py", "exec")
+            invalid = False
+        except SyntaxError:
+            invalid = True
+        issues = tools_module.quick_diagnostic_issues(key, "m.py", candidate, ".py")
+        assert bool(issues) == invalid
+        if invalid:
+            # Leave the cache on the template for a deterministic next step.
+            assert tools_module.quick_diagnostic_issues(
+                key, "m.py", template, ".py") == []
+
+
+def test_quick_diagnostic_issues_skip_pyflakes_for_large_python():
+    from mariana.agents import tools as tools_module
+
+    source = "import os\n\ndef f():\n    return 1\n"
+    assert tools_module._diagnose_text(source, "a.py", ".py")
+    assert tools_module.quick_diagnostic_issues("quick-key", "a.py", source, ".py") == []
+    assert tools_module.quick_diagnostic_issues("quick-key", "a.py", "def broken(:\n", ".py")
+
+
+def test_python_semantic_validator_matches_the_compiler():
+    import ast
+
+    from mariana.agents import tools as tools_module
+
+    valid = [
+        'from __future__ import annotations\nx = 1\n',
+        '"""doc"""\nfrom __future__ import annotations\n',
+        'def f(x):\n    return x\n',
+        'async def f():\n    yield 1\n',
+        'async def f():\n    yield 1\n    return\n',
+        '(await x for x in y)\n',
+        '(x async for x in y)\n',
+        'x: (await y for y in z)\n',
+        'x: (lambda: (y := 1))\n',
+        'x: [y := z for _ in w]\n',
+        'x: [y for y in z if (w := q)]\n',
+        'def f[T](T): pass\n',
+        'class C[T]:\n    type X = T\n',
+        'type X = lambda: (y := z)\n',
+        'type X = [lambda: (y := 1) for _ in w]\n',
+        '[*x]\n',
+        '{*x}\n',
+        'f(*x)\n',
+        'a[*x]\n',
+        'class A(*b): pass\n',
+        'match v:\n    case [a] | [a]: pass\n',
+        'match v:\n    case {A.x: 1, A.x: 2}: pass\n',
+        'match v:\n    case C(a=x, b=y): pass\n',
+        '[(x := 1) for y in w]\n',
+        '[lambda: (y := 1) for y in w]\n',
+        'def f():\n    global x\n    global x\n',
+        'def f():\n    x = 1\n    def g():\n        nonlocal x\n        nonlocal x\n',
+        'def f():\n    global x\n    def h(): pass\n    global x\n',
+        'def f():\n    try: pass\n    except* E:\n        for x in y:\n            break\n',
+        'def f():\n    try: pass\n    except* E:\n        def g():\n            return 1\n',
+        'def f():\n    x = 1\n    class A:\n        nonlocal x\n        x = 2\n',
+    ]
+    if sys.version_info < (3, 11):
+        for newer in ('a[*x]\n', 'def f():\n    try: pass\n    except* E:\n'
+                      '        for x in y:\n            break\n',
+                      'def f():\n    try: pass\n    except* E:\n'
+                      '        def g():\n            return 1\n'):
+            valid.remove(newer)
+    if sys.version_info < (3, 12):
+        for newer in ('def f[T](T): pass\n', 'class C[T]:\n    type X = T\n',
+                      'type X = lambda: (y := z)\n',
+                      'type X = [lambda: (y := 1) for _ in w]\n'):
+            valid.remove(newer)
+    if sys.version_info >= (3, 13):
+        valid.append('def f[T = __debug__](): pass\n')
+
+    invalid = [
+        'return 1\n',
+        'class A:\n    return 1\n',
+        'yield 1\n',
+        'yield from x\n',
+        'await f()\n',
+        'def f():\n    await x\n',
+        'def f():\n    async with x: pass\n',
+        'def f():\n    async for x in y: pass\n',
+        '[x async for x in y]\n',
+        '[await x for x in y]\n',
+        'break\n',
+        'continue\n',
+        'for x in y:\n    class A:\n        break\n',
+        'for x in y:\n    def f():\n        break\n',
+        'nonlocal x\n',
+        'def f():\n    nonlocal x\n',
+        'def f(x):\n    global x\n',
+        'def f():\n    x = 1\n    global x\n',
+        'def f():\n    print(x)\n    global x\n',
+        'def f():\n    x: int\n    global x\n',
+        'def f(a, a): pass\n',
+        'def f(a, /, a): pass\n',
+        'def f():\n    from x import *\n',
+        'class A:\n    from x import *\n',
+        'x = 1\nfrom __future__ import annotations\n',
+        'if True:\n    from __future__ import annotations\n',
+        'def f():\n    from __future__ import annotations\n',
+        'from __future__ import nope\n',
+        '__debug__ = 1\n',
+        'del __debug__\n',
+        'for __debug__ in x: pass\n',
+        'def f(__debug__): pass\n',
+        'x: await f()\n',
+        'def f():\n    x: (yield 1)\n',
+        'async def f():\n    yield 1\n    return 2\n',
+        'async def f():\n    yield from x\n',
+        'def f():\n    x = 1\n    def g():\n        nonlocal x\n        global x\n',
+        'def f():\n    x = 1\n    def g():\n        global x\n        nonlocal x\n',
+        'def f():\n    x += 1\n    global x\n',
+        'def f():\n    return *x\n',
+        'def f():\n    yield *x\n',
+        '*x\n',
+        'a = *x\n',
+        'a += *x\n',
+        'for a in *x: pass\n',
+        'del *x\n',
+        'x: (y := 1)\n',
+        'def f(x: (y := 1)): pass\n',
+        '[x for x in (y := z)]\n',
+        'x: [y for y in (z := w)]\n',
+        'x: [await y for y in z]\n',
+        'x: [y for y in (yield z)]\n',
+        'x: [(yield y) for y in z]\n',
+        'match v:\n    case [a, a]: pass\n',
+        'match v:\n    case [a] | [b]: pass\n',
+        'match v:\n    case [*a, *b]: pass\n',
+        'match v:\n    case [a] as a: pass\n',
+        'match v:\n    case {"a": x, "a": y}: pass\n',
+        'match v:\n    case {1: a, True: b}: pass\n',
+        'match v:\n    case C(a=x, a=y): pass\n',
+        'match v:\n    case __debug__: pass\n',
+        '[y := z for y in w]\n',
+        '[(x := 1) for y in w for x in z]\n',
+        '[[x := 1 for y in q] for x in z]\n',
+        '[x for x in w if (x := 1)]\n',
+        '[[(y := 1) for z in q] for y in w]\n',
+        'def f():\n    global x\n    x = 1\n    global x\n',
+        'def f():\n    global x\n    print(x)\n    global x\n',
+        'def f():\n    x = 1\n    def g():\n        nonlocal x\n        x = 2\n        nonlocal x\n',
+        'def f():\n    x = 1\n    def g():\n        nonlocal x\n        print(x)\n        nonlocal x\n',
+        'def f():\n    x = 1\n    def g():\n        nonlocal x\n        print(x)\n        global x\n',
+        'def f():\n    x = 1\n    def g():\n        global x\n        x = 2\n        nonlocal x\n',
+        'def f():\n    global x\n    x = 1\n    def g():\n        nonlocal x\n',
+        'f(a=1, a=2)\n',
+        'class A(a=1, a=2): pass\n',
+        'f(a=1, **d, a=2)\n',
+    ]
+    if sys.version_info >= (3, 11):
+        invalid.extend([
+            'def f():\n    try: pass\n    except* E:\n        return\n',
+            'def f():\n    try: pass\n    except* E:\n        continue\n',
+            'for x in y:\n    try: pass\n    except* E:\n        break\n',
+            'def f():\n    try: pass\n    except* E:\n        try:\n            return\n'
+            '        except: pass\n',
+        ])
+    if sys.version_info >= (3, 12):
+        invalid.extend([
+            'def f[T, T](): pass\n',
+            'class C[T, T]: pass\n',
+            'type X[T, T] = int\n',
+            'def f[__debug__](): pass\n',
+            'def f[T: (y := 1)](): pass\n',
+            'type X = await y\n',
+            'type X = (y := z)\n',
+            'type X = [(y := z) for _ in w]\n',
+            'type X = [y for y in (z := w)]\n',
+            'type X = [await y for y in z]\n',
+        ])
+    if sys.version_info >= (3, 13):
+        invalid.append('def f[T = (y := z)](): pass\n')
+
+    for source in valid + invalid:
+        try:
+            compile(source, '<sample>', 'exec')
+            expected = None
+        except SyntaxError as error:
+            expected = error
+        try:
+            tree = ast.parse(source, filename='<sample>')
+        except SyntaxError as error:
+            issues = [{'line': error.lineno, 'column': error.offset,
+                       'message': error.msg}]
+        else:
+            issues = tools_module._python_semantic_issues(tree, '<sample>')
+        if expected is None:
+            assert issues == [], (source, issues)
+        else:
+            assert issues, source
+            assert issues[0]['line'] == expected.lineno, (source, issues, expected.lineno)
+            assert issues[0]['message'] == expected.msg, (source, issues, expected.msg)
+
+
+def test_edit_diagnostics_do_not_call_the_reference_compiler(monkeypatch):
+    import ast
+    import builtins
+
+    from mariana.agents import tools as tools_module
+
+    for index in range(2):
+        tools_module._diagnose_text('x = 1\n', f'warm{index}.py', '.py')
+    calls: list[tuple[str, int]] = []
+    original = builtins.compile
+
+    def spy(source, filename, mode, flags=0, *args, **kwargs):
+        if not flags & ast.PyCF_ONLY_AST:
+            calls.append((str(filename), flags))
+        return original(source, filename, mode, flags, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, 'compile', spy)
+    assert tools_module._diagnose_text(
+        'def f(a: int) -> int:\n    return a\n', 'spy.py', '.py') == []
+    assert tools_module._diagnose_text('x = 1\n', 'spy.py', '.py') == []
+    syntax_error = tools_module._diagnose_text('return 1\n', 'spy.py', '.py')
+    assert syntax_error and syntax_error[0]['rule'] == 'syntax'
+    assert tools_module.quick_diagnostic_issues(
+        'compiler-spy', 'spy.py', 'x = 1\n', '.py') == []
+    star_error = tools_module.quick_diagnostic_issues(
+        'compiler-spy', 'spy.py', 'def f():\n    return *x\n', '.py')
+    assert star_error and star_error[0]['rule'] == 'syntax'
+    assert calls == []
+
+
+def test_pyflakes_releases_its_reference_cycles_between_checks(monkeypatch):
+    import gc
+    import weakref
+
+    from mariana.agents import tools as tools_module
+
+    checker = pytest.importorskip('pyflakes.checker')
+    source = (
+        'import os\nimport sys\n'
+        'def f(a: int, b: str) -> int:\n    return a + z\n'
+        'class Box:\n    def get(self) -> int:\n        return self.value\n'
+    )
+    for index in range(3):
+        tools_module._diagnose_text(source, f'cycle-warm-{index}.py', '.py')
+    references: list = []
+    original_checker = checker.Checker
+
+    class TrackingChecker(original_checker):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            references.append(weakref.ref(self))
+
+    monkeypatch.setattr(checker, 'Checker', TrackingChecker)
+    gc.collect()
+    gc.disable()
+    try:
+        for index in range(20):
+            tools_module._diagnose_text(source, f'cycle-{index}.py', '.py')
+        alive = [reference for reference in references if reference() is not None]
+    finally:
+        gc.enable()
+        gc.collect()
+    assert len(references) == 20
+    assert alive == []
+
+
+def test_identical_python_snapshots_share_one_syntax_check(tmp_path, monkeypatch):
+    from mariana.agents import tools as tools_module
+
+    source = f'"""cache {tmp_path.name}"""\ndef f():\n    return 1\n'
+    assert tools_module.quick_diagnostic_issues(
+        'content-a', 'a.py', source, '.py') == []
+    calls: list[str] = []
+    original = tools_module._compile_and_spans
+
+    def counted(text, relative, line_offset=0):
+        calls.append(relative)
+        return original(text, relative, line_offset)
+
+    monkeypatch.setattr(tools_module, '_compile_and_spans', counted)
+    assert tools_module.quick_diagnostic_issues(
+        'content-b', 'b.py', source, '.py') == []
+    assert calls == []
+    assert (tools_module._SYNTAX_CACHE['content-b'][1]
+            == tools_module._SYNTAX_CACHE['content-a'][1])
+
+    broken = source + '\nreturn 1\n'
+    first = tools_module.quick_diagnostic_issues('bad-a', 'bad_a.py', broken, '.py')
+    assert first and first[0]['rule'] == 'syntax'
+    assert first[0]['path'] == 'bad_a.py'
+    assert len(calls) == 1
+    second = tools_module.quick_diagnostic_issues('bad-b', 'bad_b.py', broken, '.py')
+    assert second and second[0]['path'] == 'bad_b.py'
+    assert {key: value for key, value in second[0].items() if key != 'path'} \
+        == {key: value for key, value in first[0].items() if key != 'path'}
+    assert len(calls) == 1
+
+
+def test_identical_python_snapshots_parse_once_under_threads(tmp_path, monkeypatch):
+    from mariana.agents import tools as tools_module
+
+    source = f'"""single flight {tmp_path.name}"""\ndef f():\n    return 1\n'
+    calls: list[str] = []
+    lock = threading.Lock()
+    original = tools_module._compile_and_spans
+
+    def counted(text, relative, line_offset=0):
+        with lock:
+            calls.append(relative)
+        time.sleep(0.05)
+        return original(text, relative, line_offset)
+
+    monkeypatch.setattr(tools_module, '_compile_and_spans', counted)
+    results: dict[int, list[dict]] = {}
+    barrier = threading.Barrier(8)
+
+    def worker(index: int) -> None:
+        barrier.wait()
+        results[index] = tools_module.quick_diagnostic_issues(
+            f'flight-{index}', f'flight_{index}.py', source, '.py')
+
+    threads = [threading.Thread(target=worker, args=(index,)) for index in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert len(results) == 8 and all(value == [] for value in results.values())
+    assert len(calls) == 1
+
+
+def test_syntax_checks_restore_the_gc_threshold_window(tmp_path):
+    import gc
+
+    from mariana.agents import tools as tools_module
+
+    gc.collect()
+    original = gc.get_threshold()
+    assert gc.isenabled()
+    if original[0] < tools_module._SYNTAX_GC_THRESHOLD:
+        with tools_module._syntax_gc_window():
+            assert gc.get_threshold()[0] == tools_module._SYNTAX_GC_THRESHOLD
+            with tools_module._syntax_gc_window():
+                assert gc.get_threshold()[0] == tools_module._SYNTAX_GC_THRESHOLD
+        assert gc.get_threshold() == original
+    source = f'"""gc {tmp_path.name}"""\ndef f():\n    return 1\n'
+    results: dict[int, list[dict]] = {}
+    barrier = threading.Barrier(4)
+
+    def worker(index: int) -> None:
+        barrier.wait()
+        text = source + f'# {index}\n'
+        results[index] = tools_module._diagnose_text(text, f'gc_{index}.py', '.py')
+
+    threads = [threading.Thread(target=worker, args=(index,)) for index in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert len(results) == 4 and all(value == [] for value in results.values())
+    assert gc.get_threshold() == original
+
+
+def test_incremental_python_syntax_errors_match_full_parse_context(tmp_path):
+    from mariana.agents import tools as tools_module
+
+    blocks = [f'def function_{index}(value):\n    return value + {index}\n\n'
+              for index in range(40)]
+    source = 'docs = "module"\n\n' + ''.join(blocks)
+    key = f'incremental-errors-{tmp_path.name}'
+    assert tools_module.quick_diagnostic_issues(key, 'big.py', source, '.py') == []
+
+    dedented = source.replace('    return value + 20\n', 'return value + 20\n', 1)
+    expected_line = dedented.splitlines().index(
+        'def function_20(value):') + 1
+    issues = tools_module.quick_diagnostic_issues(key, 'big.py', dedented, '.py')
+    _, full = tools_module._compile_and_spans(dedented, 'big.py')
+    assert issues == full and issues[0]['line'] == expected_line + 1
+    assert f'function definition on line {expected_line}' in issues[0]['message']
+    assert tools_module.quick_diagnostic_issues(key, 'big.py', source, '.py') == []
+
+    # A future import inserted mid-file is only invalid relative to the whole
+    # module; the slice fallback must see the earlier statements.
+    mid_file_future = source.replace(
+        'def function_30(value):\n',
+        'from __future__ import annotations\ndef function_30(value):\n', 1)
+    issues = tools_module.quick_diagnostic_issues(
+        key, 'big.py', mid_file_future, '.py')
+    _, full = tools_module._compile_and_spans(mid_file_future, 'big.py')
+    assert issues == full
+    assert 'from __future__ imports must occur at the beginning' in issues[0]['message']
+    assert issues[0]['line'] == mid_file_future.splitlines().index(
+        'from __future__ import annotations') + 1
+
+    unterminated = source.replace(
+        'def function_30(value):\n',
+        'text = """unterminated\ndef function_30(value):\n', 1)
+    issues = tools_module.quick_diagnostic_issues(
+        key, 'big.py', unterminated, '.py')
+    _, full = tools_module._compile_and_spans(unterminated, 'big.py')
+    assert issues == full
+
+    _, shifted = tools_module._compile_and_spans(
+        'def f():\nreturn 1\n', 'slice.py', line_offset=10)
+    assert shifted[0]['line'] == 12
+    assert 'on line 11' in shifted[0]['message']
+
+
 def test_diagnostics_never_passes_an_unsupported_file(tmp_path):
     project = tmp_path / "project"
     project.mkdir()
@@ -1128,6 +1709,49 @@ def test_browser_act_validates_actions_and_requires_os_access(tmp_path):
         execute_ability(
             {"id": "act", "type": "browser.act", "config": {}},
             {"url": "https://example.com", "actions": [{"type": "evaluate"}]},
+            {"agent": {"id": "test"}}, tmp_path, dry_run=True, os_access=True)
+
+
+def test_browser_act_validates_advanced_actions_in_dry_run(tmp_path):
+    result = execute_ability(
+        {"id": "act", "type": "browser.act", "config": {}},
+        {"url": "https://example.com", "actions": [
+            {"type": "dblclick", "selector": "#a"},
+            {"type": "rightclick", "selector": "#a"},
+            {"type": "type", "selector": "#field", "value": "hi"},
+            {"type": "clear", "selector": "#field"},
+            {"type": "drag", "selector": "#a", "target": "#b"},
+            {"type": "mouse_click", "x": 10, "y": 20, "button": "right",
+             "click_count": 2},
+            {"type": "key_down", "key": "Shift"},
+            {"type": "wait_for_text", "text": "Done"},
+            {"type": "wait_for_load_state", "state": "networkidle"},
+            {"type": "wait_for_url", "pattern": "**/done"},
+            {"type": "download", "selector": "#dl", "path": "out.bin"},
+        ]},
+        {"agent": {"id": "test"}}, tmp_path, dry_run=True, os_access=True)
+    actions = result["actions"]
+    assert [item["type"] for item in actions] == [
+        "dblclick", "rightclick", "type", "clear", "drag", "mouse_click",
+        "key_down", "wait_for_text", "wait_for_load_state", "wait_for_url",
+        "download"]
+    assert actions[2]["value"] == "hi"
+    assert actions[4]["target"] == "#b"
+    assert actions[5]["button"] == "right" and actions[5]["click_count"] == 2
+    assert actions[6]["key"] == "Shift"
+    assert actions[8]["state"] == "networkidle"
+    assert actions[-1]["path"].endswith("out.bin")
+    with pytest.raises(ToolError, match="drag.*target"):
+        execute_ability(
+            {"id": "act", "type": "browser.act", "config": {}},
+            {"url": "https://example.com", "actions": [
+                {"type": "drag", "selector": "#a"}]},
+            {"agent": {"id": "test"}}, tmp_path, dry_run=True, os_access=True)
+    with pytest.raises(ToolError, match="download.*needs a path"):
+        execute_ability(
+            {"id": "act", "type": "browser.act", "config": {}},
+            {"url": "https://example.com", "actions": [
+                {"type": "download", "selector": "#dl"}]},
             {"agent": {"id": "test"}}, tmp_path, dry_run=True, os_access=True)
 
 
@@ -2244,6 +2868,15 @@ class SharedPanel:
         self.calls.append(("session", params, guard, allow_private))
         return self._result(cookies=0, storage={})
 
+    def fetch(self, url=None, guard=None, allow_private=True, timeout_ms=0, params=None):
+        self.calls.append(("fetch", params))
+        return self._result(ok=True, text="", chars=0, truncated=False)
+
+    def act(self, actions, url=None, guard=None, allow_private=True, timeout_ms=0,
+            params=None, screenshot_path=None, full_page=False):
+        self.calls.append(("act", params))
+        return self._result(ok=True, actions=[], text="", chars=0, truncated=False)
+
 
 def test_new_browser_abilities_require_the_shared_ide_panel(tmp_path):
     cases = [
@@ -2284,6 +2917,55 @@ def test_browser_session_accepts_common_aliases_and_lists_valid_actions(tmp_path
             {"id": "session", "type": "browser.session", "config": {}},
             {"action": "teleport"}, {"agent": {"id": "test"}}, tmp_path,
             os_access=True, browser=panel)
+
+
+def test_extended_browser_abilities_forward_inspection_options(tmp_path):
+    panel = SharedPanel()
+    execute_ability(
+        {"id": "fetch", "type": "browser.fetch", "config": {}},
+        {"url": "https://example.com", "include_headings": True,
+         "include_meta": True, "include_frames": True, "include_console": True,
+         "include_network": True, "include_errors": True, "include_selection": True,
+         "console_limit": 10, "network_limit": 20},
+        {"agent": {"id": "test"}}, tmp_path, os_access=True, browser=panel)
+    params = panel.calls[-1][1]
+    assert panel.calls[-1][0] == "fetch"
+    assert params["include_headings"] is True and params["include_network"] is True
+    assert params["include_errors"] is True and params["include_frames"] is True
+    assert params["console_limit"] == 10 and params["network_limit"] == 20
+
+    execute_ability(
+        {"id": "act", "type": "browser.act", "config": {}},
+        {"url": "https://example.com", "actions": [{"type": "click", "selector": "#a"}],
+         "include_console": True, "include_network": True,
+         "include_headings": True},
+        {"agent": {"id": "test"}}, tmp_path, os_access=True, browser=panel)
+    params = panel.calls[-1][1]
+    assert panel.calls[-1][0] == "act"
+    assert params["include_console"] is True and params["include_network"] is True
+    assert params["include_headings"] is True
+
+    execute_ability(
+        {"id": "ctx", "type": "browser.context", "config": {}},
+        {"action": "network", "url": "api", "status": "2xx", "limit": 5},
+        {"agent": {"id": "test"}}, tmp_path, os_access=True, browser=panel)
+    context_params = panel.calls[-1][1]
+    assert panel.calls[-1][0] == "context"
+    assert context_params["action"] == "network" and context_params["limit"] == 5
+
+    execute_ability(
+        {"id": "dom", "type": "browser.dom", "config": {}},
+        {"action": "computed", "selector": "#x", "value": "color,width"},
+        {"agent": {"id": "test"}}, tmp_path, os_access=True, browser=panel)
+    assert panel.calls[-1][0] == "dom"
+    assert panel.calls[-1][1]["action"] == "computed"
+
+    execute_ability(
+        {"id": "eval", "type": "browser.eval", "config": {}},
+        {"expression": "(x) => x.a", "arg": {"a": 2}},
+        {"agent": {"id": "test"}}, tmp_path, os_access=True, browser=panel)
+    assert panel.calls[-1][0] == "evaluate"
+    assert panel.calls[-1][1]["arg"] == {"a": 2}
 
 
 def test_json_safe_bounds_a_large_result():
@@ -3137,6 +3819,34 @@ def test_archive_tools_list_extract_create_with_safety_guards(tmp_path):
         with pytest.raises(ToolError, match="symlink"):
             run(tmp_path, "archive.create", {"path": "linked.zip",
                                               "sources": ["link-source.txt"]})
+
+
+def test_file_search_matches_literal_queries_line_by_line(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "mixed.txt").write_text(
+        "Needle at top\nsecond line\nNEEDLE twice: needle needle\n"
+        "café needle\nlast",
+        encoding="utf-8")
+    (project / "crlf.txt").write_bytes(b"one\r\ntwo needle\r\nthree NEEDLE\r\n")
+    (project / "multi.txt").write_text("needle\n", encoding="utf-8")
+
+    result = run(tmp_path, "file.search", {"query": "needle", "regex": False})
+    assert [(item["path"], item["line"]) for item in result["matches"]] == [
+        ("crlf.txt", 2), ("crlf.txt", 3), ("mixed.txt", 1),
+        ("mixed.txt", 3), ("mixed.txt", 4), ("multi.txt", 1)]
+
+    sensitive = run(tmp_path, "file.search",
+                    {"query": "needle", "regex": False, "case_sensitive": True})
+    assert [(item["path"], item["line"]) for item in sensitive["matches"]] == [
+        ("crlf.txt", 2), ("mixed.txt", 3), ("mixed.txt", 4), ("multi.txt", 1)]
+
+    accented = run(tmp_path, "file.search", {"query": "CAFÉ", "regex": False})
+    assert [(item["path"], item["line"]) for item in accented["matches"]] == [
+        ("mixed.txt", 4)]
+
+    spanning = run(tmp_path, "file.search", {"query": "needle\n", "regex": False})
+    assert spanning["matches"] == []
 
 
 def test_file_search_returns_context_and_file_summary(tmp_path):

@@ -1140,3 +1140,415 @@ def test_control_selector_quotes_exact_button_labels():
             return ""
 
     assert browser_module._control_selector(Control(), "Continue") == 'text="Continue"'
+
+
+def test_user_input_invalidates_the_cached_frame(service):
+    service.start()
+    service.frame()
+    assert service._frame_at > 0
+    service.input({"kind": "click", "x": 10, "y": 20})
+    assert service._frame_at == 0.0
+
+
+def test_second_click_carries_click_count_to_the_engine(service):
+    service.start()
+    service.input({"kind": "click", "x": 10, "y": 20, "click_count": 2})
+    engine = service._engine
+    assert ("input", {"kind": "click", "x": 10, "y": 20,
+                      "click_count": 2}) in engine.calls
+
+
+def test_the_input_handler_accepts_a_second_click_count():
+    from mariana.studio.api.ide import forward_browser_input
+    from mariana.studio.http import Request
+
+    class Panel:
+        def __init__(self):
+            self.events = []
+
+        def input(self, event):
+            self.events.append(event)
+            return {"running": True}
+
+    class App:
+        browser = Panel()
+
+    app = App()
+    body = json.dumps({"kind": "click", "x": 1.5, "y": 2, "click_count": 2}).encode()
+    forward_browser_input(app, Request("POST", "/api/ide/browser/input", body=body))
+    assert app.browser.events[-1] == {"kind": "click", "x": 1.5, "y": 2,
+                                     "click_count": 2}
+    bad = json.dumps({"kind": "click", "x": 1, "y": 2, "click_count": 9}).encode()
+    with pytest.raises(BadRequestError, match="click_count"):
+        forward_browser_input(app, Request("POST", "/api/ide/browser/input", body=bad))
+
+
+def test_a_second_click_uses_click_count_two(tmp_path):
+    class Mouse:
+        def __init__(self):
+            self.calls = []
+
+        def click(self, *args, **kwargs):
+            self.calls.append(("click", args, kwargs))
+
+        def move(self, *args, **kwargs):
+            self.calls.append(("move", args, kwargs))
+
+        def down(self, **kwargs):
+            self.calls.append(("down", (), kwargs))
+
+        def up(self, **kwargs):
+            self.calls.append(("up", (), kwargs))
+
+        def dblclick(self, *args, **kwargs):
+            self.calls.append(("dblclick", args, kwargs))
+
+    class Page:
+        url = "https://example.com/"
+
+        def __init__(self):
+            self.mouse = Mouse()
+
+        def is_closed(self):
+            return False
+
+        def title(self):
+            return "Example"
+
+    page = Page()
+    engine = browser_module.PlaywrightEngine({"profile": str(tmp_path / "profile")})
+    engine._page = page
+    engine.input({"kind": "click", "x": 10, "y": 20, "click_count": 2})
+    assert [call[0] for call in page.mouse.calls] == ["move", "down", "up"]
+    assert page.mouse.calls[1][2]["click_count"] == 2
+    assert page.mouse.calls[2][2]["click_count"] == 2
+
+
+def test_live_frames_use_cdp_screencast_instead_of_screenshots(tmp_path):
+    first = b"\xff\xd8first"
+    second = b"\xff\xd8second"
+
+    class CDP:
+        def __init__(self):
+            self.sent = []
+            self.handlers = {}
+            self.detached = False
+
+        def on(self, event, handler):
+            self.handlers[event] = handler
+
+        def send(self, method, params=None):
+            self.sent.append((method, params))
+
+        def detach(self):
+            self.detached = True
+
+    class Context:
+        def __init__(self, cdp):
+            self.cdp = cdp
+
+        def new_cdp_session(self, page):
+            return self.cdp
+
+    class Page:
+        url = "https://example.com/"
+
+        def __init__(self, cdp):
+            self.cdp = cdp
+            self.closed = False
+            self.screenshots = 0
+            self.waits = []
+
+        def is_closed(self):
+            return self.closed
+
+        def title(self):
+            return "Example"
+
+        def screenshot(self, **options):
+            self.screenshots += 1
+            return b"shot"
+
+        def wait_for_timeout(self, milliseconds):
+            self.waits.append(milliseconds)
+            handler = self.cdp.handlers.get("Page.screencastFrame")
+            if handler is not None:
+                handler({"data": base64.b64encode(first).decode(),
+                         "sessionId": 1})
+
+    cdp = CDP()
+    page = Page(cdp)
+    engine = browser_module.PlaywrightEngine({"profile": str(tmp_path / "profile")})
+    engine._context = Context(cdp)
+    engine._page = page
+    engine.running = True
+    try:
+        data, meta = engine.frame()
+        assert data == first
+        assert meta["url"] == "https://example.com/"
+        assert page.screenshots == 0
+        assert page.waits == [browser_module.SCREENCAST_PUMP_MS]
+        start = next(params for method, params in cdp.sent
+                     if method == "Page.startScreencast")
+        assert start["format"] == "jpeg" and start["quality"] == 62
+        assert start["maxWidth"] == 1280 and start["maxHeight"] == 800
+        assert ("Page.screencastFrameAck", {"sessionId": 1}) in cdp.sent
+
+        handler = cdp.handlers["Page.screencastFrame"]
+        handler({"data": base64.b64encode(second).decode(), "sessionId": 2})
+        data, _meta = engine.frame()
+        assert data == second
+        assert page.screenshots == 0
+        assert ("Page.screencastFrameAck", {"sessionId": 2}) in cdp.sent
+
+        assert engine.needs_pump() is True
+        engine.pump()
+        assert page.waits == [browser_module.SCREENCAST_PUMP_MS] * 2
+        engine._screencast_activity -= browser_module.SCREENCAST_IDLE_SECONDS + 1
+        engine.pump()
+        assert engine.needs_pump() is False
+        assert cdp.detached is True
+        assert ("Page.stopScreencast", None) in cdp.sent
+    finally:
+        engine.close()
+
+
+def test_frames_fall_back_to_a_screenshot_without_cdp(tmp_path):
+    class Context:
+        pages = []
+
+    class Page:
+        url = "https://example.com/"
+
+        def __init__(self):
+            self.screenshots = []
+
+        def is_closed(self):
+            return False
+
+        def title(self):
+            return "Example"
+
+        def screenshot(self, **options):
+            self.screenshots.append(options)
+            return b"fallback-jpeg"
+
+    page = Page()
+    engine = browser_module.PlaywrightEngine({"profile": str(tmp_path / "profile")})
+    engine._context = Context()
+    engine._page = page
+    data, meta = engine.frame()
+    assert data == b"fallback-jpeg"
+    assert len(page.screenshots) == 1
+    assert meta["url"] == "https://example.com/"
+
+
+def test_network_and_console_logs_redact_headers_and_filter(tmp_path):
+    class Request:
+        def __init__(self, url, method="GET", headers=None, resource_type="document"):
+            self.url = url
+            self.method = method
+            self.headers = headers or {}
+            self.resource_type = resource_type
+
+    class Response:
+        def __init__(self, request, status=200, headers=None):
+            self.request = request
+            self.status = status
+            self.headers = headers or {}
+            self.url = request.url
+
+    engine = browser_module.PlaywrightEngine({"profile": str(tmp_path / "profile")})
+    request = Request("https://example.com/api", "POST",
+                      {"Authorization": "Bearer secret", "Cookie": "sid=1",
+                       "X-Test": "yes"}, "fetch")
+    engine._on_request(request)
+    engine._on_response(Response(request, 201, {
+        "Content-Type": "application/json", "Set-Cookie": "sid=1", "X-Reply": "ok"}))
+    failed = Request("https://example.com/pixel", "GET", {}, "image")
+    engine._on_request(failed)
+    engine._on_request_failed(failed)
+    engine._on_console(types.SimpleNamespace(
+        type="error", text="boom",
+        location={"url": "https://example.com/", "lineNumber": 3, "columnNumber": 1}))
+    engine._on_page_error(RuntimeError("broken"))
+
+    network = engine.network_log({"limit": 10})
+    assert [item["url"] for item in network["entries"]] == [
+        "https://example.com/api", "https://example.com/pixel"]
+    first = network["entries"][0]
+    assert first["status"] == 201 and first["ok"] is True
+    assert first["headers"]["Authorization"] == "[redacted]"
+    assert first["headers"]["Cookie"] == "[redacted]"
+    assert first["headers"]["X-Test"] == "yes"
+    assert first["response_headers"]["Set-Cookie"] == "[redacted]"
+    assert first["response_headers"]["X-Reply"] == "ok"
+    assert first["content_type"] == "application/json"
+    assert "started" not in first and first["ts"] > 0
+    second = network["entries"][1]
+    assert second["ok"] is False and second["failure"]
+    assert engine.network_log({"status": "2xx"})["total"] == 1
+    assert engine.network_log({"status": "error"})["total"] == 1
+    assert engine.network_log({"method": "POST", "type": "fetch"})["total"] == 1
+
+    console = engine.console_log({"type": "error"})
+    assert console["messages"][0]["text"] == "boom"
+    assert console["errors"][0]["message"] == "broken"
+    assert engine.console_log({"query": "boom"})["count"] == 1
+    engine.close()
+
+
+def test_request_rules_mock_and_block_before_the_guard(tmp_path):
+    class Route:
+        def __init__(self, url):
+            self.request = types.SimpleNamespace(url=url)
+            self.calls = []
+
+        def continue_(self):
+            self.calls.append(("continue",))
+
+        def abort(self):
+            self.calls.append(("abort",))
+
+        def fulfill(self, status=200, headers=None, body=None):
+            self.calls.append(("fulfill", status, headers, body))
+
+    engine = browser_module.PlaywrightEngine({"profile": str(tmp_path / "profile")})
+    engine._rules = [
+        {"id": 1, "kind": "mock", "pattern": "*/api/*", "status": 201,
+         "headers": {"X-A": "1"}, "content_type": "application/json",
+         "body": '{"ok":true}', "delay_ms": 0},
+        {"id": 2, "kind": "block", "pattern": "*telemetry*"},
+    ]
+    mocked = Route("https://example.com/api/data")
+    engine._route(mocked)
+    assert mocked.calls == [("fulfill", 201,
+                             {"X-A": "1", "Content-Type": "application/json"},
+                             '{"ok":true}')]
+    blocked = Route("https://example.com/telemetry.js")
+    engine._route(blocked)
+    assert blocked.calls == [("abort",)]
+    normal = Route("https://example.com/page")
+    engine._route(normal)
+    assert normal.calls == [("continue",)]
+
+    engine._rules = []
+    engine._guard = lambda url: (_ for _ in ()).throw(RuntimeError("private"))
+    engine._allow_private = False
+    guarded = Route("http://127.0.0.1/secret")
+    engine._route(guarded)
+    assert guarded.calls == [("abort",)]
+    engine.close()
+
+
+def test_extended_context_actions_validate_and_forward(service):
+    service.start()
+    engine = service._engine
+    service.context({"action": "network", "url": "example", "status": "2xx",
+                     "method": "GET", "type": "fetch", "limit": 5})
+    assert engine.last_context["params"] == {
+        "url": "example", "method": "GET", "type": "fetch",
+        "status": "2xx", "query": "", "limit": 5}
+    service.context({"action": "route", "kind": "mock", "pattern": "*/api/*",
+                     "status": 201, "body": "ok", "content_type": "text/plain",
+                     "headers": {"X-A": "1"}, "delay_ms": 10})
+    params = engine.last_context["params"]
+    assert params["kind"] == "mock" and params["pattern"] == "*/api/*"
+    assert params["status"] == 201 and params["headers"] == {"X-A": "1"}
+    assert params["delay_ms"] == 10
+    service.context({"action": "geolocation", "latitude": 51.5,
+                     "longitude": -0.12, "accuracy": 8})
+    assert engine.last_context["params"] == {
+        "latitude": 51.5, "longitude": -0.12, "accuracy": 8.0}
+    service.context({"action": "permissions", "permission": "geolocation",
+                     "origin": "https://example.com"})
+    assert engine.last_context["params"] == {
+        "permissions": ["geolocation"], "origin": "https://example.com"}
+    service.context({"action": "timezone", "timezone": "Asia/Tokyo"})
+    assert engine.last_context["params"] == {"timezone": "Asia/Tokyo"}
+    service.context({"action": "dialog", "accept": "yes", "prompt_text": "ok"})
+    assert engine.last_context["params"] == {"accept": True, "prompt_text": "ok"}
+    with pytest.raises(BadRequestError, match="Unknown browser permission"):
+        service.context({"action": "permissions", "permission": "teleport"})
+    with pytest.raises(BadRequestError, match="both latitude and longitude"):
+        service.context({"action": "geolocation", "latitude": 1})
+    with pytest.raises(BadRequestError, match="IANA"):
+        service.context({"action": "timezone", "timezone": "bad time"})
+    with pytest.raises(BadRequestError, match="route kind"):
+        service.context({"action": "route", "kind": "teleport", "pattern": "x"})
+    with pytest.raises(BadRequestError, match="route needs"):
+        service.context({"action": "route", "kind": "mock"})
+
+
+def test_dom_and_eval_forward_extended_options(service):
+    service.start()
+    engine = service._engine
+    service.dom({"action": "wait_for", "selector": "#x", "state": "hidden"})
+    assert engine.last_dom["state"] == "hidden"
+    service.dom({"action": "computed", "selector": "#x", "value": "color,width"})
+    assert engine.last_dom["value"] == "color,width"
+    service.evaluate({"expression": "(x) => x", "arg": {"a": 1}})
+    assert engine.last_evaluate["arg"] == {"a": 1}
+    with pytest.raises(BadRequestError, match="press needs a key"):
+        service.dom({"action": "press", "selector": "#x"})
+
+
+def test_snapshot_can_include_page_info_and_logs(tmp_path):
+    class Page:
+        url = "https://example.com/"
+
+        def is_closed(self):
+            return False
+
+        def title(self):
+            return "Example"
+
+        def inner_text(self, selector):
+            return "Hello"
+
+        def evaluate(self, expression, *args):
+            if "querySelectorAll('h1,h2" in expression:
+                return {"lang": "en", "headings": [{"level": 1, "text": "Hello"}],
+                        "meta": {"description": "d"}, "selection": "", "active": None,
+                        "scroll": {"x": 0, "y": 0}, "viewport": {"width": 1280,
+                                                                    "height": 800}}
+            return []
+
+    engine = browser_module.PlaywrightEngine({"profile": str(tmp_path / "profile")})
+    engine._page = Page()
+    engine._on_console(types.SimpleNamespace(
+        type="log", text="ready", location={"url": "https://example.com/",
+                                           "lineNumber": 1, "columnNumber": 1}))
+    result = engine.snapshot({"include_links": False, "include_forms": False,
+                              "include_headings": True, "include_meta": True,
+                              "include_selection": True, "include_console": True,
+                              "include_errors": True, "include_network": True})
+    assert result["headings"] == [{"level": 1, "text": "Hello"}]
+    assert result["meta"] == {"description": "d"} and result["lang"] == "en"
+    assert result["viewport"]["width"] == 1280
+    assert result["console"][0]["text"] == "ready"
+    assert result["page_errors"] == []
+    assert result["network"] == []
+    engine.close()
+
+
+def test_the_worker_pumps_screencast_frames_while_idle(tmp_path):
+    class PumpingEngine(FakeEngine):
+        def __init__(self, config):
+            super().__init__(config)
+            self.pumps = 0
+
+        def needs_pump(self):
+            return self.pumps < 2
+
+        def pump(self):
+            self.pumps += 1
+
+    service = BrowserService(
+        tmp_path, engine_factory=lambda config: PumpingEngine(config))
+    try:
+        service.start()
+        assert wait_for(lambda: service._engine.pumps == 2, timeout=2)
+        assert service.evaluate({"expression": "1"})["ok"] is True
+    finally:
+        service.close()

@@ -10,9 +10,11 @@ from __future__ import annotations
 import ast
 import base64
 import calendar
+import contextlib
 import csv
 import difflib
 import fnmatch
+import gc
 import hashlib
 import http.client
 import importlib.util
@@ -51,6 +53,7 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from collections import OrderedDict, deque
 from pathlib import Path
+from bisect import bisect_right
 
 from .aml import ABILITY_TYPES, evaluate_expression
 from .hotcache import HOT_CACHE, read_cached, read_text_cached
@@ -132,17 +135,24 @@ MAX_VISION_IMAGE_BYTES = 8_000_000
 MAX_VISION_ANSWER_CHARS = 20_000
 SCREENSHOT_SUFFIXES = frozenset({".png", ".jpg", ".jpeg"})
 BROWSER_ACTIONS = frozenset({
-    "wait", "wait_for", "click", "fill", "press", "select", "check", "uncheck",
-    "hover", "scroll", "goto", "upload", "focus", "blur", "reload", "back",
-    "forward",
+    "wait", "wait_for", "wait_for_text", "wait_for_url", "wait_for_load_state",
+    "wait_for_function", "click", "dblclick", "rightclick", "fill", "clear", "type",
+    "press", "key_down", "key_up", "select", "check", "uncheck", "hover", "drag",
+    "scroll", "mouse_move", "mouse_click", "mouse_down", "mouse_up", "goto",
+    "upload", "download", "focus", "blur", "reload", "back", "forward",
 })
 BROWSER_DOM_ACTIONS = frozenset({
     "query", "text", "html", "attribute", "value", "bbox", "set_text", "set_html",
     "insert_html", "set_attribute", "remove_attribute", "fill", "select", "check",
-    "uncheck", "click", "focus", "blur", "scroll_into_view", "remove", "wait_for",
+    "uncheck", "click", "dblclick", "rightclick", "hover", "press", "type", "clear",
+    "focus", "blur", "scroll_into_view", "remove", "wait_for", "count", "exists",
+    "visible", "enabled", "checked", "focused", "computed", "outer_html",
+    "text_content", "accessible_name", "role",
 })
 BROWSER_CONTEXT_ACTIONS = frozenset({
     "info", "open", "switch", "close", "viewport", "headers", "offline", "media",
+    "geolocation", "permissions", "timezone", "route", "unroute", "routes",
+    "network", "console", "performance", "frames", "dialog", "clear_logs",
 })
 BROWSER_SESSION_ACTIONS = frozenset({
     "info", "cookies", "set_cookie", "remove_cookie", "clear_cookies", "storage",
@@ -393,6 +403,18 @@ _TOOL_ALIASES = {
         "url": {"url", "uri", "link", "href", "endpoint", "address"},
         "timeout": {"timeout", "timeout_seconds", "seconds"},
         "max_chars": {"maxchars", "max_chars", "maxlength", "max_length"},
+        "include_links": {"include_links", "links"},
+        "include_forms": {"include_forms", "forms"},
+        "include_aria": {"include_aria", "aria"},
+        "include_headings": {"include_headings", "headings"},
+        "include_meta": {"include_meta", "meta"},
+        "include_frames": {"include_frames", "frames"},
+        "include_console": {"include_console", "console"},
+        "include_network": {"include_network", "network"},
+        "include_errors": {"include_errors", "errors"},
+        "include_selection": {"include_selection", "selection"},
+        "console_limit": {"console_limit", "consolelimit"},
+        "network_limit": {"network_limit", "networklimit"},
     },
     "browser.act": {
         "url": {"url", "uri", "link", "href", "endpoint", "address"},
@@ -401,6 +423,16 @@ _TOOL_ALIASES = {
         "max_chars": {"maxchars", "max_chars", "maxlength", "max_length"},
         "screenshot_path": {"screenshot_path", "screenshotpath", "image_path", "save_to"},
         "full_page": {"full_page", "fullpage", "full"},
+        "include_links": {"include_links", "links"},
+        "include_forms": {"include_forms", "forms"},
+        "include_aria": {"include_aria", "aria"},
+        "include_headings": {"include_headings", "headings"},
+        "include_meta": {"include_meta", "meta"},
+        "include_frames": {"include_frames", "frames"},
+        "include_console": {"include_console", "console"},
+        "include_network": {"include_network", "network"},
+        "include_errors": {"include_errors", "errors"},
+        "include_selection": {"include_selection", "selection"},
     },
     "browser.dom": {
         "action": {"action", "op", "operation"},
@@ -410,11 +442,13 @@ _TOOL_ALIASES = {
         "all": {"all", "all_matches", "every"},
         "url": {"url", "uri", "link", "href", "endpoint", "address"},
         "html_position": {"html_position", "position", "where"},
+        "state": {"state", "wait_state", "condition"},
         "max_chars": {"maxchars", "max_chars", "maxlength", "max_length"},
         "timeout": {"timeout", "timeout_seconds", "seconds"},
     },
     "browser.eval": {
         "expression": {"expression", "script", "code", "js", "javascript"},
+        "arg": {"arg", "argument", "args"},
         "url": {"url", "uri", "link", "href", "endpoint", "address"},
         "max_chars": {"maxchars", "max_chars", "maxlength", "max_length"},
         "timeout": {"timeout", "timeout_seconds", "seconds"},
@@ -429,6 +463,28 @@ _TOOL_ALIASES = {
         "offline": {"offline", "disconnected"},
         "color_scheme": {"color_scheme", "colours", "colors", "theme"},
         "reduced_motion": {"reduced_motion", "reducedmotion"},
+        "forced_colors": {"forced_colors", "forcedcolors"},
+        "contrast": {"contrast"},
+        "pattern": {"pattern", "glob", "filter"},
+        "kind": {"kind", "rule_kind"},
+        "status": {"status", "status_code"},
+        "body": {"body", "response_body"},
+        "content_type": {"content_type", "contenttype", "mime"},
+        "delay_ms": {"delay_ms", "delay", "latency"},
+        "latitude": {"latitude", "lat"},
+        "longitude": {"longitude", "lon", "lng"},
+        "accuracy": {"accuracy"},
+        "timezone": {"timezone", "timezone_id"},
+        "permission": {"permission", "permissions"},
+        "origin": {"origin"},
+        "accept": {"accept", "accept_dialog"},
+        "prompt_text": {"prompt_text", "prompttext"},
+        "method": {"method"},
+        "type": {"type", "resource_type"},
+        "query": {"query", "search"},
+        "limit": {"limit", "max"},
+        "id": {"id", "rule_id"},
+        "all": {"all"},
     },
     "browser.session": {
         "action": {"action", "op", "operation"},
@@ -844,12 +900,15 @@ _TOOL_INT_ARGUMENTS = frozenset({
     "rounds", "max_tokens", "rows", "count", "max_files", "preview_chars",
     "width", "height", "ms", "max_symbols", "max_commands", "index", "expires",
     "offset", "max_per_domain", "fetch_pages", "max_page_chars",
-    "context", "max_errors", "max_files", "max_bytes",
+    "context", "max_errors", "max_files", "max_bytes", "console_limit", "network_limit",
+    "delay_ms", "click_count", "steps",
 })
 _TOOL_FLAG_ARGUMENTS = frozenset({
     "regex", "case_sensitive", "recursive", "replace_all", "staged", "header",
     "include_summary", "write", "memory", "ipc", "translate", "allow_free_text",
     "ocr", "full_page", "include_links", "include_forms", "include_aria",
+    "include_headings", "include_meta", "include_frames", "include_console",
+    "include_network", "include_errors", "include_selection", "accept",
     "install", "upgrade_pip", "shell", "screenshot", "fail_fast",
     "all", "offline", "http_only", "secure", "enter", "files_only",
     "ignore_whitespace", "exact", "append", "overwrite",
@@ -1548,7 +1607,12 @@ def execute_ability(ability: dict, node_input, context: dict, root: Path,
                             network_deny=params.get("network_deny"),
                             on_http=on_http, memory_mb=limit_memory,
                             cpu_seconds=limit_cpu)
-    result = getattr(runner, ability_type.replace(".", "_"))(params, context)
+    executor = getattr(runner, ability_type.replace(".", "_"), None)
+    if not callable(executor):
+        raise ToolError(
+            f"Ability {ability_type!r} is declared in AML but has no executor; "
+            "add the matching method to _AbilityRunner")
+    result = executor(params, context)
     result.setdefault("ability", ability.get("id"))
     result.setdefault("type", ability_type)
     result.setdefault("permission", decision)
@@ -1652,11 +1716,47 @@ def _git_regex_compatible(query: str) -> bool:
     return True
 
 
+def _accept_text_bytes(value: bytes) -> bool:
+    """Reject binary files from the text caches on their first 4 KB."""
+    return b"\x00" not in value[:4096]
+
+
 def _text_bytes(path: Path, max_bytes: int = MAX_SEARCH_FILE_BYTES) -> bytes | None:
     """Read a small textual file through the process-wide hot cache."""
-    data, _ = read_cached(
-        path, max_bytes, accept=lambda value: b"\x00" not in value[:4096])
+    data, _ = read_cached(path, max_bytes, accept=_accept_text_bytes)
     return data
+
+
+def _literal_match_lines(decoded, needle: str, case_sensitive: bool, limit: int):
+    """1-based line numbers containing a literal needle, ascending, at most limit.
+
+    Returns ``None`` when the whole-text fast path does not apply: non-ASCII
+    case-insensitive text (where ``lower()`` can change offsets).  A needle
+    without line-ending characters cannot span two ``splitlines`` lines, so
+    scanning ``decoded.text`` finds exactly the lines the per-line loop finds
+    while paying one C-level search per file instead of a Python iteration and
+    a ``lower()`` allocation per line.
+    """
+    if limit <= 0:
+        return []
+    text = decoded.text
+    if case_sensitive:
+        source, target = text, needle
+    elif text.isascii() and needle.isascii():
+        source, target = text.lower(), needle
+    else:
+        return None
+    starts = decoded.starts
+    found: list[int] = []
+    position = source.find(target)
+    while position != -1:
+        index = bisect_right(starts, position) - 1
+        found.append(index + 1)
+        if len(found) >= limit:
+            break
+        following = starts[index + 1] if index + 1 < len(starts) else len(source)
+        position = source.find(target, following)
+    return found
 
 
 def _write_text_atomic(path: Path, text: str, encoding: str = "utf-8") -> None:
@@ -2679,44 +2779,233 @@ def _memory_lock(path: Path) -> threading.Lock:
         return lock
 
 
+class _PyflakesCollector:
+    """Collect pyflakes messages in the diagnostics issue shape."""
+
+    def __init__(self, relative: str):
+        self.relative = relative
+        self.issues: list[dict] = []
+
+    def flake(self, message):
+        try:
+            detail = message.message % message.message_args
+        except (TypeError, ValueError):
+            detail = str(message.message)
+        self.issues.append({
+            "path": self.relative, "line": int(message.lineno or 1),
+            "column": int(getattr(message, "col", 1) or 1),
+            "message": detail,
+            "rule": str(getattr(message, "code", None) or "pyflakes"),
+            "severity": "warning",
+        })
+
+    def unexpectedError(self, filename, message):  # noqa: N802 - pyflakes API
+        self.issues.append({"path": self.relative, "line": 1, "column": 1,
+                            "message": str(message), "rule": "pyflakes",
+                            "severity": "error"})
+
+    def syntaxError(self, filename, message, lineno, column, source):  # noqa: N802
+        self.issues.append({"path": self.relative, "line": int(lineno or 1),
+                            "column": int(column or 1), "message": str(message),
+                            "rule": "syntax", "severity": "error"})
+
+
+_PYFLAKES_LOCK = threading.Lock()
+
+
+class _NoOpContext:
+    """A shared empty context manager for scopes with nothing to enter."""
+
+    __slots__ = ()
+
+    def __enter__(self):
+        return None
+
+    def __exit__(self, *exc):
+        return False
+
+
+_NO_OP_CONTEXT = _NoOpContext()
+
+
+def _install_pyflakes_fast_path(pyflakes_api):
+    """Remove per-annotation and per-definition overhead from pyflakes 4.x.
+
+    pyflakes 4.x calls ``in_annotation(Checker.handleNode)`` inside
+    ``handle_annotation_always_deferred`` for every function annotation, even
+    when the annotation is ``None``.  Each call runs ``functools.wraps``,
+    which writes function attributes.  On the free-threaded CPython 3.14 build,
+    concurrent writes to function attributes degrade super-linearly, so a
+    group of agents checking Python files together could spend seconds per
+    file instead of milliseconds.  The wrapper is stateless, so build it once
+    and reuse it.
+
+    On Python 3.14 pyflakes defers *every* annotation, including the ``None``
+    entries LAMBDA generates for unannotated arguments and returns, and wraps
+    the deferral in another annotation context manager.  Skipping the ``None``
+    deferrals and the no-op outer context is equivalent (the deferred handler
+    enters the annotation context itself) and removes most of the remaining
+    cost on ordinary source files.  A definition with no type parameters also
+    needs no ``TypeScope``; reusing one empty context avoids ``ExitStack``
+    setup for every function and class.
+    """
+    from pyflakes import checker as pyflakes_checker
+
+    check = getattr(pyflakes_checker, "Checker", None)
+    if check is None or not hasattr(check, "handle_annotation_always_deferred"):
+        return pyflakes_api
+    with _PYFLAKES_LOCK:
+        if getattr(check, "_mariana_cached_annotation_wrapper", False):
+            return pyflakes_api
+        handle_node = pyflakes_checker.in_annotation(check.handleNode)
+        original_annotation = check.handleAnnotation
+        original_type_params = getattr(check, "_type_param_scope", None)
+        python312 = sys.version_info >= (3, 12)
+        python314 = sys.version_info >= (3, 14)
+
+        def handle_annotation_always_deferred(self, annotation, parent):
+            if annotation is None:
+                return
+            self.deferFunction(lambda: handle_node(self, annotation, parent))
+
+        def handle_annotation(self, annotation, node):
+            if annotation is None:
+                return
+            if self.annotationsFutureEnabled or python314:
+                self.handle_annotation_always_deferred(annotation, node)
+            else:  # pragma: <3.14 cover
+                original_annotation(self, annotation, node)
+
+        check.handle_annotation_always_deferred = handle_annotation_always_deferred
+        check.handleAnnotation = handle_annotation
+        if python312 and original_type_params is not None:
+            def type_param_scope(self, node):
+                if not getattr(node, "type_params", None):
+                    return _NO_OP_CONTEXT
+                return original_type_params(self, node)
+
+            check._type_param_scope = type_param_scope
+        check._mariana_cached_annotation_wrapper = True
+    return pyflakes_api
+
+
+_PARSE_HANDOFF = threading.local()
+
+# Parsing and binding a syntax tree allocates thousands of short-lived tracked
+# containers per file.  The cyclic collector cannot reclaim anything there
+# (AST nodes and released pyflakes scopes are acyclic), yet its default young
+# generation threshold fires a stop-the-world pause every ~700 net allocations
+# across all interpreter threads.  A 32-lane swarm then spends most of its time
+# in collections instead of parsing.  This refcounted window raises the young
+# threshold only while checks are active and restores the caller's setting
+# when the last one exits; net tracked-object count returns to zero afterwards.
+_SYNTAX_GC_THRESHOLD = 50_000
+_SYNTAX_GC_LOCK = threading.Lock()
+_SYNTAX_GC_DEPTH = 0
+_SYNTAX_GC_SAVED = None
+_SYNTAX_GC_APPLIED = None
+
+
+@contextlib.contextmanager
+def _syntax_gc_window():
+    global _SYNTAX_GC_DEPTH, _SYNTAX_GC_SAVED, _SYNTAX_GC_APPLIED
+    if not gc.isenabled():
+        yield
+        return
+    with _SYNTAX_GC_LOCK:
+        if _SYNTAX_GC_DEPTH == 0:
+            saved = gc.get_threshold()
+            _SYNTAX_GC_SAVED = None
+            _SYNTAX_GC_APPLIED = None
+            if saved[0] < _SYNTAX_GC_THRESHOLD:
+                applied = (_SYNTAX_GC_THRESHOLD, saved[1], saved[2])
+                gc.set_threshold(*applied)
+                _SYNTAX_GC_SAVED = saved
+                _SYNTAX_GC_APPLIED = applied
+        _SYNTAX_GC_DEPTH += 1
+    try:
+        yield
+    finally:
+        with _SYNTAX_GC_LOCK:
+            _SYNTAX_GC_DEPTH -= 1
+            if _SYNTAX_GC_DEPTH == 0 and _SYNTAX_GC_SAVED is not None:
+                if gc.get_threshold() == _SYNTAX_GC_APPLIED:
+                    gc.set_threshold(*_SYNTAX_GC_SAVED)
+                _SYNTAX_GC_SAVED = None
+                _SYNTAX_GC_APPLIED = None
+
+
+def _release_pyflakes_checker(warnings) -> None:
+    """Break pyflakes' reference cycles so its AST and bindings free by refcount.
+
+    A pyflakes ``Checker`` keeps a dict of bound method handlers (a self-cycle)
+    and each used ``Binding.used`` stores ``(scope, node)`` (a scope cycle).
+    Every check therefore left its whole AST and scope graph for the cyclic GC,
+    which made concurrent swarms allocate hundreds of thousands of tracked
+    objects per edit and triggered stop-the-world collections (multi-100 ms
+    tail latencies).  Clearing the instance handler cache and dropping the
+    scope back-references releases everything immediately.
+    """
+    try:
+        handlers = warnings.__dict__.get("_nodeHandlers")
+        if isinstance(handlers, dict):
+            handlers.clear()
+        scopes = list(getattr(warnings, "deadScopes", ()) or ())
+        stack = getattr(warnings, "scopeStack", None)
+        if stack:
+            scopes.extend(stack)
+        seen: set[int] = set()
+        for scope in scopes:
+            if id(scope) in seen:
+                continue
+            seen.add(id(scope))
+            try:
+                values = scope.values()
+            except Exception:  # noqa: BLE001 - never let cleanup break diagnostics
+                continue
+            for binding in values:
+                if isinstance(getattr(binding, "used", None), tuple):
+                    binding.used = True
+    except Exception:  # noqa: BLE001 - cleanup must never break diagnostics
+        pass
+
+
 def _pyflakes_issues(text: str, relative: str) -> list[dict]:
     """Optional static checks: a missing pyflakes never breaks diagnostics."""
     try:
         from pyflakes import api as pyflakes_api
+        from pyflakes import checker as pyflakes_checker
     except ImportError:
         return []
-
-    class Collector:
-        def __init__(self):
-            self.issues: list[dict] = []
-
-        def flake(self, message):
-            try:
-                detail = message.message % message.message_args
-            except (TypeError, ValueError):
-                detail = str(message.message)
-            self.issues.append({
-                "path": relative, "line": int(message.lineno or 1),
-                "column": int(getattr(message, "col", 1) or 1),
-                "message": detail, "rule": str(message.code or "pyflakes"),
-                "severity": "warning",
-            })
-
-        def unexpectedError(self, filename, message):  # noqa: N802 - pyflakes API
-            self.issues.append({"path": relative, "line": 1, "column": 1,
-                                "message": str(message), "rule": "pyflakes",
-                                "severity": "error"})
-
-        def syntaxError(self, filename, message, lineno, column, source):  # noqa: N802
-            self.issues.append({"path": relative, "line": int(lineno or 1),
-                                "column": int(column or 1), "message": str(message),
-                                "rule": "syntax", "severity": "error"})
-
-    reporter = Collector()
+    pyflakes_api = _install_pyflakes_fast_path(pyflakes_api)
+    reporter = _PyflakesCollector(relative)
+    pending = getattr(_PARSE_HANDOFF, "parsed", None)
+    _PARSE_HANDOFF.parsed = None
+    tree = None
+    if pending is not None and pending[0] == relative and pending[1] is text:
+        # The caller already parsed the file for the syntax check; reuse it.
+        tree = pending[2]
+    if tree is None:
+        try:
+            tree = ast.parse(text, filename=relative)
+        except SyntaxError as error:
+            reporter.syntaxError(relative, error.args[0] if error.args else error.msg,
+                                 error.lineno, error.offset, error.text)
+            return reporter.issues
+        except Exception:  # noqa: BLE001 - mirror pyflakes.api.check
+            reporter.unexpectedError(relative, "problem decoding source")
+            return reporter.issues
+    warnings = None
     try:
-        pyflakes_api.check(text, relative, reporter)
+        warnings = pyflakes_checker.Checker(tree, filename=relative)
+        warnings.messages.sort(key=lambda message: message.lineno)
+        for warning in warnings.messages:
+            reporter.flake(warning)
     except Exception:  # noqa: BLE001 - diagnostics must never break a run
         pass
+    finally:
+        if warnings is not None:
+            _release_pyflakes_checker(warnings)
     return reporter.issues
 
 
@@ -2724,8 +3013,8 @@ _DIAGNOSTIC_CACHE: "OrderedDict[tuple[str, str], tuple[dict, ...]]" = OrderedDic
 _DIAGNOSTIC_LOCK = threading.Lock()
 
 
-def _diagnose_text(text: str, relative: str, suffix: str) -> list[dict]:
-    """Syntax/JSON/pyflakes issues for one decoded file."""
+def _syntax_issues(text: str, relative: str, suffix: str) -> list[dict]:
+    """Syntax/JSON validity only; the caller adds pyflakes when it fits."""
     issues: list[dict] = []
     if suffix == ".json":
         try:
@@ -2735,14 +3024,1262 @@ def _diagnose_text(text: str, relative: str, suffix: str) -> list[dict]:
                            "column": error.colno, "message": error.msg,
                            "rule": "json", "severity": "error"})
         return issues
+    with _syntax_gc_window():
+        try:
+            tree = ast.parse(text, filename=relative)
+        except SyntaxError as error:
+            return [_syntax_issue(relative, error.lineno, error.offset, error.msg)]
+        return _python_semantic_issues(tree, relative)
+
+
+def _diagnose_text(text: str, relative: str, suffix: str) -> list[dict]:
+    """Syntax/JSON/pyflakes issues for one decoded file."""
+    if suffix == ".json":
+        return _syntax_issues(text, relative, suffix)
+    with _syntax_gc_window():
+        # Parse once: the semantic validator catches compile-time placement
+        # errors without the interpreter's serialised compiler, and the AST is
+        # handed to pyflakes below.
+        try:
+            tree = ast.parse(text, filename=relative)
+        except SyntaxError as error:
+            return [_syntax_issue(relative, error.lineno, error.offset, error.msg)]
+        issues = _python_semantic_issues(tree, relative)
+        if issues:
+            return issues
+        _PARSE_HANDOFF.parsed = (relative, text, tree)
+        try:
+            return _pyflakes_issues(text, relative)
+        finally:
+            _PARSE_HANDOFF.parsed = None
+
+
+# Top-level statement spans from the last valid parse, keyed by absolute path.
+# A localized edit re-parses only the top-level blocks its changed line window
+# overlaps instead of the whole file; the unedited prefix and suffix already
+# parsed and cannot affect each other once cut at top-level boundaries.
+_SYNTAX_CACHE_ENTRIES = 48
+_SYNTAX_CACHE_CHARS = 12_000_000
+_SYNTAX_CACHE: "OrderedDict[str, tuple[str, tuple[int, ...] | None, tuple[dict, ...]]]" = OrderedDict()
+_SYNTAX_CACHE_CHARS_USED = 0
+# The same snapshot can exist under several paths (copies, generated files,
+# scratch members).  Cache the parse by content so identical text is parsed
+# once; ``_SYNTAX_INFLIGHT`` lets concurrent callers wait for the first parse
+# instead of all parsing the same bytes.
+_SYNTAX_CONTENT_CACHE: "OrderedDict[tuple[int, int], tuple[str, tuple[int, ...] | None, tuple[dict, ...]]]" = OrderedDict()
+_SYNTAX_CONTENT_CHARS_USED = 0
+_SYNTAX_INFLIGHT: "dict[tuple[int, int], threading.Event]" = {}
+_SYNTAX_LOCK = threading.Lock()
+
+
+def _syntax_issue(relative: str, line, column, message: str) -> dict:
+    return {"path": relative, "line": int(line or 1),
+            "column": int(column or 1), "message": str(message),
+            "rule": "syntax", "severity": "error"}
+
+
+class _SemanticSyntaxError(Exception):
+    """A compile-time syntax error found by the AST validator."""
+
+    def __init__(self, line, column, message):
+        super().__init__(message)
+        self.line = int(line or 1)
+        self.column = int(column or 1)
+        self.message = str(message)
+
+
+def _semantic_fail(node, message: str):
+    raise _SemanticSyntaxError(
+        getattr(node, "lineno", 1), getattr(node, "col_offset", 0) + 1,
+        message)
+
+
+class _SemanticScope:
+    __slots__ = (
+        "kind", "parent", "bindings", "global_decls", "nonlocal_decls",
+        "global_nodes", "nonlocal_nodes", "params", "used",
+        "annotated", "loop_depth", "loop_stars", "except_star", "has_yield",
+        "return_value", "comp_generators",
+    )
+
+    def __init__(self, kind: str, parent=None):
+        self.kind = kind
+        self.parent = parent
+        self.bindings: set[str] = set()
+        self.global_decls = None
+        self.nonlocal_decls = None
+        self.global_nodes = None
+        self.nonlocal_nodes = None
+        self.params = None
+        self.used = None
+        self.annotated = None
+        self.loop_depth = 0
+        # ``except*`` blocks reject break/continue/return that leave them.
+        self.loop_stars = None
+        self.except_star = 0
+        self.has_yield = False
+        self.return_value = None
+        self.comp_generators = None
+
+
+_COMP_KINDS = frozenset({"listcomp", "setcomp", "dictcomp", "genexp"})
+_YIELD_COMP_MESSAGES = {
+    "listcomp": "'yield' inside list comprehension",
+    "setcomp": "'yield' inside set comprehension",
+    "dictcomp": "'yield' inside dict comprehension",
+    "genexp": "'yield' inside generator expression",
+}
+# Expression contexts the compiler treats as deferred/evaluation scopes.  Each
+# carries its own compile-time error wording; a comprehension inside a type
+# scope has one extra walrus restriction.
+_CONTEXT_ARTICLES = {
+    "annotation": "an annotation",
+    "type alias": "a type alias",
+    "TypeVar bound": "a TypeVar bound",
+    "TypeVar default": "a TypeVar default",
+}
+# CPython reports TypeVar defaults with the bound wording inside comprehensions.
+_COMPREHENSION_CONTEXT = {
+    "type alias": "type alias",
+    "TypeVar bound": "TypeVar bound",
+    "TypeVar default": "TypeVar bound",
+}
+_EXCEPT_STAR_CONTROL = "'break', 'continue' and 'return' cannot appear in an except* block"
+_FUTURE_PLACEMENT = "from __future__ imports must occur at the beginning of the file"
+
+
+class _PythonSyntaxValidator:
+    """Pure-Python replacement for the compile-time SyntaxError checks.
+
+    ``ast.parse`` verifies the grammar, but ``compile(tree)`` also rejects
+    contextual errors (``return`` outside a function, ``await`` outside an
+    async function, invalid ``nonlocal``/``global`` declarations, duplicate
+    arguments, ``import *`` below module level, misplaced future imports and
+    assignment to ``__debug__``).  Calling ``compile`` on every edit made
+    free-threaded swarms queue on the interpreter's compiler lock, so this
+    walker performs those checks on the AST instead; it allocates only small
+    scope records and scales with the worker threads.
+    """
+
+    def __init__(self, tree):
+        self.tree = tree
+        self.pending_nonlocals: list[tuple[str, object, _SemanticScope]] = []
+
+    def issues(self) -> list[_SemanticSyntaxError]:
+        try:
+            scope = _SemanticScope("module")
+            self._visit_module(self.tree.body, scope)
+            self._resolve_nonlocals()
+        except _SemanticSyntaxError as failure:
+            return [failure]
+        return []
+
+    # -- scope bookkeeping -------------------------------------------------
+    @staticmethod
+    def _note_use(scope: _SemanticScope, name: str) -> None:
+        used = scope.used
+        if used is None:
+            used = set()
+            scope.used = used
+        used.add(name)
+
+    @staticmethod
+    def _bind_name(name: str, node, scope: _SemanticScope) -> None:
+        if name == "__debug__":
+            _semantic_fail(node, "cannot assign to __debug__")
+        scope.bindings.add(name)
+
+    def _bind_target(self, target, scope: _SemanticScope) -> None:
+        if isinstance(target, ast.Name):
+            name = target.id
+            if name == "__debug__":
+                _semantic_fail(target, "cannot assign to __debug__")
+            scope.bindings.add(name)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for element in target.elts:
+                self._bind_target(element, scope)
+        elif isinstance(target, ast.Starred):
+            self._bind_target(target.value, scope)
+        elif isinstance(target, ast.Attribute):
+            self._visit_expr(target.value, scope)
+        elif isinstance(target, ast.Subscript):
+            self._visit_expr(target.value, scope)
+            self._visit_expr(target.slice, scope, allow_starred=True)
+        else:
+            self._visit_expr(target, scope)
+
+    def _delete_target(self, target, scope: _SemanticScope) -> None:
+        if isinstance(target, ast.Name):
+            if target.id == "__debug__":
+                _semantic_fail(target, "cannot delete __debug__")
+            self._bind_name(target.id, target, scope)
+        elif isinstance(target, ast.Starred):
+            _semantic_fail(target, "cannot delete starred")
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for element in target.elts:
+                self._delete_target(element, scope)
+        elif isinstance(target, ast.Attribute):
+            self._visit_expr(target.value, scope)
+        elif isinstance(target, ast.Subscript):
+            self._visit_expr(target.value, scope)
+            self._visit_expr(target.slice, scope, allow_starred=True)
+        else:
+            self._visit_expr(target, scope)
+
+    def _bind_arguments(self, arguments, scope: _SemanticScope) -> None:
+        names: list[str] = []
+        for sequence in (arguments.posonlyargs, arguments.args, arguments.kwonlyargs):
+            for arg in sequence:
+                name = arg.arg
+                if name == "__debug__":
+                    _semantic_fail(arg, "cannot assign to __debug__")
+                if name in names:
+                    _semantic_fail(arg, f"duplicate argument '{name}' in function definition")
+                names.append(name)
+        for extra in (arguments.vararg, arguments.kwarg):
+            if extra is None:
+                continue
+            name = extra.arg
+            if name == "__debug__":
+                _semantic_fail(extra, "cannot assign to __debug__")
+            if name in names:
+                _semantic_fail(extra, f"duplicate argument '{name}' in function definition")
+            names.append(name)
+        if names:
+            scope.params = tuple(names)
+            scope.bindings.update(names)
+
+    def _visit_argument_header(self, arguments, scope: _SemanticScope) -> None:
+        for sequence in (arguments.posonlyargs, arguments.args, arguments.kwonlyargs):
+            for arg in sequence:
+                if arg.annotation is not None:
+                    self._visit_expr(arg.annotation, scope, context="annotation")
+        for extra in (arguments.vararg, arguments.kwarg):
+            if extra is not None and extra.annotation is not None:
+                self._visit_expr(extra.annotation, scope, context="annotation")
+        for default in arguments.defaults:
+            self._visit_expr(default, scope)
+        for default in arguments.kw_defaults:
+            if default is not None:
+                self._visit_expr(default, scope)
+
+    def _resolve_nonlocals(self) -> None:
+        for name, node, scope in self.pending_nonlocals:
+            parent = scope.parent
+            found = False
+            while parent is not None:
+                if parent.kind in {"function", "async_function"}:
+                    declared_global = (parent.global_decls is not None
+                                       and name in parent.global_decls)
+                    if not declared_global and (
+                            name in parent.bindings
+                            or (parent.nonlocal_decls is not None
+                                and name in parent.nonlocal_decls)):
+                        found = True
+                        break
+                elif parent.kind == "module":
+                    break
+                parent = parent.parent
+            if not found:
+                _semantic_fail(node, f"no binding for nonlocal '{name}' found")
+
+    # -- module and statements --------------------------------------------
+    def _visit_module(self, body, scope: _SemanticScope) -> None:
+        seen_other = False
+        for index, stmt in enumerate(body):
+            is_docstring = (
+                index == 0 and isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Constant)
+                and isinstance(stmt.value.value, str)
+            )
+            if isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__":
+                if seen_other:
+                    _semantic_fail(stmt, _FUTURE_PLACEMENT)
+                self._visit_importfrom(stmt, scope, direct=True)
+                continue
+            if not is_docstring:
+                seen_other = True
+            self._visit_statement(stmt, scope, direct=True)
+
+    def _visit_statements(self, statements, scope: _SemanticScope) -> None:
+        for stmt in statements:
+            self._visit_statement(stmt, scope)
+
+    def _visit_statement(self, node, scope: _SemanticScope, direct: bool = False) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            self._visit_function(node, scope, isinstance(node, ast.AsyncFunctionDef))
+            return
+        if isinstance(node, ast.ClassDef):
+            for decorator in node.decorator_list:
+                self._visit_expr(decorator, scope)
+            for base in node.bases:
+                self._visit_expr(base, scope, allow_starred=True)
+            self._visit_keywords(node.keywords, scope)
+            self._visit_type_params(node, scope)
+            self._bind_name(node.name, node, scope)
+            self._visit_statements(node.body, _SemanticScope("class", scope))
+            return
+        if isinstance(node, ast.Return):
+            if scope.kind not in {"function", "async_function"}:
+                _semantic_fail(node, "'return' outside function")
+            if scope.except_star:
+                _semantic_fail(node, _EXCEPT_STAR_CONTROL)
+            if node.value is not None:
+                self._visit_expr(node.value, scope)
+                if scope.kind == "async_function" and scope.return_value is None:
+                    scope.return_value = node
+            return
+        if isinstance(node, ast.Global):
+            self._visit_global(node, scope)
+            return
+        if isinstance(node, ast.Nonlocal):
+            self._visit_nonlocal(node, scope)
+            return
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".", 1)[0]
+                if bound == "__debug__":
+                    _semantic_fail(alias if hasattr(alias, "lineno") else node,
+                                   "cannot assign to __debug__")
+                self._bind_name(bound, alias if hasattr(alias, "lineno") else node, scope)
+            return
+        if isinstance(node, ast.ImportFrom):
+            self._visit_importfrom(node, scope, direct)
+            return
+        if isinstance(node, ast.Assign):
+            self._visit_expr(node.value, scope)
+            for target in node.targets:
+                self._bind_target(target, scope)
+            return
+        if isinstance(node, ast.AnnAssign):
+            self._visit_annassign(node, scope)
+            return
+        if isinstance(node, ast.AugAssign):
+            self._visit_expr(node.value, scope)
+            if isinstance(node.target, ast.Name):
+                self._note_use(scope, node.target.id)
+                self._bind_name(node.target.id, node.target, scope)
+            else:
+                self._bind_target(node.target, scope)
+            return
+        if isinstance(node, ast.Delete):
+            for target in node.targets:
+                self._delete_target(target, scope)
+            return
+        if isinstance(node, ast.Expr):
+            self._visit_expr(node.value, scope)
+            return
+        if isinstance(node, (ast.For, ast.AsyncFor)):
+            if isinstance(node, ast.AsyncFor) and scope.kind != "async_function":
+                _semantic_fail(node, "'async for' outside async function")
+            self._visit_expr(node.iter, scope)
+            self._bind_target(node.target, scope)
+            scope.loop_depth += 1
+            stars = scope.loop_stars
+            if stars is None:
+                stars = []
+                scope.loop_stars = stars
+            stars.append(scope.except_star)
+            try:
+                self._visit_statements(node.body, scope)
+            finally:
+                stars.pop()
+                scope.loop_depth -= 1
+            self._visit_statements(node.orelse, scope)
+            return
+        if isinstance(node, ast.While):
+            self._visit_expr(node.test, scope)
+            scope.loop_depth += 1
+            stars = scope.loop_stars
+            if stars is None:
+                stars = []
+                scope.loop_stars = stars
+            stars.append(scope.except_star)
+            try:
+                self._visit_statements(node.body, scope)
+            finally:
+                stars.pop()
+                scope.loop_depth -= 1
+            self._visit_statements(node.orelse, scope)
+            return
+        if isinstance(node, ast.If):
+            self._visit_expr(node.test, scope)
+            self._visit_statements(node.body, scope)
+            self._visit_statements(node.orelse, scope)
+            return
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            if isinstance(node, ast.AsyncWith) and scope.kind != "async_function":
+                _semantic_fail(node, "'async with' outside async function")
+            for item in node.items:
+                self._visit_expr(item.context_expr, scope)
+                if item.optional_vars is not None:
+                    self._bind_target(item.optional_vars, scope)
+            self._visit_statements(node.body, scope)
+            return
+        try_star = getattr(ast, "TryStar", None)
+        if isinstance(node, (ast.Try, try_star if try_star is not None else ast.Try)):
+            is_star = try_star is not None and isinstance(node, try_star)
+            self._visit_statements(node.body, scope)
+            for handler in node.handlers:
+                if handler.type is not None:
+                    self._visit_expr(handler.type, scope)
+                if handler.name:
+                    if handler.name == "__debug__":
+                        _semantic_fail(handler, "cannot assign to __debug__")
+                    self._bind_name(handler.name, handler, scope)
+                if is_star:
+                    scope.except_star += 1
+                try:
+                    self._visit_statements(handler.body, scope)
+                finally:
+                    if is_star:
+                        scope.except_star -= 1
+            self._visit_statements(node.orelse, scope)
+            self._visit_statements(node.finalbody, scope)
+            return
+        if isinstance(node, ast.Match):
+            self._visit_expr(node.subject, scope)
+            for case in node.cases:
+                duplicate_names: set[str] = set()
+                self._visit_pattern(case.pattern, scope, duplicate_names)
+                if case.guard is not None:
+                    self._visit_expr(case.guard, scope)
+                self._visit_statements(case.body, scope)
+            return
+        if isinstance(node, getattr(ast, "TypeAlias", ())):
+            self._visit_type_params(node, scope)
+            self._bind_name(node.name.id, node.name, scope)
+            self._visit_expr(node.value, scope, context="type alias")
+            return
+        if isinstance(node, (ast.Pass,)):
+            return
+        if isinstance(node, ast.Break):
+            if not scope.loop_stars:
+                if scope.except_star:
+                    _semantic_fail(node, _EXCEPT_STAR_CONTROL)
+                _semantic_fail(node, "'break' outside loop")
+            if scope.loop_stars[-1] != scope.except_star:
+                _semantic_fail(node, _EXCEPT_STAR_CONTROL)
+            return
+        if isinstance(node, (ast.Continue,)):
+            if not scope.loop_stars:
+                if scope.except_star:
+                    _semantic_fail(node, _EXCEPT_STAR_CONTROL)
+                _semantic_fail(node, "'continue' not properly in loop")
+            if scope.loop_stars[-1] != scope.except_star:
+                _semantic_fail(node, _EXCEPT_STAR_CONTROL)
+            return
+        if isinstance(node, ast.Raise):
+            if node.exc is not None:
+                self._visit_expr(node.exc, scope)
+            if node.cause is not None:
+                self._visit_expr(node.cause, scope)
+            return
+        if isinstance(node, ast.Assert):
+            self._visit_expr(node.test, scope)
+            if node.msg is not None:
+                self._visit_expr(node.msg, scope)
+            return
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.stmt):
+                self._visit_statement(child, scope)
+            elif isinstance(child, ast.expr):
+                self._visit_expr(child, scope)
+
+    def _visit_global(self, node, scope: _SemanticScope) -> None:
+        for name in node.names:
+            if scope.params is not None and name in scope.params:
+                _semantic_fail(node, f"name '{name}' is parameter and global")
+            if scope.annotated is not None and name in scope.annotated:
+                _semantic_fail(node, f"annotated name '{name}' can't be global")
+            if name in scope.bindings:
+                _semantic_fail(node, f"name '{name}' is assigned to before global declaration")
+            if scope.used is not None and name in scope.used:
+                _semantic_fail(node, f"name '{name}' is used prior to global declaration")
+            nonlocals = scope.nonlocal_decls
+            if nonlocals is not None and name in nonlocals:
+                nodes = scope.nonlocal_nodes or {}
+                _semantic_fail(nodes.get(name, node), f"name '{name}' is nonlocal and global")
+            if scope.global_decls is None:
+                scope.global_decls = set()
+                scope.global_nodes = {}
+            scope.global_decls.add(name)
+            scope.global_nodes[name] = node
+            scope.bindings.discard(name)
+
+    def _visit_nonlocal(self, node, scope: _SemanticScope) -> None:
+        if scope.kind == "module":
+            _semantic_fail(node, "nonlocal declaration not allowed at module level")
+        for name in node.names:
+            if scope.params is not None and name in scope.params:
+                _semantic_fail(node, f"name '{name}' is parameter and nonlocal")
+            if scope.annotated is not None and name in scope.annotated:
+                _semantic_fail(node, f"annotated name '{name}' can't be nonlocal")
+            if name in scope.bindings:
+                _semantic_fail(node, f"name '{name}' is assigned to before nonlocal declaration")
+            if scope.used is not None and name in scope.used:
+                _semantic_fail(node, f"name '{name}' is used prior to nonlocal declaration")
+            globals_ = scope.global_decls
+            if globals_ is not None and name in globals_:
+                nodes = scope.global_nodes or {}
+                _semantic_fail(nodes.get(name, node), f"name '{name}' is nonlocal and global")
+            if scope.nonlocal_decls is None:
+                scope.nonlocal_decls = set()
+                scope.nonlocal_nodes = {}
+            scope.nonlocal_decls.add(name)
+            scope.nonlocal_nodes[name] = node
+            scope.bindings.discard(name)
+            self.pending_nonlocals.append((name, node, scope))
+
+    def _visit_importfrom(self, node, scope: _SemanticScope, direct: bool = False) -> None:
+        if node.module == "__future__":
+            if not direct or scope.kind != "module":
+                _semantic_fail(node, _FUTURE_PLACEMENT)
+            return
+        for alias in node.names:
+            if alias.name == "*":
+                if scope.kind != "module":
+                    _semantic_fail(
+                        alias if hasattr(alias, "lineno") else node,
+                        "import * only allowed at module level")
+                continue
+            bound = alias.asname or alias.name
+            if bound == "__debug__":
+                _semantic_fail(alias if hasattr(alias, "lineno") else node,
+                               "cannot assign to __debug__")
+            self._bind_name(bound, alias if hasattr(alias, "lineno") else node, scope)
+
+    def _visit_annassign(self, node, scope: _SemanticScope) -> None:
+        if node.annotation is not None:
+            self._visit_expr(node.annotation, scope, context="annotation")
+        if node.value is not None:
+            self._visit_expr(node.value, scope)
+        if isinstance(node.target, ast.Name):
+            name = node.target.id
+            if name == "__debug__":
+                _semantic_fail(node.target, "cannot assign to __debug__")
+            globals_ = scope.global_decls
+            if globals_ is not None and name in globals_:
+                _semantic_fail(node.target, f"annotated name '{name}' can't be global")
+            nonlocals = scope.nonlocal_decls
+            if nonlocals is not None and name in nonlocals:
+                _semantic_fail(node.target, f"annotated name '{name}' can't be nonlocal")
+            if scope.annotated is None:
+                scope.annotated = set()
+            scope.annotated.add(name)
+            scope.bindings.add(name)
+        else:
+            self._bind_target(node.target, scope)
+
+    def _visit_function(self, node, scope: _SemanticScope, is_async: bool) -> None:
+        for decorator in node.decorator_list:
+            self._visit_expr(decorator, scope)
+        self._visit_argument_header(node.args, scope)
+        if node.returns is not None:
+            self._visit_expr(node.returns, scope, context="annotation")
+        self._visit_type_params(node, scope)
+        self._bind_name(node.name, node, scope)
+        inner = _SemanticScope("async_function" if is_async else "function", scope)
+        self._bind_arguments(node.args, inner)
+        self._visit_statements(node.body, inner)
+        if is_async and inner.has_yield and inner.return_value is not None:
+            _semantic_fail(inner.return_value, "'return' with value in async generator")
+
+    def _visit_keywords(self, keywords, scope: _SemanticScope) -> None:
+        seen: set[str] = set()
+        for keyword in keywords:
+            if keyword.arg is not None:
+                if keyword.arg in seen:
+                    _semantic_fail(keyword, f"keyword argument repeated: {keyword.arg}")
+                seen.add(keyword.arg)
+            self._visit_expr(keyword.value, scope)
+
+    def _visit_type_params(self, node, scope: _SemanticScope) -> None:
+        seen: set[str] = set()
+        for param in getattr(node, "type_params", ()) or ():
+            name = getattr(param, "name", None)
+            if name == "__debug__":
+                _semantic_fail(param, "cannot assign to __debug__")
+            if name is not None:
+                if name in seen:
+                    _semantic_fail(param, f"duplicate type parameter '{name}'")
+                seen.add(name)
+            self._visit_type_param(param, scope)
+
+    def _visit_type_param(self, param, scope: _SemanticScope) -> None:
+        bound = getattr(param, "bound", None)
+        if bound is not None:
+            self._visit_expr(bound, scope, context="TypeVar bound")
+        default = getattr(param, "default_value", None)
+        if default is not None:
+            self._visit_expr(default, scope, context="TypeVar default")
+
+    def _bind_pattern_name(self, name: str, node, scope: _SemanticScope,
+                           seen: set[str]) -> None:
+        if name == "__debug__":
+            _semantic_fail(node, "cannot assign to __debug__")
+        if name in seen:
+            _semantic_fail(node, f"multiple assignments to name '{name}' in pattern")
+        seen.add(name)
+        scope.bindings.add(name)
+
+    def _visit_pattern(self, pattern, scope: _SemanticScope, seen: set[str]) -> None:
+        if isinstance(pattern, ast.MatchValue):
+            self._visit_expr(pattern.value, scope)
+        elif isinstance(pattern, ast.MatchSingleton):
+            return
+        elif isinstance(pattern, ast.MatchSequence):
+            if sum(isinstance(item, ast.MatchStar) for item in pattern.patterns) > 1:
+                _semantic_fail(pattern, "multiple starred names in sequence pattern")
+            for item in pattern.patterns:
+                self._visit_pattern(item, scope, seen)
+        elif isinstance(pattern, ast.MatchMapping):
+            literal_keys: list = []
+            for key, item in zip(pattern.keys, pattern.patterns):
+                self._visit_expr(key, scope)
+                try:
+                    literal = ast.literal_eval(key)
+                    hash(literal)
+                except Exception:  # noqa: BLE001 - attribute lookups are legal keys
+                    literal = None
+                else:
+                    if any(literal == existing for existing in literal_keys):
+                        _semantic_fail(pattern, f"mapping pattern checks duplicate key ({literal!r})")
+                    literal_keys.append(literal)
+                self._visit_pattern(item, scope, seen)
+            if pattern.rest is not None:
+                self._bind_pattern_name(pattern.rest, pattern, scope, seen)
+        elif isinstance(pattern, ast.MatchClass):
+            self._visit_expr(pattern.cls, scope)
+            attributes: set[str] = set()
+            for attribute, item in zip(pattern.kwd_attrs, pattern.kwd_patterns):
+                if attribute in attributes:
+                    _semantic_fail(item, f"attribute name repeated in class pattern: {attribute}")
+                attributes.add(attribute)
+            for item in pattern.patterns:
+                self._visit_pattern(item, scope, seen)
+            for item in pattern.kwd_patterns:
+                self._visit_pattern(item, scope, seen)
+        elif isinstance(pattern, ast.MatchStar):
+            if pattern.name:
+                self._bind_pattern_name(pattern.name, pattern, scope, seen)
+        elif isinstance(pattern, ast.MatchAs):
+            if pattern.pattern is not None:
+                self._visit_pattern(pattern.pattern, scope, seen)
+            if pattern.name:
+                self._bind_pattern_name(pattern.name, pattern, scope, seen)
+        elif isinstance(pattern, ast.MatchOr):
+            alternative_sets: list[set[str]] = []
+            for item in pattern.patterns:
+                alternative_seen: set[str] = set()
+                self._visit_pattern(item, scope, alternative_seen)
+                alternative_sets.append(alternative_seen)
+            if any(names != alternative_sets[0] for names in alternative_sets[1:]):
+                _semantic_fail(pattern, "alternative patterns bind different names")
+            for name in alternative_sets[0]:
+                if name in seen:
+                    _semantic_fail(pattern, f"multiple assignments to name '{name}' in pattern")
+            seen.update(alternative_sets[0])
+
+    # -- expressions -------------------------------------------------------
+    def _visit_expr(self, node, scope: _SemanticScope, context=None,
+                    comp_iter: bool = False, comp_forbidden=None,
+                    allow_starred: bool = False) -> None:
+        if node is None:
+            return
+        if isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Load):
+                name = node.id
+                used = scope.used
+                if used is None:
+                    used = set()
+                    scope.used = used
+                used.add(name)
+            else:
+                self._bind_name(node.id, node, scope)
+            return
+        if isinstance(node, ast.Constant):
+            return
+        if isinstance(node, ast.BinOp):
+            self._visit_expr(node.left, scope, context, comp_iter, comp_forbidden)
+            self._visit_expr(node.right, scope, context, comp_iter, comp_forbidden)
+            return
+        if isinstance(node, ast.UnaryOp):
+            self._visit_expr(node.operand, scope, context, comp_iter, comp_forbidden)
+            return
+        if isinstance(node, ast.BoolOp):
+            for value in node.values:
+                self._visit_expr(value, scope, context, comp_iter, comp_forbidden)
+            return
+        if isinstance(node, ast.Attribute):
+            self._visit_expr(node.value, scope, context, comp_iter, comp_forbidden)
+            return
+        if isinstance(node, ast.Compare):
+            self._visit_expr(node.left, scope, context, comp_iter, comp_forbidden)
+            for comparator in node.comparators:
+                self._visit_expr(comparator, scope, context, comp_iter, comp_forbidden)
+            return
+        if isinstance(node, ast.IfExp):
+            self._visit_expr(node.test, scope, context, comp_iter, comp_forbidden)
+            self._visit_expr(node.body, scope, context, comp_iter, comp_forbidden)
+            self._visit_expr(node.orelse, scope, context, comp_iter, comp_forbidden)
+            return
+        if isinstance(node, ast.Starred):
+            if not allow_starred:
+                _semantic_fail(node, "can't use starred expression here")
+            self._visit_expr(node.value, scope, context, comp_iter, comp_forbidden)
+            return
+        if isinstance(node, ast.Lambda):
+            for default in list(node.args.defaults) + list(node.args.kw_defaults):
+                if default is not None:
+                    self._visit_expr(default, scope, context, comp_iter, comp_forbidden)
+            inner = _SemanticScope("lambda", scope)
+            self._bind_arguments(node.args, inner)
+            self._visit_expr(node.body, inner, None, comp_iter, None)
+            return
+        if isinstance(node, ast.Await):
+            if context:
+                _semantic_fail(
+                    node,
+                    f"await expression cannot be used within {_CONTEXT_ARTICLES[context]}")
+            if not self._await_allowed(scope):
+                nearest = self._nearest_code_scope(scope)
+                if nearest is not None and nearest.kind in {"function", "lambda"}:
+                    _semantic_fail(node, "'await' outside async function")
+                _semantic_fail(node, "'await' outside function")
+            self._visit_expr(node.value, scope, None, comp_iter, comp_forbidden)
+            return
+        if isinstance(node, (ast.Yield, ast.YieldFrom)):
+            self._visit_yield(node, scope, isinstance(node, ast.YieldFrom), context,
+                              comp_iter, comp_forbidden)
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp)):
+            kind = ("listcomp" if isinstance(node, ast.ListComp)
+                    else "setcomp" if isinstance(node, ast.SetComp) else "dictcomp")
+            self._visit_comprehension(node, scope, kind, context, comp_iter, comp_forbidden)
+            return
+        if isinstance(node, ast.GeneratorExp):
+            self._visit_comprehension(node, scope, "genexp", context, comp_iter, comp_forbidden)
+            return
+        if isinstance(node, ast.NamedExpr):
+            if context:
+                _semantic_fail(
+                    node,
+                    f"named expression cannot be used within {_CONTEXT_ARTICLES[context]}")
+            if comp_iter:
+                _semantic_fail(
+                    node,
+                    "assignment expression cannot be used in a comprehension iterable expression")
+            if comp_forbidden:
+                _semantic_fail(
+                    node,
+                    "assignment expression within a comprehension cannot be used "
+                    f"in a {comp_forbidden}")
+            if isinstance(node.target, ast.Name):
+                target_name = node.target.id
+                enclosing = scope
+                while enclosing is not None:
+                    if enclosing.kind in _COMP_KINDS:
+                        for generator in enclosing.comp_generators or ():
+                            if self._target_binds(generator.target, target_name):
+                                _semantic_fail(
+                                    node,
+                                    "assignment expression cannot rebind "
+                                    f"comprehension iteration variable '{target_name}'")
+                    elif enclosing.kind in {"function", "async_function",
+                                            "lambda", "class", "module"}:
+                        break
+                    enclosing = enclosing.parent
+            self._visit_expr(node.value, scope, None, comp_iter, comp_forbidden)
+            target_scope = scope
+            while target_scope.kind in _COMP_KINDS:
+                target_scope = target_scope.parent
+            if isinstance(node.target, ast.Name):
+                self._bind_name(node.target.id, node.target, target_scope)
+            return
+        if isinstance(node, ast.Call):
+            self._visit_expr(node.func, scope, context, comp_iter, comp_forbidden)
+            for argument in node.args:
+                self._visit_expr(argument, scope, context, comp_iter, comp_forbidden,
+                                 allow_starred=True)
+            seen_keywords: set[str] = set()
+            for keyword in node.keywords:
+                if keyword.arg is not None:
+                    if keyword.arg in seen_keywords:
+                        _semantic_fail(keyword, f"keyword argument repeated: {keyword.arg}")
+                    seen_keywords.add(keyword.arg)
+                self._visit_expr(keyword.value, scope, context, comp_iter, comp_forbidden)
+            return
+        if isinstance(node, ast.Subscript):
+            self._visit_expr(node.value, scope, context, comp_iter, comp_forbidden)
+            self._visit_expr(node.slice, scope, context, comp_iter, comp_forbidden,
+                             allow_starred=True)
+            return
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            for element in node.elts:
+                self._visit_expr(element, scope, context, comp_iter, comp_forbidden,
+                                 allow_starred=True)
+            return
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.expr):
+                self._visit_expr(child, scope, context, comp_iter, comp_forbidden)
+            elif isinstance(child, ast.keyword):
+                self._visit_expr(child.value, scope, context, comp_iter, comp_forbidden)
+
+    def _visit_yield(self, node, scope: _SemanticScope, is_from: bool,
+                     context, comp_iter: bool, comp_forbidden) -> None:
+        comp = self._nearest_comprehension(scope)
+        if comp is not None:
+            _semantic_fail(node, _YIELD_COMP_MESSAGES[comp.kind])
+        if context:
+            _semantic_fail(
+                node,
+                f"yield expression cannot be used within {_CONTEXT_ARTICLES[context]}")
+        inner = self._nearest_code_scope(scope)
+        if inner is None or inner.kind not in {"function", "async_function", "lambda"}:
+            _semantic_fail(node, "'yield from' outside function" if is_from
+                           else "'yield' outside function")
+        if is_from and inner.kind == "async_function":
+            _semantic_fail(node, "'yield from' inside async function")
+        current = inner
+        if current.kind in {"function", "async_function"}:
+            current.has_yield = True
+        self._visit_expr(node.value, scope, None, comp_iter, comp_forbidden)
+
+    def _comprehension_needs_async(self, node) -> bool:
+        for generator in node.generators:
+            if generator.is_async:
+                return True
+        for generator in node.generators[1:]:
+            if self._expr_needs_async(generator.iter):
+                return True
+        for generator in node.generators:
+            for test in generator.ifs:
+                if self._expr_needs_async(test):
+                    return True
+        parts = ([node.key, node.value] if isinstance(node, ast.DictComp)
+                 else [node.elt])
+        return any(self._expr_needs_async(part) for part in parts)
+
+    def _visit_comprehension(self, node, scope: _SemanticScope, kind: str,
+                             context, comp_iter: bool, comp_forbidden) -> None:
+        generators = node.generators
+        first = generators[0]
+        # The outermost iterable runs in the enclosing scope (and annotation or
+        # type scope); everything else runs in the comprehension's own scope.
+        self._visit_expr(first.iter, scope, context, True, comp_forbidden)
+        if kind != "genexp" and self._comprehension_needs_async(node) \
+                and (context is not None or not self._await_allowed(scope)):
+            _semantic_fail(
+                node, "asynchronous comprehension outside of an asynchronous function")
+        inner_forbidden = comp_forbidden
+        if inner_forbidden is None and context in _COMPREHENSION_CONTEXT:
+            inner_forbidden = _COMPREHENSION_CONTEXT[context]
+        inner = _SemanticScope(kind, scope)
+        inner.comp_generators = generators
+        self._bind_target(first.target, inner)
+        for condition in first.ifs:
+            self._visit_expr(condition, inner, None, comp_iter, inner_forbidden)
+        for generator in generators[1:]:
+            self._visit_expr(generator.iter, inner, None, True, inner_forbidden)
+            self._bind_target(generator.target, inner)
+            for condition in generator.ifs:
+                self._visit_expr(condition, inner, None, comp_iter, inner_forbidden)
+        if isinstance(node, ast.DictComp):
+            self._visit_expr(node.key, inner, None, comp_iter, inner_forbidden)
+            self._visit_expr(node.value, inner, None, comp_iter, inner_forbidden)
+        else:
+            self._visit_expr(node.elt, inner, None, comp_iter, inner_forbidden)
+
+    @staticmethod
+    def _target_binds(target, name: str) -> bool:
+        stack = [target]
+        while stack:
+            current = stack.pop()
+            if isinstance(current, ast.Name):
+                if current.id == name:
+                    return True
+            elif isinstance(current, (ast.Tuple, ast.List)):
+                stack.extend(current.elts)
+            elif isinstance(current, ast.Starred):
+                stack.append(current.value)
+            elif isinstance(current, getattr(ast, "MatchStar", ())):
+                if getattr(current, "name", None) == name:
+                    return True
+        return False
+
+    @staticmethod
+    def _nearest_comprehension(scope: _SemanticScope):
+        current = scope
+        while current is not None:
+            if current.kind in _COMP_KINDS:
+                return current
+            if current.kind in {"function", "async_function", "lambda", "class", "module"}:
+                return None
+            current = current.parent
+        return None
+
+    @staticmethod
+    def _nearest_code_scope(scope: _SemanticScope):
+        current = scope
+        while current is not None:
+            if current.kind in {"function", "async_function", "lambda", "class", "module"}:
+                return current
+            current = current.parent
+        return None
+
+    @staticmethod
+    def _await_allowed(scope: _SemanticScope) -> bool:
+        current = scope
+        while current is not None:
+            if current.kind in {"async_function", "genexp"}:
+                return True
+            if current.kind in {"function", "lambda", "class", "module"}:
+                return False
+            current = current.parent
+        return False
+
+    @staticmethod
+    def _expr_needs_async(expr) -> bool:
+        stack = [expr]
+        while stack:
+            current = stack.pop()
+            if isinstance(current, (ast.Lambda, ast.GeneratorExp)):
+                continue
+            if isinstance(current, ast.Await):
+                return True
+            if isinstance(current, (ast.ListComp, ast.SetComp, ast.DictComp)):
+                if any(generator.is_async for generator in current.generators):
+                    return True
+            stack.extend(ast.iter_child_nodes(current))
+        return False
+
+
+def _python_semantic_issues(tree, relative: str) -> list[dict]:
+    """Compile-time semantic syntax checks without CPython's serialised compiler."""
     try:
-        compile(text, relative, "exec")
-    except SyntaxError as error:
-        issues.append({"path": relative, "line": error.lineno or 1,
-                       "column": error.offset or 1, "message": error.msg,
-                       "rule": "syntax", "severity": "error"})
-        return issues
-    return _pyflakes_issues(text, relative)
+        failures = _PythonSyntaxValidator(tree).issues()
+    except RecursionError:
+        # Pathologically deep trees fall back to the reference compiler.
+        try:
+            compile(tree, relative, "exec")
+        except SyntaxError as error:
+            return [_syntax_issue(relative, error.lineno, error.offset, error.msg)]
+        return []
+    return [_syntax_issue(relative, failure.line, failure.column, failure.message)
+            for failure in failures]
+
+
+def _top_level_spans(tree) -> tuple[int, ...]:
+    """Flat ``(start, end)`` line spans (zero-based, end exclusive) per block."""
+    spans: list[int] = []
+    for node in tree.body:
+        start = int(getattr(node, "lineno", 1) or 1)
+        for decorator in getattr(node, "decorator_list", ()) or ():
+            start = min(start, int(getattr(decorator, "lineno", start) or start))
+        end = int(getattr(node, "end_lineno", None) or start)
+        spans.extend((max(0, start - 1), max(start, end)))
+    return tuple(spans)
+
+
+def _shift_syntax_message(message: str, line_offset: int) -> str:
+    """Rewrite line references inside a parser message for a parsed slice."""
+    if not line_offset:
+        return str(message)
+    return re.sub(
+        r"\b(on line |detected at line )(\d+)",
+        lambda match: match.group(1) + str(int(match.group(2)) + line_offset),
+        str(message))
+
+
+def _compile_and_spans(text: str, relative: str, line_offset: int = 0):
+    """Parse once, run semantic syntax checks and read the top-level spans."""
+    with _syntax_gc_window():
+        try:
+            tree = ast.parse(text, filename=relative)
+        except SyntaxError as error:
+            return None, [_syntax_issue(
+                relative, (error.lineno or 1) + line_offset, error.offset or 1,
+                _shift_syntax_message(error.msg, line_offset))]
+        except (ValueError, OverflowError, MemoryError) as error:
+            return None, [_syntax_issue(relative, 1 + line_offset, 1, str(error))]
+        issues = _python_semantic_issues(tree, relative)
+        if issues:
+            for issue in issues:
+                issue["line"] = int(issue["line"]) + line_offset
+            return None, issues
+        spans = _top_level_spans(tree)
+        if line_offset:
+            spans = tuple(value + line_offset for value in spans)
+        return spans, []
+
+
+def _changed_window(before_lines: list[str], after_lines: list[str]):
+    """Common prefix count and exclusive change ends in old and new lines.
+
+    Matches 256-line blocks first so a small edit in a large file trims in a
+    few hundred C-level list comparisons rather than one Python loop per line.
+    """
+    limit = min(len(before_lines), len(after_lines))
+    step = 256
+    prefix = 0
+    while (prefix + step <= limit
+           and before_lines[prefix:prefix + step] == after_lines[prefix:prefix + step]):
+        prefix += step
+    while prefix < limit and before_lines[prefix] == after_lines[prefix]:
+        prefix += 1
+    suffix = 0
+    remaining = limit - prefix
+    while suffix + step <= remaining:
+        if (before_lines[len(before_lines) - suffix - step:len(before_lines) - suffix]
+                != after_lines[len(after_lines) - suffix - step:len(after_lines) - suffix]):
+            break
+        suffix += step
+    while (suffix < remaining
+           and before_lines[len(before_lines) - 1 - suffix]
+           == after_lines[len(after_lines) - 1 - suffix]):
+        suffix += 1
+    return prefix, len(before_lines) - suffix, len(after_lines) - suffix
+
+
+def _block_ending_after(spans: tuple[int, ...], line: int) -> int:
+    """First block whose end is strictly after ``line`` (binary search)."""
+    low, high = 0, len(spans) // 2
+    while low < high:
+        middle = (low + high) // 2
+        if spans[2 * middle + 1] <= line:
+            low = middle + 1
+        else:
+            high = middle
+    return low
+
+
+def _block_starting_at_or_after(spans: tuple[int, ...], line: int) -> int:
+    """First block whose start is at or after ``line`` (binary search)."""
+    low, high = 0, len(spans) // 2
+    while low < high:
+        middle = (low + high) // 2
+        if spans[2 * middle] < line:
+            low = middle + 1
+        else:
+            high = middle
+    return low
+
+
+def _first_code_line(lines: list[str], start: int, stop: int) -> int:
+    """First line that is neither blank nor a comment-only line."""
+    position = start
+    while position < stop:
+        stripped = lines[position].strip()
+        if stripped and not stripped.startswith("#"):
+            return position
+        position += 1
+    return position
+
+
+def _incremental_python_spans(old_lines: list[str], new_lines: list[str],
+                             spans: tuple[int, ...], relative: str):
+    """Re-parse only the top-level blocks an edit can have changed."""
+    if not spans or len(spans) % 2:
+        raise ValueError("no cached spans")
+    blocks = len(spans) // 2
+    old_count = len(old_lines)
+    if (spans[0] < 0 or spans[-1] > old_count
+            or spans[0] > spans[1] or spans[-2] > spans[-1]):
+        raise ValueError("bad cached span")
+    prefix, old_hi, new_hi = _changed_window(old_lines, new_lines)
+    delta = len(new_lines) - len(old_lines)
+    first = _block_ending_after(spans, prefix)
+    last_exclusive = _block_starting_at_or_after(spans, old_hi)
+    if first < blocks and spans[2 * first] < old_hi:
+        # At least one top-level block overlaps the changed line window.  Keep
+        # one following block in the slice: a decorator left behind by the
+        # changed block can become the decorator of that next definition.
+        if last_exclusive <= first:
+            raise ValueError("overlap outside block list")
+        start_index = first
+        remove_end = min(blocks, last_exclusive + 1)
+        slice_start = min(spans[2 * first], prefix)
+    else:
+        # Comments, blank lines, or a new statement between blocks.  Include the
+        # following block whole so a decorator inserted above it stays attached.
+        start_index = last_exclusive
+        remove_end = min(blocks, last_exclusive + 1)
+        previous_end = spans[2 * last_exclusive - 1] if last_exclusive > 0 else 0
+        if previous_end > prefix:
+            raise ValueError("window starts inside a block")
+        slice_start = previous_end
+    # A change can move the boundary of an unchanged block: deleting a suite
+    # header lets the following indented lines join the previous block, and an
+    # inserted indented line joins the block above it.  Expand to neighbouring
+    # blocks until both slice edges are real top-level boundaries in the new
+    # text, so a slice is always a complete module fragment on its own.
+    slice_end = (spans[2 * remove_end] + delta if remove_end < blocks
+                 else len(new_lines))
+    while True:
+        limit = min(slice_end, len(new_lines))
+        probe = _first_code_line(new_lines, slice_start, limit)
+        if probe >= limit or not new_lines[probe][:1].isspace():
+            break
+        if start_index <= 0:
+            break
+        start_index -= 1
+        slice_start = spans[2 * start_index]
+    while remove_end < blocks:
+        boundary = spans[2 * remove_end] + delta
+        if not (0 <= boundary <= len(new_lines)):
+            raise ValueError("invalid boundary")
+        if boundary >= len(new_lines) or not new_lines[boundary][:1].isspace():
+            break
+        remove_end += 1
+    slice_end = (spans[2 * remove_end] + delta if remove_end < blocks
+                 else len(new_lines))
+    if not (0 <= slice_start <= slice_end <= len(new_lines)):
+        raise ValueError("invalid slice bounds")
+    if slice_start > prefix or slice_end < new_hi:
+        raise ValueError("slice does not cover the change")
+    slice_text = "".join(new_lines[slice_start:slice_end])
+    if ("__future__" in slice_text
+            and (slice_start > 0 or slice_end < len(new_lines))):
+        # A future import is only legal before any other module statement; a
+        # partial slice cannot know what precedes it in the untouched prefix.
+        raise ValueError("future import requires module context")
+    slice_spans, issues = _compile_and_spans(slice_text, relative, slice_start)
+    if issues:
+        # A slice can cut off a delimiter, string or comment that continues in
+        # the untouched suffix; let the full parse produce the authoritative
+        # error and message instead of reporting a slice-relative one.
+        raise ValueError("slice syntax requires a full parse")
+    if slice_spans is None:
+        raise ValueError("slice produced no spans")
+    before = spans[:start_index * 2]
+    if delta:
+        after = tuple(value + delta for value in spans[remove_end * 2:])
+    else:
+        after = spans[remove_end * 2:]
+    if before and slice_spans and before[-1] > slice_spans[0]:
+        raise ValueError("blocks overlap before slice")
+    if after and slice_spans and slice_spans[-1] > after[0]:
+        raise ValueError("blocks overlap after slice")
+    if before and not slice_spans and after and before[-1] > after[0]:
+        raise ValueError("blocks overlap across slice")
+    result = before + slice_spans + after
+    return result, []
+
+
+def _store_syntax_cache(path_key: str, text: str, spans, issues) -> None:
+    global _SYNTAX_CACHE_CHARS_USED
+    value = (text, spans, tuple(dict(issue) for issue in issues))
+    with _SYNTAX_LOCK:
+        old = _SYNTAX_CACHE.pop(path_key, None)
+        if old is not None:
+            _SYNTAX_CACHE_CHARS_USED -= len(old[0])
+        if len(text) * 2 > _SYNTAX_CACHE_CHARS:
+            return
+        _SYNTAX_CACHE[path_key] = value
+        _SYNTAX_CACHE_CHARS_USED += len(text)
+        while (len(_SYNTAX_CACHE) > _SYNTAX_CACHE_ENTRIES
+               or _SYNTAX_CACHE_CHARS_USED > _SYNTAX_CACHE_CHARS):
+            _, dropped = _SYNTAX_CACHE.popitem(last=False)
+            _SYNTAX_CACHE_CHARS_USED -= len(dropped[0])
+
+
+def _store_content_syntax(key, text: str, spans, issues) -> None:
+    global _SYNTAX_CONTENT_CHARS_USED
+    value = (text, spans, tuple(dict(issue) for issue in issues))
+    with _SYNTAX_LOCK:
+        old = _SYNTAX_CONTENT_CACHE.pop(key, None)
+        if old is not None:
+            _SYNTAX_CONTENT_CHARS_USED -= len(old[0])
+        if len(text) * 2 > _SYNTAX_CACHE_CHARS:
+            return
+        _SYNTAX_CONTENT_CACHE[key] = value
+        _SYNTAX_CONTENT_CHARS_USED += len(text)
+        while (len(_SYNTAX_CONTENT_CACHE) > _SYNTAX_CACHE_ENTRIES
+               or _SYNTAX_CONTENT_CHARS_USED > _SYNTAX_CACHE_CHARS):
+            _, dropped = _SYNTAX_CONTENT_CACHE.popitem(last=False)
+            _SYNTAX_CONTENT_CHARS_USED -= len(dropped[0])
+
+
+def _incremental_python_syntax(path_key: str, relative: str, text: str) -> list[dict]:
+    """Syntax-check Python text, re-parsing only edited top-level blocks."""
+    with _SYNTAX_LOCK:
+        entry = _SYNTAX_CACHE.get(path_key)
+        if entry is not None:
+            _SYNTAX_CACHE.move_to_end(path_key)
+    if entry is not None and entry[0] == text:
+        return [dict(issue) for issue in entry[2]]
+    computed = False
+    spans: tuple[int, ...] | None = None
+    issues: list[dict] = []
+    if entry is not None and entry[1] is not None and entry[0] != text:
+        try:
+            old_lines = entry[0].splitlines(keepends=True)
+            new_lines = text.splitlines(keepends=True)
+            spans, issues = _incremental_python_spans(
+                old_lines, new_lines, entry[1], relative)
+            computed = True
+        except (ValueError, IndexError):
+            computed = False
+    if computed:
+        key = (len(text), hash(text))
+        _store_content_syntax(key, text, spans, issues)
+    if not computed:
+        key = (len(text), hash(text))
+        owner = False
+        event = None
+        with _SYNTAX_LOCK:
+            content = _SYNTAX_CONTENT_CACHE.get(key)
+            if content is not None and content[0] == text:
+                _SYNTAX_CONTENT_CACHE.move_to_end(key)
+                spans = content[1]
+                issues = [dict(issue, path=relative) for issue in content[2]]
+                computed = True
+            else:
+                event = _SYNTAX_INFLIGHT.get(key)
+                if event is None:
+                    event = threading.Event()
+                    _SYNTAX_INFLIGHT[key] = event
+                    owner = True
+        if not computed and not owner:
+            event.wait(timeout=60.0)
+            with _SYNTAX_LOCK:
+                content = _SYNTAX_CONTENT_CACHE.get(key)
+                if content is not None and content[0] == text:
+                    _SYNTAX_CONTENT_CACHE.move_to_end(key)
+                    spans = content[1]
+                    issues = [dict(issue, path=relative) for issue in content[2]]
+                    computed = True
+        if not computed:
+            if owner:
+                try:
+                    spans, issues = _compile_and_spans(text, relative)
+                    _store_content_syntax(key, text, spans, issues)
+                    computed = True
+                finally:
+                    with _SYNTAX_LOCK:
+                        _SYNTAX_INFLIGHT.pop(key, None)
+                    event.set()
+            else:
+                spans, issues = _compile_and_spans(text, relative)
+                _store_content_syntax(key, text, spans, issues)
+                computed = True
+    _store_syntax_cache(path_key, text, spans, issues)
+    return [dict(issue) for issue in issues]
+
+
+def quick_diagnostic_issues(path_key: str, relative: str, text: str,
+                            suffix: str) -> list[dict]:
+    """Cheap validity check for automatic post-edit diagnostics.
+
+    Large Python files re-parse only the top-level blocks an edit touched;
+    pyflakes runs on the explicit ``code.diagnostics`` path instead.
+    """
+    if suffix in {".py", ".pyw"}:
+        return _incremental_python_syntax(path_key, relative, text)
+    if suffix == ".json":
+        return _syntax_issues(text, relative, suffix)
+    return []
 
 
 def _cached_diagnostic(key: tuple[str, str]) -> tuple[dict, ...] | None:
@@ -2932,11 +4469,8 @@ class _AbilityRunner:
             return []
         candidates = []
         try:
-            for path in self._walk_files():
-                try:
-                    candidates.append(path.relative_to(self.files).as_posix())
-                except ValueError:
-                    continue
+            for _path, relative in self._walk_entries():
+                candidates.append(relative)
                 if len(candidates) >= 5_000:
                     break
         except OSError:
@@ -3354,12 +4888,13 @@ class _AbilityRunner:
                     "shared": shared,
                     "note": "Browser skipped in test mode"}
         if shared:
+            snapshot_params = self._browser_snapshot_params(params)
+            snapshot_params["max_chars"] = max_chars
             try:
                 result = self.browser.fetch(
                     url=url or None, guard=self._panel_guard(allow_private),
                     allow_private=allow_private, timeout_ms=int(timeout * 1000),
-                    params={"max_chars": max_chars, "include_links": True,
-                            "include_forms": True, "include_aria": False},
+                    params=snapshot_params,
                 )
             except Exception as failure:  # noqa: BLE001 - the panel owns its errors
                 raise ToolError(str(failure)) from failure
@@ -3547,10 +5082,38 @@ class _AbilityRunner:
             elif kind == "wait_for":
                 if not selector:
                     raise ToolError(f"Action {index + 1} (wait_for) needs a selector")
-            elif kind == "fill":
+                state = str(item.get("state") or "visible").strip().lower()
+                action["state"] = state if state in {
+                    "attached", "detached", "hidden", "visible"} else "visible"
+            elif kind == "wait_for_text":
+                text = str(item.get("text") or item.get("value") or "").strip()
+                if not text:
+                    raise ToolError(f"Action {index + 1} (wait_for_text) needs text")
+                action["text"] = text[:2_000]
+                action["exact"] = bool(item.get("exact"))
+            elif kind == "wait_for_url":
+                pattern = str(item.get("pattern") or item.get("url") or "").strip()
+                if not pattern:
+                    raise ToolError(f"Action {index + 1} (wait_for_url) needs a pattern or url")
+                if "://" in pattern:
+                    self._validate_public_url(pattern, allow_private, resolve=not self.dry_run)
+                action["pattern"] = pattern[:1_000]
+            elif kind == "wait_for_load_state":
+                state = str(item.get("state") or "load").strip().lower()
+                action["state"] = state if state in {
+                    "commit", "domcontentloaded", "load", "networkidle"} else "load"
+            elif kind == "wait_for_function":
+                expression = str(item.get("expression") or item.get("value") or "").strip()
+                if not expression:
+                    raise ToolError(f"Action {index + 1} (wait_for_function) needs an expression")
+                action["expression"] = expression[:4_000]
+            elif kind in {"fill", "type"}:
                 if not selector:
-                    raise ToolError(f"Action {index + 1} (fill) needs a selector")
+                    raise ToolError(f"Action {index + 1} ({kind}) needs a selector")
                 action["value"] = str(item.get("value", item.get("text", "")))[:20_000]
+            elif kind == "clear":
+                if not selector:
+                    raise ToolError(f"Action {index + 1} (clear) needs a selector")
             elif kind == "select":
                 if not selector:
                     raise ToolError(f"Action {index + 1} (select) needs a selector")
@@ -3560,9 +5123,57 @@ class _AbilityRunner:
                 if not key:
                     raise ToolError(f"Action {index + 1} (press) needs a key")
                 action["key"] = key[:40]
-            elif kind in {"click", "check", "uncheck", "hover", "focus", "blur"}:
+            elif kind in {"key_down", "key_up"}:
+                key = str(item.get("key") or "").strip()
+                if not key:
+                    raise ToolError(f"Action {index + 1} ({kind}) needs a key")
+                action["key"] = key[:40]
+            elif kind in {"click", "dblclick", "rightclick", "check", "uncheck",
+                           "hover", "focus", "blur"}:
                 if not selector:
                     raise ToolError(f"Action {index + 1} ({kind}) needs a selector")
+            elif kind == "drag":
+                if not selector:
+                    raise ToolError(f"Action {index + 1} (drag) needs a selector")
+                target = str(item.get("target") or item.get("to_selector") or "").strip()
+                if target:
+                    action["target"] = target[:500]
+                elif any(key in item for key in ("to_x", "to_y", "x", "y")):
+                    try:
+                        action["to_x"] = float(item.get("to_x", item.get("x", 0)))
+                        action["to_y"] = float(item.get("to_y", item.get("y", 0)))
+                    except (TypeError, ValueError, OverflowError):
+                        raise ToolError(
+                            f"Action {index + 1} (drag) needs numeric to_x/to_y") from None
+                else:
+                    raise ToolError(
+                        f"Action {index + 1} (drag) needs a target selector or to_x/to_y")
+                try:
+                    action["steps"] = max(1, min(50, int(item.get("steps") or 10)))
+                except (TypeError, ValueError, OverflowError):
+                    action["steps"] = 10
+            elif kind in {"mouse_move", "mouse_click", "mouse_down", "mouse_up"}:
+                try:
+                    action["x"] = float(item.get("x") or 0)
+                    action["y"] = float(item.get("y") or 0)
+                except (TypeError, ValueError, OverflowError):
+                    raise ToolError(
+                        f"Action {index + 1} ({kind}) needs numeric x and y") from None
+                button = str(item.get("button") or "left").strip().lower()
+                action["button"] = button if button in {"left", "middle", "right"} else "left"
+                if kind == "mouse_click":
+                    try:
+                        action["click_count"] = max(
+                            1, min(3, int(item.get("click_count") or 1)))
+                    except (TypeError, ValueError, OverflowError):
+                        action["click_count"] = 1
+            elif kind == "download":
+                if not selector:
+                    raise ToolError(f"Action {index + 1} (download) needs a selector")
+                target = str(item.get("path") or item.get("file") or "").strip()
+                if not target:
+                    raise ToolError(f"Action {index + 1} (download) needs a path")
+                action["path"] = str(self._sandbox_path(target, for_write=True))
             elif kind in {"reload", "back", "forward"}:
                 pass  # navigation actions need no input
             elif kind == "scroll":
@@ -3606,18 +5217,45 @@ class _AbilityRunner:
                 if kind == "wait":
                     page.wait_for_timeout(action["ms"])
                 elif kind == "wait_for":
-                    page.wait_for_selector(action["selector"], timeout=timeout_ms)
+                    page.wait_for_selector(action["selector"],
+                                           state=action.get("state") or "visible",
+                                           timeout=timeout_ms)
+                elif kind == "wait_for_text":
+                    page.get_by_text(action["text"],
+                                     exact=bool(action.get("exact"))).first.wait_for(
+                                         state="visible", timeout=timeout_ms)
+                elif kind == "wait_for_url":
+                    page.wait_for_url(action["pattern"], timeout=timeout_ms)
+                elif kind == "wait_for_load_state":
+                    page.wait_for_load_state(action.get("state") or "load",
+                                             timeout=timeout_ms)
+                elif kind == "wait_for_function":
+                    page.wait_for_function(action["expression"], timeout=timeout_ms)
                 elif kind == "click":
                     page.locator(action["selector"]).first.click(timeout=timeout_ms)
+                elif kind == "dblclick":
+                    page.locator(action["selector"]).first.dblclick(timeout=timeout_ms)
+                elif kind == "rightclick":
+                    page.locator(action["selector"]).first.click(
+                        button="right", timeout=timeout_ms)
                 elif kind == "fill":
                     page.locator(action["selector"]).first.fill(action["value"],
                                                                 timeout=timeout_ms)
+                elif kind == "clear":
+                    page.locator(action["selector"]).first.fill("", timeout=timeout_ms)
+                elif kind == "type":
+                    page.locator(action["selector"]).first.press_sequentially(
+                        action["value"], timeout=timeout_ms)
                 elif kind == "press":
                     if action.get("selector"):
                         page.locator(action["selector"]).first.press(action["key"],
                                                                      timeout=timeout_ms)
                     else:
                         page.keyboard.press(action["key"])
+                elif kind == "key_down":
+                    page.keyboard.down(action["key"])
+                elif kind == "key_up":
+                    page.keyboard.up(action["key"])
                 elif kind == "select":
                     page.locator(action["selector"]).first.select_option(
                         action["value"], timeout=timeout_ms)
@@ -3630,6 +5268,36 @@ class _AbilityRunner:
                     page.locator(action["selector"]).first.focus(timeout=timeout_ms)
                 elif kind == "blur":
                     page.locator(action["selector"]).first.blur(timeout=timeout_ms)
+                elif kind == "drag":
+                    source = page.locator(action["selector"]).first
+                    if action.get("target"):
+                        source.drag_to(page.locator(action["target"]).first,
+                                       timeout=timeout_ms)
+                    else:
+                        box = source.bounding_box()
+                        if not box:
+                            raise ToolError("Drag source has no bounding box")
+                        start_x = box["x"] + box["width"] / 2.0
+                        start_y = box["y"] + box["height"] / 2.0
+                        page.mouse.move(start_x, start_y)
+                        page.mouse.down()
+                        page.mouse.move(float(action.get("to_x", start_x)),
+                                        float(action.get("to_y", start_y)),
+                                        steps=int(action.get("steps") or 10))
+                        page.mouse.up()
+                elif kind in {"mouse_move", "mouse_click", "mouse_down", "mouse_up"}:
+                    button = action.get("button") or "left"
+                    if kind == "mouse_move":
+                        page.mouse.move(action["x"], action["y"])
+                    elif kind == "mouse_click":
+                        page.mouse.click(action["x"], action["y"], button=button,
+                                         click_count=int(action.get("click_count") or 1))
+                    elif kind == "mouse_down":
+                        page.mouse.move(action["x"], action["y"])
+                        page.mouse.down(button=button)
+                    else:
+                        page.mouse.move(action["x"], action["y"])
+                        page.mouse.up(button=button)
                 elif kind == "scroll":
                     page.mouse.wheel(action["dx"], action["dy"])
                 elif kind == "goto":
@@ -3644,12 +5312,40 @@ class _AbilityRunner:
                 elif kind == "upload":
                     page.locator(action["selector"]).first.set_input_files(
                         action["path"], timeout=timeout_ms)
+                elif kind == "download":
+                    with page.expect_download(timeout=timeout_ms) as download_info:
+                        page.locator(action["selector"]).first.click(timeout=timeout_ms)
+                    download = download_info.value
+                    download.save_as(action["path"])
+                    outcome.update({
+                        "path": action["path"],
+                        "suggested_filename": str(
+                            getattr(download, "suggested_filename", "") or "")[:200],
+                    })
             except Exception as failure:  # noqa: BLE001 - report the page's own error
                 outcome.update({"ok": False, "error": str(failure)[:500]})
                 results.append(outcome)
                 break
             results.append(outcome)
         return results
+
+    @staticmethod
+    def _browser_snapshot_params(params: dict) -> dict:
+        """Select and bound the inspection collections a snapshot returns."""
+        flags = {
+            "include_links": True, "include_forms": True, "include_aria": False,
+            "include_headings": False, "include_meta": False, "include_frames": False,
+            "include_console": False, "include_network": False, "include_errors": False,
+            "include_selection": False,
+        }
+        result = {"max_chars": params.get("max_chars") or 20_000}
+        for key, default in flags.items():
+            result[key] = _truthy(params.get(key), default)
+        for key in ("console_limit", "network_limit", "network_url", "network_method",
+                    "network_status", "network_type"):
+            if key in params and params.get(key) not in (None, ""):
+                result[key] = params[key]
+        return result
 
     def _browser_snapshot(self, page, params: dict) -> dict:
         """A compact page state: title, URL, visible text, links, forms and ARIA."""
@@ -3714,6 +5410,60 @@ class _AbilityRunner:
                 result["aria"] = str(aria or "")[:MAX_BROWSER_ACTION_CHARS]
             except Exception:  # noqa: BLE001 - older Playwright has no ARIA snapshot
                 pass
+        if any(_truthy(params.get(key), False)
+               for key in ("include_headings", "include_meta", "include_selection")):
+            try:
+                info = page.evaluate(
+                    "() => { const clean = v => String(v || '').replace(/\\s+/g, ' ').trim();"
+                    " const headings = []; for (const node of document.querySelectorAll('h1,h2,h3,h4,h5,h6')) {"
+                    " const text = clean(node.innerText || node.textContent).slice(0, 200);"
+                    " if (!text) continue; const item = {level: Number(String(node.tagName || 'h1').slice(1)) || 1, text};"
+                    " const id = String(node.id || '').trim();"
+                    " if (/^[A-Za-z][A-Za-z0-9_-]{0,80}$/.test(id)) item.selector = '#' + id;"
+                    " headings.push(item); if (headings.length >= 50) break; }"
+                    " const meta = {}; for (const node of document.querySelectorAll('meta[name],meta[property]')) {"
+                    " const key = clean(node.getAttribute('name') || node.getAttribute('property')).slice(0, 80);"
+                    " const content = clean(node.getAttribute('content')).slice(0, 300);"
+                    " if (key && content && !(key in meta)) meta[key] = content; }"
+                    " const active = document.activeElement; let activeInfo = null;"
+                    " if (active && active !== document.body) { activeInfo = {tag: String(active.tagName || '').toLowerCase()};"
+                    " const id = String(active.id || '').trim(); if (id) activeInfo.id = id.slice(0, 120); }"
+                    " const selection = window.getSelection ? String(window.getSelection() || '').slice(0, 2000) : '';"
+                    " return {lang: document.documentElement.lang || '', headings, meta, active: activeInfo,"
+                    " selection, scroll: {x: Math.round(window.scrollX || 0), y: Math.round(window.scrollY || 0),"
+                    " width: Math.round(document.documentElement.scrollWidth || 0),"
+                    " height: Math.round(document.documentElement.scrollHeight || 0)},"
+                    " viewport: {width: window.innerWidth || 0, height: window.innerHeight || 0}}; }") or {}
+            except Exception:  # noqa: BLE001
+                info = {}
+            if _truthy(params.get("include_headings"), False):
+                result["headings"] = list(info.get("headings") or [])[:50]
+            if _truthy(params.get("include_meta"), False):
+                result["meta"] = dict(info.get("meta") or {})
+                result["lang"] = str(info.get("lang") or "")
+            if _truthy(params.get("include_selection"), False):
+                result["selection"] = str(info.get("selection") or "")
+                result["active"] = info.get("active")
+                result["scroll"] = info.get("scroll") or {}
+                result["viewport"] = info.get("viewport") or {}
+        if _truthy(params.get("include_frames"), False):
+            frames = []
+            try:
+                all_frames = list(page.frames)
+            except Exception:  # noqa: BLE001
+                all_frames = []
+            index_by_frame = {id(frame): index for index, frame in enumerate(all_frames)}
+            for index, frame in enumerate(all_frames[:50]):
+                parent = getattr(frame, "parent_frame", None)
+                frames.append({
+                    "index": index,
+                    "url": str(getattr(frame, "url", "") or "")[:2_000],
+                    "name": str(getattr(frame, "name", "") or "")[:200],
+                    "is_main": frame == getattr(page, "main_frame", None),
+                    "parent": index_by_frame.get(id(parent), -1) if parent is not None else -1,
+                })
+            result["frames"] = frames
+            result["frame_count"] = len(all_frames)
         return result
 
     def _screenshot_path(self, params: dict) -> Path:
@@ -3782,17 +5532,13 @@ class _AbilityRunner:
                                    if screenshot_path else None),
                     "note": "Browser automation skipped in test mode"}
         if shared:
+            snapshot_params = self._browser_snapshot_params(params)
             try:
                 result = self.browser.act(
                     actions, url=url or None, guard=self._panel_guard(allow_private),
                     allow_private=allow_private,
                     timeout_ms=min(120_000, int(timeout * 1000)),
-                    params={
-                        "max_chars": params.get("max_chars") or 20_000,
-                        "include_links": _truthy(params.get("include_links"), True),
-                        "include_forms": _truthy(params.get("include_forms"), True),
-                        "include_aria": _truthy(params.get("include_aria"), False),
-                    },
+                    params=snapshot_params,
                     screenshot_path=str(screenshot_path) if screenshot_path else None,
                     full_page=_truthy(params.get("full_page"), False),
                 )
@@ -5099,32 +6845,54 @@ class _AbilityRunner:
         matches, scanned, truncated = [], 0, False
         visited = 0
         includes = [item.strip() for item in include.split(",") if item.strip()]
-        for path in self._walk_files():
+        # A literal needle with no line-ending character cannot span lines, so
+        # one C-level search of the decoded text yields the same line numbers
+        # as scanning every line in Python.
+        fast_literal = (not use_regex
+                        and not any(char in needle for char in _LINE_ENDINGS))
+        raw_skip = fast_literal and needle.isascii()
+        needle_bytes = needle.encode("ascii") if raw_skip else b""
+        for path, relative in self._walk_entries():
             visited += 1
             if visited > MAX_SEARCH_FILES:
                 truncated = True
                 break
             if visited % 250 == 0:
                 self._check_cancelled()
-            if includes:
-                try:
-                    relative = path.relative_to(self.files)
-                except ValueError:
+            if includes and not any(Path(relative).match(item) for item in includes):
+                continue
+            counted = False
+            if raw_skip:
+                # ASCII files dominate source trees.  Searching their bytes
+                # first skips the UTF-8 decode, SHA-256 and line table for
+                # every file with no match, which is most of a tree.
+                raw, _ = read_cached(
+                    path, MAX_SEARCH_FILE_BYTES, accept=_accept_text_bytes)
+                if raw is None:
                     continue
-                if not any(relative.match(item) for item in includes):
-                    continue
+                if raw.isascii():
+                    counted = True
+                    scanned += 1
+                    haystack = raw if case_sensitive else raw.lower()
+                    if needle_bytes not in haystack:
+                        continue
             decoded, _ = read_text_cached(
-                path, MAX_SEARCH_FILE_BYTES,
-                accept=lambda value: b"\x00" not in value[:4096])
+                path, MAX_SEARCH_FILE_BYTES, accept=_accept_text_bytes)
             if decoded is None:
                 continue
-            scanned += 1
-            for number, raw_line in enumerate(decoded.lines, 1):
-                line = raw_line.rstrip(_LINE_ENDINGS)
-                if not match_line(line):
-                    continue
+            if not counted:
+                scanned += 1
+            numbers = None
+            if fast_literal:
+                numbers = _literal_match_lines(
+                    decoded, needle, case_sensitive, limit - len(matches))
+            if numbers is None:
+                numbers = (number for number, raw_line in enumerate(decoded.lines, 1)
+                           if match_line(raw_line.rstrip(_LINE_ENDINGS)))
+            for number in numbers:
+                line = decoded.lines[number - 1].rstrip(_LINE_ENDINGS)
                 match = {
-                    "path": str(path.relative_to(self.files)),
+                    "path": relative,
                     "line": number,
                     "text": line.strip()[:300],
                 }
@@ -5835,37 +7603,35 @@ class _AbilityRunner:
             if not candidate.exists():
                 raise ToolError(f"Path not found: {target}")
             if candidate.is_file():
-                files = [candidate]
+                files = [(str(candidate), self._relative(candidate))]
             else:
-                files = []
-                for path in self._walk_files():
-                    try:
-                        path.relative_to(candidate)
-                    except ValueError:
-                        continue
-                    files.append(path)
+                try:
+                    prefix = candidate.relative_to(self.files).as_posix()
+                except ValueError:
+                    prefix = ""
+                prefix = "" if prefix in {"", "."} else prefix.rstrip("/") + "/"
+                files = [(path, relative) for path, relative in self._walk_entries()
+                         if not prefix or relative.startswith(prefix)]
         else:
-            files = list(self._walk_files())
+            files = list(self._walk_entries())
         issues, checked, skipped, unsupported = [], 0, 0, 0
         unsupported_suffixes: set[str] = set()
         truncated = len(files) > MAX_DIAGNOSTIC_FILES
-        for path in files[:MAX_DIAGNOSTIC_FILES]:
+        for path, relative in files[:MAX_DIAGNOSTIC_FILES]:
             if len(issues) >= MAX_DIAGNOSTIC_ISSUES:
                 truncated = True
                 break
-            suffix = path.suffix.lower()
+            suffix = os.path.splitext(relative)[1].lower()
             if suffix not in DIAGNOSTIC_SUFFIXES:
                 unsupported += 1
                 unsupported_suffixes.add(suffix or "(no extension)")
                 continue
             decoded, _ = read_text_cached(
-                path, MAX_SEARCH_FILE_BYTES,
-                accept=lambda value: b"\x00" not in value[:4096])
+                path, MAX_SEARCH_FILE_BYTES, accept=_accept_text_bytes)
             if decoded is None:
                 skipped += 1
                 continue
             checked += 1
-            relative = str(path.relative_to(self.files))
             key = (relative, decoded.sha256)
             cached = _cached_diagnostic(key)
             if cached is None:
@@ -6464,12 +8230,15 @@ class _AbilityRunner:
         if mode == "references":
             reference_pattern = (compiled if compiled is not None else re.compile(
                 r"(?<![A-Za-z0-9_])" + re.escape(query) + r"(?![A-Za-z0-9_])", flags))
-        iterator = [root] if root.is_file() else self._walk_files()
+        if root.is_file():
+            iterator = [(str(root), self._relative(root))]
+        else:
+            iterator = self._walk_entries()
         scanned = 0
         results: list[dict] = []
         truncated = False
         self._check_cancelled()
-        for path in iterator:
+        for path, relative in iterator:
             scanned += 1
             if scanned > MAX_SYMBOL_FILES:
                 truncated = True
@@ -6478,8 +8247,7 @@ class _AbilityRunner:
                 self._check_cancelled()
             if mode == "references":
                 decoded, _ = read_text_cached(
-                    path, MAX_SYMBOL_FILE_BYTES,
-                    accept=lambda value: b"\x00" not in value[:4096])
+                    path, MAX_SYMBOL_FILE_BYTES, accept=_accept_text_bytes)
                 if decoded is None:
                     continue
                 for number, raw_line in enumerate(decoded.lines, 1):
@@ -6488,7 +8256,7 @@ class _AbilityRunner:
                     if not found:
                         continue
                     results.append({
-                        "path": str(path.relative_to(self.files)), "line": number,
+                        "path": relative, "line": number,
                         "column": found.start() + 1, "text": text.strip()[:300],
                     })
                     if len(results) >= max_results:
@@ -6500,7 +8268,7 @@ class _AbilityRunner:
             if not coding.file_language(path):
                 continue
             try:
-                if path.stat().st_size > MAX_SYMBOL_FILE_BYTES:
+                if os.stat(path).st_size > MAX_SYMBOL_FILE_BYTES:
                     continue
                 outline = coding.outline_file(path, max_symbols=coding.MAX_OUTLINE_SYMBOLS)
             except OSError:
@@ -6517,7 +8285,7 @@ class _AbilityRunner:
                 if not name_matches(name):
                     continue
                 item = {
-                    "path": str(path.relative_to(self.files)), "name": name,
+                    "path": relative, "name": name,
                     "kind": kind, "line": symbol.get("line"),
                     "language": language, "engine": engine,
                 }
@@ -7365,61 +9133,93 @@ class _AbilityRunner:
                 "truncated": truncated}
 
     def _walk_files(self):
-        """Every regular file under the sandbox, without ignored or denied folders.
+        """Every regular file under the sandbox as a ``Path``, without ignored or denied folders.
+
+        A compatibility wrapper over :meth:`_walk_entries`; hot callers use the
+        string pairs directly and skip the per-file ``Path`` and ``relative_to``.
+        """
+        for path, _relative in self._walk_entries():
+            yield Path(path)
+
+    def _walk_entries(self):
+        """Every regular file under the sandbox as ``(path, relative)`` strings.
 
         Directory entries answer the type and symlink checks from ``d_type`` on
         Linux, avoiding a ``resolve()`` and extra stat calls per file.  A real
         symlink is still resolved and kept only when it stays inside the sandbox.
+        Files and folders are yielded in sorted name order, with a folder's files
+        before its subfolders, preserving tree/list/search output order.
         """
-        deny = self.deny
-        stack = [self.files]
+        root = os.fspath(self.files)
+        root_check = os.path.normcase(root) if os.name == "nt" else root
+        prefix = root_check + os.sep
+        deny = [os.fspath(item) for item in self.deny]
+        windows = os.name == "nt"
+        if windows:
+            deny = [os.path.normcase(item) for item in deny]
+
+        def denied(path: str) -> bool:
+            if not deny:
+                return False
+            target = os.path.normcase(path) if windows else path
+            return any(target == item or target.startswith(item + os.sep)
+                       for item in deny)
+
+        stack = [(root, "")]
         while stack:
-            folder = stack.pop()
+            folder, relative_base = stack.pop()
             try:
                 with os.scandir(folder) as scan:
                     entries = list(scan)
             except OSError:
                 continue
+            base = f"{relative_base}/" if relative_base else ""
             directories = []
             files = []
             for entry in entries:
                 try:
                     if entry.is_dir(follow_symlinks=False):
-                        if entry.name in IGNORED_DIRS or entry.is_symlink():
+                        name = entry.name
+                        if name in IGNORED_DIRS or entry.is_symlink():
                             continue
-                        path = Path(entry.path)
-                        if deny and self._denied(path):
+                        if deny and denied(entry.path):
                             continue
-                        directories.append(path)
+                        directories.append((name, entry.path))
                     else:
                         files.append(entry)
                 except OSError:
                     continue
-            for entry in sorted(files, key=lambda item: item.name):
-                path = Path(entry.path)
-                try:
-                    if entry.is_symlink():
-                        resolved = path.resolve()
-                        resolved.relative_to(self.files)
-                        if not resolved.is_file():
-                            continue
-                    else:
-                        if not entry.is_file(follow_symlinks=False):
-                            continue
-                        resolved = path
-                except (OSError, ValueError):
-                    continue
-                name = resolved.name
+            files.sort(key=lambda item: item.name)
+            for entry in files:
+                name = entry.name
                 if name == ".mariana-ide.json":
                     continue
                 if name.startswith(".") and name.endswith(".tmp"):
                     continue
-                if deny and self._denied(resolved):
+                try:
+                    if entry.is_symlink():
+                        resolved = os.path.realpath(entry.path)
+                        check = os.path.normcase(resolved) if windows else resolved
+                        if not check.startswith(prefix) or not os.path.isfile(resolved):
+                            continue
+                        if deny and denied(resolved):
+                            continue
+                        path = resolved
+                        relative = os.path.relpath(resolved, root).replace(os.sep, "/")
+                    else:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        path = entry.path
+                        if deny and denied(path):
+                            continue
+                        relative = f"{base}{name}"
+                except (OSError, ValueError):
                     continue
-                yield resolved
-            directories.sort()
-            for directory in reversed(directories):
-                stack.append(directory)
+                yield path, relative
+            directories.sort(key=lambda item: os.path.normcase(item[0])
+                             if windows else item[0])
+            for name, path in reversed(directories):
+                stack.append((path, f"{base}{name}"))
 
     def _memory_path(self, context: dict) -> Path:
         agent_id = (context.get("agent") or {}).get("id") or "agent"

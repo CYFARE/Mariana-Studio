@@ -541,6 +541,8 @@ def forward_browser_input(app, request):
     if kind in {"click", "dblclick", "move"}:
         event["x"] = number(body, "x", 0, -10_000, 10_000, cast=float)
         event["y"] = number(body, "y", 0, -10_000, 10_000, cast=float)
+        if kind == "click" and "click_count" in body:
+            event["click_count"] = number(body, "click_count", 1, 1, 3)
     elif kind == "scroll":
         event["dx"] = number(body, "dx", 0, -10_000, 10_000)
         event["dy"] = number(body, "dy", 0, -10_000, 10_000)

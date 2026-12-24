@@ -1,0 +1,22 @@
+#!/bin/sh
+# Run Mariana Studio from this checkout as `mstudio` without installing it.
+# Install the standalone command with: python packages/install.py
+set -eu
+
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ROOT=$(CDPATH= cd -- "$HERE/.." && pwd)
+if [ -n "${PYTHONPATH:-}" ]; then
+  PYTHONPATH="$ROOT:$PYTHONPATH"
+else
+  PYTHONPATH="$ROOT"
+fi
+export PYTHONPATH
+
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 -m mariana.mstudio "$@"
+fi
+if command -v python >/dev/null 2>&1; then
+  exec python -m mariana.mstudio "$@"
+fi
+echo "mstudio: Python 3.10+ is required. Install Python and retry." >&2
+exit 127

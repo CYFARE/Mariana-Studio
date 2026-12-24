@@ -292,6 +292,8 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--allow-remote", action="store_true",
                        help="accept a non-loopback bind without an authenticating proxy; "
                             "anyone who can reach the port can run jobs and agents")
+        p.add_argument("--root", default=None,
+                       help="Studio data root (default: the checkout or per-user data folder)")
 
     p = sub.add_parser("ncm", add_help=False, help="advanced Next-Concept Modeling commands")
     p.add_argument("ncm_args", nargs=argparse.REMAINDER)
@@ -686,7 +688,8 @@ def cmd_studio(args):
     from .studio import run
 
     run(args.host, args.port, open_browser=not args.no_browser,
-        allow_remote=getattr(args, "allow_remote", False))
+        allow_remote=getattr(args, "allow_remote", False),
+        root=getattr(args, "root", None))
 
 
 def cmd_train(args) -> None:

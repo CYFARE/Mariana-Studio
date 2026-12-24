@@ -6,6 +6,17 @@ training architecture is described separately in
 [`architecture.txt`](../architecture.txt); the contribution rules are in
 [`AGENTS.md`](../AGENTS.md).
 
+Run this for a live inventory and contract audit instead of trusting a stale
+list in prose:
+
+```bash
+python scripts/architecture.py          # orientation report + audit exit code
+python scripts/architecture.py --json   # machine-readable inventory and findings
+```
+
+The audit is also exercised by `tests/test_architecture.py`. It inspects the
+repository with the standard library and does not import Studio services.
+
 ## Design goals
 
 1. **Local-first and fail-closed.** One process on one machine, no required
@@ -62,6 +73,38 @@ using classic scripts under a strict CSP. There is no bundler, framework, CDN
 or origin other than the Studio process. That constraint is deliberate: the UI
 is inspectable, starts without a toolchain and cannot silently pull remote code.
 
+## Unified feature contract
+
+Every capability uses the same slice, so future work has one obvious place in
+each layer and one machine check for every wiring point:
+
+| Layer | Owns | Single source of truth |
+| --- | --- | --- |
+| Ability metadata | What an agent tool accepts and shows in the designer | `ABILITY_TYPES` in `mariana/agents/aml.py` |
+| Ability execution | Sandbox, limits and side effects | same-named method on `_AbilityRunner` in `mariana/agents/tools.py` |
+| Agent protocol | Permissions, tool-call normalization, AML/AMP specs | `mariana/agents/permissions.py`, `aml.py`, `specs/AML.md`, `specs/AMP.md` |
+| Studio service | Domain state, one lock per manager, bounded work, `close()` | constructed once via `Studio._service(name, service)` in `app.py` |
+| HTTP API | One validated service call per handler | module listed in `API_MODULE_ORDER` in `api/__init__.py` |
+| Frontend state | Presentation, shared `Studio.*` modules and view lifecycle | `js/views/<name>.js` + `views/<name>.html` + `index.html` + `Studio.views.register(name, ...)` |
+| Persistence | Atomic JSON and workspace paths | `mariana/workspace.py` (`ensure_workspace`, `read_json`, `write_json`) |
+| Tests | One mapped file per source path; architecture audit | `tests/test_<source path>.py`, `tests/test_architecture.py` |
+
+Consequences for new features:
+
+- A service that starts a thread or process has `close()`; registering it with
+  `Studio._service` puts it in reverse-order shutdown automatically. Direct
+  attribute assignment is an audit finding.
+- An API module is imported and merged by `API_MODULE_ORDER`; adding the file
+  without the one-line registration is an audit finding.
+- A view is assembled exactly once: HTML include, navigation entry, script tag,
+  matching `#<name>-view` section and one `Studio.views.register` call. The
+  browser runtime also logs a visible error if a link or section is missing.
+- An ability has exactly one executor method and every IDE mode only lists known
+  tools. `execute_ability` reports a clear error if an AML ability is declared
+  without an executor instead of raising `AttributeError`.
+- New standalone tooling goes in `scripts/`; reusable repository checks go in
+  `mariana/architecture.py`, never in the web stack or a new dependency.
+
 ## Request lifecycle
 
 1. `BaseHTTPRequestHandler` accepts the connection. `Host` must be a loopback
@@ -87,8 +130,9 @@ is inspectable, starts without a toolchain and cannot silently pull remote code.
 | Layer | Owns | Must not |
 | --- | --- | --- |
 | `server.py`, `http.py`, `assets.py` | Sockets, routing, static files, headers, SSE framing | contain domain behaviour |
+| `app.py` | Service construction, named registration and reverse-order shutdown | contain feature logic |
 | `api/*.py` | Boundary validation and one service call per handler | hold locks, spawn threads or do long work |
-| Services (`training`, `jobs`, `corpus`, `models/`, `ide`, `deploy`, `dependencies`, `updates`, `voice`, `monitor`, `telemetry`) | Domain state and work | import `http` request/response types |
+| Services (`training`, `jobs`, `corpus`, `models/`, `finetune/`, `ide`, `browser`, `terminal`, `deploy`, `dependencies`, `updates`, `voice`, `monitor`, `telemetry`, `workbench`, `team`, `mcp`, `acp`) | Domain state and work | import `http` request/response types |
 | `mariana/agents/` | AML/AMP, runtime, swarm, abilities, coding intelligence, store | speak HTTP |
 | `mariana/studio/web/` | Presentation and browser state | load off-origin code or bypass the API |
 | `mariana/*.py` | Model, training, generation and export | import `studio` or `agents` |
@@ -163,15 +207,41 @@ fixed cardinality.
 ## Add a capability
 
 1. Service: pure Python, type hints, one lock around state, bounded inputs and
-   outputs, `close()` if it starts a thread or process.
+   outputs, `close()` if it starts a thread or process; register it with
+   `Studio._service(name, service)` in `app.py`.
 2. Handler: validate with `studio.validation`, call the service once, return a
-   dict or `StudioError`.
-3. Register the router in `api/__init__.py`.
-4. Test the service directly and the route through `tests/helpers.studio`.
-5. If it does long work, create a job and report progress; do not hold the
+   dict or `StudioError`; add its module to `API_MODULE_ORDER`.
+3. For a frontend view: add JS, HTML section, include, nav entry and script in
+   `index.html`, then register it under the matching name and title.
+4. For an agent ability: add `ABILITY_TYPES` metadata, the same-named
+   `_AbilityRunner` method, permission behavior and any IDE/AML/AMP surface.
+5. Test the service directly, the route through `tests/helpers.studio`, and the
+   frontend contract in `tests/test_studio_assets.py`; run
+   `python scripts/architecture.py` and `tests/test_architecture.py`.
+6. If it does long work, create a job and report progress; do not hold the
    request open.
-6. If it changes behaviour, update the README, docs and `CHANGELOG.md`; if it
+7. If it changes behaviour, update the README, docs and `CHANGELOG.md`; if it
    changes AML/AMP, update the spec in the same change.
+
+## Architecture audit
+
+`mariana/architecture.py` is a pure-stdlib inventory and contract checker. It
+reports:
+
+- core modules importing Studio or agents at module level;
+- agent modules importing Studio, and Studio services importing HTTP transport;
+- API modules missing from `API_MODULE_ORDER`, route docstrings/signatures and
+  duplicate routes;
+- frontend views or local JS/CSS/HTML assets missing from the assembled page,
+  including view names, sections and navigation links;
+- top-level service classes that are not registered through
+  `Studio._service(name, service)`;
+- AML abilities and `_AbilityRunner` executors that do not match one-to-one, or
+  IDE mode tool ids that are not known abilities/IDE tools.
+
+Use `--json` for machine consumption; the process exits non-zero when any
+finding exists so it can be a pre-hand-off gate. Keep the checks focused on
+structural drift; behavioral verification still belongs to the mapped tests.
 
 ## Known limits and next steps
 

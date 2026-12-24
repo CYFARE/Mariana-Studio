@@ -17,6 +17,10 @@ __pycache__/
 /backups/
 /agent-workspace/
 
+# Packaging build output and Flatpak builder caches.
+/packages/dist/
+/.flatpak-builder/
+
 # Logs and local credentials must never be committed.
 *.log
 logs/

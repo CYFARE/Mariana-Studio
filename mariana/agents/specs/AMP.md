@@ -1,14 +1,14 @@
-# Agent Management Protocol (AMP) v1.27
+# Agent Management Protocol (AMP) v1.28
 
 AMP is the HTTP/JSON protocol for creating, validating, running, testing,
 debugging and scheduling AML agents in Mariana Studio. It is intentionally
 small enough for another LLM to use from a prompt and complete enough for a
 local automation suite.
 
-- Current version: `1.27` (a superset of `1.26`, `1.25`, `1.24`, `1.23`, `1.22`, `1.21`, `1.20`, `1.19`, `1.18`, `1.17`, `1.16`, `1.15`, `1.14`, `1.13`, `1.12`, `1.11`, `1.10`, `1.9`, `1.8`, `1.7`, `1.6`, `1.5`, `1.4`, `1.3`, `1.2`, `1.1` and `1.0`; see [Changes in 1.27](#127))
+- Current version: `1.28` (a superset of `1.27`, `1.26`, `1.25`, `1.24`, `1.23`, `1.22`, `1.21`, `1.20`, `1.19`, `1.18`, `1.17`, `1.16`, `1.15`, `1.14`, `1.13`, `1.12`, `1.11`, `1.10`, `1.9`, `1.8`, `1.7`, `1.6`, `1.5`, `1.4`, `1.3`, `1.2`, `1.1` and `1.0`; see [Changes in 1.28](#128))
 - Transport: HTTP/1.1, JSON bodies, UTF-8
 - Base path: `/api/agents`
-- Language: [Agent Management Language (AML) v1.27](./AML.md)
+- Language: [Agent Management Language (AML) v1.28](./AML.md)
 - Discovery: `GET /api/agents/protocol`
 - Server default: `http://127.0.0.1:8765`
 
@@ -31,8 +31,8 @@ instead of hardcoding the schema.
 ```json
 {
   "protocol": "AMP",
-  "version": "1.27",
-  "aml_version": "1.27",
+  "version": "1.28",
+  "aml_version": "1.28",
   "tool_calling": {
     "formats": ["json", "dsml", "native"],
     "native_backends": ["openai-compatible", "anthropic", "ollama"],
@@ -181,6 +181,20 @@ schema: `domains`, `exclude_domains`, `since`, `until`, `recency`, `offset`,
 `content_error`), plus `pages_requested`, `pages_fetched` and `page_failures`.
 Discovery reports `version: "1.26"` and `aml_version: "1.26"`; existing
 abilities, routes, response fields and documents are unchanged.
+
+AMP 1.28 publishes the expanded Playwright browser automation and inspection
+surface in the ability schema: `browser.fetch`/`browser.act` optional
+inspection collections (`headings`, `meta`, `frames`, `console`, `network`,
+`errors`, `selection`), new bounded actions (double/right click, role, typing,
+keys, drag, mouse, text/url/load/function waits and sandboxed download),
+extended DOM inspection/mutation actions (count, exists, visibility/enabled/
+checked/focus state, computed styles, outer HTML, textContent, role, accessible
+name, stateful wait), `browser.eval` optional `arg`, and `browser.context`
+`geolocation`, `permissions`, `timezone`, `route`/`routes`/`unroute`,
+`network`, `console`, `performance`, `frames`, `dialog` and `clear_logs`. The
+shared panel redacts sensitive headers in telemetry. Discovery reports
+`version: "1.28"` and `aml_version: "1.28"`; existing abilities, routes,
+response fields and documents are unchanged.
 
 AMP 1.27 publishes additive workspace, data and archive abilities in discovery
 and the tool catalogues: `file.patch`, `file.move`, `file.copy`, `text.diff`,
@@ -868,6 +882,17 @@ Errors are `{"error": "<actionable detail>", "code": "<coarse code>"}`.
 ---
 
 ## 12. Changes
+
+### 1.28
+
+- Discovery reports `version: "1.28"` and `aml_version: "1.28"`. The browser
+  abilities gain additive inspection and automation controls: optional snapshot
+  collections (`headings`, `meta`, `frames`, `console`, `network`, `errors`,
+  `selection`), extended safe action/DOM action sets, `browser.eval` arguments,
+  context emulation (`geolocation`, `permissions`, `timezone`, forced colours,
+  contrast, media type), request block/mock rules, dialog policy, performance
+  metrics, frame listing and bounded telemetry with sensitive-header redaction.
+  Additive only; existing abilities, routes, events and documents are unchanged.
 
 ### 1.27
 

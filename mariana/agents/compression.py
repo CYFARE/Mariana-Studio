@@ -52,6 +52,32 @@ _BOILERPLATE = re.compile(
     r"^(?:[-*#\s]*)(?:ok|done|success|continue|working|started|returned|using)\b",
     re.IGNORECASE)
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9`\"'])")
+# Anchor extraction runs on every swarm tool observation.  The original path
+# scanned the whole text with the lookbehind `_PATH`/`_FILE` regexes, which
+# backtracks heavily on JSON-escaped code and cost ~4-7 ms per 20 KB when few
+# unique anchors exist.  A linear token scan plus validation keeps the same
+# anchors in ~0.3-1 ms.
+_TOKEN = re.compile(r"[\w./-]+")
+_TOKEN_ASCII = re.compile(r"[A-Za-z0-9_./-]+")
+_PATH_TOKEN = re.compile(
+    r"(?:\.{0,2}/)?(?:[\w.-]+/)+[\w.-]+\.[A-Za-z0-9]{1,12}")
+_LINE_SUFFIX = re.compile(r":\d+(?:-\d+)?")
+_FILE_EXTENSIONS = frozenset((
+    "cpp", "cc", "cxx", "h", "hpp", "qml", "js", "ts", "tsx", "jsx",
+    "md", "json", "yaml", "yml", "toml", "ini", "cfg", "sh", "rs",
+    "go", "java", "kt", "swift", "m", "mm", "ui", "xml", "html",
+    "css", "txt", "log", "sql", "csv", "py",
+))
+# The big `_ERROR` alternation with re.IGNORECASE costs ~3.8 ms on a 24 KB
+# single-line observation even when nothing matches.  ASCII text is checked by
+# lowercased substring instead, which is equivalent because every word is ASCII;
+# non-ASCII text keeps the regex so Unicode case folding stays exact.
+_ERROR_WORDS = (
+    "error", "exception", "traceback", "failed", "failure", "timeout",
+    "timed out", "denied", "not found", "segfault", "nullptr", "nan",
+    "undefined", "cannot", "can't", "refused", "panic", "overflow",
+    "dangling", "use-after-free", "double free",
+)
 
 
 def _text(value) -> str:
@@ -86,6 +112,23 @@ def _dedupe(values) -> list[str]:
     return result
 
 
+def _has_error(text: str) -> bool:
+    """Case-insensitive error-marker test without the expensive regex on ASCII."""
+    if text.isascii():
+        lowered = text.lower()
+        return any(word in lowered for word in _ERROR_WORDS)
+    return _ERROR.search(text) is not None
+
+
+def _with_line_suffix(item: str, text: str, end: int) -> str:
+    """Append a ``:line`` or ``:start-end`` suffix immediately after a match."""
+    if end < len(text) and text[end] == ":":
+        suffix = _LINE_SUFFIX.match(text, end)
+        if suffix:
+            return item + suffix.group(0)
+    return item
+
+
 def extract_anchors(value, limit: int = MAX_ANCHORS) -> list[str]:
     """Verbatim evidence markers: URLs, paths, path:line, errors, commands, code."""
     text = _text(value)
@@ -116,18 +159,44 @@ def extract_anchors(value, limit: int = MAX_ANCHORS) -> list[str]:
             if add(match.group(0), 220):
                 return anchors
     if "." in text:
-        if "/" in text:
-            for match in _PATH.finditer(text):
-                if add(match.group(0), 160):
-                    return anchors
-        for match in _FILE.finditer(text):
-            if add(match.group(0), 160):
+        tokens = _TOKEN_ASCII if text.isascii() else _TOKEN
+        # Paths first, then bare files, matching the original anchor order.
+        file_hits: list[tuple[int, str]] = []
+        seen_files: set[str] = set()
+        for match in tokens.finditer(text):
+            token = match.group(0)
+            if "." not in token:
+                continue
+            slash = token.find("/")
+            if slash >= 0:
+                found = _PATH_TOKEN.match(token)
+                if found:
+                    item = _with_line_suffix(found.group(0), text,
+                                             match.start() + found.end())
+                    if add(item, 160):
+                        return anchors
+                segment = token[:slash]
+            else:
+                segment = token
+            segment = segment.rstrip(".")
+            dot = segment.rfind(".")
+            if dot <= 0:
+                continue
+            if segment[dot + 1:].casefold() not in _FILE_EXTENSIONS:
+                continue
+            key = segment.lower()
+            if key not in seen_files and len(file_hits) < 512:
+                seen_files.add(key)
+                file_hits.append((match.start(), segment))
+        for start, segment in file_hits:
+            if add(_with_line_suffix(segment, text, start + len(segment)), 160):
                 return anchors
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped:
             continue
-        if _ERROR.search(stripped):
+        # A line longer than the anchor cap cannot be stored verbatim.
+        if len(stripped) <= 180 and _has_error(stripped):
             if add(stripped, 180):
                 return anchors
         if stripped[0] in "$>" or stripped.startswith("PS>"):
@@ -185,7 +254,7 @@ def _score(unit: str, terms: list[str], index: int, total: int) -> float:
         has_path = "/" in unit and _PATH.search(unit) is not None
         if has_path or _FILE.search(unit) is not None:
             score += 4.0
-    score += 4.0 * (_ERROR.search(unit) is not None)
+    score += 4.0 * _has_error(unit)
     score += 3.0 * (_DECISION.search(unit) is not None)
     if terms:
         score += 2.0 * sum(lowered.count(term) for term in terms)
@@ -369,7 +438,7 @@ def compact_turns(messages, budget: int, goal: str = "") -> str:
         stripped = line.strip()
         if not stripped:
             continue
-        if len(errors) < 5 and _ERROR.search(stripped):
+        if len(errors) < 5 and _has_error(stripped):
             errors.append(stripped[:180])
         elif len(decisions) < 5 and _DECISION.search(stripped):
             decisions.append(stripped[:180])

@@ -1,4 +1,4 @@
-# Agent Management Language (AML) v1.27
+# Agent Management Language (AML) v1.28
 
 AML is a portable, human-readable format for describing an agent as a directed
 flowchart with abilities, model settings, schedules and run controls. The
@@ -6,7 +6,7 @@ canonical encoding is JSON; YAML is accepted on import when PyYAML is
 installed. Studio stores the normalized JSON form.
 
 - Media type: `application/vnd.mariana.aml+json`
-- Current version: `1.27` (a superset of `1.26`, `1.25`, `1.24`, `1.23`, `1.22`, `1.21`, `1.20`, `1.19`, `1.18`, `1.17`, `1.16`, `1.15`, `1.14`, `1.13`, `1.12`, `1.11`, `1.10`, `1.9`, `1.8`, `1.7`, `1.6`, `1.5`, `1.4`, `1.3`, `1.2`, `1.1` and `1.0`; see [Changelog](#9-changelog))
+- Current version: `1.28` (a superset of `1.27`, `1.26`, `1.25`, `1.24`, `1.23`, `1.22`, `1.21`, `1.20`, `1.19`, `1.18`, `1.17`, `1.16`, `1.15`, `1.14`, `1.13`, `1.12`, `1.11`, `1.10`, `1.9`, `1.8`, `1.7`, `1.6`, `1.5`, `1.4`, `1.3`, `1.2`, `1.1` and `1.0`; see [Changelog](#9-changelog))
 - Transport for execution: [Agent Management Protocol (AMP)](./AMP.md)
 - Studio location: **Agents** workspace → **Spec** panel
 
@@ -19,7 +19,7 @@ debug an automation entirely through HTTP.
 
 ```json
 {
-  "aml": "1.27",
+  "aml": "1.28",
   "kind": "agent",
   "id": "daily-digest",
   "name": "Daily digest",
@@ -690,12 +690,11 @@ unconstrained, so an array input such as `sqlite.query.params` is valid.
 | `download.fetch` | `url`, `path` (file or folder), `connections` (1–16), `tool` (`auto`/`builtin`/`aria2c`/`axel`/`lftp`/`bits`/`powershell`/`curl`/`wget`/`wget2`/`bitsadmin`/`certutil`), `sha256`, `expected_bytes`, `resume`, `overwrite`, `timeout`, `probe` | `path`, `bytes`, `sha256`, `tool`, `parallel`, `native`, `platform`, `connections`, `ranges`, `resumed`, `verified`, `seconds`, `url`, `content_type`, and the help-derived `command` when a native tool ran; a checksum mismatch removes the file |
 | `news.headlines` | `url` (empty = Google News), `query`, `source` (`auto`/`google`/`bing`), `region`, `language`, `date`, `limit` (1–50), `include_summary`, `timeout` | `url`, `source_used`, `feed_title`, `items[{title, link, source, published, date}]`, `count`, `total`, `date_matched`, `latest_date`, `dates`, `note`; `auto` tries Google News then Bing News. Compatibility feed-only path; prefer `web.search` for combined results |
 | `web.search` | `query`, `source` (`auto`/`all`/`web`/`news`, a provider id such as `wikipedia`/`hackernews`/`arxiv`/`bbc`, a group such as `india`/`world`/`tech`/`academic`/`developer`, or a comma-separated list of those), `scope` (`auto`/`all`/`web`/`news`), `url` (custom RSS/Atom feed), `region`, `language`, `date`, `since`, `until`, `recency` (`24h`, `7d`, `2w`, `1m`, `1y`, `today`/`week`/`month`/`year`), `domains` (include host names; subdomains match), `exclude_domains`, `limit` (1–50), `offset` (0–1,000), `sort` (`provider`/`relevance`/`newest`), `max_per_domain` (0–50, 0 = unlimited), `fetch_pages` (0–5), `max_page_chars` (200–20,000, default 4,000), `include_summary`, `timeout` | `ok`, `query`, `as_of`, `source_used`, `providers_used`, `providers_tried`, `fallbacks`, `feed_title`, `results[{title, url, snippet?, source, published?, date?, kind, provider, score, rank, ref, content?, content_chars?, content_truncated?, content_type?, content_error?}]`, `count`, `total`, `truncated`, `offset`, `sort`, `domains`, `exclude_domains`, `max_per_domain`, `requested_date`, `date_matched`, `requested_since`, `requested_until`, `recency`, `date_range_matched`, `latest_date`, `dates`, `facets{domains, sources, providers, kinds}`, `pages_requested?`, `pages_fetched?`, `page_failures?`, `note`; built-in providers cover general web (Bing, DuckDuckGo, Mojeek, Wikipedia, Hacker News), developer/reference (GitHub repositories and issues, Stack Overflow, Reddit), academic (arXiv, Crossref, OpenAlex, PubMed, Semantic Scholar) and RSS news (Google News, Bing News, Yahoo News, BBC, CNN, NPR, Guardian, Al Jazeera, France 24, DW, Sky News, CNBC, TechCrunch, The Verge, Wired, Ars Technica, MIT Technology Review, Hacker News RSS, The Hindu, Times of India, Indian Express, NDTV, Hindustan Times, Mint, Economic Times, Firstpost, Reddit r/news, ScienceDaily, NASA, Nature, ESPN); merges web and news providers, deduplicates URLs, falls back per family and reports partial provider failures instead of failing when results arrived |
-| `browser.fetch` | `url`, `timeout`, `max_chars` | `title`, `text`, `chars`, `truncated`, `engine`; renders JavaScript in Playwright or a Chromium binary and requires OS access |
-| `browser.act` | `url`, `actions` (up to 20 objects: `click`, `fill`, `press`, `select`, `check`, `uncheck`, `hover`, `wait`, `wait_for`, `scroll`, `goto`, `reload`, `back`, `forward`, `upload`, `focus`, `blur`), `timeout`, `max_chars`, `include_links`, `include_forms`, `include_aria`, `screenshot`, `screenshot_path`, `full_page` | `url`, `title`, `text`, `links`, `forms`, `aria?`, `actions[{index, type, ok, error?}]`, optional `screenshot`; requires Playwright and OS access, and a route guard aborts private-address requests made by page JavaScript |
-| `browser.screenshot` | `url`, `path`, `actions`, `width`, `height`, `full_page`, `ocr`, `timeout` | `path`, `bytes`, `mime`, `width`, `height`, `analysis` (brightness, contrast, dominant colours), `ocr?`; saves under the sandbox and requires OS access |
-| `browser.dom` | `action` (`query`, `text`, `html`, `attribute`, `value`, `bbox`, `set_text`, `set_html`, `insert_html`, `set_attribute`, `remove_attribute`, `fill`, `select`, `check`, `uncheck`, `click`, `focus`, `blur`, `scroll_into_view`, `remove`, `wait_for`), `selector`, `value`, `attribute`, `all`, `html_position`, `url`, `max_chars`, `timeout` | `action`, `selector`, `count`, `total`, `matches[{index, ok, tag?, id?, classes?, text?, html?, attributes?, bbox?, value?, error?}]`, `truncated`, `url`, `title`; requires the IDE browser panel or a host that provides one, and OS access |
-| `browser.eval` | `expression` (JavaScript), `url`, `max_chars`, `timeout` | `result` (JSON or a bounded string preview), `chars`, `truncated`, `url`, `title`; executes in the authenticated page and requires OS access |
-| `browser.context` | `action` (`info`, `open`, `switch`, `close`, `viewport`, `headers`, `offline`, `media`), `index`, `url`, `width`, `height`, `headers`, `offline`, `color_scheme`, `reduced_motion`, `timeout` | `context{headless, profile, viewport, offline, header_names, user_agent, locale, timezone}`, `pages[{index, url, title, active}]`, `active`, `url`, `title`; manages the shared panel's tabs and context |
+| `browser.fetch` | `url`, `timeout`, `max_chars`, `include_links`, `include_forms`, `include_aria`, `include_headings`, `include_meta`, `include_frames`, `include_console`, `include_network`, `include_errors`, `include_selection`, `console_limit`, `network_limit` | `title`, `text`, `chars`, `truncated`, `links`, `forms`, `aria?`, `headings?`, `meta?`/`lang?`, `frames?`/`frame_count?`, `console?`/`dialogs?`/`downloads?`, `network?`/`network_total?`, `page_errors?`, `selection?`/`active?`/`scroll?`/`viewport?`, `engine`; renders JavaScript in Playwright or a Chromium binary and requires OS access. In the panel, console/network/error collections come from the shared session's bounded telemetry with sensitive headers redacted |
+| `browser.act` | `url`, `actions` (up to 20 objects: `click`, `dblclick`, `rightclick`, `fill`, `clear`, `type`, `press`, `key_down`, `key_up`, `select`, `check`, `uncheck`, `hover`, `drag`, `mouse_move`, `mouse_click`, `mouse_down`, `mouse_up`, `wait`, `wait_for`, `wait_for_text`, `wait_for_url`, `wait_for_load_state`, `wait_for_function`, `scroll`, `goto`, `reload`, `back`, `forward`, `upload`, `download`, `focus`, `blur`), `timeout`, `max_chars`, inspection `include_*` flags, `screenshot`, `screenshot_path`, `full_page` | `url`, `title`, `text`, optional inspection collections, `actions[{index, type, ok, error?, path?, suggested_filename?}]`, optional `screenshot`; requires Playwright and OS access, and a route guard aborts private-address requests made by page JavaScript; `download` saves inside the sandbox |
+| `browser.dom` | `action` (`query`, `count`, `exists`, `text`, `text_content`, `html`, `outer_html`, `attribute`, `value`, `bbox`, `computed`, `role`, `accessible_name`, `visible`, `enabled`, `checked`, `focused`, `set_text`, `set_html`, `insert_html`, `set_attribute`, `remove_attribute`, `fill`, `clear`, `type`, `press`, `select`, `check`, `uncheck`, `click`, `dblclick`, `rightclick`, `hover`, `focus`, `blur`, `scroll_into_view`, `remove`, `wait_for`), `selector`, `value`, `attribute`, `all`, `html_position`, `state`, `url`, `max_chars`, `timeout` | `action`, `selector`, `count`, `total`, `matches[{index, ok, tag?, id?, classes?, text?, html?, attributes?, bbox?, value?, role?, name?, styles?, error?}]`, `truncated`, `url`, `title`; `count`/`exists` add a scalar `value`; `wait_for` accepts `state` (`visible`, `hidden`, `attached`, `detached`); requires the IDE browser panel or a host that provides one, and OS access |
+| `browser.eval` | `expression` (JavaScript), `arg` (optional JSON argument), `url`, `max_chars`, `timeout` | `result` (JSON or a bounded string preview), `chars`, `truncated`, `url`, `title`; promises are awaited; executes in the authenticated page and requires OS access |
+| `browser.context` | `action` (`info`, `open`, `switch`, `close`, `viewport`, `headers`, `offline`, `media`, `geolocation`, `permissions`, `timezone`, `route`, `routes`, `unroute`, `network`, `console`, `performance`, `frames`, `dialog`, `clear_logs`), `index`, `url`, `width`, `height`, `headers`, `offline`, `color_scheme`, `reduced_motion`, `forced_colors`, `contrast`, `media`, `pattern`, `kind`, `status`, `body`, `content_type`, `delay_ms`, `latitude`, `longitude`, `accuracy`, `timezone`, `permission`, `origin`, `accept`, `prompt_text`, `method`, `type`, `query`, `limit`, `id`, `all`, `timeout` | `context{headless, profile, viewport, offline, header_names, user_agent, locale, timezone, timezone_override, permissions, permission_origin, dialog_policy, route_count, network_entries, console_messages, page_errors}`, `pages[{index, url, title, active}]`, `active`, `url`, `title`, plus `entries` for `network`, `messages`/`errors`/`dialogs`/`downloads` for `console`, `metrics`/`timing` for `performance`, `frames` for `frames`, `rule`/`rules`/`removed` for route management, and `cleared` for `clear_logs`; manages the shared panel's tabs, emulation, request rules, dialog policy and inspection logs |
 | `browser.session` | `action` (`info`, `cookies`, `set_cookie`, `remove_cookie`, `clear_cookies`, `storage`, `set_storage`, `remove_storage`, `clear_storage`, `save`, `list`, `restore`, `delete`, `clear`), `kind` (`local`/`session`), `key`, `value`, `name`, `url`, `domain`, `path`, `same_site`, `http_only`, `secure`, `expires`, `snapshot`, `timeout` | Redacted cookie and storage metadata, counts, snapshot names and restore warnings; raw cookie/storage values are never returned. Snapshots are stored under the browser profile and require OS access |
 | `image.inspect` | `path`, `ocr` | `format`, `width`, `height`, `mime`, `exif?`, `analysis`, `ocr?`; local image analysis with Pillow and Tesseract as optional extras |
 | `vision.analyze` | `path`, `question`; author config `endpoint`, `model`, `api_key_env`, `detail`, `max_tokens`, `timeout` | `answer`, `model`, `host`, `has_api_key`, `usage`; sends one image to an author-configured OpenAI-compatible multimodal endpoint and requires OS access |
@@ -922,6 +921,30 @@ input. Overlapping runs for the same agent are skipped.
 ---
 
 ## 9. Changelog
+
+### 1.28
+
+- Expanded Playwright automation and inspection without new ability ids.
+  `browser.fetch` and `browser.act` accept optional `include_headings`, `include_meta`,
+  `include_frames`, `include_console`, `include_network`, `include_errors` and
+  `include_selection` collections. The shared panel keeps bounded console,
+  page-error, dialog, download and network telemetry (timestamps, resource type,
+  status, timing, size and bounded body previews when traffic capture is on) and
+  redacts sensitive request/response headers such as `Authorization`, `Cookie`
+  and `Set-Cookie`.
+- `browser.act` adds `dblclick`, `rightclick`, `clear`, `type`, `key_down`,
+  `key_up`, drag-to-selector or coordinates, mouse move/click/down/up,
+  `wait_for_text`, `wait_for_url`, `wait_for_load_state`, `wait_for_function`
+  and bounded `download` saving to a sandbox path. `browser.dom` adds `count`,
+  `exists`, visibility/enabled/checked/focus checks, computed styles, outer HTML,
+  textContent, role and accessible name reads plus hover, double/right click,
+  press, type and clear writes; `wait_for` accepts a state. `browser.eval`
+  accepts an optional JSON `arg` and awaits promises.
+- `browser.context` adds `geolocation`, `permissions`, `timezone`,
+  `route`/`routes`/`unroute` request block or mock rules, `network`, `console`,
+  `performance`, `frames`, `dialog` policy and `clear_logs`, and extends `media`
+  with forced colours, contrast and media type. Additive only; existing
+  abilities, routes, response fields and documents are unchanged.
 
 ### 1.27
 

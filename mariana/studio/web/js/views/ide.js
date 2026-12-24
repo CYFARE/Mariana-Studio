@@ -21,7 +21,6 @@
   const MAX_SAFE_EDIT_BYTES = 1_500_000;
   const MAX_RENDERED_ENTRIES = 160;
   const THINKING_LIVE_CHARS = 120_000;
-  const THINKING_TAIL_CHARS = 2_400;
   const SWARM_LIVE_CHARS = 6_000;
   const TOOL_GLYPHS = {
     "file.read": "search", "file.search": "search", "file.tree": "file",
@@ -7534,64 +7533,39 @@
     if (project.scrollFrame === true) project.scrollFrame = frame;
   }
 
-  /* Thinking is an inline transcript block, not a full-panel takeover: while a
-     turn streams the block auto-expands inside the normal scroll flow and the
-     transcript follows the newest output.  When the answer starts the thought
-     stays expanded instead of collapsing to the summary; the header toggle is
-     the only thing that collapses it to the pinned tail. */
+  /* Thinking is an inline transcript block with Zed's auto flow: while a turn
+     thinks it expands to its full content height and the transcript follows the
+     newest output.  When the answer starts the thought collapses back to its
+     header unless the reader toggled it; clicking the header expands the full
+     reasoning in normal flow.  No inner scroll frame is used. */
   function cleanReasoning(value) {
     return Studio.agentOutput && Studio.agentOutput.reasoningText
       ? Studio.agentOutput.reasoningText(value) : String(value || "");
   }
 
-  function thinkingTailText(text) {
-    const source = String(text || "");
-    return source.length > THINKING_TAIL_CHARS ? `…${source.slice(-THINKING_TAIL_CHARS)}` : source;
-  }
-
   function thinkingBlock(text, options = {}) {
-    let followBody = true;
     let live = Boolean(options.live);
     let parallel = Boolean(options.parallel);
     let expanded = Boolean(options.open);
     let userSet = Boolean(options.open);
     let lastSource = null;
     let lastRaw = null;
-    let lastTail = null;
     let renderedSource = "";
-    let scrollFrame = 0;
     let label = live ? "Thinking" : "Thought";
     if (!live && Number.isFinite(options.seconds) && options.seconds >= 0.5) {
       label = `Thought for ${options.seconds < 10 ? options.seconds.toFixed(1) : Math.round(options.seconds)}s`;
     }
 
     const body = h("div", { class: "ide-thinking-body markdown" });
-    body.addEventListener("scroll", () => {
-      followBody = body.scrollHeight - body.scrollTop - body.clientHeight < 24;
-    }, { passive: true });
-    const tail = h("div", { class: "ide-thinking-tail", text: "" });
-    const more = h("span", { class: "ide-thinking-more", text: "Show more" });
-    const chevron = icon("chevron-right", "small");
+    const chevron = h("span", { class: "ide-chevron" }, icon("chevron-right", "small"));
     const summary = h("span", { class: "grow truncate", text: label });
     const panel = h("div", { class: "ide-thinking-panel hidden" }, body);
     const toggle = h("button", {
       class: "ide-thinking-toggle", type: "button", "aria-expanded": "false",
-      title: "Show the full reasoning",
+      title: "Show the reasoning",
     }, h("span", { class: "ide-thinking-glyph", "aria-hidden": "true" }, icon("sparkle", "small")),
-      summary, more, chevron);
-    const element = h("div", { class: "ide-thinking hidden" }, toggle, panel, tail);
-
-    function scrollToEnd() {
-      if (scrollFrame) return;
-      scrollFrame = requestAnimationFrame(() => {
-        scrollFrame = 0;
-        if (!panel.classList.contains("hidden")) {
-          if (followBody) body.scrollTop = body.scrollHeight;
-        } else {
-          tail.scrollTop = tail.scrollHeight;
-        }
-      });
-    }
+      summary, chevron);
+    const element = h("div", { class: "ide-thinking hidden" }, toggle, panel);
 
     function syncLayout() {
       element.classList.toggle("live", live);
@@ -7604,18 +7578,11 @@
       if (fromUser) userSet = true;
       expanded = Boolean(next);
       toggle.setAttribute("aria-expanded", String(expanded));
-      toggle.title = expanded ? "Hide the reasoning" : "Show the full reasoning";
+      toggle.title = expanded ? "Hide the reasoning" : "Show the reasoning";
       const use = chevron.querySelector("use");
       if (use) use.setAttribute("href", expanded ? "#i-chevron-down" : "#i-chevron-right");
       panel.classList.toggle("hidden", !expanded);
-      tail.classList.toggle("hidden", expanded || !live);
-      more.textContent = expanded ? "Show less" : "Show more";
       syncLayout();
-      if (!expanded && lastSource) paintTail(lastSource);
-      if (expanded) {
-        followBody = true;
-        scrollToEnd();
-      }
     }
 
     function paintBody(source, final = false) {
@@ -7642,14 +7609,6 @@
       renderedSource = visible;
     }
 
-    function paintTail(source) {
-      if (!live || expanded) return;
-      const value = thinkingTailText(source);
-      if (value === lastTail) return;
-      lastTail = value;
-      Studio.markdown.into(tail, value, { diagrams: false });
-    }
-
     function update(next, flags = {}) {
       if (flags.live !== undefined) live = Boolean(flags.live);
       const raw = String(next || "");
@@ -7659,12 +7618,10 @@
       if (source !== lastSource) {
         lastSource = source;
         paintBody(source, !live);
-        paintTail(source);
       }
       summary.textContent = live ? "Thinking" : label;
       if (live && !expanded && !userSet) setOpen(true);
       syncLayout();
-      scrollToEnd();
     }
 
     function finish(seconds) {
@@ -7679,9 +7636,8 @@
       summary.textContent = label;
       element.classList.toggle("hidden", !(lastSource || "").trim());
       paintBody(lastSource || "", true);
-      paintTail(lastSource || "");
+      if (!userSet) setOpen(false);
       syncLayout();
-      scrollToEnd();
       return true;
     }
 
@@ -7701,14 +7657,25 @@
     project.live.thinking.finish(seconds);
   }
 
+  /* Paint a thinking/log tick on the next animation frame, coalescing every
+     delta that arrived since the previous frame into one layout pass. */
   function scheduleThinkingPreview(project) {
-    if (!isActive(project) || !project.live || !project.live.thinking) return;
-    clearTimeout(project.live.thinkingTimer);
-    project.live.thinkingTimer = setTimeout(() => {
-      if (!project.live || !isActive(project)) return;
-      project.live.thinking.update(project.liveReasoning);
+    const live = project && project.live;
+    if (!isActive(project) || !live || !live.thinking || live.thinkingFrame) return;
+    const paint = () => {
+      live.thinkingFrame = 0;
+      if (!project.live || project.live !== live || !isActive(project)) return;
+      live.thinking.update(project.liveReasoning);
       scrollTranscript(project);
-    }, 100);
+    };
+    if (typeof requestAnimationFrame !== "function") {
+      live.thinkingFrame = 1;
+      paint();
+      return;
+    }
+    live.thinkingFrame = true;
+    const frame = requestAnimationFrame(paint);
+    if (live.thinkingFrame === true) live.thinkingFrame = frame;
   }
 
   const CHANGE_LABELS = { added: "Added", modified: "Modified", deleted: "Deleted" };
@@ -10837,22 +10804,6 @@
       pre.__liveText = text;
     }
     pre.classList.toggle("empty", !text);
-    if (card.open && !card.__liveScrollFrame) {
-      /* Stream ticks arrive many times per second; pinning the output box once
-         per frame avoids a synchronous layout read per chunk. */
-      const pin = () => {
-        card.__liveScrollFrame = 0;
-        if (!card.open || pre.isConnected === false) return;
-        pre.scrollTop = pre.scrollHeight;
-      };
-      if (typeof requestAnimationFrame !== "function") {
-        pin();
-      } else {
-        card.__liveScrollFrame = true;
-        const frame = requestAnimationFrame(pin);
-        if (card.__liveScrollFrame === true) card.__liveScrollFrame = frame;
-      }
-    }
   }
 
   function toolActionButton(iconName, label, onclick, options = {}) {
@@ -11676,7 +11627,7 @@
       thinking.element,
       output);
     project.live = { kind: "thinking", node, preview, output, thinking,
-      status: thinking.summary, timer: null, thinkingTimer: null, thinkingStarted: 0,
+      status: thinking.summary, thinkingStarted: 0, thinkingFrame: 0, streamFrame: 0,
       hasText: Boolean(text.trim()), thinkingFinished: false, mode: "",
       jsonFinal: false, jsonPlan: false, jsonScanned: 0, previewText: "" };
     const root = $("ide-transcript");
@@ -11698,8 +11649,6 @@
   }
 
   function detachLive(project) {
-    if (project && project.live && project.live.timer) clearTimeout(project.live.timer);
-    if (project && project.live && project.live.thinkingTimer) clearTimeout(project.live.thinkingTimer);
     if (project && project.live && project.live.node && typeof project.live.node.remove === "function") {
       project.live.node.remove();
     }
@@ -11714,13 +11663,9 @@
     }
   }
 
-  /* Streaming text arrives many times per second; render Markdown at most
-     every 120 ms and keep the raw tail while the model is writing JSON. */
-  function scrollLive(project) {
-    const box = project.live && project.live.preview && project.live.preview.parentElement;
-    if (box) box.scrollTop = box.scrollHeight;
-  }
-
+  /* Streaming text arrives many times per second; the JSON/status scan runs on
+     every delta, while Markdown paints once per animation frame so a burst of
+     deltas becomes one smooth height growth and one tail-follow pin. */
   function scheduleLivePreview(project) {
     const live = project.live;
     if (!isActive(project) || !live) return;
@@ -11728,6 +11673,7 @@
     if (live.hasText && !live.thinkingFinished) {
       live.thinkingFinished = true;
       finishThinking(project);
+      scrollTranscript(project);
     }
     if (live.mode !== "json" && live.mode !== "markdown") {
       const trimmed = project.liveText.trimStart();
@@ -11735,7 +11681,6 @@
       else if (trimmed && !"```json".startsWith(trimmed.slice(0, 7))) live.mode = "markdown";
     }
     if (live.mode === "json") {
-      clearTimeout(live.timer);
       /* Tool-call JSON streams for seconds; remember which top-level key has
          appeared and scan only the new tail instead of running both regexes
          over the whole accumulated text on every delta. */
@@ -11761,21 +11706,29 @@
         live.preview.textContent = kind === "writing the answer"
           ? "Writing the answer…"
           : kind === "updating the plan" ? "Updating the plan…" : "Preparing a tool call…";
-        scrollLive(project);
       }
       return;
     }
-    clearTimeout(live.timer);
-    live.timer = setTimeout(() => {
-      if (!project.live || !isActive(project)) return;
+    if (live.streamFrame) return;
+    const paint = () => {
+      live.streamFrame = 0;
+      if (!project.live || project.live !== live || !isActive(project)) return;
+      if (live.mode === "json") return;
       const visible = project.liveText.slice(-20000);
       /* Past the preview window the prefix changes on every tick, so the
          append-only block cache no longer applies. */
-      if (project.liveText.length > 20000) Studio.markdown.reset(project.live.preview);
-      Studio.markdown.stream(project.live.preview, visible);
-      scrollLive(project);
+      if (project.liveText.length > 20000) Studio.markdown.reset(live.preview);
+      Studio.markdown.stream(live.preview, visible);
       scrollTranscript(project);
-    }, 120);
+    };
+    if (typeof requestAnimationFrame !== "function") {
+      live.streamFrame = 1;
+      paint();
+      return;
+    }
+    live.streamFrame = true;
+    const frame = requestAnimationFrame(paint);
+    if (live.streamFrame === true) live.streamFrame = frame;
   }
 
   function findPendingToolEntry(project, callId) {

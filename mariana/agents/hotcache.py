@@ -29,6 +29,7 @@ import threading
 import time
 from array import array
 from collections import OrderedDict
+from itertools import accumulate
 
 MIN_BUDGET = 64 * 1024 * 1024
 MAX_BUDGET = 2 * 1024 * 1024 * 1024
@@ -200,12 +201,9 @@ class DecodedText:
     def __init__(self, text: str, sha256: str, encoding: str):
         self.text = text
         self.lines = text.splitlines(keepends=True)
-        starts = array("Q", [0])
-        position = 0
-        for line in self.lines:
-            position += len(line)
-            starts.append(position)
-        self.starts = starts
+        # accumulate/map run the offset math in C; the equivalent Python loop
+        # spent ~10 ms on a 1 MB, 90k-line source every time Studio re-read it.
+        self.starts = array("Q", accumulate(map(len, self.lines), initial=0))
         self.sha256 = sha256
         self.encoding = encoding
         # Both the text and the retained line strings occupy memory.
@@ -373,17 +371,38 @@ class ToolHotCache:
 
     @staticmethod
     def key(scope: str, tool_id: str, signature: str, arguments=None, *,
-            digest: str | None = None) -> str:
-        """A stable key over the sandbox scope, tool, file signature and input.
+            digest: str | None = None, path: str | None = None) -> str:
+        """A stable key over the sandbox scope, target path, tool, signature and input.
 
-        Callers that already hashed the canonical input may pass ``digest`` and
-        skip a second JSON serialisation.
+        The path sits directly after the scope so a write can invalidate one
+        file's entries (``scope\x1fpath\x1f``) without discarding cached reads
+        of other files.  Callers that already hashed the canonical input may
+        pass ``digest`` and skip a second JSON serialisation; callers that
+        resolved the target against their workspace may pass the canonical
+        relative ``path`` so equivalent spellings share invalidation.
         """
+        if path is None:
+            path = ""
+            if isinstance(arguments, dict):
+                raw = arguments.get("path") or arguments.get("file")
+                if isinstance(raw, str):
+                    path = raw.strip().strip("`'\"").replace("\\", "/")
+                    while path.startswith("./"):
+                        path = path[2:]
+                    parts: list[str] = []
+                    for part in path.split("/"):
+                        if part in {"", "."}:
+                            continue
+                        if part == ".." and parts:
+                            parts.pop()
+                            continue
+                        parts.append(part)
+                    path = "/".join(parts)
         if digest is None:
             payload = json.dumps({"tool": tool_id, "input": arguments},
                                  sort_keys=True, default=str, separators=(",", ":"))
             digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-        return f"{scope}\x1f{tool_id}\x1f{signature}\x1f{digest}"
+        return f"{scope}\x1f{path}\x1f{tool_id}\x1f{signature}\x1f{digest}"
 
     def get(self, key: str) -> tuple[str, float] | None:
         """Return ``(encoded, elapsed)`` for a live entry, else ``None``."""

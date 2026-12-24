@@ -23,6 +23,7 @@ See [`whitepapers/`](whitepapers/) for the index and citation details.
 | Document | Contents |
 | --- | --- |
 | [setup.md](setup.md) | The cross-platform `mariana setup` command: pyenv, virtual environment, requirements profiles, extras and troubleshooting. |
+| [packaging.md](packaging.md) | The `mstudio` command, PyInstaller binary, Linux AppImage, Flatpak, macOS app, Windows zip and per-user installer: build matrix, runtime bootstrap, release assets, self-update targets, metadata, install locations and limits. |
 | [parallel-python.md](parallel-python.md) | The optional free-threaded (nogil) virtual environment, the `--nogil` lane, GPU wheels in that lane, the GIL/nogil benchmark, Studio's ordered lane-aware worker layer and its safety boundary. |
 | [fast-training.md](fast-training.md) | Sprint-DRV flags, benchmark command, tradeoffs, and MoE kernels. |
 | [cuda-training.md](cuda-training.md) | CUDA audit: accelerator paths, automatic compilation, FlashAttention/FlexAttention behaviour, measurements, verification and current limits. |
@@ -35,7 +36,7 @@ See [`whitepapers/`](whitepapers/) for the index and citation details.
 | [themes.md](themes.md) | The Light, Dark, Paper, Forest, Rose and Midnight palettes, how themes are stored and how to add one. |
 | [distillation.md](distillation.md) | Sequence-level distillation from a local or cloud teacher. |
 | [export.md](export.md) | GGUF, ONNX and safetensors export, plus llama.cpp, Ollama and ONNX Runtime runners. |
-| [update.md](update.md) | CLI and Studio update checks against GitHub releases, the git fast-forward, and restart rules. |
+| [update.md](update.md) | CLI and Studio update checks against GitHub releases, the git fast-forward, format-aware in-place updates and relaunches for AppImage/Flatpak/binary/macOS/Windows, and restart rules. |
 | [low-vram.md](low-vram.md) | External-disk Common Corpus run with MoE + MTP + SAINT on an 8 GB GPU. |
 | [low-vram-finetuning.md](low-vram-finetuning.md) | QLoRA/DoRA, fp16, auto batch/context sizing and large-dataset caps for fine-tuning on 6-8 GB GPUs. |
 | [resource-safety.md](resource-safety.md) | RAM/VRAM preflight, CPU-only tests, OOM handling, canvas pixel budgets and the diagnostics for a desktop freeze. |
@@ -43,6 +44,7 @@ See [`whitepapers/`](whitepapers/) for the index and citation details.
 | [agent-operations.md](agent-operations.md) | Untrusted-data framing, observation spill, traffic capture, shells, side questions, approvals, failover/telemetry, lessons, notifications, custom tools, mission archives and the external MCP server. |
 | [fast-transfers.md](fast-transfers.md) | `download.fetch`: parallel range downloads, resume manifests, checksum verification, and help-derived Linux/Windows native tool commands. |
 | [ide.md](ide.md) | The coding workspace and its `/api/ide` protocol. |
+| [editing-performance.md](editing-performance.md) | Large-swarm code editing: measured I/O, worker and diagnostics costs, the pure-Python AST syntax validator, pyflakes cycle release, GC window, content-cached single-flight parsing, incremental Python syntax checking, trimmed diffs, pre-image caching and path-scoped cache invalidation. |
 | [workbench.md](workbench.md) | The Studio-wide terminal, browser and assistant dock, floating and collapsible panels, page capture, downloads and skill drafting. |
 | [remote.md](remote.md) | Remote servers and folders over SSH, SFTP, SCP, FTP and FTPS: encrypted connections, mirrored IDE workspaces, sync/conflict handling, remote tools and API routes. |
 | [settings.md](settings.md) | The unified settings document, sections, validation, redaction and API. |
@@ -50,7 +52,7 @@ See [`whitepapers/`](whitepapers/) for the index and citation details.
 | [integrations.md](integrations.md) | MCP servers and ACP agents: configuration, lifecycle, IDE tools, routes and the Mariana ACP agent. |
 | [team.md](team.md) | Team rooms, connection methods (LAN, VoIP, Bluetooth, radio, satellite, MANET, Reticulum and more), presence, chat, WebRTC calls, screen sharing, VNC/RDP brokers and limits. |
 | [syntax-highlighting.md](syntax-highlighting.md) | Nested-language tokenization for HTML, JavaScript templates, JSX/TSX and Markdown. |
-| [architecture.md](architecture.md) | Studio runtime topology, request lifecycle, trust boundaries, persistence, concurrency and observability. |
+| [architecture.md](architecture.md) | Studio runtime topology, unified feature contract, service/API/view/ability registries, request lifecycle, trust boundaries, persistence, concurrency, observability and the architecture audit. |
 | [web-acceleration.md](web-acceleration.md) | Optional WebGPU/WASM chart acceleration, the static asset cache, and how to rebuild `chart.wasm`. |
 | [frontend-performance.md](frontend-performance.md) | Streaming Markdown, token estimation, DOM construction, chart painting and highlighter hot paths: measured results and the rules that keep them fast. |
 | [../architecture.txt](../architecture.txt) | The full implemented DRV-LM architecture tree. |

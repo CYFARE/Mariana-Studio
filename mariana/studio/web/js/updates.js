@@ -8,7 +8,8 @@
   const Studio = window.Studio;
   const { $, h, api, store, toast } = Studio;
   const state = { status: null, job: null, started: false, hidden: true,
-    applying: false, polls: 0, timer: null, dismissedJob: null, hiddenJob: null, ignoredJob: null };
+    applying: false, polls: 0, timer: null, dismissedJob: null, hiddenJob: null, ignoredJob: null,
+    autoRestartJob: null };
   const TERMINAL = new Set(["failed", "cancelled", "completed"]);
   const DISMISSED = "updates-dismissed";
   const MAX_POLLS = 24;
@@ -20,6 +21,17 @@
 
   function dismissed(status) {
     return Boolean(status) && store.get(DISMISSED, "") === releaseVersion(status);
+  }
+
+  function installInfo(status) {
+    const install = status && status.install ? status.install : {};
+    const git = status && status.git ? status.git : {};
+    const format = install.format || "checkout";
+    if (format !== "checkout") {
+      return { packaged: true, format, can: Boolean(install.can_self_update),
+        reasons: Array.isArray(install.reasons) ? install.reasons : [] };
+    }
+    return { packaged: false, format, can: Boolean(git.checkout && git.available), reasons: [] };
   }
 
   function show() {
@@ -112,20 +124,29 @@
   async function apply() {
     const status = state.status;
     if (!status) return;
-    if (!status.git || !status.git.checkout) {
-      if (status.releases_url) window.open(status.releases_url, "_blank", "noopener");
-      return;
-    }
-    if (!status.git.available) {
+    const info = installInfo(status);
+    if (!info.packaged && status.git && !status.git.available) {
       toast("git is not installed, so Studio cannot update this checkout. Install git and try again.", "error");
       return;
     }
+    if (!info.can) {
+      if (info.packaged) {
+        toast(info.reasons[0] || "This build cannot update automatically; download the release from GitHub.", "error");
+      } else if (status.releases_url) {
+        window.open(status.releases_url, "_blank", "noopener");
+      }
+      return;
+    }
     const target = releaseVersion(status);
+    const message = info.packaged
+      ? `Studio will download and install the latest ${info.format} release in place, then restart automatically. `
+        + "Running jobs stop during the restart."
+      : "Studio will fetch the latest release and fast-forward this git checkout. "
+        + "Uncommitted tracked changes are stashed automatically and restored afterwards. "
+        + "Studio restarts automatically when the update finishes.";
     if (!await Studio.confirm({
       title: `Update Mariana Studio${target ? ` to ${target}` : ""}?`,
-      message: "Studio will fetch the latest release and fast-forward this git checkout. "
-        + "Uncommitted tracked changes are stashed automatically and restored afterwards. "
-        + "Running jobs keep using the current code until you restart.",
+      message,
       confirmLabel: "Update now",
     })) return;
     state.applying = true;
@@ -157,9 +178,18 @@
       if (job.status === "completed") {
         const version = job.result && job.result.version ? ` ${job.result.version}` : "";
         const warning = job.result && job.result.warning ? String(job.result.warning) : "";
-        if (warning) toast(warning, "error", 15000);
-        else toast(`Mariana Studio${version} installed. Restart Studio to use it.`, "success", 9000);
-        refresh().catch(() => render());
+        if (warning) {
+          toast(warning, "error", 15000);
+          refresh().catch(() => render());
+        } else if (job.result && job.result.auto_restart && !state.restarting
+          && state.autoRestartJob !== job.id) {
+          state.autoRestartJob = job.id;
+          toast(`Mariana Studio${version} installed. Restarting Studio…`, "success", 6000);
+          setTimeout(() => { restart(true); }, 1200);
+        } else if (!job.result || !job.result.auto_restart) {
+          toast(`Mariana Studio${version} installed. Restart Studio to use it.`, "success", 9000);
+          refresh().catch(() => render());
+        }
       } else if (job.status === "failed") {
         toast(job.error || "The update failed.", "error");
       }
@@ -187,9 +217,9 @@
     window.location.reload();
   }
 
-  async function restart() {
+  async function restart(automatic) {
     if (state.restarting) return;
-    if (!await Studio.confirm({
+    if (automatic !== true && !await Studio.confirm({
       title: "Restart Mariana Studio?",
       message: "The server restarts with the same host, port and flags. Running jobs and agent runs are stopped. This page reconnects automatically.",
       confirmLabel: "Restart now",
@@ -219,9 +249,12 @@
     const status = state.status;
     const job = state.job;
     if (job && job.active) {
+      const packaged = Boolean(status && installInfo(status).packaged);
       return {
         title: "Updating Mariana Studio",
-        subtitle: "The checkout is fast-forwarding to the latest release. Studio stays usable until you restart it.",
+        subtitle: packaged
+          ? "Downloading and installing the latest release in place. Studio restarts automatically when it finishes."
+          : "The checkout is fast-forwarding to the latest release. Studio stays usable until it restarts.",
         tone: "running", percent: percentOf(job), stage: job.stage || "Updating",
       };
     }
@@ -249,9 +282,12 @@
       };
     }
     if (job && job.status === "failed") {
+      const packaged = Boolean(status && installInfo(status).packaged);
       return {
         title: "Update failed",
-        subtitle: job.error || "git could not finish. Open the job centre for the full output.",
+        subtitle: job.error || (packaged
+          ? "The update could not finish. Open the job centre for the full output."
+          : "git could not finish. Open the job centre for the full output."),
         tone: "failed", percent: percentOf(job), stage: "Failed",
       };
     }
@@ -274,15 +310,24 @@
       };
     }
     if (status && status.update_available) {
+      const info = installInfo(status);
       const git = status.git || {};
-      const canUpdate = Boolean(git.checkout && git.available);
-      const hint = canUpdate
-        ? "Update with git, then restart Studio."
-          + (status.preflight && status.preflight.will_stash
-            ? ` ${status.preflight.dirty_count || 1} local file(s) will be stashed and restored.` : "")
-        : git.checkout
-          ? "git is not installed; install it or download the release from GitHub."
-          : "Download the release from GitHub, then restart the server.";
+      let hint;
+      if (info.packaged) {
+        hint = info.can
+          ? `Update this ${info.format} build in place; Studio restarts automatically when it finishes.`
+          : (info.reasons.length
+            ? info.reasons.join("; ") + "."
+            : "Download the release from GitHub and install it.");
+      } else {
+        hint = info.can
+          ? "Update with git, then restart Studio."
+            + (status.preflight && status.preflight.will_stash
+              ? ` ${status.preflight.dirty_count || 1} local file(s) will be stashed and restored.` : "")
+          : git.checkout
+            ? "git is not installed; install it or download the release from GitHub."
+            : "Download the release from GitHub, then restart the server.";
+      }
       return {
         title: `Mariana ${releaseVersion(status)} is available`,
         subtitle: `You are running ${status.running_version || status.local_version}. ${hint}`,
@@ -333,8 +378,11 @@
       "hidden", !notes || data.tone === "completed" || data.tone === "failed");
 
     const preflight = status && status.preflight;
+    const info = installInfo(status);
     const blockers = preflight && preflight.ok === false
-      ? (Array.isArray(preflight.reasons) ? preflight.reasons : ["the checkout is not ready"])
+      ? (Array.isArray(preflight.reasons)
+        ? preflight.reasons
+        : [info.packaged ? "this build cannot update in place" : "the checkout is not ready"])
       : [];
     const preflightBox = $("update-preflight");
     preflightBox.classList.toggle("hidden", !blockers.length);
@@ -342,7 +390,9 @@
       h("strong", { text: "Resolve before updating" }),
       h("span", { text: blockers.join("; ") + "." }),
       h("span", { class: "muted tiny",
-        text: "Detached checkouts need a branch (git switch main). Local tracked changes are stashed and restored automatically." }),
+        text: info.packaged
+          ? "Packaged builds update in place; read-only installs need the release downloaded from GitHub."
+          : "Detached checkouts need a branch (git switch main). Local tracked changes are stashed and restored automatically." }),
     ] : []);
 
     const percent = Math.max(0, Math.min(100, Number(data.percent) || 0));
@@ -376,10 +426,15 @@
       actions.append(Studio.ui.button("Try again", { small: true, kind: "primary", onclick: apply }));
       actions.append(Studio.ui.button("Dismiss", { small: true, kind: "ghost", onclick: dismiss }));
     } else if (status && status.update_available) {
-      const git = status.git || {};
+      const blockInfo = installInfo(status);
       const blocked = Boolean(status.preflight && status.preflight.ok === false);
-      if (git.checkout && git.available && !blocked) {
+      if (blockInfo.can && !blocked) {
         actions.append(Studio.ui.button("Update now", { small: true, kind: "primary", onclick: apply }));
+      } else if (blockInfo.packaged && status.releases_url) {
+        actions.append(h("a", {
+          class: "button small primary", href: status.releases_url,
+          target: "_blank", rel: "noreferrer", text: "Open release page",
+        }));
       } else if (blocked) {
         actions.append(Studio.ui.button("Check again", { small: true, kind: "primary", onclick: open }));
       } else if (status.releases_url) {

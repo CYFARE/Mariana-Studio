@@ -11,16 +11,17 @@
   const api = Studio.api;
 
   // Frames are pulled with a plain <img> load: no fetch, no Blob and no object
-  // URL churn at several frames per second.  Input boosts the cadence briefly;
-  // an idle panel backs off so a background dock costs almost no CPU.
-  const FRAME_VISIBLE_MS = 180;
-  const FRAME_IDLE_MS = 700;
-  const FRAME_HIDDEN_MS = 1400;
-  const FRAME_BOOST_MS = 2200;
+  // URL churn.  The server pushes frames from Chromium's CDP screencast while
+  // the panel is viewing, so a fast poll serves the newest frame cheaply and
+  // falls back to an idle cadence when nothing is changing.
+  const FRAME_VISIBLE_MS = 50;
+  const FRAME_IDLE_MS = 300;
+  const FRAME_HIDDEN_MS = 1200;
+  const FRAME_BOOST_MS = 2500;
   const STATUS_MS = 4000;
-  const TEXT_FLUSH_MS = 35;
-  const SCROLL_FLUSH_MS = 55;
-  const CLICK_DELAY_MS = 210;
+  const TEXT_FLUSH_MS = 16;
+  const SCROLL_FLUSH_MS = 30;
+  const MOVE_INTERVAL_MS = 60;
   const RESIZE_MIN = 220;
   const RESIZE_MAX = 760;
   const WIDTH_MIN = 220;
@@ -58,9 +59,9 @@
     scrollDx: 0,
     scrollDy: 0,
     scrollTimer: 0,
-    clickTimer: 0,
     clickPoint: null,
     moveTimer: 0,
+    moveBusy: false,
     pendingMove: null,
     scrollPoint: null,
     scrollClient: null,
@@ -205,7 +206,7 @@
   function boostFrames() {
     state.frameBoostUntil = Date.now() + FRAME_BOOST_MS;
     if (state.destroyed || !state.open || !state.viewActive || document.hidden
-        || state.frameBusy || state.inputPending) return;
+        || state.frameBusy) return;
     if (state.frameTimer) {
       clearTimeout(state.frameTimer);
       state.frameTimer = 0;
@@ -460,26 +461,41 @@
   }
 
   /* -- input forwarding ---------------------------------------------------- */
+  function applyStatus(status) {
+    const previous = state.status || {};
+    if (!previous.running || status.running !== previous.running
+        || status.url !== previous.url || status.title !== previous.title
+        || status.dialog !== previous.dialog
+        || status.agent_control !== previous.agent_control) {
+      paintStatus(status);
+      return;
+    }
+    state.status = status;
+  }
+
+  function sendMove(point) {
+    if (state.destroyed || !state.status || !state.status.running) return;
+    // Hover movement is coalesced and fire-and-forget: it must never sit in
+    // front of a click or keystroke in inputQueue.
+    if (state.inputPending || state.moveBusy) return;
+    state.frameBoostUntil = Date.now() + FRAME_BOOST_MS;
+    state.moveBusy = true;
+    api("/api/ide/browser/input", { body: { kind: "move", ...point } })
+      .catch(() => {})
+      .finally(() => { state.moveBusy = false; });
+  }
+
   function sendInput(event) {
     if (state.destroyed || !state.status || !state.status.running) return;
-    // A click is held briefly to tell a single click from a double click; text,
-    // keys and wheel input must not overtake it and land on the previous control.
-    // Pointer moves must not force it out, or they would break a double click.
     if (event.kind === "text" || event.kind === "key" || event.kind === "scroll") {
       flushClick();
     }
     state.frameBoostUntil = Date.now() + FRAME_BOOST_MS;
     state.inputPending += 1;
-    // Do not request a screenshot while input is in flight: it used to race the
-    // click or keystroke in the single browser worker and make the panel lag.
-    if (state.open && state.viewActive && !state.frameBusy && state.frameTimer) {
-      clearTimeout(state.frameTimer);
-      state.frameTimer = 0;
-    }
     state.inputQueue = state.inputQueue
       .then(() => api("/api/ide/browser/input", { body: event }))
       .then(data => {
-        if (data && data.browser) paintStatus(data.browser);
+        if (data && data.browser) applyStatus(data.browser);
       })
       .catch(error => {
         toastError(error.message);
@@ -491,9 +507,6 @@
   }
 
   function flushClick() {
-    if (!state.clickTimer) return;
-    clearTimeout(state.clickTimer);
-    state.clickTimer = 0;
     const point = state.clickPoint;
     state.clickPoint = null;
     if (point) sendInput({ kind: "click", ...point });
@@ -554,19 +567,22 @@
     });
     viewport.addEventListener("click", event => {
       if (event.button !== 0 || event.target !== el("frame")) return;
+      event.preventDefault();
+      // The second click of a double click is sent by the dblclick handler
+      // with clickCount 2; clicking a single time goes out immediately.
+      if (event.detail > 1) return;
+      const point = pointFromEvent(event);
+      if (!point) return;
+      state.clickPoint = point;
+      flushClick();
+    });
+    viewport.addEventListener("dblclick", event => {
+      if (event.button !== 0 || event.target !== el("frame")) return;
       const point = pointFromEvent(event);
       if (!point) return;
       event.preventDefault();
-      if (event.detail >= 2) {
-        clearTimeout(state.clickTimer);
-        state.clickTimer = 0;
-        state.clickPoint = null;
-        sendInput({ kind: "dblclick", ...point });
-        return;
-      }
-      state.clickPoint = point;
-      clearTimeout(state.clickTimer);
-      state.clickTimer = setTimeout(flushClick, CLICK_DELAY_MS);
+      state.clickPoint = null;
+      sendInput({ kind: "click", click_count: 2, ...point });
     });
     viewport.addEventListener("pointermove", event => {
       if (event.buttons || event.target !== el("frame")) return;
@@ -579,8 +595,8 @@
           const next = state.pendingMove;
           state.pendingMove = null;
           const point = next ? pointFromEvent(next) : null;
-          if (point) sendInput({ kind: "move", ...point });
-        }, 120);
+          if (point) sendMove(point);
+        }, MOVE_INTERVAL_MS);
       }
     });
     viewport.addEventListener("wheel", event => {
@@ -658,7 +674,7 @@
       state.frameTimer = window.setTimeout(frameTick, FRAME_HIDDEN_MS);
       return;
     }
-    if (state.frameBusy || state.inputPending) {
+    if (state.frameBusy) {
       state.frameTimer = window.setTimeout(frameTick, FRAME_VISIBLE_MS);
       return;
     }
@@ -668,7 +684,6 @@
       return;
     }
     const token = state.frameToken;
-    const boosted = Date.now() < state.frameBoostUntil;
     state.frameBusy = true;
     const finish = ok => {
       if (state.frameToken !== token) return;
@@ -677,8 +692,11 @@
         state.frameTimer = 0;
         return;
       }
+      // Recompute boost after the frame arrives: input that happened while this
+      // frame was loading must make the next poll immediate, not idle-speed.
+      const fast = Date.now() < state.frameBoostUntil;
       state.frameTimer = window.setTimeout(
-        frameTick, ok ? (boosted ? FRAME_VISIBLE_MS : FRAME_IDLE_MS) : FRAME_HIDDEN_MS);
+        frameTick, ok ? (fast ? FRAME_VISIBLE_MS : FRAME_IDLE_MS) : FRAME_HIDDEN_MS);
     };
     image.onload = () => {
       if (state.frameToken !== token) return;
@@ -1047,11 +1065,10 @@
       state.destroyed = true;
       stopFrames();
       stopStatusTimer();
-      for (const timer of [state.textTimer, state.scrollTimer, state.clickTimer,
-                           state.moveTimer]) {
+      for (const timer of [state.textTimer, state.scrollTimer, state.moveTimer]) {
         if (timer) clearTimeout(timer);
       }
-      state.textTimer = state.scrollTimer = state.clickTimer = state.moveTimer = 0;
+      state.textTimer = state.scrollTimer = state.moveTimer = 0;
       state.textBuffer = "";
       state.scrollDx = state.scrollDy = 0;
       state.pendingMove = state.clickPoint = state.scrollPoint = state.scrollClient = null;

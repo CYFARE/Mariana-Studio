@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import types
 import urllib.error
 import urllib.request
 
@@ -181,6 +182,40 @@ def test_a_non_loopback_bind_requires_an_explicit_opt_in(tmp_path, monkeypatch):
     assert not _is_loopback_host("") and not _is_loopback_host("0.0.0.0")
     monkeypatch.setenv("MARIANA_ALLOW_REMOTE", "1")
     _require_bind_permission("0.0.0.0", False)
+
+
+def test_run_passes_an_explicit_data_root_to_make_server(monkeypatch, tmp_path):
+    captured = {}
+
+    class FakeApp:
+        def __init__(self):
+            self.updates = types.SimpleNamespace(start=lambda: None)
+
+    class FakeServer:
+        def __init__(self):
+            self.app = FakeApp()
+            self.server_address = ("127.0.0.1", 0)
+
+        def serve_forever(self, poll_interval=0.05):
+            raise KeyboardInterrupt
+
+        def shutdown(self):
+            pass
+
+        def server_close(self):
+            pass
+
+    def fake_make_server(host, port, root=None, allow_remote=False):
+        captured.update(host=host, port=port, root=root, allow_remote=allow_remote)
+        return FakeServer()
+
+    monkeypatch.setattr(studio_server, "make_server", fake_make_server)
+    monkeypatch.setattr(studio_server, "_warm_start", lambda app: None)
+    monkeypatch.setattr(studio_server, "_check_dependencies", lambda app: None)
+    monkeypatch.setattr(studio_server, "_resume_interrupted", lambda app: None)
+    run("127.0.0.1", 0, open_browser=False, root=tmp_path)
+    assert captured == {"host": "127.0.0.1", "port": 0, "root": tmp_path,
+                        "allow_remote": False}
 
 
 def test_studio_opens_in_an_app_window_when_chromium_is_available(monkeypatch):

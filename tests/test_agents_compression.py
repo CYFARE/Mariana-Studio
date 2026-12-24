@@ -82,3 +82,38 @@ def test_small_text_is_returned_unchanged():
     text = "short finding at src/a.cpp:3"
     assert compress_text(text, 200) == text
     assert anchor_line(text) == "src/a.cpp:3"
+    assert extract_anchors(text) == ["src/a.cpp:3"]
+
+
+def test_anchors_keep_whole_extensions_and_ignore_identifier_prefixes():
+    anchors = extract_anchors("Open foo.hpp and bar.json, then call obj.method().")
+    assert anchors == ["foo.hpp", "bar.json"]
+
+
+def test_anchors_scan_past_long_lines_and_skip_oversized_error_lines():
+    text = (
+        "src/first/entry.py:7\n"
+        + "value.of.field " * 2_000
+        + "\nError: short failure at src/second/entry.py:9\n"
+        + "Error: " + "x" * 4_000 + "\n"
+    )
+    anchors = extract_anchors(text, limit=8)
+    assert "src/first/entry.py:7" in anchors
+    assert "src/second/entry.py:9" in anchors
+    assert "Error: short failure at src/second/entry.py:9" in anchors
+    assert all(len(item) <= 180 for item in anchors)
+    assert not any(item.startswith("Error: xxx") for item in anchors)
+
+
+def test_error_anchors_still_work_with_non_ascii_lines():
+    anchors = extract_anchors("café failed to compile src/a.cpp:3")
+    assert "src/a.cpp:3" in anchors
+    assert "café failed to compile src/a.cpp:3" in anchors
+
+
+def test_many_bare_files_do_not_hide_path_anchors():
+    files = " ".join(f"file_{index:03d}.py" for index in range(600))
+    anchors = extract_anchors(files + " /src/deep/app.py", limit=40)
+    assert anchors[0] == "/src/deep/app.py"
+    assert len(anchors) == 40
+    assert "file_000.py" in anchors

@@ -329,6 +329,12 @@ def test_ide_browser_panel_is_wired_to_the_shared_session():
     # event.currentTarget is already null; the element itself must be captured.
     assert "openTabsMenu(event.currentTarget)" not in source
     assert "restoreSession(event.currentTarget)" not in source
+    # Clicks are sent immediately; the second click of a double click carries
+    # click_count 2, and hover moves must not queue behind the click path.
+    assert "CLICK_DELAY_MS" not in source
+    assert "setTimeout(flushClick" not in source
+    assert "click_count: 2" in source
+    assert "function sendMove" in source
     ide = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
     assert "Studio.browserPanel.mount()" in ide
     assert "Studio.browserPanel.activate()" in ide
@@ -2155,6 +2161,53 @@ console.log(JSON.stringify({
         capture_output=True, text=True, timeout=20, check=True,
     )
     assert json.loads(result.stdout) == {"view": "ide", "title": "IDE", "editor": "function"}
+
+
+def test_view_registry_validates_names_duplicates_sections_and_navigation():
+    script = r'''
+const fs = require("fs"), vm = require("vm");
+const links = [{ dataset: { view: "home" } }];
+const Studio = {
+  $: () => null,
+  $$: selector => selector === ".nav-item[data-view]" ? links : [],
+  query: () => "",
+  toast: () => {},
+  emit: () => {},
+};
+const sandbox = {
+  window: { Studio },
+  document: { getElementById: id => (id === "home-view" ? {} : null) },
+  console,
+};
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+const views = Studio.views;
+views.register("home", { title: "Home" });
+const errors = {};
+for (const [key, fn] of Object.entries({
+  duplicate: () => views.register("home", { title: "Again" }),
+  name: () => views.register("Bad Name", { title: "Bad" }),
+  title: () => views.register("other", {}),
+})) {
+  try { fn(); } catch (error) { errors[key] = String(error.message); }
+}
+const valid = views.validate();
+links.push({ dataset: { view: "missing" } });
+const unknownLink = views.validate();
+links.length = 0;
+sandbox.document.getElementById = () => null;
+const missingSection = views.validate();
+console.log(JSON.stringify({ valid, unknownLink, missingSection, errors,
+  count: views.registry.size }));
+'''
+    result = node_script(script, WEB / "js/router.js")
+    assert result["valid"] == []
+    assert result["unknownLink"] == ['Navigation points to unregistered view "missing"']
+    assert result["missingSection"] == ['View "home" has no #home-view section']
+    assert "more than once" in result["errors"]["duplicate"]
+    assert "kebab-case" in result["errors"]["name"]
+    assert "needs a definition with a title" in result["errors"]["title"]
+    assert result["count"] == 1
 
 
 def test_ide_layout_dividers_are_keyboard_accessible():
@@ -4743,12 +4796,12 @@ def test_ide_collapses_reasoning_and_follows_new_output():
     assert page.count('id="ide-scroll-latest"') == 1
     source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
     for marker in (
-        "thinkingBlock", "ide-thinking-tail", "THINKING_TAIL_CHARS",
-        "scheduleThinkingPreview", "reasoning_delta", 'entry.role === "thinking"',
+        "thinkingBlock", "ide-thinking-panel", "scheduleThinkingPreview",
+        "reasoning_delta", 'entry.role === "thinking"',
         "cleanReasoning", "paintBody", "ide-thinking-body markdown",
         "Studio.markdown.stream(body", "Studio.markdown.into(body",
         "followOutput", "ide-scroll-latest", "expandedEntries", "last_event_seq",
-        "ide-thinking-more", "function finishThinking", "paintSyntax", "diffLines",
+        "function finishThinking", "paintSyntax", "diffLines",
         "diffRows", "diffSpanSegments", "diffCodeCell",
         "requestIdleCallback", "agentOutput",
     ):
@@ -4756,8 +4809,8 @@ def test_ide_collapses_reasoning_and_follows_new_output():
     assert "diff-num" not in source
     assert "/js/agent-output.js" in page
     css = (WEB / "css/ide.css").read_text(encoding="utf-8")
-    for marker in (".ide-thinking-toggle", ".ide-thinking-tail", ".ide-thinking-body",
-                   ".ide-thinking-more", ".diff-stat.add", ".diff-line.add",
+    for marker in (".ide-thinking-toggle", ".ide-thinking-panel", ".ide-thinking-body",
+                   ".ide-thinking-toggle > .ide-chevron", ".diff-stat.add", ".diff-line.add",
                    ".diff-line.del", ".diff-code",
                    ".ide-entry.tool > summary", ".ide-scroll-latest"):
         assert marker in css, marker
@@ -4781,7 +4834,7 @@ def test_ide_plan_pills_live_in_header_and_changes_stay_inline():
         "ide-plan-pill", "ide-plan-steps", "ide-plan-duration", "ide-plan-duration-text",
         "ide-plan-clipboard", "ide-plan-popover",
         "THINKING_LIVE_CHARS", "thinking-live", "syncLayout",
-        'paintTail(lastSource || "")', "Studio.markdown.enhance(body",
+        "if (!userSet) setOpen(false);", "Studio.markdown.enhance(body",
         "diagrams: false", "const hasDiff", "has-change",
         "openByDefault", "Boolean(pending || ok === false)", "ide-tool-label", "ide-tool-meta",
         'row.kind !== "add"',
@@ -4790,16 +4843,19 @@ def test_ide_plan_pills_live_in_header_and_changes_stay_inline():
     css = (WEB / "css/ide.css").read_text(encoding="utf-8")
     for marker in (
         ".ide-plan-pill", ".ide-plan-steps", ".ide-plan-popover",
-        ".ide-entry.live.thinking-live .ide-thinking-body", ".diff-line.add",
+        ".ide-entry.live .ide-live-preview", ".diff-line.add",
         ".diff-line.del", ".diff-line.context",
     ):
         assert marker in css, marker
 
 
-def test_ide_live_thinking_stays_inline_and_does_not_auto_collapse():
+def test_ide_live_thinking_streams_in_flow_and_auto_collapses_like_zed():
     source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
-    assert "if (!userSet) setOpen(false);" not in source
+    assert "if (!userSet) setOpen(false);" in source
     assert "thinking-full" not in source
+    for stale in ("THINKING_TAIL_CHARS", "thinkingTailText", "ide-thinking-tail",
+                  "ide-thinking-more", "paintTail("):
+        assert stale not in source, stale
     for marker in (
         "if (live && !expanded && !userSet) setOpen(true);",
         'thinkingBlock(entry.text || "", { seconds: entry.seconds })',
@@ -4810,10 +4866,237 @@ def test_ide_live_thinking_stays_inline_and_does_not_auto_collapse():
     css = (WEB / "css/ide.css").read_text(encoding="utf-8")
     for stale in (
         ".ide-entry.thinking-full", ".ide-thinking.live.expanded",
+        ".ide-thinking-tail", ".ide-thinking-more",
         ".ide-entry.live.thinking-live { min-height: 100%; }",
     ):
         assert stale not in css, stale
-    assert ".ide-thinking-body { max-height: 260px" in css
+    assert ".ide-thinking-body { max-height: none" in css
+    assert "margin-left: 6px; padding: 0 0 4px 14px" in css
+
+
+def test_ide_streaming_blocks_use_zed_flow_without_fixed_height_windows():
+    source = (WEB / "js/views/ide.js").read_text(encoding="utf-8")
+    for marker in (
+        "requestAnimationFrame(paint)", "live.thinkingFrame", "live.streamFrame",
+        "function scheduleThinkingPreview", "function scheduleLivePreview",
+    ):
+        assert marker in source, marker
+    assert "thinkingTimer = setTimeout" not in source
+    assert "scrollLive(project)" not in source
+    css = (WEB / "css/ide.css").read_text(encoding="utf-8")
+
+    def bodies(selector):
+        return re.findall(
+            r"(?:^|\n|,)\s*" + re.escape(selector) + r"\s*\{([^}]*)\}", css, re.S)
+
+    natural = (
+        ".ide-tool-live-pre",
+        ".ide-tool-io pre",
+        ".ide-tool-code",
+        ".ide-tool-markdown",
+        ".ide-diff",
+        ".ide-thinking-body",
+        ".ide-live-preview",
+        ".ide-entry.live .ide-live-preview",
+        ".ide-live-output",
+        ".ide-parallel-reasoning",
+        ".ide-swarm-preview, .ide-swarm-output, .ide-swarm-final",
+        ".ide-agent .ide-tool-live-pre",
+        ".ide-agent .ide-tool-io pre, .ide-agent .ide-tool-code",
+        ".ide-agent .ide-tool-markdown",
+        ".ide-agent .ide-thinking-body",
+        ".ide-agent .ide-diff",
+    )
+    for selector in natural:
+        matches = bodies(selector)
+        assert matches, selector
+        # Every definition of an agent stream block must either omit a height
+        # bound or explicitly remove it; none may keep a nested vertical scroller.
+        for body in matches:
+            if "max-height" in body:
+                assert "max-height: none" in body, (selector, body)
+            assert "overflow: auto" not in body, (selector, body)
+            assert "overflow-y: auto" not in body, (selector, body)
+    assert ".ide-agent .ide-tool-image { max-height: 24rem; }" in css
+    assert ".ide-agent .ide-entry.tool.pending" in css
+    assert "content-visibility: visible" in css
+
+
+def test_ide_thinking_streams_full_height_then_auto_collapses_like_zed():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+const source = fs.readFileSync(process.argv[1], "utf8");
+function makeNode(tag) {
+  const classes = new Set();
+  return {
+    nodeType: 1, tagName: String(tag || "div").toUpperCase(),
+    children: [], attrs: {}, dataset: {}, style: {}, listeners: {}, _text: "",
+    classList: {
+      add(...names) { names.forEach(name => classes.add(name)); },
+      remove(...names) { names.forEach(name => classes.delete(name)); },
+      toggle(name, on) { if (on === undefined ? !classes.has(name) : on) classes.add(name); else classes.delete(name); },
+      contains(name) { return classes.has(name); },
+    },
+    setAttribute(name, value) { this.attrs[name] = String(value); },
+    getAttribute(name) { return this.attrs[name] || ""; },
+    addEventListener(type, fn) { this.listeners[type] = fn; },
+    click() { if (this.listeners.click) this.listeners.click({ preventDefault() {} }); },
+    append(...items) {
+      for (const item of items) {
+        if (item === null || item === undefined || item === false) continue;
+        if (Array.isArray(item)) this.append(...item);
+        else this.children.push(item);
+      }
+    },
+    replaceChildren(...items) { this.children = []; this.append(...items); },
+    querySelector(selector) {
+      const sel = String(selector || "");
+      const wantClass = sel.startsWith(".") ? sel.slice(1) : "";
+      const wantTag = wantClass ? "" : sel.toUpperCase();
+      const visit = item => {
+        if (!item || typeof item !== "object") return null;
+        if (wantClass && item.classList && item.classList.contains(wantClass)) return item;
+        if (wantTag && item.tagName === wantTag) return item;
+        for (const child of item.children || []) {
+          const found = visit(child);
+          if (found) return found;
+        }
+        return null;
+      };
+      return visit(this);
+    },
+    querySelectorAll() { return []; },
+    remove() {}, contains() { return false; }, closest() { return null; },
+    focus() {}, blur() {}, scrollIntoView() {}, scrollTo() {},
+    value: "", title: "", hidden: false, disabled: false, open: false,
+    scrollTop: 0, scrollHeight: 0, clientHeight: 0, offsetWidth: 0, offsetHeight: 0,
+    get textContent() { return this._text; },
+    set textContent(value) { this._text = String(value); },
+  };
+}
+function applyProps(node, attributes) {
+  if (!attributes) return;
+  for (const key of Object.keys(attributes)) {
+    const value = attributes[key];
+    if (value === null || value === undefined || value === false) continue;
+    if (key === "class") String(value).split(/\s+/).filter(Boolean).forEach(name => node.classList.add(name));
+    else if (key === "text") node.textContent = value;
+    else if (key === "dataset") Object.assign(node.dataset, value);
+    else if (key === "onclick") node.addEventListener("click", value);
+    else node.setAttribute(key, value === true ? "" : String(value));
+  }
+}
+function h(tag, attributes, ...children) {
+  const node = makeNode(tag);
+  applyProps(node, attributes);
+  node.append(...children);
+  return node;
+}
+function icon() {
+  const svg = makeNode("svg");
+  svg.classList.add("icon");
+  svg.append(makeNode("use"));
+  return svg;
+}
+const markdownCalls = { reset: 0, stream: [], into: [], enhance: 0 };
+const Studio = {
+  $() { return null; },
+  h, icon,
+  store: { get(key, fallback) { return fallback; }, set() {}, remove() {}, removePrefix() {} },
+  ui: { render() {}, selectOptions() {}, fillModels() {}, empty() { return makeNode("div"); },
+    loading() { return makeNode("div"); }, button() { return makeNode("button"); },
+    badge() { return makeNode("span"); } },
+  views: { register(name, object) { Studio.__view = object; } },
+  api() { return Promise.resolve({}); },
+  format: {}, toast() {}, confirm() { return Promise.resolve(true); },
+  subscribe() { return { close() {} }; },
+  markdown: {
+    reset() { markdownCalls.reset += 1; },
+    stream(element, text) { markdownCalls.stream.push(String(text)); },
+    into(element, text) { markdownCalls.into.push(String(text)); },
+    enhance() { markdownCalls.enhance += 1; },
+  },
+  models: { ensure() { return Promise.resolve(); } },
+  agentOutput: { reasoningText(value) { return String(value || ""); } },
+};
+const window = { Studio, addEventListener() {}, requestAnimationFrame(fn) { fn(); return 1; } };
+const document = {
+  body: { classList: { add() {}, remove() {}, toggle() {} }, append() {} },
+  querySelectorAll() { return []; }, querySelector() { return null; },
+  getElementById() { return null; }, addEventListener() {},
+};
+const sandbox = { window, document, console, Studio, Map, Set, WeakMap, Proxy, Promise,
+  setTimeout, clearTimeout, setInterval, clearInterval, requestAnimationFrame: window.requestAnimationFrame,
+  cancelAnimationFrame() {}, performance: { now() { return 0; } }, navigator: {} };
+vm.createContext(sandbox);
+const injected = source.replace(/\}\)\(\);\s*$/, `
+  window.__ide = { thinkingBlock };
+})();`);
+vm.runInContext(injected, sandbox);
+const { thinkingBlock } = window.__ide;
+const live = thinkingBlock("step one", { live: true });
+const afterUpdate = {
+  hidden: live.element.classList.contains("hidden"),
+  expanded: live.element.classList.contains("expanded"),
+  live: live.element.classList.contains("live"),
+  panelHidden: live.element.querySelector(".ide-thinking-panel").classList.contains("hidden"),
+  summary: live.summary.textContent,
+};
+live.update("step one step two");
+const streamed = markdownCalls.stream.includes("step one step two");
+const finished = live.finish(3.2);
+const afterFinish = {
+  finished,
+  expanded: live.element.classList.contains("expanded"),
+  done: live.element.classList.contains("done"),
+  panelHidden: live.element.querySelector(".ide-thinking-panel").classList.contains("hidden"),
+  summary: live.summary.textContent,
+  finalBody: markdownCalls.into.includes("step one step two"),
+};
+live.toggle.click();
+const afterUserOpen = {
+  expanded: live.element.classList.contains("expanded"),
+  panelHidden: live.element.querySelector(".ide-thinking-panel").classList.contains("hidden"),
+};
+live.toggle.click();
+const afterUserClose = {
+  expanded: live.element.classList.contains("expanded"),
+  panelHidden: live.element.querySelector(".ide-thinking-panel").classList.contains("hidden"),
+};
+const pinned = thinkingBlock("pin me", { live: true });
+pinned.toggle.click();
+pinned.toggle.click();
+pinned.update("more");
+pinned.finish(1.0);
+const userPinnedOpen = {
+  expanded: pinned.element.classList.contains("expanded"),
+  panelHidden: pinned.element.querySelector(".ide-thinking-panel").classList.contains("hidden"),
+};
+const stored = thinkingBlock("stored thought", { seconds: 2.5 });
+const storedCollapsed = {
+  hidden: stored.element.classList.contains("hidden"),
+  expanded: stored.element.classList.contains("expanded"),
+  panelHidden: stored.element.querySelector(".ide-thinking-panel").classList.contains("hidden"),
+  summary: stored.summary.textContent,
+};
+console.log(JSON.stringify({ afterUpdate, streamed, afterFinish, afterUserOpen,
+  afterUserClose, userPinnedOpen, storedCollapsed, enhance: markdownCalls.enhance > 0 }));
+"""
+    result = node_script(script, WEB / "js/views/ide.js")
+    assert result == {
+        "afterUpdate": {"hidden": False, "expanded": True, "live": True,
+                        "panelHidden": False, "summary": "Thinking"},
+        "streamed": True,
+        "afterFinish": {"finished": True, "expanded": False, "done": True,
+                        "panelHidden": True, "summary": "Thought for 3.2s",
+                        "finalBody": True},
+        "afterUserOpen": {"expanded": True, "panelHidden": False},
+        "afterUserClose": {"expanded": False, "panelHidden": True},
+        "userPinnedOpen": {"expanded": True, "panelHidden": False},
+        "storedCollapsed": {"hidden": False, "expanded": False,
+                            "panelHidden": True, "summary": "Thought for 2.5s"},
+        "enhance": True,
+    }
 
 
 def test_ide_queue_threads_review_and_agent_settings_are_wired():
@@ -5293,6 +5576,7 @@ def test_ide_streams_live_output_and_bounds_long_transcripts():
         ".ide-swarm-team-members",
     ):
         assert marker in css, marker
+    assert ".ide-tool-live-pre { max-height: none;" in css
 
 
 def test_ide_explorer_keyboard_drag_voice_and_refresh_are_wired():
@@ -5386,8 +5670,73 @@ def test_updater_surfaces_preflight_backoff_and_periodic_checks():
     for marker in (
         "status.preflight", 'update-preflight', "reasons", "Restart Studio",
         'Checked ${checked}', '"Check again"', "retry_in", "notes.slice(0, 4000)",
+        "status.install", "installInfo", "auto_restart", "Update now",
     ):
         assert marker in source, marker
+
+
+def test_updater_offers_in_place_update_for_packaged_builds():
+    script = r"""
+const fs = require("fs"), vm = require("vm");
+function element(id) {
+  const classes = new Set();
+  return {
+    id, children: [], textContent: "", style: {}, attrs: {},
+    classList: {
+      add(name) { classes.add(name); },
+      remove(...names) { names.forEach(name => classes.delete(name)); },
+      toggle(name, on) { on ? classes.add(name) : classes.delete(name); },
+      contains(name) { return classes.has(name); },
+    },
+    setAttribute(name, value) { this.attrs[name] = String(value); },
+    append(...nodes) { this.children.push(...nodes); },
+    addEventListener() {},
+  };
+}
+const elements = {};
+function $(id) { return elements[id] || (elements[id] = element(id)); }
+const status = {
+  local_version: "2.4.4", running_version: "2.4.4", latest_version: "9.9.9",
+  update_available: true,
+  release: {tag: "v9.9.9", version: "9.9.9", name: "v9.9.9",
+    url: "https://github.com/CYFARE/Mariana-Studio/releases/tag/v9.9.9", notes: "Notes"},
+  preflight: {checkout: false, ok: true, format: "appimage", reasons: []},
+  checked_at: 0, error: null, retry_in: 0, checking: false, auto_check: true,
+  restart_required: false, restart_command: "/opt/mstudio.AppImage studio",
+  releases_url: "https://github.com/CYFARE/Mariana-Studio/releases", job: null,
+  git: {available: false, checkout: false},
+  install: {format: "appimage", can_self_update: true, reasons: [],
+    target: "/opt/mstudio.AppImage", launcher: ["/opt/mstudio.AppImage", "studio"]},
+};
+const Studio = {
+  $, h: (...args) => ({ args }), toast() {}, on() {}, confirm: async () => true,
+  api: async () => ({ ...status }),
+  store: { get(key, fallback) { return fallback; }, set() {} },
+  ui: {
+    render(container) { container.children = []; return container; },
+    button(label, options) { return { label, options }; },
+  },
+};
+const sandbox = { window: { Studio }, console,
+  setTimeout: () => 1, clearTimeout() {} };
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), sandbox);
+(async () => {
+  await Studio.updates.open();
+  console.log(JSON.stringify({
+    title: $("update-title").textContent,
+    subtitle: $("update-subtitle").textContent,
+    labels: $("update-actions").children.filter(item => item && item.label).map(item => item.label),
+    hidden: $("update-preflight").classList.contains("hidden"),
+  }));
+})().catch(error => { console.error(error.stack || error); process.exit(1); });
+"""
+    result = node_script(script, WEB / "js/updates.js")
+    assert result["title"] == "Mariana 9.9.9 is available"
+    assert "appimage build in place" in result["subtitle"]
+    assert "Update now" in result["labels"]
+    assert "Open release page" not in result["labels"]
+    assert result["hidden"] is True
 
 
 def test_stylesheets_avoid_paint_heavy_effects_and_contain_scroll_surfaces():

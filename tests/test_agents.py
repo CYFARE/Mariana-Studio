@@ -168,7 +168,7 @@ def test_templates_and_validation():
     assert "missing ability" in " ".join(validate_agent(bad_ability)["errors"])
     legacy = minimal_agent()
     legacy["aml"] = "1.0"
-    assert validate_agent(legacy)["ok"] and validate_agent(legacy)["agent"]["aml"] == "1.27"
+    assert validate_agent(legacy)["ok"] and validate_agent(legacy)["agent"]["aml"] == "1.28"
 
 
 def test_validation_issues_name_the_node_and_field():
@@ -1767,8 +1767,8 @@ def test_a_one_member_swarm_dry_run_reports_delegation():
 
 def test_protocol_metadata_is_complete_for_the_designer(manager):
     protocol = manager.protocol_metadata()
-    assert protocol["protocol"] == "AMP" and protocol["version"] == "1.27"
-    assert protocol["aml_version"] == "1.27"
+    assert protocol["protocol"] == "AMP" and protocol["version"] == "1.28"
+    assert protocol["aml_version"] == "1.28"
     assert protocol["tool_calling"]["formats"] == ["json", "dsml", "native"]
     assert "openai-compatible" in protocol["tool_calling"]["native_backends"]
     assert "validation" in protocol["event_types"]
@@ -1881,7 +1881,7 @@ def test_amp_discovery_publishes_current_tool_and_template_metadata(tmp_path):
         protocol = manager.protocol_metadata()
     finally:
         manager.close()
-    assert protocol["version"] == "1.27" and protocol["aml_version"] == "1.27"
+    assert protocol["version"] == "1.28" and protocol["aml_version"] == "1.28"
     assert "foreach" in protocol["input_schema"]["applies_to"]
     assert "trace" in protocol["swarm"]["member_protocol"]
     assert protocol["swarm"]["node_type"] == "swarm"

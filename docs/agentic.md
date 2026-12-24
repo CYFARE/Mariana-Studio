@@ -187,10 +187,13 @@ and editing text:
   already open. Cookies stay in the panel's profile and are never returned to
   the model. See `docs/ide.md`.
 - `browser.dom`, `browser.eval`, `browser.context` and `browser.session` add
-  direct DOM reads and mutations, page JavaScript, tabs/viewport/headers/media
-  context control, and redacted cookie/storage plus named session snapshots.
-  They use the same shared IDE panel and require OS access. See `docs/ide.md`
-  for the complete action list and the security notes.
+  direct DOM reads and mutations (including computed styles, role/accessible
+  name and state checks), page JavaScript with an optional JSON argument,
+  tabs/viewport/headers/media/geolocation/permissions/timezone context control,
+  bounded block/mock request rules, dialog policy, network/console/performance
+  inspection, and redacted cookie/storage plus named session snapshots. They
+  use the same shared IDE panel and require OS access. See `docs/ide.md` for the
+  complete action list and the security notes.
 - `download.fetch` moves large public files into the sandbox. The built-in path
   uses parallel HTTP `Range` requests over one preallocated `.part` file, resumes
   completed ranges from a small manifest, verifies size and optional SHA-256, and
@@ -336,13 +339,37 @@ and the web/browser fetchers) keep a bounded, in-memory result cache for the run
 Concurrent identical calls are single-flight: one member executes, the others
 wait and reuse the result. A member turn accepts up to 16 batched tool calls and
 independent reads in one call run in parallel up to 16 at a time; writes stay
-ordered and serialised. A successful
-write, edit, delete or shell call clears the cache and invalidates in-flight
-read results, so a later read never sees a stale file. Failures are not cached;
-network entries expire after 30 seconds and local entries after two minutes.
-The run result and snapshot report hits, saved time, stored bytes and the
-prompt-cache hit rate; the IDE's bounded swarm observation surfaces the hits and
-hit rate while the run is live. The cache is never written to disk.
+ordered and serialised.
+
+Cache invalidation is scoped, not global. Single-file reads (`file.read`,
+`file.inspect`, `code.outline`, `csv.read`) carry the file's path and a per-path
+revision; `file.list` carries its directory and an ancestor-directory revision.
+A `file.write`/`file.edit`/`file.patch`/`csv.write` bumps only the written
+files, the ancestor directory revisions and the workspace-wide results
+(search, tree, git), so cached reads of every other file stay valid. A write
+whose targets are not exact files (a shell command, archive extraction, move or
+copy of a tree, a delete without a file list) clears every non-network entry and
+raises a cache epoch; in-flight results are stored only when their scope
+revision is still current, so a stale read can never be written back. Failures
+are not cached; network entries expire after 30 seconds and local entries after
+two minutes. The cross-run file hot cache keys entries by workspace, target path,
+file signature and input, and a write invalidates only the written path; a
+changed file also misses through its signature. The run result and snapshot
+report hits, saved time, stored bytes and the prompt-cache hit rate; the IDE's
+bounded swarm observation surfaces the hits and hit rate while the run is live.
+The cache is never written to disk.
+
+Large-swarm edit throughput is dominated by post-edit diagnostics, not disk
+writes or worker threads. The runtime reuses one pyflakes annotation wrapper
+(a fresh wrapper per annotation previously hit a super-linear free-threaded
+CPython function-attribute slow path), runs incremental top-level Python syntax
+checks for large files instead of whole-file pyflakes, trims unchanged lines
+before unified diffs, and caches snapshot pre-images. On a 32-CPU machine with
+CPython 3.14.8 free-threaded, 8 parallel 131 KiB `.py` edits dropped from 25.7 s
+to 22 ms warm (217 ms cold), and a 16-agent 32 KiB swarm wave from 15.3 s to
+0.13 s; worker framing alone is ~1 ms. See
+[editing-performance.md](editing-performance.md) for the protocols, numbers and
+correctness properties.
 
 Leader-prefetched files seed the same run cache the members use, so a member
 that still requests one of those files (even with a model spelling such as

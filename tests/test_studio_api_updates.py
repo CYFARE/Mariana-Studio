@@ -27,6 +27,8 @@ def test_update_routes_check_and_apply(tmp_path):
             request(base + "/api/updates")))
         assert status["update_available"] is True
         assert status["release"]["tag"] == "9.9.9"
+        assert status["install"]["format"] == "checkout"
+        assert "can_self_update" in status["install"]
 
         def run(command, on_line=None):
             if "--porcelain" in command:

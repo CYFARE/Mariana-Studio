@@ -475,7 +475,7 @@ def _primary_values(tool_type: str, arguments: dict) -> list[str]:
         keys = {
             "browser.dom": ("url", "action", "selector", "attribute"),
             "browser.eval": ("url", "expression"),
-            "browser.context": ("url", "action"),
+            "browser.context": ("url", "action", "pattern"),
             "browser.session": ("url", "action", "domain", "snapshot", "name", "key"),
         }[tool_type]
         values = [str(arguments.get(key) or "") for key in keys]

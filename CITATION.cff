@@ -30,10 +30,17 @@ abstract: >-
   installed languages with project virtual environments, and use cross-platform
   screen capture; run budgets scale with the model context window and optional
   Python dependencies are checked and installed at startup with platform-safe
-  guidance. AML 1.27 and AMP 1.27 add atomic multi-file patching, bounded JSON
+  guidance. AML 1.28 and AMP 1.28 add atomic multi-file patching, bounded JSON
   querying and validation, CSV/TSV access, text diffing, archive handling,
   workspace file moves and copies, symbol search and date arithmetic, while
-  MCP/ACP discovery, notifications and cancellation are expanded. The swarm
+  MCP/ACP discovery, notifications and cancellation are expanded, browser
+  automation and page inspection gain network/console/error telemetry, request
+  routing, emulation, richer DOM and action coverage, and composable snapshots.
+  The mstudio command packages Studio as a standalone binary, Linux AppImage,
+  Flatpak, macOS app or Windows installer with a lazy per-user runtime, and the
+  edit-diagnostics hot path uses incremental syntax checking, a pure-Python AST
+  semantic validator, bounded GC windows and content-shared parsing so large
+  agent swarms scale across CPU cores. The swarm
   runtime recovers a member that exhausts its output budget on hidden reasoning
   from the observations already collected, batches provider calls across phases
   and caches IPC and shared-memory hot paths, streams the leader plan so reads
@@ -52,8 +59,8 @@ authors:
   - name: "Mariana contributors"
 repository-code: "https://github.com/CYFARE/Mariana"
 license: AGPL-3.0-only
-version: "2.4.3"
-date-released: "2026-12-22"
+version: "2.4.4"
+date-released: "2026-12-24"
 keywords:
   - language-model
   - diffusion
@@ -83,6 +90,12 @@ keywords:
   - autonomous-agents
   - scripting
   - virtual-environments
+  - packaging
+  - appimage
+  - flatpak
+  - cross-platform
+  - diagnostics
+  - incremental-syntax
   - host-inventory
   - screen-capture
   - traffic-capture

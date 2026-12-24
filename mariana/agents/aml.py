@@ -1,4 +1,4 @@
-"""Agent Management Language (AML) v1.27.
+"""Agent Management Language (AML) v1.28.
 
 AML is a portable JSON (or YAML, when PyYAML is available) document that
 describes an agent as a directed flowchart plus abilities, schedules and run
@@ -24,11 +24,11 @@ from datetime import datetime, timedelta
 from .schema import schema_errors, validate_value
 from .web_search import search_source_options
 
-AML_VERSION = "1.27"
+AML_VERSION = "1.28"
 SUPPORTED_VERSIONS = ("1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7", "1.8",
                       "1.9", "1.10", "1.11", "1.12", "1.13", "1.14", "1.15", "1.16", "1.17",
                       "1.18", "1.19", "1.20", "1.21", "1.22", "1.23", "1.24", "1.25", "1.26",
-                      "1.27")
+                      "1.27", "1.28")
 AUTONOMOUS_MAX_ITERATIONS = 100_000
 AUTONOMOUS_MAX_SECONDS = 7 * 24 * 3600
 # The leader may plan a large team, but the runtime still governs how many model
@@ -438,41 +438,70 @@ ABILITY_TYPES = {
     },
     "browser.fetch": {
         "label": "Read a page in a browser", "icon": "🌐",
-        "description": ("Read a page in a real browser and return its visible text, links "
-                        "and form controls. In the IDE it reads the shared authenticated "
-                        "browser panel and url may be omitted to use the current page; "
-                        "otherwise it uses a headless page. Requires OS access; uses "
-                        "Playwright or Chromium and falls back to HTTP text when neither "
-                        "is installed."),
+        "description": ("Read a page in a real browser and return its visible text, links, "
+                        "forms, ARIA tree, headings, metadata, frames, console/errors and "
+                        "network log. In the IDE it reads the shared authenticated browser "
+                        "panel and url may be omitted to use the current page; otherwise "
+                        "it uses a headless page. Requires OS access; uses Playwright or "
+                        "Chromium and falls back to HTTP text when neither is installed."),
         "danger": True,
-        "config": {"url": "", "timeout": 25, "max_chars": 20_000, "allow_private": False},
+        "config": {"url": "", "timeout": 25, "max_chars": 20_000,
+                   "include_links": True, "include_forms": True, "include_aria": False,
+                   "include_headings": False, "include_meta": False,
+                   "include_frames": False, "include_console": False,
+                   "include_network": False, "include_errors": False,
+                   "include_selection": False, "console_limit": 50, "network_limit": 50,
+                   "allow_private": False},
         "params": [
             {"key": "url", "label": "URL", "type": "template", "rows": 1},
             {"key": "timeout", "label": "Timeout (seconds)", "type": "number",
              "min": 5, "max": 60, "step": 1},
             {"key": "max_chars", "label": "Maximum text characters", "type": "number",
              "min": 500, "max": 200_000, "step": 500},
+            {"key": "include_links", "label": "Include links", "type": "boolean"},
+            {"key": "include_forms", "label": "Include form fields", "type": "boolean"},
+            {"key": "include_aria", "label": "Include the ARIA tree", "type": "boolean"},
+            {"key": "include_headings", "label": "Include headings", "type": "boolean"},
+            {"key": "include_meta", "label": "Include metadata", "type": "boolean"},
+            {"key": "include_frames", "label": "Include frames", "type": "boolean"},
+            {"key": "include_console", "label": "Include console messages", "type": "boolean"},
+            {"key": "include_network", "label": "Include the network log", "type": "boolean"},
+            {"key": "include_errors", "label": "Include page errors", "type": "boolean"},
+            {"key": "include_selection", "label": "Include selection and scroll",
+             "type": "boolean"},
+            {"key": "console_limit", "label": "Console entries", "type": "number",
+             "min": 1, "max": 200, "step": 1},
+            {"key": "network_limit", "label": "Network entries", "type": "number",
+             "min": 1, "max": 300, "step": 1},
         ],
     },
     "browser.act": {
         "label": "Automate a page", "icon": "🖱",
-        "description": ("Drive a page with bounded actions (click, fill, press, wait, "
-                        "scroll, goto) and return the resulting text, links and form "
-                        "fields. In the IDE it drives the shared authenticated browser "
-                        "panel and url may be omitted to act on the current page. "
-                        "Requires Playwright and OS access."),
+        "description": ("Drive a page with bounded actions (click, double/right click, "
+                        "fill, type, press, drag, mouse, keyboard, wait, navigation, "
+                        "upload, download) and return the resulting page inspection. In "
+                        "the IDE it drives the shared authenticated browser panel and "
+                        "url may be omitted to act on the current page. Requires "
+                        "Playwright and OS access."),
         "danger": True,
         "config": {"url": "", "actions": [], "timeout": 30, "max_chars": 20_000,
                    "include_links": True, "include_forms": True, "include_aria": False,
+                   "include_headings": False, "include_meta": False,
+                   "include_frames": False, "include_console": False,
+                   "include_network": False, "include_errors": False,
+                   "include_selection": False,
                    "screenshot": False, "screenshot_path": "", "full_page": False,
                    "allow_private": False},
         "params": [
             {"key": "url", "label": "URL", "type": "template", "rows": 1},
             {"key": "actions", "label": "Actions", "type": "json", "rows": 6,
-             "help": "A JSON list of {type, selector, value, key, ms, dy, url, path} "
-                     "objects. Types: click, fill, press, select, check, uncheck, hover, "
-                     "wait, wait_for, scroll, goto, reload, back, forward, upload, focus, "
-                     "blur."},
+             "help": "A JSON list of {type, selector, target, value, key, x, y, ms, "
+                     "dy, url, path} objects. Types: click, dblclick, rightclick, fill, "
+                     "clear, type, press, key_down, key_up, select, check, uncheck, "
+                     "hover, drag, mouse_move, mouse_click, mouse_down, mouse_up, "
+                     "wait, wait_for, wait_for_text, wait_for_url, wait_for_load_state, "
+                     "wait_for_function, scroll, goto, reload, back, forward, upload, "
+                     "download, focus, blur."},
             {"key": "timeout", "label": "Timeout (seconds)", "type": "number",
              "min": 5, "max": 120, "step": 1},
             {"key": "max_chars", "label": "Maximum text characters", "type": "number",
@@ -482,6 +511,14 @@ ABILITY_TYPES = {
             {"key": "include_aria", "label": "Include the ARIA snapshot", "type": "boolean",
              "help": "A structured accessibility tree is often the best page map, but "
                      "it can be long."},
+            {"key": "include_headings", "label": "Include headings", "type": "boolean"},
+            {"key": "include_meta", "label": "Include metadata", "type": "boolean"},
+            {"key": "include_frames", "label": "Include frames", "type": "boolean"},
+            {"key": "include_console", "label": "Include console messages", "type": "boolean"},
+            {"key": "include_network", "label": "Include the network log", "type": "boolean"},
+            {"key": "include_errors", "label": "Include page errors", "type": "boolean"},
+            {"key": "include_selection", "label": "Include selection and scroll",
+             "type": "boolean"},
             {"key": "screenshot", "label": "Save a screenshot", "type": "boolean"},
             {"key": "screenshot_path", "label": "Screenshot path", "type": "text",
              "help": "Relative to the sandbox; empty generates .mariana/screenshots/…"},
@@ -490,30 +527,45 @@ ABILITY_TYPES = {
     },
     "browser.dom": {
         "label": "Manipulate the DOM", "icon": "🧩",
-        "description": ("Read or change elements on the shared authenticated page: text, "
-                        "HTML, attributes, form values, clicks and insertions. In the IDE "
-                        "it uses the browser panel; requires OS access."),
+        "description": ("Read, inspect or change elements on the shared authenticated page: "
+                        "text, HTML, attributes, computed styles, roles, accessibility "
+                        "names, form values, visibility/state checks, clicks, typing, "
+                        "hovering, key presses and insertions. In the IDE it uses the "
+                        "browser panel; requires OS access."),
         "danger": True,
         "config": {"action": "query", "selector": "", "value": "", "attribute": "",
-                   "all": False, "html_position": "beforeend", "max_chars": 20_000,
-                   "timeout": 30, "allow_private": False},
+                   "all": False, "html_position": "beforeend", "state": "visible",
+                   "max_chars": 20_000, "timeout": 30, "allow_private": False},
         "params": [
             {"key": "action", "label": "Action", "type": "select", "options": [
-                ["query", "Query elements"], ["text", "Read text"], ["html", "Read HTML"],
-                ["attribute", "Read attribute"], ["value", "Read form value"],
-                ["bbox", "Read position"], ["set_text", "Set text"],
-                ["set_html", "Set inner HTML"], ["insert_html", "Insert HTML"],
-                ["set_attribute", "Set attribute"],
+                ["query", "Query elements"], ["count", "Count matches"],
+                ["exists", "Check existence"], ["text", "Read text"],
+                ["text_content", "Read textContent"], ["html", "Read HTML"],
+                ["outer_html", "Read outerHTML"], ["attribute", "Read attribute"],
+                ["value", "Read form value"], ["bbox", "Read position"],
+                ["computed", "Read computed styles"], ["role", "Read role"],
+                ["accessible_name", "Read accessible name"],
+                ["visible", "Check visibility"], ["enabled", "Check enabled"],
+                ["checked", "Check checked state"], ["focused", "Check focus"],
+                ["set_text", "Set text"], ["set_html", "Set inner HTML"],
+                ["insert_html", "Insert HTML"], ["set_attribute", "Set attribute"],
                 ["remove_attribute", "Remove attribute"], ["fill", "Fill a form field"],
-                ["select", "Select an option"], ["check", "Check"], ["uncheck", "Uncheck"],
-                ["click", "Click"], ["focus", "Focus"], ["blur", "Blur"],
+                ["clear", "Clear a form field"], ["type", "Type into an element"],
+                ["press", "Press a key on an element"], ["select", "Select an option"],
+                ["check", "Check"], ["uncheck", "Uncheck"], ["click", "Click"],
+                ["dblclick", "Double click"], ["rightclick", "Right click"],
+                ["hover", "Hover"], ["focus", "Focus"], ["blur", "Blur"],
                 ["scroll_into_view", "Scroll into view"], ["remove", "Remove element"],
                 ["wait_for", "Wait for a selector"],
             ]},
             {"key": "selector", "label": "CSS / Playwright selector", "type": "text"},
-            {"key": "value", "label": "Value", "type": "text", "rows": 4},
+            {"key": "value", "label": "Value / key / CSS properties", "type": "text",
+             "rows": 4},
             {"key": "attribute", "label": "Attribute", "type": "text"},
             {"key": "all", "label": "Apply to every match", "type": "boolean"},
+            {"key": "state", "label": "Wait state", "type": "select", "options": [
+                ["visible", "Visible"], ["hidden", "Hidden"],
+                ["attached", "Attached"], ["detached", "Detached"]]},
             {"key": "html_position", "label": "Insert position", "type": "select",
              "options": [["beforeend", "Inside, at the end"], ["afterbegin", "Inside, at the start"],
                          ["beforebegin", "Before the element"], ["afterend", "After the element"]]},
@@ -526,14 +578,16 @@ ABILITY_TYPES = {
     "browser.eval": {
         "label": "Run page JavaScript", "icon": "⚡",
         "description": ("Evaluate one JavaScript expression in the shared authenticated "
-                        "page and return its JSON result. Powerful: it can read page "
-                        "storage and call same-origin APIs. Requires OS access."),
+                        "page, optionally with a JSON argument, and return its JSON "
+                        "result. Powerful: it can read page storage and call same-origin "
+                        "APIs, and promises are awaited. Requires OS access."),
         "danger": True,
-        "config": {"expression": "", "max_chars": 20_000, "timeout": 30,
+        "config": {"expression": "", "arg": None, "max_chars": 20_000, "timeout": 30,
                    "allow_private": False},
         "params": [
             {"key": "expression", "label": "JavaScript expression", "type": "text",
              "rows": 6},
+            {"key": "arg", "label": "JSON argument", "type": "json", "rows": 2},
             {"key": "max_chars", "label": "Maximum result characters", "type": "number",
              "min": 500, "max": 200_000, "step": 500},
             {"key": "timeout", "label": "Timeout (seconds)", "type": "number",
@@ -542,13 +596,22 @@ ABILITY_TYPES = {
     },
     "browser.context": {
         "label": "Manage tabs and context", "icon": "🗂",
-        "description": ("Inspect tabs, open/switch/close pages, and change viewport, extra "
-                        "headers, offline or media emulation in the shared browser. "
-                        "Requires Playwright and OS access."),
+        "description": ("Inspect tabs, open/switch/close pages, change viewport, extra "
+                        "headers, offline or media emulation, geolocation, permissions and "
+                        "timezone, configure request block/mock routes, dialog policy, and "
+                        "read the network log, console/errors, performance metrics and "
+                        "frame tree. Requires Playwright and OS access."),
         "danger": True,
         "config": {"action": "info", "index": 0, "url": "", "width": 1280,
                    "height": 800, "headers": {}, "offline": False,
                    "color_scheme": "no-preference", "reduced_motion": "no-preference",
+                   "forced_colors": "", "contrast": "", "media": "",
+                   "pattern": "", "kind": "block", "status": 200, "body": "",
+                   "content_type": "", "delay_ms": 0, "latitude": 0.0,
+                   "longitude": 0.0, "accuracy": 0.0, "timezone": "",
+                   "permission": "", "origin": "", "accept": False,
+                   "prompt_text": "", "method": "", "type": "", "query": "",
+                   "limit": 100, "id": "", "all": False,
                    "timeout": 30, "allow_private": False},
         "params": [
             {"key": "action", "label": "Action", "type": "select", "options": [
@@ -556,20 +619,58 @@ ABILITY_TYPES = {
                 ["switch", "Switch tab"], ["close", "Close tab"],
                 ["viewport", "Set viewport"], ["headers", "Set extra headers"],
                 ["offline", "Set offline"], ["media", "Emulate media"],
+                ["geolocation", "Set or clear geolocation"],
+                ["permissions", "Grant or clear browser permissions"],
+                ["timezone", "Set or clear timezone override"],
+                ["route", "Add a block or mock request rule"],
+                ["routes", "List request rules"], ["unroute", "Remove request rules"],
+                ["network", "Read the network log"], ["console", "Read console and errors"],
+                ["performance", "Read performance metrics"], ["frames", "List frames"],
+                ["dialog", "Set dialog accept/dismiss policy"],
+                ["clear_logs", "Clear inspection logs"],
             ]},
             {"key": "index", "label": "Tab index", "type": "number", "min": 0, "max": 19},
-            {"key": "url", "label": "URL for a new tab", "type": "template", "rows": 1},
+            {"key": "url", "label": "URL / route pattern / log filter", "type": "template", "rows": 1},
             {"key": "width", "label": "Viewport width", "type": "number",
              "min": 320, "max": 3840, "step": 10},
             {"key": "height", "label": "Viewport height", "type": "number",
              "min": 200, "max": 2160, "step": 10},
-            {"key": "headers", "label": "Extra HTTP headers", "type": "json", "rows": 3},
+            {"key": "headers", "label": "Extra HTTP headers or mock headers", "type": "json", "rows": 3},
             {"key": "offline", "label": "Offline", "type": "boolean"},
             {"key": "color_scheme", "label": "Colour scheme", "type": "select",
              "options": [["no-preference", "No preference"], ["light", "Light"],
                          ["dark", "Dark"]]},
             {"key": "reduced_motion", "label": "Reduced motion", "type": "select",
              "options": [["no-preference", "No preference"], ["reduce", "Reduce"]]},
+            {"key": "forced_colors", "label": "Forced colours", "type": "select",
+             "options": [["", "Unchanged"], ["active", "Active"], ["none", "None"]]},
+            {"key": "contrast", "label": "Contrast", "type": "select",
+             "options": [["", "Unchanged"], ["no-preference", "No preference"], ["more", "More"]]},
+            {"key": "media", "label": "Media type", "type": "select",
+             "options": [["", "Unchanged"], ["screen", "Screen"], ["print", "Print"]]},
+            {"key": "pattern", "label": "Route pattern / filter", "type": "text"},
+            {"key": "kind", "label": "Route kind", "type": "select",
+             "options": [["block", "Block"], ["mock", "Mock response"]]},
+            {"key": "status", "label": "Mock status / status filter", "type": "text"},
+            {"key": "body", "label": "Mock response body", "type": "text", "rows": 3},
+            {"key": "content_type", "label": "Mock content type", "type": "text"},
+            {"key": "delay_ms", "label": "Mock delay (ms)", "type": "number",
+             "min": 0, "max": 2000},
+            {"key": "latitude", "label": "Latitude", "type": "number"},
+            {"key": "longitude", "label": "Longitude", "type": "number"},
+            {"key": "accuracy", "label": "Accuracy (m)", "type": "number"},
+            {"key": "timezone", "label": "IANA timezone", "type": "text"},
+            {"key": "permission", "label": "Permission name", "type": "text"},
+            {"key": "origin", "label": "Permission origin", "type": "text"},
+            {"key": "accept", "label": "Accept dialogs", "type": "boolean"},
+            {"key": "prompt_text", "label": "Dialog prompt text", "type": "text"},
+            {"key": "method", "label": "Log method filter", "type": "text"},
+            {"key": "type", "label": "Log resource/console type filter", "type": "text"},
+            {"key": "query", "label": "Console search", "type": "text"},
+            {"key": "limit", "label": "Log limit", "type": "number",
+             "min": 1, "max": 300},
+            {"key": "id", "label": "Route rule id", "type": "text"},
+            {"key": "all", "label": "Remove all routes", "type": "boolean"},
             {"key": "timeout", "label": "Timeout (seconds)", "type": "number",
              "min": 5, "max": 120, "step": 1},
         ],

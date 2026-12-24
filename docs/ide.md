@@ -356,6 +356,17 @@ previous parse, compile and pyflakes result instead of repeating it; editing the
 file changes the digest. IDE reads share the agent hot cache, and every atomic
 write invalidates the entry.
 
+Automatic post-edit diagnostics are tiered: files up to 64 KiB run the full
+syntax + pyflakes check, while larger Python files get an incremental
+syntax-only check that re-parses just the top-level blocks the edit touched and
+returns `diagnostics.deep: false` with a note; an explicit `code.diagnostics`
+call still runs the complete pyflakes pass. Pre-image snapshot text is cached
+per snapshot token so repeated edits diff against memory instead of re-reading
+the `.orig` copy, the review diff trims the unchanged line prefix/suffix before
+matching, and an agent edit evicts only the written file from the decoded-read
+cache. The measurements and algorithms are in
+[editing-performance.md](editing-performance.md).
+
 Prompt assembly reuses a short-lived project map, pinned-context candidate walk,
 parsed manifest, instruction text (by stat signature), skill directory listing
 and browser-panel snapshot; writes, settings changes and watcher batches clear
@@ -547,11 +558,14 @@ override client-managed fields such as `Host` or `Content-Length`.
 | Grip | A full-edge splitter: drag or use the arrow keys to resize, double-click or press `Enter` to hide, `Home` to hide and `End` to widen. Its width or height is remembered; the right dock shares one width. |
 
 The page viewport starts at 1280×800 and the dock scales that image; the agent
-can change the viewport through `browser.context`. Native browser menus and the
-OS file picker are not bridged into Studio; use `browser.act` with `upload` for
-a file already in the workspace, or a normal browser window for a flow that
-depends on the picker. A JavaScript dialog is dismissed automatically and
-reported in the status so it cannot freeze the worker.
+can change the viewport through `browser.context`. Chromium pushes the live
+frames through CDP screencast while the panel is viewing, so clicks and typing
+reach the shared page immediately and the next frame reflects the change
+without a screenshot round-trip. Native browser menus and the OS file picker
+are not bridged into Studio; use `browser.act` with `upload` for a file already
+in the workspace, or a normal browser window for a flow that depends on the
+picker. A JavaScript dialog is dismissed automatically and reported in the
+status so it cannot freeze the worker.
 
 Playwright and its matching Chromium build are the **Embedded browser** group in
 the Dependencies panel. The installer runs the pip install and then
@@ -591,23 +605,34 @@ With OS access enabled, the system prompt describes the panel and the agent
 uses the ordinary browser abilities against it:
 
 - `browser.fetch` reads the current page. In the panel, `url` may be omitted;
-  passing one navigates the shared page first.
+  passing one navigates the shared page first. Optional collections add
+  headings, metadata, frames, selection/scroll state, console messages, page
+  errors, dialogs, downloads and the bounded network log (headers redacted).
 - `browser.act` performs bounded actions on the current page. Results include
-  visible text, links and form controls with ready-to-use exact selectors. Use
-  `wait_for` after a control that loads content, and repeat read → click →
-  wait to paginate a list. If a selector matches several elements the visible,
-  enabled one is used; a hidden, disabled or inert field returns an immediate
-explanation instead of waiting out the timeout.
+  visible text, links and form controls with ready-to-use exact selectors, plus
+  any inspection collections requested. Actions cover double/right click,
+  fill, clear, type, key down/up, select, check/uncheck, hover, drag, mouse
+  move/click/down/up, text/URL/load-state/function waits, navigation, upload
+  and bounded download. Use `wait_for` after a control that loads content, and
+  repeat read → click → wait to paginate a list. If a selector matches several
+  elements the visible, enabled one is used; a hidden, disabled or inert field
+  returns an immediate explanation instead of waiting out the timeout.
 - `browser.screenshot` captures the current page to the workspace for local
   analysis or `vision.analyze`.
-- `browser.dom` reads or changes elements directly: query, text, HTML,
-  attributes, form values and position; set text/HTML/attributes/values; insert
-  or remove nodes; click, focus, scroll into view and wait for selectors.
-- `browser.eval` evaluates one JavaScript expression in the page and returns a
-  bounded JSON result. It can read page-visible storage by design; use it only
-  when the task needs it.
+- `browser.dom` reads or changes elements directly: query/count/exists, text,
+  textContent, HTML/outerHTML, attributes, form values, position, computed
+  styles, role, accessible name and visibility/enabled/checked/focus state;
+  set text/HTML/attributes/values; insert or remove nodes; click, double/right
+  click, hover, press, type, clear, focus, scroll into view and stateful
+  `wait_for`.
+- `browser.eval` evaluates one JavaScript expression in the page, optionally
+  with a JSON argument, awaits promises and returns a bounded JSON result. It
+  can read page-visible storage by design; use it only when the task needs it.
 - `browser.context` lists/opens/switches/closes tabs and changes the viewport,
-  extra HTTP headers, offline mode or media emulation.
+  extra HTTP headers, offline or media emulation, geolocation, permissions and
+  timezone. It also manages request block/mock rules, dialog accept/dismiss
+  policy and reads the network log, console/errors, performance metrics and
+  frame tree.
 - `browser.session` lists redacted cookies and storage keys, sets/removes
   cookies and storage, clears site data, and saves/restores/deletes named
   session snapshots. Raw cookie and storage values are never returned.
@@ -620,9 +645,13 @@ explanation instead of waiting out the timeout.
 The shared browser reads links and form controls in one page-side pass, drops
 timed-out queued commands instead of running them later, reuses the last frame
 while a long action owns the worker, and keeps navigation settling short so a
-polling page cannot stall the panel. Cookie values stay redacted in every
-result, and the IDE tool path guard only treats `path` as a workspace file for
-file-oriented tools, never for a cookie path.
+polling page cannot stall the panel. The worker records bounded network,
+console, error, dialog and download telemetry and serves pushed CDP
+screencast frames without a screenshot command blocking input. Request rules
+are bounded, sensitive headers are redacted in every inspection result, and
+mocked/blocked requests never reach the network. Cookie values stay redacted in
+every result, and the IDE tool path guard only treats `path` as a workspace file
+for file-oriented tools, never for a cookie path.
 
 A typical request is: *“Open the signed-in admin page and collect every city
 name from the user posts.”* The agent reads the page, finds the next-page
@@ -827,7 +856,7 @@ tool.
 | `skill.read` | Load one relevant `SKILL.md` after it was selected with `skill.search` (or from the small-collection list); the agent follows the loaded instructions. A long skill returns a page with `next_start`; pass `start` to read the rest. |
 | `web.search` | Search the public web, news, papers and developer sources in one call. Merges 52 built-in providers (general web, GitHub, Stack Overflow, Reddit, arXiv, Crossref, OpenAlex, PubMed, Semantic Scholar and world/India/technology/science/business/sports RSS feeds), supports provider groups and comma-separated source lists, and returns deduplicated titles, links, snippets, sources, dates and per-provider fallback notes. |
 | `file.delete` | Delete a file (snapshotted before the call). |
-| `code.diagnostics` | Python syntax (`.py`, `.pyw`), JSON validity and optional `pyflakes` rules. Unsupported files are counted in `files_skipped` and a result with `files_checked: 0` is not a pass. Edits to supported files also run diagnostics automatically and return the issues with the tool result. |
+| `code.diagnostics` | Python syntax (`.py`, `.pyw`), JSON validity and optional `pyflakes` rules. Unsupported files are counted in `files_skipped` and a result with `files_checked: 0` is not a pass. Edits to supported files also run diagnostics automatically and return the issues with the tool result; large Python files get a fast incremental syntax check (`deep: false`) instead of the synchronous whole-file pyflakes pass. |
 | `csv.read` | Read CSV/TSV records with column names, delimiters, a row cap, `offset` paging and `columns` projection. |
 | `sqlite.query` | One parameterized SQL statement against a workspace database; read-only in every IDE mode. |
 | `git.inspect` | Read-only status, diff, log, commit `show` (with a validated `ref`) and branch listing for a repository in the workspace (when git is installed). Results carry `repository: true`; a repository without commits returns an empty log with a hint. |
@@ -841,13 +870,13 @@ tool.
 | `shell.exec` | Run a command in the workspace, up to 600 s, when enabled. The project venv (including lane-named folders) is put on PATH; set `cwd` instead of prefixing an absolute `cd`, and a failed `cd` is reported as a failed result even when a later shell command exits 0. Output is streamed into the pending tool card as `tool_output` events within 120 ms, with the bounded complete output on `tool_result`. A **Stop** button in the card stops just that command and its children through `POST /api/ide/runs/{run_id}/tools/{call_id}/stop`; the partial output is kept and the run continues. Python children run with `PYTHONUNBUFFERED=1`, so progress lines appear as they are printed instead of waiting for the process to exit. A command that hits the limit is stopped with its process tree and returns the output it produced so far with `timed_out: true` and a hint to narrow the search. A command that looks able to modify project files (output redirection, `sed -i`/`perl -i`, `tee`, `patch`, `rm`/`mv`/`cp`/`touch`, mutating `git` commands, dependency installers, `find -delete`) asks for confirmation in normal mode; autonomous mode approves it with an audited row, and hard policy denials still win. After any shell command the workspace snapshot is compared before and after: files changed by a command or script are listed in `changed_files` with a review hint and a `shell_source_change` transcript notice. |
 | `env.create` | Create a `.venv` with `python -m venv`, optionally install `requirements.txt` or the project in editable mode, or install Node dependencies from the lockfile. Fixed argument lists; OS access required. |
 | `env.run` | Run one command with `VIRTUAL_ENV` and the venv scripts folder on PATH. A string is split with `shlex` unless `shell` is true. OS access required. |
-| `browser.act` | Click, fill, press, select, hover, wait, scroll, go to a URL or upload a file on a Playwright page; returns text, links, forms and an optional ARIA snapshot. In the IDE it drives the shared authenticated panel and `url` may be omitted. OS access required. |
+| `browser.act` | Click (double/right too), fill/clear/type, press and key down/up, select, check/uncheck, hover, drag, mouse move/click/down/up, wait/wait_for/wait_for_text/wait_for_url/wait_for_load_state/wait_for_function, scroll, go to a URL, reload/back/forward, upload or bounded download on a Playwright page; returns text, links, forms, optional inspection collections and an optional ARIA snapshot. In the IDE it drives the shared authenticated panel and `url` may be omitted. OS access required. |
 | `browser.screenshot` | Save a page image (optionally after actions) in the workspace and return its path, dimensions and local analysis. In the IDE it captures the shared panel and `url` may be omitted. OS access required. |
 | `screen.capture` | Capture the host screen, one window or a region to a PNG inside the workspace (default `.mariana/screenshots/`), returning its path, dimensions, region, platform and working method. `window` accepts `active`, a title or a numeric window id; `region` accepts `x,y,width,height` (not both). X11 tries ImageMagick `import`, scrot, maim, gnome-screenshot, spectacle and xwd+convert; Wayland uses grim/wayshot/gnome-screenshot/spectacle, compositor geometry from Hyprland (`hyprctl`), Sway/i3 (`swaymsg`/`i3-msg`) or KWin (`kdotool`) for active/titled windows, and an xdg-desktop-portal fallback; macOS uses `screencapture` (Quartz window lookup when available); Windows uses DPI-aware Pillow `ImageGrab` for screens, regions and window bounds with a PowerShell System.Drawing fallback. Pillow is the final fallback and every failure carries an actionable platform/display-server hint; a successful method is recorded as a workspace lesson. OS access required. |
 | `script.run` | Write (optional `content`) and run a script in Python or another installed language, inferred from `language`, extension or shebang (Python default). `args` is a list or quoted string; Python scripts reuse an existing project venv (`.venv`, `venv`, `env` or lane-named), create one with `create_venv`, and install a `requirements` file or validated `packages` first. The interpreter is invoked with the script as argv, never through a shell; reports language, interpreter, venv, returncode, stdout/stderr and elapsed time. OS access required. |
-| `browser.dom` | Query or change elements in the shared page: text, HTML, attributes, form values, clicks, insertions and removal. Uses the IDE panel session; OS access required. |
-| `browser.eval` | Evaluate one JavaScript expression in the authenticated page and return a bounded JSON result. Uses the IDE panel session; OS access required. |
-| `browser.context` | Inspect, open, switch and close tabs; change viewport, extra headers, offline mode and media emulation. Uses the IDE panel session; OS access required. |
+| `browser.dom` | Query, count or inspect elements in the shared page: text/outer HTML/attributes/form values/bbox/computed styles/role/accessible name and visibility, enabled, checked and focus state; set text, HTML, attributes or form values; insert, remove, click, double/right click, hover, press, type, clear, focus, scroll into view and stateful wait. Uses the IDE panel session; OS access required. |
+| `browser.eval` | Evaluate one JavaScript expression in the authenticated page with an optional JSON argument (promises awaited) and return a bounded JSON result. Uses the IDE panel session; OS access required. |
+| `browser.context` | Inspect, open, switch and close tabs; change viewport, extra headers, offline/media/geolocation/permissions/timezone emulation; add block/mock routes; set dialog policy; read network, console/errors, performance metrics and frames; clear logs. Uses the IDE panel session; OS access required. |
 | `browser.session` | Inspect redacted cookies/storage, set or clear site data, and save/restore/delete named session snapshots. Cookie and storage values are never returned. Uses the IDE panel session; OS access required. |
 | `vision.analyze` | Ask an author-configured OpenAI-compatible multimodal endpoint about an image; the key stays in the environment. OS access required. Hidden from the tool list (and from the prompt) unless both an endpoint and model are configured (`MARIANA_VISION_ENDPOINT` / `MARIANA_VISION_MODEL` or the ability config), so an unconfigured image model never wastes a step. |
 | `remote.list` / `remote.read` / `remote.search` | List saved remote connections or a remote folder, read a remote file, and search remote file contents through configured SSH/SFTP/SCP/FTP connections. OS access required. |
@@ -954,11 +983,15 @@ scrollable. Loaded history is kept up to a 1000-entry DOM cap; offscreen entries
 use `content-visibility`, and a completed run appends or refreshes only the
 entries that changed instead of rebuilding the whole log. Reasoning tokens stream into an inline
 `Thinking` block in normal transcript flow: it auto-expands while the model is
-thinking, its expanded body scrolls inside a bounded frame, and the transcript
-follows the newest output instead of letting the thought take over the panel or
-push the conversation away. Completed thoughts recorded in the transcript render
-collapsed to their `Thought for Xs` header (a click expands the full reasoning),
-so reopening a long conversation shows answers and tool work first.
+thinking and grows to its full content height, while the transcript follows the
+newest output per animation frame. When the answer starts the thought collapses
+back to its header unless the reader toggled it; clicking the header expands the
+full reasoning in place. Completed thoughts recorded in the transcript render
+collapsed to their `Thought for Xs` header, so reopening a long conversation
+shows answers and tool work first. Command output, tool results, Markdown output
+and diffs also grow to their content height with horizontal scrolling only, so
+the conversation list remains the single vertical scroller like Zed's agent
+panel.
 When several swarm members think at once, the running
 swarm card takes over the panel: a sticky status row, one full-width row per
 member, and a team-lead heading for each group. Members still working show their

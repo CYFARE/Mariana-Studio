@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
+from mariana import packaging, update as update_module
 from mariana.studio.errors import ConflictError
 from mariana.studio.jobs import JobRegistry
 from mariana.studio.updates import UpdateService
@@ -312,3 +315,156 @@ def test_apply_runs_preflight_outside_the_manager_lock(tmp_path):
     assert not blocked, "status blocked on the manager lock during the git preflight"
     assert seen["value"]["local_version"] == "2.3.0"
     assert applied["value"]["started"] is True
+
+
+# ---------------------------------------------------------------------------
+# Packaged self-updates
+# ---------------------------------------------------------------------------
+def _packaged_service(tmp_path, monkeypatch, fmt="appimage"):
+    target = tmp_path / f"mstudio-2.4.4-linux-{packaging.architecture()}.AppImage"
+    target.write_bytes(b"old")
+    monkeypatch.setenv("MARIANA_INSTALL_FORMAT", fmt)
+    if fmt == "appimage":
+        monkeypatch.setenv("APPIMAGE", str(target))
+    monkeypatch.delenv("MARIANA_NO_RESTART", raising=False)
+    data_root = tmp_path / "data"
+    data_root.mkdir()
+    (data_root / "VERSION.txt").write_text("2.4.4", encoding="utf-8")
+    return data_root, target
+
+
+def _release_with_assets(*, formats=("appimage",), platform=None, version="9.9.9"):
+    assets = []
+    for fmt in formats:
+        name = packaging.asset_name(version, fmt, platform, packaging.architecture())
+        assets.append({
+            "name": name,
+            "url": "https://github.com/CYFARE/Mariana-Studio/releases/download/"
+                   f"{version}/{name}",
+            "size": 123,
+        })
+    return {**RELEASE, "version": version, "tag": f"v{version}", "assets": assets}
+
+
+def test_packaged_status_reports_the_install_format_and_asset(tmp_path, monkeypatch):
+    data_root, target = _packaged_service(tmp_path, monkeypatch)
+    release = _release_with_assets()
+    service = UpdateService(data_root, JobRegistry(),
+                            lambda: {"check_for_updates": True})
+    service.fetch = lambda timeout=10: dict(release)
+    status = checked(service)
+    assert status["install"]["format"] == "appimage"
+    assert status["install"]["can_self_update"] is True
+    assert status["install"]["target"] == str(target.resolve())
+    assert status["preflight"]["ok"] is True
+    assert status["preflight"]["asset"] == release["assets"][0]["name"]
+    assert status["restart_command"] == f"{target} studio"
+    assert status["git"]["checkout"] is False
+
+
+def test_packaged_apply_refuses_when_the_release_has_no_asset(tmp_path, monkeypatch):
+    data_root, _target = _packaged_service(tmp_path, monkeypatch)
+    release = {**RELEASE, "assets": []}
+    service = UpdateService(data_root, JobRegistry(),
+                            lambda: {"check_for_updates": True})
+    service.fetch = lambda timeout=10: dict(release)
+    status = checked(service)
+    assert status["preflight"]["ok"] is False
+    assert "has no" in "; ".join(status["preflight"]["reasons"])
+    with pytest.raises(ConflictError, match="cannot update automatically"):
+        service.apply()
+
+
+def test_packaged_apply_runs_the_asset_job_and_requests_auto_restart(tmp_path, monkeypatch):
+    import mariana.studio.updates as updates
+
+    data_root, target = _packaged_service(tmp_path, monkeypatch)
+    release = _release_with_assets()
+    asset = release["assets"][0]["name"]
+    service = UpdateService(data_root, JobRegistry(),
+                            lambda: {"check_for_updates": True})
+    service.fetch = lambda timeout=10: dict(release)
+    checked(service)
+    calls = []
+
+    def fake_apply(root, release_arg, *, plan=None, work_directory=None, **kwargs):
+        calls.append({"root": root, "release": release_arg, "plan": plan,
+                      "work": work_directory})
+        target.write_bytes(b"new")
+        return {"previous_version": "2.4.4", "version": "9.9.9", "updated": True,
+                "restart_required": True, "format": "appimage", "asset": asset,
+                "target": str(target), "launcher": [str(target), "studio"],
+                "restart_command": f"{target} studio"}
+
+    monkeypatch.setattr(updates, "apply_packaged_update", fake_apply)
+    started = service.apply()
+    assert started["started"] is True
+    job = wait_for(lambda: (lambda snapshot: snapshot if not snapshot["active"] else None)(
+        service.registry.get(started["job"]["id"])))
+    assert job["status"] == "completed"
+    assert job["result"]["version"] == "9.9.9"
+    assert job["result"]["auto_restart"] is True
+    assert job["meta"]["format"] == "appimage" and job["meta"]["asset"] == asset
+    assert calls and calls[0]["plan"]["asset"] == asset
+    assert target.read_bytes() == b"new"
+    status = service.status()
+    assert status["restart_required"] is True
+    assert status["local_version"] == "9.9.9"
+    finished = wait_for(lambda: (lambda value: value if not value["checking"] else None)(
+        service.status()))
+    assert finished["local_version"] == "9.9.9"
+    assert finished["update_available"] is False
+
+
+def test_packaged_job_does_not_request_auto_restart_when_disabled(tmp_path, monkeypatch):
+    import mariana.studio.updates as updates
+
+    data_root, _target = _packaged_service(tmp_path, monkeypatch)
+    monkeypatch.setenv("MARIANA_NO_RESTART", "1")
+    release = _release_with_assets()
+    service = UpdateService(data_root, JobRegistry(),
+                            lambda: {"check_for_updates": True})
+    monkeypatch.setattr(updates, "apply_packaged_update",
+                        lambda *args, **kwargs: {
+                            "previous_version": "2.4.4", "version": "9.9.9",
+                            "updated": True, "restart_required": True,
+                            "format": "appimage", "asset": release["assets"][0]["name"],
+                            "target": "", "launcher": [], "restart_command": ""})
+    job = service.registry.create("update", "Update Mariana Studio")
+    outcome = service._apply_packaged_job(job, release, {"asset": "x"})
+    assert outcome["auto_restart"] is False
+
+
+def test_packaged_restart_relaunches_the_outer_appimage(tmp_path, monkeypatch):
+    import mariana.studio.updates as updates
+
+    data_root, target = _packaged_service(tmp_path, monkeypatch)
+    monkeypatch.setenv("MARIANA_LAUNCHER_COMMAND", json.dumps(
+        [str(target), "studio", "--port", "9001"]))
+    service = UpdateService(data_root, JobRegistry(), lambda: {})
+    calls = []
+    monkeypatch.setattr(
+        updates, "relaunch_process",
+        lambda command, install_format: calls.append((command, install_format)))
+    monkeypatch.setattr(updates.time, "sleep", lambda seconds: None)
+    result = service.restart()
+    assert result["restarting"] is True
+    assert result["command"] == f"{target} studio --port 9001"
+    wait_for(lambda: calls)
+    assert calls == [([str(target), "studio", "--port", "9001"], "appimage")]
+    assert service.status()["restart_command"] == f"{target} studio --port 9001"
+
+
+def test_flatpak_without_host_bridge_reports_an_actionable_reason(tmp_path, monkeypatch):
+    data_root, _target = _packaged_service(tmp_path, monkeypatch, fmt="flatpak")
+    monkeypatch.setattr(update_module, "_which", lambda name, which=None: None)
+    service = UpdateService(data_root, JobRegistry(),
+                            lambda: {"check_for_updates": True})
+    service.fetch = lambda timeout=10: dict(_release_with_assets(formats=("flatpak",)))
+    status = checked(service)
+    assert status["install"]["format"] == "flatpak"
+    assert status["install"]["can_self_update"] is False
+    assert status["preflight"]["ok"] is False
+    assert "flatpak-spawn" in "; ".join(status["preflight"]["reasons"])
+    with pytest.raises(ConflictError, match="cannot update automatically"):
+        service.apply()

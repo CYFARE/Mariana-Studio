@@ -2773,6 +2773,98 @@ def test_read_only_tool_results_are_reused_and_writes_invalidate():
     assert calls == ["file.read", "file.write", "file.read"]
 
 
+def test_a_file_write_keeps_unrelated_file_and_directory_caches():
+    calls = []
+
+    def executor(member, tool_id, arguments):
+        calls.append((tool_id, arguments.get("path")))
+        if tool_id == "file.write":
+            return {"path": arguments.get("path"), "written": True}, True
+        if tool_id == "file.list":
+            return {"path": arguments.get("path"), "entries": []}, True
+        return {"path": arguments.get("path"), "content": "content"}, True
+
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-scoped-cache", goal="edit b", model="fake",
+        tools=[{"id": "file.read", "type": "file.read"},
+               {"id": "file.write", "type": "file.write"},
+               {"id": "file.list", "type": "file.list"}],
+        executor=executor, allow_write=True,
+        limits=SwarmLimits(max_agents=1, max_steps=8, max_rounds=0, max_seconds=20,
+                           max_messages=40, max_message_chars=200, max_memory_entries=20),
+    )
+    member = SwarmMember(id="a1", label="A1", role="editor", task="edit",
+                         tools=["file.read", "file.write", "file.list"],
+                         writes=["*"], read_only=False, phase="work")
+    coordinator._members = [member]
+    coordinator._by_id = {"a1": member}
+
+    def use(tool: str, step: int, **arguments):
+        return coordinator._member_tool(
+            member, {"tool": tool, "input": arguments}, {}, step)
+
+    use("file.read", 1, path="a.txt")
+    use("file.read", 2, path="a.txt")
+    assert calls.count(("file.read", "a.txt")) == 1
+    use("file.list", 3, path="one")
+    use("file.list", 4, path="one")
+    assert calls.count(("file.list", "one")) == 1
+    use("file.list", 5, path="two")
+    use("file.list", 6, path="two")
+    assert calls.count(("file.list", "two")) == 1
+
+    use("file.write", 7, path="one/b.txt", content="new")
+    use("file.read", 8, path="a.txt")
+    assert calls.count(("file.read", "a.txt")) == 1  # unrelated file stays cached
+    use("file.list", 9, path="two")
+    assert calls.count(("file.list", "two")) == 1  # unrelated directory stays cached
+    use("file.list", 10, path="one")
+    assert calls.count(("file.list", "one")) == 2  # ancestor directory refreshed
+
+    use("file.read", 11, path="one/b.txt")
+    use("file.read", 12, path="one/b.txt")
+    assert calls.count(("file.read", "one/b.txt")) == 1
+    use("file.write", 13, path="one/b.txt", content="newer")
+    use("file.read", 14, path="one/b.txt")
+    assert calls.count(("file.read", "one/b.txt")) == 2  # written file refreshed
+
+
+def test_a_delete_without_exact_file_targets_clears_scoped_caches():
+    calls = []
+
+    def executor(member, tool_id, arguments):
+        calls.append((tool_id, arguments.get("path")))
+        if tool_id == "file.delete":
+            return {"path": arguments.get("path"), "deleted": True}, True
+        return {"path": arguments.get("path"), "content": "content"}, True
+
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-unknown-cache", goal="delete a", model="fake",
+        tools=[{"id": "file.read", "type": "file.read"},
+               {"id": "file.delete", "type": "file.delete"}],
+        executor=executor, allow_write=True,
+        limits=SwarmLimits(max_agents=1, max_steps=8, max_rounds=0, max_seconds=20,
+                           max_messages=40, max_message_chars=200, max_memory_entries=20),
+    )
+    member = SwarmMember(id="a1", label="A1", role="editor", task="edit",
+                         tools=["file.read", "file.delete"],
+                         writes=["*"], read_only=False, phase="work")
+    coordinator._members = [member]
+    coordinator._by_id = {"a1": member}
+    coordinator._member_tool(
+        member, {"tool": "file.read", "input": {"path": "a.txt"}}, {}, 1)
+    coordinator._member_tool(
+        member, {"tool": "file.read", "input": {"path": "a.txt"}}, {}, 2)
+    assert calls.count(("file.read", "a.txt")) == 1
+    coordinator._member_tool(
+        member, {"tool": "file.delete", "input": {"path": "a.txt"}}, {}, 3)
+    coordinator._member_tool(
+        member, {"tool": "file.read", "input": {"path": "a.txt"}}, {}, 4)
+    # A delete can remove a directory tree; without an exact file list the
+    # coordinator clears every scoped cache instead of trusting a path match.
+    assert calls.count(("file.read", "a.txt")) == 2
+
+
 def test_identical_concurrent_reads_run_once():
     calls = []
     entered = threading.Event()
@@ -6227,6 +6319,43 @@ class HotReuseGateway(SwarmGateway):
                                              "input": {"path": "x.txt"}}), "usage": {}}
             return {"reply": json.dumps({"final": "read it"}), "usage": {}}
         return super().chat(config)
+
+
+def test_hot_cache_paths_are_canonical_and_invalidate_written_files(tmp_path):
+    TOOL_HOT_CACHE.clear()
+    coordinator = SwarmCoordinator(
+        gateway=SwarmGateway(), swarm_id="swarm-hot-path", goal="read x",
+        model="fake", tools=[],
+        limits=SwarmLimits(max_agents=1, max_steps=2, max_rounds=0, max_seconds=20),
+        workspace=tmp_path,
+    )
+    target = tmp_path / "x.txt"
+    target.write_text("evidence", encoding="utf-8")
+    (tmp_path / "sub").mkdir()
+    assert coordinator._hot_cache_path({"path": "sub/../x.txt"}) == "x.txt"
+    assert coordinator._hot_cache_path({"path": str(target)}) == "x.txt"
+    assert coordinator._hot_cache_path({"path": "../outside.txt"}) == ""
+    assert coordinator._hot_cache_path({}) == ""
+
+    coordinator._hot_scope = "test-hot-scope"
+    canonical = coordinator._hot_cache_path({"path": "sub/../x.txt"})
+    key = TOOL_HOT_CACHE.key(
+        coordinator._hot_scope, "file.read", "sig", {"path": "sub/../x.txt"},
+        digest="digest", path=canonical)
+    assert key.startswith("test-hot-scope\x1fx.txt\x1f")
+    other = TOOL_HOT_CACHE.key(
+        coordinator._hot_scope, "file.read", "sig", {"path": "sub/other.txt"},
+        digest="other", path="sub/other.txt")
+    root = TOOL_HOT_CACHE.key(
+        coordinator._hot_scope, "file.read", "sig", {}, digest="root", path="")
+    assert TOOL_HOT_CACHE.put(key, '{"content":"old"}')
+    assert TOOL_HOT_CACHE.put(other, '{"content":"keep"}')
+    assert TOOL_HOT_CACHE.put(root, '{"content":"root"}')
+    coordinator._invalidate_tool_cache(["x.txt"])
+    assert TOOL_HOT_CACHE.get(key) is None
+    assert TOOL_HOT_CACHE.get(root) is None
+    assert TOOL_HOT_CACHE.get(other) == ('{"content":"keep"}', 0.0)
+    TOOL_HOT_CACHE.clear()
 
 
 def test_a_read_result_is_reused_by_the_next_swarm_run(tmp_path):

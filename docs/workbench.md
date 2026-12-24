@@ -51,10 +51,16 @@ coding agent use. Sign-ins and cookies live in
 
 The live view is a same-origin `<img>` stream, not one blob allocation per frame:
 the client loads `/api/ide/browser/frame` directly, keeps the previous frame while
-the next one decodes, and boosts the refresh rate for two seconds after input.
-The server's browser worker uses a priority queue, so clicks, typing, navigation
-and agent actions jump ahead of screenshots; a frame capture also reuses cached
-metadata instead of asking the page for its title on every frame.
+the next one decodes, and boosts the refresh rate for a couple of seconds after
+input. Chromium pushes frames through CDP `Page.startScreencast`, so a frame
+request returns the newest pushed JPEG instead of taking a screenshot on the
+browser worker; the worker pumps the Playwright event loop while the panel is
+viewing and stops the stream after a few idle seconds. Engines without CDP fall
+back to a one-off screenshot. The server's browser worker still uses a priority
+queue, clicks and keystrokes invalidate the cached frame, pointer moves are
+coalesced outside the input queue, and a single click is forwarded immediately
+(the second click of a double click carries `click_count` 2). A frame response
+reuses cached metadata instead of asking the page for its title on every frame.
 
 - `GET /api/workbench/browser` returns the current page's URL, title and visible
   text, bounded to 40,000 characters.

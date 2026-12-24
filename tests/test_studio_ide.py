@@ -628,6 +628,143 @@ def test_unsupported_edits_do_not_claim_a_successful_diagnostic(service):
     assert ".jsonc" in diagnostic["note"]
 
 
+def test_large_python_edit_uses_incremental_syntax_without_full_pyflakes(service, monkeypatch):
+    workspace = make_workspace(service)
+    workspace_id = workspace["id"]
+    root = service.workspace_path(workspace_id)
+    chunks = ['"""Large module."""\n', "import os\n\n"]
+    for index in range(1000):
+        chunks.append(
+            f"def function_{index:06d}(value):\n"
+            f"    total = value + {index}\n"
+            f"    return total\n"
+        )
+    source = "\n".join(chunks) + "\n"
+    assert len(source.encode("utf-8")) > ide_module.AUTO_DIAGNOSTIC_DEEP_BYTES
+    target = root / "large.py"
+    target.write_text(source, encoding="utf-8")
+    tools = {tool["id"]: tool for tool in service._tools_for_mode("edit", workspace_id)}
+    session = service._new_session(workspace_id, "Large edit", "edit", "fake-coder")
+    run = IdeRun("ide-run-large", session["id"], workspace_id, "go")
+    original_diagnostics = service.diagnostics
+    full_calls = []
+
+    def forbidden(*args, **kwargs):
+        full_calls.append(args)
+        raise AssertionError("the full pyflakes pass should be deferred for a large edit")
+
+    monkeypatch.setattr(service, "diagnostics", forbidden)
+    observation, ok, _change, _arguments = service._execute_defined_tool(
+        run, workspace_id, session, tools["file.edit"], "file.edit",
+        {"path": "large.py", "old": "    total = value + 123\n",
+         "new": "    total = value * 2 + 123\n"})
+    assert ok is True, observation
+    diagnostics = observation["diagnostics"]
+    assert diagnostics["ok"] is True and diagnostics["files_checked"] == 1
+    assert diagnostics["deep"] is False and full_calls == []
+
+    # The explicit diagnostics path still reports pyflakes rules (the unused
+    # import) for the same large file.
+    report = original_diagnostics(workspace_id, "large.py")
+    assert report["ok"] is False
+    assert any(issue["rule"] == "pyflakes" and "os" in issue["message"]
+               for issue in report["issues"])
+
+    observation, ok, _change, _arguments = service._execute_defined_tool(
+        run, workspace_id, session, tools["file.edit"], "file.edit",
+        {"path": "large.py", "old": "    total = value * 2 + 123\n",
+         "new": "    total = value * 2 + (\n"})
+    assert ok is True, observation
+    diagnostics = observation["diagnostics"]
+    expected_line = target.read_text(encoding="utf-8").splitlines().index(
+        "    total = value * 2 + (") + 1
+    assert diagnostics["ok"] is False and diagnostics["deep"] is False
+    assert diagnostics["issues"][0]["rule"] == "syntax"
+    assert diagnostics["issues"][0]["line"] == expected_line
+
+
+def test_repeated_edits_use_the_cached_preimage_snapshot(service, monkeypatch):
+    workspace = make_workspace(service)
+    workspace_id = workspace["id"]
+    tools = {tool["id"]: tool for tool in service._tools_for_mode("edit", workspace_id)}
+    session = service._new_session(workspace_id, "Snapshot cache", "edit", "fake-coder")
+    run = IdeRun("ide-run-snapshot", session["id"], workspace_id, "go")
+    observation, ok, _change, _arguments = service._execute_defined_tool(
+        run, workspace_id, session, tools["file.edit"], "file.edit",
+        {"path": "main.py", "old": 'greet("world")', "new": 'greet("Mariana")'})
+    assert ok is True, observation
+    service._save_session(session)
+
+    with monkeypatch.context() as context:
+        def fail(_snapshot):
+            raise AssertionError("the decoded pre-image should come from the cache")
+
+        context.setattr(ide_module, "_read_snapshot", fail)
+        observation, ok, _change, _arguments = service._execute_defined_tool(
+            run, workspace_id, session, tools["file.edit"], "file.edit",
+            {"path": "main.py", "old": 'greet("Mariana")', "new": 'greet("Zed")'})
+    assert ok is True, observation
+    service._save_session(session)
+    reverted = service.revert_change(session["id"], "main.py")
+    assert reverted["reverted"] is True
+    assert 'greet("world")' in service.read_file(workspace_id, "main.py")["content"]
+
+
+def test_agent_edit_patches_stats_and_index_without_a_rescan(service, monkeypatch):
+    workspace = make_workspace(service)
+    workspace_id = workspace["id"]
+    root = service.workspace_path(workspace_id)
+    (root / "notes.txt").write_text("one\n", encoding="utf-8")
+    service._drop_workspace_caches(workspace_id)
+    before_stats = service._stats(workspace_id)
+    before_bytes = before_stats["bytes"]
+    before_files = service.find_files(workspace_id, "notes", 10)
+    assert before_files["files"][0]["bytes"] == len("one\n")
+
+    scans: list[str] = []
+    real_scandir = os.scandir
+
+    def counting(path):
+        scans.append(str(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(ide_module.os, "scandir", counting)
+    tools = {tool["id"]: tool for tool in service._tools_for_mode("edit", workspace_id)}
+    session = service._new_session(workspace_id, "Cache patch", "edit", "fake-coder")
+    run = IdeRun("ide-run-cache-patch", session["id"], workspace_id, "go")
+    observation, ok, _change, _arguments = service._execute_defined_tool(
+        run, workspace_id, session, tools["file.edit"], "file.edit",
+        {"path": "notes.txt", "old": "one", "new": "one two three"})
+    assert ok is True, observation
+    assert not any(scan == str(root) or scan.startswith(str(root) + os.sep)
+                   for scan in scans)
+
+    after_stats = service._stats(workspace_id)
+    assert after_stats["bytes"] == before_bytes + len(" two three")
+    after_files = service.find_files(workspace_id, "notes", 10)
+    assert after_files["files"][0]["bytes"] == len("one two three\n")
+    # Copy-on-write keeps the snapshot a concurrent reader already holds.
+    assert before_stats["bytes"] == before_bytes
+    assert before_files["files"][0]["bytes"] == len("one\n")
+
+
+def test_agent_create_still_drops_and_rebuilds_the_tree_caches(service):
+    workspace = make_workspace(service)
+    workspace_id = workspace["id"]
+    before = service._stats(workspace_id)
+    service.find_files(workspace_id, "", 10)
+    tools = {tool["id"]: tool for tool in service._tools_for_mode("edit", workspace_id)}
+    session = service._new_session(workspace_id, "Cache create", "edit", "fake-coder")
+    run = IdeRun("ide-run-cache-create", session["id"], workspace_id, "go")
+    observation, ok, _change, _arguments = service._execute_defined_tool(
+        run, workspace_id, session, tools["file.write"], "file.write",
+        {"path": "new_note.txt", "content": "fresh\n"})
+    assert ok is True, observation
+    assert service._stats(workspace_id)["files"] == before["files"] + 1
+    found = service.find_files(workspace_id, "new_note", 10)["files"]
+    assert [item["path"] for item in found] == ["new_note.txt"]
+
+
 def test_large_write_keeps_its_path_in_the_tool_call_transcript(service):
     workspace = make_workspace(service)
     content = "x = 1\n" * 2_000

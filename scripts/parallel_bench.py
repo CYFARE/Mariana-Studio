@@ -92,8 +92,8 @@ def measure(tasks: int, workers: int) -> dict:
         "gil_enabled": gil,
         "tasks": tasks,
         "workers": workers,
-        "serial_seconds": round(serial, 3),
-        "threaded_seconds": round(threaded, 3),
+        "serial_seconds": round(serial, 6),
+        "threaded_seconds": round(threaded, 6),
         "speedup": round(serial / threaded, 2) if threaded else 0.0,
         "tasks_per_second": round(tasks / threaded, 1) if threaded else 0.0,
     }

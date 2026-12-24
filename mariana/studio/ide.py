@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import base64
 import copy
-import difflib
 import hashlib
 import json
 import math
@@ -34,6 +33,7 @@ import uuid
 from collections import Counter, OrderedDict, deque
 from datetime import datetime
 from pathlib import Path
+from bisect import bisect_left
 
 from ..agents.aml import ABILITY_TYPES, MAX_SWARM_AGENTS, slugify
 from ..agents.coding import RUNTIME_DIRS
@@ -54,8 +54,9 @@ from .. import system_inventory
 from ..agents.tools import (
     DIAGNOSTIC_SUFFIXES, TOOL_ATTEMPTS, execute_ability, format_tool_inputs, json_safe,
     missing_required_arguments, missing_required_message, nearest_tool_id,
-    normalise_tool_arguments, resolve_tool_id, retryable_tool_failure, tool_failure_hint,
-    tool_write_targets, vision_configuration, visual_environment,
+    normalise_tool_arguments, quick_diagnostic_issues, resolve_tool_id,
+    retryable_tool_failure, tool_failure_hint, tool_write_targets,
+    vision_configuration, visual_environment,
 )
 from ..workspace import ensure_workspace, read_json, write_json
 from . import documents as document_lib
@@ -68,7 +69,7 @@ from .models.context import entry_context
 from .errors import (BadRequestError, ConflictError, NotFoundError, UnavailableError,
                      UpstreamError)
 from .review import (HunkConflict, added_line_numbers, hunk_summaries, parse_hunks,
-                     removed_anchors, revert_hunks, word_spans)
+                     removed_anchors, revert_hunks, unified_diff_lines, word_spans)
 from .run_budget import dynamic_run_budget
 from .sandbox import sandbox_policy
 from .skill_graph import FULL_INDEX_LIMIT, MAX_RECORDS, SkillGraph
@@ -166,12 +167,21 @@ MAX_OBSERVATION_TOTAL_CHARS = 36_000
 OBSERVATION_FIELD_CHARS = 12_000
 MAX_PROMPT_CHARS = 40_000
 MAX_DIFF_CHARS = 24_000
+# Automatic post-edit diagnostics: full syntax + pyflakes below this size,
+# incremental syntax-only above it.  Large files still get a full check when
+# the model calls code.diagnostics explicitly.
+AUTO_DIAGNOSTIC_DEEP_BYTES = 64 * 1024
+SNAPSHOT_TEXT_CACHE_CHARS = 8_000_000
+SNAPSHOT_TEXT_CACHE_ENTRIES = 32
 MAX_REJECT_UNDO = 20
 MAX_MESSAGES = 40
 MAX_MESSAGE_CHARS = 8_000
 MAX_READ_LINES = 20_000
 MAX_FIND_RESULTS = 1000
 MAX_INDEX_ENTRIES = 50_000
+# _stats stops walking at this many files; a cache capped here cannot be
+# patched by byte delta because the edited file may not be counted.
+STATS_MAX_FILES = 5000
 MAX_SETTING_PATHS = 200
 MAX_SETTING_PATH_CHARS = 400
 MAX_CONTEXT_FILES = 24
@@ -418,6 +428,20 @@ _WORKSPACE_PATH_TOOLS = frozenset({
 })
 # Commands with potentially long output are streamed to the transcript while
 # they run; the final tool_result still carries the bounded complete output.
+_BROWSER_TOOLS = frozenset({
+    "browser.fetch", "browser.act", "browser.screenshot", "browser.dom",
+    "browser.eval", "browser.context", "browser.session",
+})
+_PANEL_URL_OPTIONAL_TOOLS = frozenset({
+    "browser.fetch", "browser.act", "browser.screenshot",
+})
+_NETWORK_TOOLS = _BROWSER_TOOLS | frozenset({
+    "web.search", "http.fetch", "news.headlines", "vision.analyze", "download.fetch",
+})
+_OS_ONLY_TOOLS = _BROWSER_TOOLS | frozenset({
+    "vision.analyze", "env.create", "env.run", "script.run", "code.verify",
+    "screen.capture",
+})
 _STREAMING_TOOLS = frozenset({"shell.exec", "env.run", "env.create", "script.run",
                                "code.verify"})
 # These abilities only read or fetch; a batch of them may run concurrently.
@@ -2043,6 +2067,17 @@ def _file_version(path: Path) -> str:
 _LANGUAGE_SUFFIX_CACHE: dict[str, str] = {}
 
 
+def _tree_cache_visible(relative: str) -> bool:
+    """Whether the tree stats and path index include this workspace-relative file."""
+    parts = str(relative or "").replace("\\", "/").split("/")
+    if not parts or not parts[-1]:
+        return False
+    name = parts[-1]
+    if name == MANIFEST or (name.startswith(".") and name.endswith(".tmp")):
+        return False
+    return not any(part in IGNORED_DIRS for part in parts)
+
+
 def _language_name(name: str) -> str:
     """Language for a file name without constructing a Path per entry.
 
@@ -2859,6 +2894,10 @@ class IdeService:
         self._context_cache: dict[tuple, tuple[float, list[Path]]] = {}
         self._read_cache: OrderedDict[str, tuple[str, str, list[str], int, str, int]] = OrderedDict()
         self._read_cache_chars = 0
+        # Decoded pre-image for a snapshot token, so repeated edits to one file
+        # diff against memory instead of re-reading the .orig copy each time.
+        self._snapshot_text_cache: OrderedDict[str, str] = OrderedDict()
+        self._snapshot_text_chars = 0
         self._summary_cache: dict[str, tuple[tuple, list, dict]] = {}
         self._session_doc_cache: dict[str, tuple[tuple[int, int], dict]] = {}
         # Prompt assembly only needs the panel's running/url/title line; probing
@@ -3202,20 +3241,78 @@ class IdeService:
         """Drop the derived file index after work that can change the tree."""
         self._drop_workspace_caches(workspace_id)
 
-    def _drop_workspace_caches(self, workspace_id: str) -> None:
-        """Forget every derived view of one workspace after a write or watcher event."""
+    def _drop_workspace_caches(self, workspace_id: str,
+                               written_path: str = "") -> None:
+        """Forget derived views after a write or watcher event.
+
+        With ``written_path`` the decoded-read cache keeps every other file's
+        entry: an edit to one file cannot change another file's bytes.  Tree
+        caches (stats, index, manifest, map, pinned candidates) still drop
+        because a write can create or remove entries anywhere.
+        """
+        self._forget_workspace_caches(workspace_id, written_path)
+
+    def _forget_workspace_caches(self, workspace_id: str,
+                                 written_path: str = "", *,
+                                 edit: tuple[str, int, int] | None = None,
+                                 tree_visible: bool = True) -> None:
+        """Drop or patch derived views.
+
+        ``edit`` is ``(relative, old_size, new_size)`` for an in-place rewrite
+        of an existing visible file.  In that case the file set and language
+        mix are unchanged, so the stats and path-index caches are patched by
+        size delta (copy-on-write, so readers keep a consistent snapshot)
+        instead of re-walking the whole workspace.  Any other change (create,
+        delete, missing snapshot, truncated index) still drops them.
+        """
         with self._lock:
-            self._stats_cache.pop(workspace_id, None)
-            self._index_cache.pop(workspace_id, None)
+            if not tree_visible:
+                pass
+            elif edit is None:
+                self._stats_cache.pop(workspace_id, None)
+                self._index_cache.pop(workspace_id, None)
+            else:
+                relative, old_size, new_size = edit
+                stats_entry = self._stats_cache.get(workspace_id)
+                if stats_entry is not None:
+                    stats = stats_entry[1]
+                    if int(stats.get("files") or 0) < STATS_MAX_FILES:
+                        total = max(0, int(stats.get("bytes") or 0)
+                                    + new_size - old_size)
+                        if total != stats.get("bytes"):
+                            self._stats_cache[workspace_id] = (
+                                stats_entry[0], {**stats, "bytes": total})
+                    else:
+                        self._stats_cache.pop(workspace_id, None)
+                index_entry = self._index_cache.get(workspace_id)
+                if index_entry is not None:
+                    index = index_entry[1]
+                    files = index.get("files") or []
+                    position = -1
+                    if not index.get("truncated"):
+                        position = bisect_left(
+                            files, relative, key=lambda item: item.get("path") or "")
+                    if (0 <= position < len(files)
+                            and files[position].get("path") == relative):
+                        entry = files[position]
+                        if entry.get("bytes") != new_size:
+                            updated = files.copy()
+                            updated[position] = {**entry, "bytes": new_size}
+                            self._index_cache[workspace_id] = (
+                                index_entry[0], {**index, "files": updated})
+                    else:
+                        self._index_cache.pop(workspace_id, None)
             self._manifest_cache.pop(workspace_id, None)
             for cache in (self._map_cache, self._context_cache):
                 for key in [item for item in cache if item and item[0] == workspace_id]:
                     cache.pop(key, None)
-            # The decoded-read cache is small (24 entries) and a write can land
-            # in any folder of the workspace; dropping it here is cheaper than
-            # matching every path against the workspace root.
-            self._read_cache.clear()
-            self._read_cache_chars = 0
+            if written_path:
+                old = self._read_cache.pop(written_path, None)
+                if old is not None:
+                    self._read_cache_chars -= old[5]
+            else:
+                self._read_cache.clear()
+                self._read_cache_chars = 0
 
     # -- live workspace watcher ---------------------------------------------
     def watch_workspace(self, workspace_id: str) -> None:
@@ -3925,7 +4022,7 @@ class IdeService:
         languages: Counter = Counter()
         try:
             stack = [os.fspath(workspace)]
-            while stack and files < 5000:
+            while stack and files < STATS_MAX_FILES:
                 folder = stack.pop()
                 try:
                     with os.scandir(folder) as scan:
@@ -3968,7 +4065,7 @@ class IdeService:
                     files += 1
                     total += info.st_size
                     languages[_language_name(name)] += 1
-                    if files >= 5000:
+                    if files >= STATS_MAX_FILES:
                         break
         except OSError:
             pass
@@ -4794,6 +4891,44 @@ class IdeService:
         return execute_ability(ability, {"path": relative},
                                {"agent": {"id": "ide"}}, self.root, files_root=workspace,
                                deny=deny)
+
+    def _auto_diagnostics(self, workspace_id: str, relative: str) -> tuple[dict, bool]:
+        """Post-edit diagnostics; large Python files skip the whole-file pyflakes pass."""
+        suffix = Path(relative).suffix.lower()
+        path = None
+        size = 0
+        if suffix in {".py", ".pyw"}:
+            try:
+                path = self._workspace_file(workspace_id, relative)
+                if path.is_file():
+                    size = path.stat().st_size
+            except (BadRequestError, NotFoundError, ValueError, OSError):
+                path = None
+        if path is not None and size > AUTO_DIAGNOSTIC_DEEP_BYTES:
+            return self._quick_diagnostics(relative, path), False
+        return self.diagnostics(workspace_id, relative), True
+
+    def _quick_diagnostics(self, relative: str, path: Path) -> dict:
+        """Cheap syntax/JSON check for automatic post-edit feedback.
+
+        Uses the raw byte cache and a plain decode: building the decoded-text
+        line table (needed for line-range reads) would cost more than the
+        incremental syntax check itself on a large file.
+        """
+        payload, _ = read_cached(
+            path, MAX_SNAPSHOT_BYTES,
+            accept=lambda value: b"\x00" not in value[:4096])
+        if payload is None:
+            return {"files_checked": 0, "files_skipped": 1, "issues": [],
+                    "ok": False,
+                    "note": ("The edited file could not be read as text for a quick "
+                             "syntax check.")}
+        text = payload.decode("utf-8", errors="replace")
+        if text.startswith("\ufeff"):
+            text = text[1:]
+        issues = quick_diagnostic_issues(
+            str(path), relative, text, path.suffix.lower())
+        return {"files_checked": 1, "issues": issues, "ok": not issues}
 
     # -- agent skills ----------------------------------------------------
     def _skill_children(self, root: Path, info) -> list[tuple[str, str]]:
@@ -9298,7 +9433,7 @@ class IdeService:
             tool_type, arguments, (definition or {}).get("params"))
         missing = missing_required_arguments(tool_type, arguments, definition.get("config"))
         if (missing and self.browser is not None
-                and tool_type in {"browser.fetch", "browser.act", "browser.screenshot"}):
+                and tool_type in _PANEL_URL_OPTIONAL_TOOLS):
             # In the IDE the panel is already on a page; a URL only navigates the
             # shared session.  AML flows still require one because they have no panel.
             missing = [key for key in missing if key != "url"]
@@ -9893,7 +10028,7 @@ class IdeService:
                     if (changed_path and tool_type in {"file.write", "file.edit", "file.patch"}
                             and Path(changed_path).suffix.lower() in DIAGNOSTIC_SUFFIXES):
                         try:
-                            report = self.diagnostics(workspace_id, changed_path)
+                            report, deep = self._auto_diagnostics(workspace_id, changed_path)
                             if isinstance(report, dict):
                                 checked = int(report.get("files_checked") or 0)
                                 issues = report.get("issues")
@@ -9904,10 +10039,19 @@ class IdeService:
                                         "issues": issues[:20],
                                         "more": max(0, len(issues) - 20),
                                     }
+                                    if not deep:
+                                        observation["diagnostics"]["deep"] = False
                                 elif checked:
                                     observation["diagnostics"] = {
                                         "ok": True, "files_checked": checked,
                                     }
+                                    if not deep:
+                                        observation["diagnostics"].update({
+                                            "deep": False,
+                                            "note": ("Syntax checked only for this large "
+                                                     "file; call code.diagnostics for the "
+                                                     "full pyflakes pass."),
+                                        })
                                 else:
                                     # Never present "0 files checked" as a pass.
                                     observation["diagnostics"] = {
@@ -10857,11 +11001,7 @@ class IdeService:
                 continue
             if tool_type.startswith("mission.") and self.missions is None:
                 continue
-            if (tool_type in {"browser.fetch", "browser.act", "browser.screenshot",
-                              "browser.dom", "browser.eval", "browser.context",
-                              "browser.session", "vision.analyze", "env.create",
-                              "env.run", "script.run", "code.verify", "screen.capture"}
-                    and not self.os_access):
+            if tool_type in _OS_ONLY_TOOLS and not self.os_access:
                 continue
             if tool_type == "vision.analyze" and not vision_configuration().get("configured"):
                 continue
@@ -10899,11 +11039,7 @@ class IdeService:
             config = dict(meta.get("config") or {})
             if tool_type == "shell.exec":
                 config["timeout"] = 600
-            elif (tool_type in {"web.search", "http.fetch", "news.headlines", "browser.fetch",
-                                "browser.act", "browser.screenshot", "browser.dom",
-                                "browser.eval", "browser.context", "browser.session",
-                                "vision.analyze", "download.fetch"}
-                  and self.os_access):
+            elif tool_type in _NETWORK_TOOLS and self.os_access:
                 config["allow_private"] = True
             tools.append({
                 "id": tool_type, "type": tool_type, "label": meta.get("label", tool_type),
@@ -11248,13 +11384,8 @@ class IdeService:
             meta = ABILITY_TYPES.get(tool["type"], {})
             keys = format_tool_inputs(tool["type"], meta.get("params", []))
             lines.append(f"- {tool['id']}: {meta.get('description', '')} Input keys: {keys}.")
-        browser_tools = {
-            tool["type"] for tool in tools
-            if tool["type"] in {
-                "browser.fetch", "browser.act", "browser.screenshot", "browser.dom",
-                "browser.eval", "browser.context", "browser.session",
-            }
-        }
+        browser_tools = {tool["type"] for tool in tools
+                         if tool["type"] in _BROWSER_TOOLS}
         if self.browser is not None and browser_tools:
             panel = self._browser_panel_status()
             if panel.get("running"):
@@ -11271,16 +11402,27 @@ class IdeService:
                 "but are never returned to you. Use browser.act with the selector fields "
                 "from browser.fetch, wait_for after a control loads content, and repeat "
                 "read/click/wait pages to collect a whole list. browser.act actions: "
-                "click, fill, press, select, check, uncheck, hover, focus, blur, scroll, "
-                "wait, wait_for, goto, reload, back, forward, upload. When a selector "
-                "matches several elements the visible enabled one is used, and a hidden, "
-                "disabled or inert field fails immediately with the reason instead of "
-                "waiting out the timeout. browser.dom actions: query, text, html, "
-                "attribute, value, bbox, set_text, set_html, insert_html, set_attribute, "
-                "remove_attribute, fill, select, check, uncheck, click, focus, blur, "
-                "scroll_into_view, remove, wait_for. browser.eval runs one JavaScript "
-                "expression; browser.context actions: info, open, switch, close, viewport, "
-                "headers, offline, media. browser.session actions: info, cookies, "
+                "click, dblclick, rightclick, fill, clear, type, press, key_down, key_up, "
+                "select, check, uncheck, hover, drag, mouse_move, mouse_click, mouse_down, "
+                "mouse_up, focus, blur, scroll, wait, wait_for, wait_for_text, wait_for_url, "
+                "wait_for_load_state, wait_for_function, goto, reload, back, forward, "
+                "upload, download. When a selector matches several elements the visible "
+                "enabled one is used, and a hidden, disabled or inert field fails "
+                "immediately with the reason instead of waiting out the timeout. "
+                "browser.dom actions: query, count, exists, text, text_content, html, "
+                "outer_html, attribute, value, bbox, computed, role, accessible_name, "
+                "visible, enabled, checked, focused, set_text, set_html, insert_html, "
+                "set_attribute, remove_attribute, fill, clear, type, press, select, check, "
+                "uncheck, click, dblclick, rightclick, hover, focus, blur, scroll_into_view, "
+                "remove, wait_for (with state). browser.eval runs one JavaScript expression "
+                "with an optional JSON arg; promises are awaited. browser.fetch/act can "
+                "include headings, meta, frames, selection, console, page errors and the "
+                "network log. browser.context actions: info, open, switch, close, viewport, "
+                "headers, offline, media, geolocation, permissions, timezone, route, routes, "
+                "unroute, network, console, performance, frames, dialog, clear_logs. "
+                "Browser context routes can block or mock URL globs/patterns; dialog sets "
+                "accept/prompt_text; network/console expose redacted headers and bounded "
+                "logs. browser.session actions: info, cookies, "
                 "set_cookie, remove_cookie, clear_cookies, storage, set_storage, "
                 "remove_storage, clear_storage, save, list, restore, delete, clear. "
                 "browser.session set_cookie needs name, value and url or domain; path is "
@@ -12124,6 +12266,10 @@ class IdeService:
         token = change.get("snapshot")
         if not token:
             return
+        with self._lock:
+            cached = self._snapshot_text_cache.pop(str(token), None)
+            if cached is not None:
+                self._snapshot_text_chars -= len(cached)
         snapshot = self._snapshot_path(session_id, token)
         if snapshot is not None:
             try:
@@ -12131,6 +12277,20 @@ class IdeService:
             except OSError:
                 pass  # a leftover snapshot is better than failing the revert
         change["snapshot"] = None
+
+    def _cache_snapshot_text(self, token: str, text: str) -> None:
+        with self._lock:
+            old = self._snapshot_text_cache.pop(token, None)
+            if old is not None:
+                self._snapshot_text_chars -= len(old)
+            if len(text) > SNAPSHOT_TEXT_CACHE_CHARS // 2:
+                return
+            self._snapshot_text_cache[token] = text
+            self._snapshot_text_chars += len(text)
+            while (len(self._snapshot_text_cache) > SNAPSHOT_TEXT_CACHE_ENTRIES
+                   or self._snapshot_text_chars > SNAPSHOT_TEXT_CACHE_CHARS):
+                _, dropped = self._snapshot_text_cache.popitem(last=False)
+                self._snapshot_text_chars -= len(dropped)
 
     def _undo_dir(self, session_id: str) -> Path:
         return self.snapshots_dir / session_id / "undo"
@@ -12395,7 +12555,9 @@ class IdeService:
                 token = uuid.uuid4().hex
                 snapshot = self.snapshots_dir / session["id"] / f"{token}.orig"
                 snapshot.parent.mkdir(parents=True, exist_ok=True)
-                _atomic_write(snapshot, path.read_bytes())
+                raw = path.read_bytes()
+                _atomic_write(snapshot, raw)
+                self._cache_snapshot_text(token, raw.decode("utf-8", errors="replace"))
         changes[key] = {
             "path": key, "existed": existed, "snapshot": token, "tracked": tracked,
             "edits": 0, "added": 0, "removed": 0, "diff": "", "truncated": False,
@@ -12463,10 +12625,10 @@ class IdeService:
             after = before.replace(old, new) if replace_all else before.replace(old, new, 1)
         if after == before:
             return None
-        diff = "".join(difflib.unified_diff(
+        diff = unified_diff_lines(
             before.splitlines(keepends=True), after.splitlines(keepends=True),
             fromfile=f"a/{relative}", tofile=f"b/{relative}", n=3,
-        ))
+        )
         if not diff:
             return None
         hunks = parse_hunks(diff)
@@ -12505,16 +12667,26 @@ class IdeService:
                      "tracked", "line", "deleted")}
         before = ""
         if change.get("snapshot"):
-            snapshot = self._snapshot_path(session["id"], change["snapshot"])
-            if snapshot is not None:
-                before = _read_snapshot(snapshot)
+            token = str(change["snapshot"])
+            with self._lock:
+                cached = self._snapshot_text_cache.get(token)
+                if cached is not None:
+                    self._snapshot_text_cache.move_to_end(token)
+                    before = cached
+            if not before:
+                snapshot = self._snapshot_path(session["id"], token)
+                if snapshot is not None:
+                    before = _read_snapshot(snapshot)
+                    if before:
+                        self._cache_snapshot_text(token, before)
         path = self._workspace_file(workspace_id, relative)
-        current = path.read_bytes() if path.is_file() else b""
+        exists = path.is_file()
+        current = path.read_bytes() if exists else b""
         after = current.decode("utf-8", errors="replace")
-        diff = "".join(difflib.unified_diff(
+        diff = unified_diff_lines(
             before.splitlines(keepends=True), after.splitlines(keepends=True),
             fromfile=f"a/{relative}", tofile=f"b/{relative}", n=3,
-        ))
+        )
         hunks = parse_hunks(diff)
         added = sum(hunk["added"] for hunk in hunks)
         removed = sum(hunk["removed"] for hunk in hunks)
@@ -12527,12 +12699,30 @@ class IdeService:
         change["removed"] = removed
         change["diff"] = diff[:MAX_DIFF_CHARS]
         change["truncated"] = len(diff) > MAX_DIFF_CHARS
-        change["deleted"] = not path.is_file()
+        change["deleted"] = not exists
         change["line"] = _first_hunk_line(change["diff"]) if diff else 0
         change["after_version"] = _version(current)
         self._watch_note_write(workspace_id, relative)
-        self._remote_note(workspace_id, relative, deleted=not path.is_file())
-        self._drop_workspace_caches(workspace_id)
+        self._remote_note(workspace_id, relative, deleted=not exists)
+        try:
+            relative_posix = path.relative_to(
+                self.workspace_path(workspace_id)).as_posix()
+        except (ValueError, NotFoundError):
+            relative_posix = str(relative).replace("\\", "/")
+        tree_visible = _tree_cache_visible(relative_posix)
+        edit = None
+        if (tree_visible and exists and change.get("existed")
+                and change.get("snapshot")):
+            snapshot = self._snapshot_path(session["id"], change["snapshot"])
+            if snapshot is not None:
+                try:
+                    old_size = snapshot.stat().st_size
+                except OSError:
+                    old_size = None
+                if old_size is not None:
+                    edit = (relative_posix, old_size, len(current))
+        self._forget_workspace_caches(workspace_id, str(path), edit=edit,
+                                      tree_visible=tree_visible)
         return {key: change[key] for key in
                 ("path", "existed", "edits", "added", "removed", "diff", "truncated",
                  "tracked", "line", "deleted")}

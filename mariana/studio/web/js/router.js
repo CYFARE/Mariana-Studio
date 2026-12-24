@@ -31,8 +31,34 @@
     order: [],
 
     register(name, definition) {
+      if (!/^[a-z][a-z0-9-]*$/.test(String(name || ""))) {
+        throw new Error(`View name "${name}" must be kebab-case`);
+      }
+      if (this.registry.has(name)) {
+        throw new Error(`View "${name}" is registered more than once`);
+      }
+      if (!definition || typeof definition !== "object" || !definition.title) {
+        throw new Error(`View "${name}" needs a definition with a title`);
+      }
       this.registry.set(name, { name, ready: false, ...definition });
-      this.order.push(name);
+      if (!this.order.includes(name)) this.order.push(name);
+    },
+
+    /* Return wiring problems instead of hiding a missing section or link. */
+    validate() {
+      const problems = [];
+      for (const name of this.registry.keys()) {
+        if (!document.getElementById(`${name}-view`)) {
+          problems.push(`View "${name}" has no #${name}-view section`);
+        }
+      }
+      for (const link of $$(".nav-item[data-view]")) {
+        const target = link.dataset.view;
+        if (!this.registry.has(target)) {
+          problems.push(`Navigation points to unregistered view "${target}"`);
+        }
+      }
+      return problems;
     },
 
     parse(hash) {
@@ -107,6 +133,9 @@
     },
 
     start() {
+      const problems = this.validate();
+      for (const problem of problems) console.error(`Studio views: ${problem}`);
+      if (problems.length) toast(`View wiring: ${problems[0]}`, "error");
       window.addEventListener("hashchange", () => {
         this.route();
         focusMain();

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import pytest
 
+from mariana.studio import review as review_module
 from mariana.studio.review import (
     HunkConflict, _locate, added_line_numbers, hunk_summaries, parse_hunks,
-    removed_anchors, revert_hunks, word_spans,
+    removed_anchors, revert_hunks, unified_diff_lines, word_spans,
 )
 
 ORIGINAL = "alpha\nbeta\ngamma\ndelta\n"
@@ -87,3 +88,67 @@ def test_content_lines_that_look_like_file_headers_are_parsed_and_reverted():
     assert summaries[0]["removed"] == 2 and summaries[0]["added"] == 2
     assert added_line_numbers(diff) == [1, 3]
     assert revert_hunks(changed, diff, [0]) == original
+
+
+def test_unified_diff_lines_matches_difflib_for_localized_edits():
+    import difflib
+
+    cases = [
+        (["a\n"], ["a\n", "b\n"]),
+        (["a\n", "b\n"], ["a\n"]),
+        ([], ["one\n"]),
+        ([f"line {index}\n" for index in range(50)],
+         [f"line {index}\n" for index in range(50)][:10]
+         + ["changed\n"]
+         + [f"line {index}\n" for index in range(50)][11:]),
+        ([f"row {index}\n" for index in range(400)],
+         ["top\n"] + [f"row {index}\n" for index in range(400)]),
+    ]
+    for before, after in cases:
+        expected = "".join(difflib.unified_diff(
+            before, after, fromfile="a/x", tofile="b/x", n=3))
+        assert unified_diff_lines(before, after, "a/x", "b/x", 3) == expected
+
+
+def test_unified_diff_lines_matches_only_the_changed_window(monkeypatch):
+    before = [f"line {index}\n" for index in range(10_000)]
+    after = list(before)
+    after[5_000] = "changed\n"
+    sizes: list[tuple[int, int]] = []
+    original = review_module.SequenceMatcher
+
+    class RecordingMatcher(original):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            sizes.append((len(self.a), len(self.b)))
+
+    monkeypatch.setattr(review_module, "SequenceMatcher", RecordingMatcher)
+    diff = unified_diff_lines(before, after, "a/x", "b/x", 3)
+    assert "-line 5000\n" in diff and "+changed\n" in diff
+    # The matcher saw the trimmed window, not the 10,000-line file.
+    assert sizes and max(width for pair in sizes for width in pair) < 100
+
+
+def test_unified_diff_lines_roundtrips_through_hunk_reversion():
+    import random
+
+    rng = random.Random(7)
+    for _ in range(60):
+        before = [f"line {index}\n" for index in range(rng.randint(1, 120))]
+        after = list(before)
+        for _ in range(rng.randint(1, 4)):
+            if after and rng.random() < 0.5:
+                del after[rng.randrange(len(after))]
+            else:
+                after.insert(rng.randrange(len(after) + 1),
+                             f"new {rng.randint(0, 20)}\n")
+        if rng.random() < 0.4 and after:
+            after[rng.randrange(len(after))] = "changed\n"
+        diff = unified_diff_lines(before, after, "a/x", "b/x", 3)
+        if not diff:
+            assert before == after
+            continue
+        hunks = parse_hunks(diff)
+        assert hunks
+        assert revert_hunks("".join(after), diff,
+                            [hunk["index"] for hunk in hunks]) == "".join(before)

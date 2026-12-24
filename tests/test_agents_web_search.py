@@ -346,7 +346,7 @@ def test_web_search_ability_uses_the_guarded_http_fetcher_and_normalises_inputs(
 
 
 def test_web_search_is_published_in_aml_1_26():
-    assert AML_VERSION == "1.27"
+    assert AML_VERSION == "1.28"
     meta = ABILITY_TYPES["web.search"]
     assert meta["config"]["include_summary"] is True
     assert meta["config"]["region"] == "IN"

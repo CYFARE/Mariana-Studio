@@ -42,14 +42,16 @@ upgrade or pin dependencies to make a test pass.
 
 | Path | Owns | Must not |
 | --- | --- | --- |
-| `mariana/*.py` | Core DRV-LM: config, model, train, generate, latent, saint, axiom, cli, setup, and the torch-free release updater | import `studio` or `agents` |
+| `mariana/*.py` | Core DRV-LM: config, model, train, generate, latent, saint, axiom, cli, setup, and the torch-free release updater | import `studio` or `agents` at module level |
+| `mariana/architecture.py` | Repository inventory and contract audit (pure stdlib, AST/filesystem only) | instantiate or import Studio/agents services |
 | `mariana/browser_runtime.py` | Headless Chromium discovery and launch policy shared by Studio and agents | import `studio` or `agents` |
 | `mariana/ncm/` | Next-Concept Modeling | import `studio` |
 | `mariana/export/` | GGUF / ONNX / safetensors converters | import `studio` |
 | `mariana/agents/` | AML language, flow runtime, swarm coordinator and IPC, abilities, store, scheduler | speak HTTP |
 | `mariana/studio/` | Mariana Studio backend (see §3) | put logic in `api/` or `server.py` |
 | `mariana/studio/web/` | Studio frontend: `index.html`, `views/`, `css/`, `js/` | load anything off-origin |
-| `scripts/` | Standalone utilities runnable as `python scripts/<name>.py` | be imported by the package |
+| `scripts/` | Standalone utilities runnable as `python scripts/<name>.py`; `architecture.py` prints the live map and runs the contract audit | be imported by the package |
+| `packages/` | `mstudio` command shims, AppImage/Flatpak/macOS/Windows packaging recipes and per-user installers | be imported by the package |
 | `tests/` | pytest suite, one file per source path (see §5) | touch the network or need a GPU |
 | `docs/` | Design notes and runbooks, kebab-case `.md` | duplicate the README |
 | `docs/whitepapers/` | One technical whitepaper per technique plus its index | replace the runbooks |
@@ -65,10 +67,12 @@ created on demand and their generated contents can be deleted at any time.
 
 | If you are changing… | Start here | First tests |
 | --- | --- | --- |
+| Architecture, a new capability, or a cross-layer change | `docs/architecture.md`, `mariana/architecture.py`; run `python scripts/architecture.py` | `test_architecture`, `test_standards` |
 | Core model, training, generation, latent/SAINT, AXIOM | `mariana/model.py`, `train.py`, `generate.py`, `config.py`, `saint.py`, `latent.py`, `axiom.py` | `test_model`, `test_train`, `test_generate`, `test_latent`, `test_saint`, `test_axiom` |
 | Loop transformer / CF-LoopT | `mariana/cf_loopt.py`, `model.py`, `train.py` | `test_cf_loopt`, `test_model`, `test_train` |
 | NCM or export | `mariana/ncm/`, `mariana/export/` | `test_ncm`, `test_export` |
 | CLI, bootstrap, setup | `mariana.py`, `mariana/cli.py`, `mariana/bootstrap.py`, `mariana/setup.py` | `test_bootstrap`, `test_setup`; add `test_cli.py` for testable CLI logic |
+| Packaging and the `mstudio` command | `mariana/mstudio.py`, `mariana/packaging.py`, `packages/build.py`, `packages/install.py` | `test_mstudio`, `test_packaging` |
 | Studio transport and API | `mariana/studio/http.py`, `server.py`, `api/<resource>.py`, `api/__init__.py` | `test_studio_http`, `test_studio_server`, `test_studio_api_*` |
 | Studio services | `mariana/studio/training.py`, `jobs.py`, `corpus.py`, `ide.py`, `deploy.py`, `updates.py`, `telemetry.py`, `skills.py`, `auth.py`, `terminal.py`, `browser.py`, `team.py`, `mcp.py`, `acp.py`, `workbench.py` | the same-named `test_studio_*` |
 | Workbench, terminal, browser or assistant | `mariana/studio/terminal.py`, `browser.py`, `workbench.py`, `api/terminal.py`, `api/workbench.py`, `web/js/workbench.js` | `test_studio_terminal`, `test_studio_browser`, `test_studio_workbench`, `test_studio_api_terminal`, `test_studio_api_workbench`, `test_studio_assets` |
@@ -119,7 +123,7 @@ the UI, or `agent-workspace/` on disk).
 
 1. `server.py`, `http.py` — transport: sockets, static files, security headers, routing.
 2. `api/<resource>.py` — handlers: read the request, call one service, return a dict.
-2. Services — `training.py`, `jobs.py`, `corpus.py`, `models/`, `finetune/`,
+3. Services — `training.py`, `jobs.py`, `corpus.py`, `models/`, `finetune/`,
    `ide.py`, `deploy.py`, `dependencies.py`, `updates.py`, `telemetry.py`, `auth.py`,
    `terminal.py`, `browser.py`, `team.py`, `mcp.py`, `acp.py`, `workbench.py`, and
    `mariana.agents`. Plain Python, no HTTP types, unit-testable.
@@ -142,9 +146,20 @@ def read_widget(app, request):
     return {"widget": widget}                            # dict -> 200 JSON
 ```
 
-Register the router in `api/__init__.py`, add a test in
-`tests/test_studio_api_widgets.py`. Every handler has a docstring; the standards
-test enforces it.
+Add the module name to `API_MODULE_ORDER` in `api/__init__.py` (the single
+source of truth for imports and route order), then add a test in
+`tests/test_studio_api_widgets.py`. Every handler has a docstring and a
+`(app, request)` signature; the architecture audit enforces it.
+
+**Add a service**
+
+Construct the service once in `Studio.__init__` through
+`self._service("widgets", WidgetService(...))`. Registration owns the attribute
+and the reverse-order shutdown; never assign a service directly or add it to a
+second close list. Use `close_first=True` only for the monitor and
+`close_last=True` only for the model gateway. `python scripts/architecture.py`
+fails when a top-level `*Service`, `*Manager`, `*Store`, `*Registry` or
+`*Monitor` class is not registered.
 
 **Rules**
 
@@ -172,7 +187,8 @@ test enforces it.
   `replace`). Never overwrite a base model; back up before replacing a checkpoint.
 - **Concurrency.** One lock per manager, held only around state changes — no network or
   disk I/O under it. Threads are daemons with names. Anything that starts a thread or a
-  process has `close()`, called from `Studio.close()`.
+  process has `close()`, and services are registered with `self._service(...)` so
+  `Studio.close()` reaches them automatically.
 - **Security.** Bind to loopback. The server rejects foreign `Host`/`Origin` headers and
   non-JSON writes. Secrets are write-only: return `has_api_key`, never the key. Agent file
   access stays in `agent-workspace/files`; private-network HTTP and the shell are opt-in.
@@ -192,7 +208,11 @@ test enforces it.
 
 - No build step, no CDN, no framework. The page ships with a strict
   `Content-Security-Policy`: **no inline `<script>`, no `style=""`, no `on*=""` attributes.**
-- One file per view in `js/views/`, registered with `Studio.views.register(name, {...})`.
+- One file per view in `js/views/`, with a matching `views/<name>.html` section
+  `id="<name>-view"`, navigation entry, `index.html` include and script tag, and
+  one `Studio.views.register(name, {...})` call where the name matches the file
+  stem. `Studio.views.register` rejects duplicate names and definitions without
+  a title; `python scripts/architecture.py` verifies the static wiring.
   Shared behaviour lives in focused modules: `js/dom.js` (elements and selectors),
   `js/events.js` (event bus and shortcuts), `js/format.js`, `js/storage.js`,
   `js/util.js`, `js/feedback.js` (toasts, dialogs, busy actions), `js/api.js`
@@ -221,8 +241,10 @@ test enforces it.
 - Every control is reachable by keyboard, has a visible focus ring and an accessible name.
   Destructive actions go through `Studio.confirm()`; never `window.confirm`.
 - Every id passed to `$()` exists exactly once in the assembled page (test-enforced).
-- Add a new view's `<script>` to `index.html` in dependency order; the asset test checks
-  module order, CSP safety, unique ids and asset existence.
+- Add a new view's HTML include and `<script>` to `index.html` in dependency
+  order; the asset test checks module order, CSP safety, unique ids and asset
+  existence, and the architecture audit checks every local JS/CSS/view file is
+  assembled exactly once.
 
 ## 5. Tests
 
@@ -241,6 +263,9 @@ test enforces it.
 - Prefer one behaviour per test and `pytest.raises(..., match="...")` for errors.
 - For frontend helpers, use the existing Node/`vm` harness in `tests/test_studio_assets.py`;
   run `node --check` on changed JavaScript as a syntax smoke test.
+- `tests/test_architecture.py` is the executable architecture contract. It must
+  pass without weakening; add a contract check there when a new layer or registry
+  is introduced.
 
 ## 6. Change recipes
 
@@ -255,14 +280,19 @@ test enforces it.
 
 1. Handler: validate input, call one service, return a `snake_case` dict, raise a
    `StudioError` on failure, and include a docstring.
-2. Register the router in `api/__init__.py`; keep HTTP types out of services.
-3. Test success plus validation, not-found and conflict paths. Long work goes
+2. Add the module name to `API_MODULE_ORDER` in `api/__init__.py`; keep HTTP types
+   out of services.
+3. Construct a new service through `self._service(name, service)` in `Studio`.
+4. Test success plus validation, not-found and conflict paths. Long work goes
    through `JobRegistry`, never a blocking request.
+5. Run `python scripts/architecture.py` and the mapped service/API tests.
 
 **Agent ability / tool**
 
-1. Define the ability in `mariana/agents/tools.py`, its schema/allow-list and
-   any AML/AMP surface changes.
+1. Add the metadata entry to `ABILITY_TYPES` in `mariana/agents/aml.py` and the
+   matching method to `_AbilityRunner` in `mariana/agents/tools.py` (the audit
+   requires a one-to-one match). Update permissions and, if exposed in the IDE,
+   `MODE_INFO` / `_IDE_TOOL_INFO` and any AML/AMP surface changes.
 2. Enforce the workspace sandbox, write scopes and limits at the executor; never
    interpolate request text into a shell.
 3. Add `tests/test_agents_tools.py` / `test_agents_schema.py` coverage. Dangerous
@@ -280,8 +310,10 @@ test enforces it.
 
 **Frontend view or component**
 
-1. Add `js/views/<name>.js` and `web/views/<name>.html`; register the view and
-   add the script tag in dependency order.
+1. Add `js/views/<name>.js` and `web/views/<name>.html`; add the include, nav
+   entry and script tag in `index.html`; register the view with the same name
+   and `title`. `python scripts/architecture.py` verifies every asset is
+   assembled exactly once and every name matches.
 2. Reuse `Studio.ui`, `Studio.components`, `Studio.form`, `Studio.overlay` and
    the CSS tokens. Keep every id unique and every control keyboard reachable.
 3. Test with `test_studio_assets.py` plus the API/service test; run
@@ -312,6 +344,7 @@ Run the narrowest check that can fail, then widen:
 | One source path | `python -m pytest tests/test_<mapped>.py -q` |
 | One behaviour | `python -m pytest tests/test_<mapped>.py -q -k "<name>"` |
 | Studio API / assets / standards | `python -m pytest tests/test_studio_api_*.py tests/test_studio_assets.py tests/test_standards.py -q` |
+| Architecture contract | `python scripts/architecture.py` and `python -m pytest tests/test_architecture.py -q` |
 | JavaScript syntax | `node --check mariana/studio/web/js/<file>.js` |
 | Whole project | `python -m pytest -q` |
 | Lint | `python -m pyflakes mariana tests` |
@@ -320,6 +353,7 @@ Run the narrowest check that can fail, then widen:
 **Definition of done**
 
 ```bash
+python scripts/architecture.py          # architecture inventory + audit clean
 python -m pytest -q                     # everything green
 python -m pyflakes mariana tests        # no unused imports or undefined names
 python mariana.py studio --no-browser   # starts; exercise the changed view by hand

@@ -32,6 +32,103 @@ class HunkConflict(ValueError):
     """The file no longer matches the diff; reload before reviewing a hunk."""
 
 
+def _format_range(start: int, stop: int) -> str:
+    beginning = start + 1
+    length = stop - start
+    if length == 1:
+        return str(beginning)
+    if not length:
+        beginning -= 1
+    return f"{beginning},{length}"
+
+
+def _grouped_opcodes(opcodes: list[tuple], n: int):
+    """Group opcodes with ``n`` context lines, matching difflib's output."""
+    if not opcodes:
+        return
+    codes = list(opcodes)
+    if codes[0][0] == "equal":
+        tag, i1, i2, j1, j2 = codes[0]
+        codes[0] = (tag, max(i1, i2 - n), i2, max(j1, j2 - n), j2)
+    if codes[-1][0] == "equal":
+        tag, i1, i2, j1, j2 = codes[-1]
+        codes[-1] = (tag, i1, min(i2, i1 + n), j1, min(j2, j1 + n))
+    nn = n + n
+    group: list[tuple] = []
+    for tag, i1, i2, j1, j2 in codes:
+        if tag == "equal" and i2 - i1 > nn:
+            group.append((tag, i1, min(i2, i1 + n), j1, min(j2, j1 + n)))
+            yield group
+            group = []
+            i1, j1 = max(i1, i2 - n), max(j1, j2 - n)
+        group.append((tag, i1, i2, j1, j2))
+    if group and not (len(group) == 1 and group[0][0] == "equal"):
+        yield group
+
+
+def unified_diff_lines(before: list[str], after: list[str], fromfile: str,
+                       tofile: str, n: int = 3) -> str:
+    """A unified diff without matching the unchanged prefix and suffix.
+
+    ``difflib.unified_diff`` runs its quadratic-greedy matcher over the whole
+    file.  Code edits usually change a few lines in a large file, so trim the
+    identical line prefix and suffix first and match only the changed window;
+    the output has the same unified format and line numbers.
+    """
+    if before == after:
+        return ""
+    limit = min(len(before), len(after))
+    step = 256
+    prefix = 0
+    while (prefix + step <= limit
+           and before[prefix:prefix + step] == after[prefix:prefix + step]):
+        prefix += step
+    while prefix < limit and before[prefix] == after[prefix]:
+        prefix += 1
+    suffix = 0
+    remaining = limit - prefix
+    while suffix + step <= remaining:
+        if (before[len(before) - suffix - step:len(before) - suffix]
+                != after[len(after) - suffix - step:len(after) - suffix]):
+            break
+        suffix += step
+    while (suffix < remaining
+           and before[len(before) - 1 - suffix] == after[len(after) - 1 - suffix]):
+        suffix += 1
+    old_end = len(before) - suffix
+    new_end = len(after) - suffix
+    opcodes: list[tuple] = []
+    if prefix:
+        opcodes.append(("equal", 0, prefix, 0, prefix))
+    matcher = SequenceMatcher(None, before[prefix:old_end], after[prefix:new_end])
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        opcodes.append((tag, i1 + prefix, i2 + prefix, j1 + prefix, j2 + prefix))
+    if suffix:
+        opcodes.append(("equal", old_end, len(before), new_end, len(after)))
+    output: list[str] = []
+    started = False
+    for group in _grouped_opcodes(opcodes, n):
+        if not started:
+            started = True
+            output.append(f"--- {fromfile}\n")
+            output.append(f"+++ {tofile}\n")
+        first, last = group[0], group[-1]
+        output.append(f"@@ -{_format_range(first[1], last[2])} "
+                      f"+{_format_range(first[3], last[4])} @@\n")
+        for tag, i1, i2, j1, j2 in group:
+            if tag == "equal":
+                for line in before[i1:i2]:
+                    output.append(" " + line)
+                continue
+            if tag in {"replace", "delete"}:
+                for line in before[i1:i2]:
+                    output.append("-" + line)
+            if tag in {"replace", "insert"}:
+                for line in after[j1:j2]:
+                    output.append("+" + line)
+    return "".join(output)
+
+
 def parse_hunks(diff: str) -> list[dict]:
     """The hunks in one unified diff, in file order.
 
